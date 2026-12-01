@@ -186,6 +186,26 @@ Each entry has:
 | Rationale | The mixed form exists to let one address type be spelled in another's notation, and the daemon would then have to decide which family to dial from a string that claims both. An operator who writes it gets "this is not an address" from the configuration error, not a silently different socket family. |
 | Test | `dns_test.test.parseIpLiteral rejects an IPv4 address written inside IPv6`, `dns_test.test.parseIpLiteral accepts IPv6 forms`, `dns_test.test.parseIpLiteral rejects malformed IPv6` |
 
+### CE-018: A retained message on a command topic is dropped
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `startsub` registers one handler for the set topics and acts on every message the broker delivers, including the retained ones it replays the moment the subscription is (re)made. A switch somebody left on in Home Assistant — or a value the broker kept from a session months old — drives the heat pump again on every daemon start and every reconnect. |
+| Zig behavior | `Session.handlePublish` drops an inbound PUBLISH that has RETAIN set on a command topic and counts it in `Stats.dropped_inbound`. It is still acknowledged at its QoS, so the broker stops redelivering it, and the same topic is delivered normally the next time a live message arrives. |
+| Rationale | A retained message carries no age the client can read, so the daemon cannot tell a command issued now from one issued before the device lost power. Executing it changes the state of a real appliance, which is the one thing an unrequested message must never do. Telemetry and discovery topics are unaffected: a retained value there is the current state, which is what they are for. |
+| Test | `mqtt_test.test.retained messages on a command topic are dropped` (the same topic still accepts a live message), `mqtt_test.test.a message on a topic that was not subscribed to is ignored` |
+
+### CE-019: The outbox keeps one value per topic, and Status overtakes
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | Each changed topic is published through its own Paho call, so every value is queued and sent in order, and a broker outage means the whole backlog is replayed after reconnect — with the 1 s token wait of CE-009 in front of it. |
+| Zig behavior | `Session.offer` writes into a fixed 48-slot outbox keyed by topic: a new value for a topic that is already waiting replaces the old one, and the packet identifier for a QoS 1 publish is only taken when the message actually goes out. `Status` has priority over telemetry, so the availability message is not stuck behind 95 sensor values, and an unacknowledged QoS 1 publish is re-sent from the same slot. |
+| Rationale | Every message the daemon publishes is a statement about the current state of the pump, so an old value is not history, it is a lie about now. Coalescing is what keeps the outbox bounded on a device with 64 MiB of RAM and no swap: a broker that stays down for an hour costs 48 slots, not an unbounded queue. |
+| Test | `mqtt_test.test.publishes queued during an outage coalesce to one value per topic`, `mqtt_test.test.status overtakes telemetry and qos 1 waits for its ack`, `mqtt_test.test.an unacknowledged qos 1 publish is re-sent, then the session is dropped`, `mqtt_test.test.outbox pressure is reported as backpressure` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture
