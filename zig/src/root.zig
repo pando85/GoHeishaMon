@@ -1,0 +1,12 @@
+/// GoHeishaMon protocol core library.
+///
+/// Pure functions and state machines for the Panasonic heat pump protocol.
+/// No OS/network I/O — suitable for cross-compilation and testing.
+
+pub const checksum = @import("checksum.zig");
+pub const frame = @import("frame.zig");
+pub const decoders = @import("decoders.zig");
+pub const topics = @import("topics.zig");
+pub const commands = @import("commands.zig");
+pub const policy = @import("policy.zig");
+pub const queue = @import("queue.zig");

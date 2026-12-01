@@ -1,0 +1,193 @@
+/// Command encoding for Panasonic heat pump protocol.
+///
+/// All commands produce a 109-byte payload (before checksum).
+/// Header: [0xF1, 0x6C, 0x01, 0x10, ...]
+/// The checksum module appends the checksum byte to make 110 bytes total.
+///
+/// Each handler produces the exact same bytes as the Go oracle.
+
+const std = @import("std");
+const checksum = @import("checksum.zig");
+
+pub const COMMAND_PAYLOAD_LEN: usize = 110;
+pub const COMMAND_FRAME_LEN: usize = 111; // payload + checksum
+
+/// Command handler identifiers matching Go handler names.
+pub const CommandId = enum {
+    set_heatpump,
+    set_operation_mode,
+    set_dhw_temp,
+    set_powerful_mode,
+    set_quiet_mode,
+    set_holiday_mode,
+    set_force_dhw,
+    set_force_defrost,
+    set_force_sterilization,
+    set_z1_heat_request_temp,
+    set_z1_cool_request_temp,
+    set_z2_heat_request_temp,
+    set_z2_cool_request_temp,
+    send_raw_value,
+};
+
+/// Encode a command frame into `out`. Returns the slice of `out` containing the
+/// command payload (without checksum). The checksum is appended by the transport
+/// layer (SendCommand). `out` must be at least COMMAND_PAYLOAD_LEN bytes.
+/// For structured commands, returns 109 bytes. For raw commands, returns variable length.
+pub fn encodeCommand(id: CommandId, input: []const u8, out: []u8) ![]const u8 {
+    if (out.len < COMMAND_PAYLOAD_LEN) return error.BufferTooSmall;
+
+    // Start with a zeroed payload
+    @memset(out[0..COMMAND_PAYLOAD_LEN], 0);
+    // Set header
+    out[0] = 0xF1;
+    out[1] = 0x6C;
+    out[2] = 0x01;
+    out[3] = 0x10;
+
+    switch (id) {
+        .set_heatpump => encodeSetHeatpump(input, out),
+        .set_operation_mode => encodeSetOperationMode(input, out),
+        .set_dhw_temp => encodeSetDHWTemp(input, out),
+        .set_powerful_mode => encodeSetPowerfulMode(input, out),
+        .set_quiet_mode => encodeSetQuietMode(input, out),
+        .set_holiday_mode => encodeSetHolidayMode(input, out),
+        .set_force_dhw => encodeSetForceDHW(input, out),
+        .set_force_defrost => encodeSetForceDefrost(input, out),
+        .set_force_sterilization => encodeSetForceSterilization(input, out),
+        .set_z1_heat_request_temp => encodeSetZ1HeatRequestTemperature(input, out),
+        .set_z1_cool_request_temp => encodeSetZ1CoolRequestTemperature(input, out),
+        .set_z2_heat_request_temp => encodeSetZ2HeatRequestTemperature(input, out),
+        .set_z2_cool_request_temp => encodeSetZ2CoolRequestTemperature(input, out),
+        .send_raw_value => return encodeSendRawValue(input, out),
+    }
+
+    // Return payload without checksum (checksum added by transport layer)
+    return out[0..COMMAND_PAYLOAD_LEN];
+}
+
+fn parseI32(input: []const u8) i32 {
+    return std.fmt.parseInt(i32, input, 10) catch blk: {
+        const f = std.fmt.parseFloat(f64, input) catch return 0;
+        break :blk @as(i32, @intFromFloat(f));
+    };
+}
+
+fn encodeSetHeatpump(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const heatpump_state: u8 = if (a == 1) 2 else 1;
+    out[4] = heatpump_state;
+}
+
+fn encodeSetOperationMode(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const set_mode: u8 = switch (a) {
+        0 => 18, // Heat
+        1 => 19, // Cool
+        2 => 24, // Auto(heat) -> Auto
+        3 => 33, // DHW
+        4 => 34, // Heat+DHW
+        5 => 35, // Cool+DHW
+        6 => 40, // Auto(heat)+DHW -> Auto+DHW
+        7 => 24, // Auto(cool) -> Auto
+        8 => 40, // Auto(cool)+DHW -> Auto+DHW
+        9 => 24, // Auto
+        10 => 40, // Auto+DHW
+        else => 0,
+    };
+    out[6] = set_mode;
+}
+
+fn encodeSetDHWTemp(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+    out[42] = e;
+}
+
+fn encodeSetPowerfulMode(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast((@as(u32, @intCast(a)) + 1) & 0b111);
+    out[7] = e;
+}
+
+fn encodeSetQuietMode(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast((@as(u32, @intCast(a)) + 1) * 8);
+    out[7] = e;
+}
+
+fn encodeSetHolidayMode(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = if (a == 1) 32 else 16;
+    out[5] = e;
+}
+
+fn encodeSetForceDHW(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = if (a == 1) 128 else 64;
+    out[4] = e;
+}
+
+fn encodeSetForceDefrost(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = if (a == 1) 2 else 0;
+    out[8] = e;
+}
+
+fn encodeSetForceSterilization(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = if (a == 1) 4 else 0;
+    out[8] = e;
+}
+
+fn encodeSetZ1HeatRequestTemperature(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+    out[38] = e;
+}
+
+fn encodeSetZ1CoolRequestTemperature(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+    out[39] = e;
+}
+
+fn encodeSetZ2HeatRequestTemperature(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+    out[40] = e;
+}
+
+fn encodeSetZ2CoolRequestTemperature(input: []const u8, out: []u8) void {
+    const a = parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+    out[41] = e;
+}
+
+/// Raw value: decode hex string and copy into output buffer.
+/// Returns the decoded bytes (no checksum — added by transport layer).
+/// This matches Go behavior: HandleSendRawValue decodes hex and queues raw bytes.
+pub fn encodeSendRawValue(hex_input: []const u8, out: []u8) ![]const u8 {
+    // Decode hex string to bytes
+    const trimmed = std.mem.trim(u8, hex_input, " \t\n\r");
+    if (trimmed.len % 2 != 0) return error.InvalidHexLength;
+    const byte_len = trimmed.len / 2;
+    if (byte_len > COMMAND_PAYLOAD_LEN) return error.RawTooLarge;
+
+    for (0..byte_len) |i| {
+        const hi: u8 = hexDigitToU4(trimmed[i * 2]) orelse return error.InvalidHexChar;
+        const lo: u8 = hexDigitToU4(trimmed[i * 2 + 1]) orelse return error.InvalidHexChar;
+        out[i] = (hi << 4) | lo;
+    }
+
+    return out[0..byte_len];
+}
+
+fn hexDigitToU4(c: u8) ?u4 {
+    return switch (c) {
+        '0'...'9' => @intCast(c - '0'),
+        'a'...'f' => @intCast(c - 'a' + 10),
+        'A'...'F' => @intCast(c - 'A' + 10),
+        else => null,
+    };
+}
