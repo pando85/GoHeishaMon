@@ -117,6 +117,20 @@ pub const CommandQueue = struct {
         return self.commands[self.head].data;
     }
 
+    /// Drops the head without sending it. Paired with `peek` for the caller that
+    /// has to decide whether the peeked command may be discarded: after a write
+    /// whose outcome is ambiguous, the command is consumed here rather than
+    /// replayed.
+    pub fn consume(self: *CommandQueue) ?[]const u8 {
+        if (self.count == 0) return null;
+        const idx = self.head;
+        const data = self.commands[idx].data;
+        self.lengths[idx] = 0;
+        self.head = (self.head + 1) % MAX_QUEUED_COMMANDS;
+        self.count -= 1;
+        return data;
+    }
+
     /// Return the current number of commands in the queue.
     pub fn len(self: *const CommandQueue) usize {
         return self.count;

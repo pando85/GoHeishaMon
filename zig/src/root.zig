@@ -17,3 +17,4 @@ pub const serial = @import("serial.zig");
 pub const serial_posix = @import("serial_posix.zig");
 pub const config = @import("config.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const loop = @import("loop.zig");

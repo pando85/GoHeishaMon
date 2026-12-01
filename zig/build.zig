@@ -38,9 +38,16 @@ pub fn build(b: *std.Build) void {
         .root_module = test_module,
     });
 
-    // Tests written inline in src/ (state machines, clock, helpers).
+    // Tests written inline in src/. Zig collects test blocks only from a module's
+    // root file, so src/self_test.zig exists to reference them all.
+    const core_test_module = b.createModule(.{
+        .root_source_file = b.path("src/self_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const core_tests = b.addTest(.{
-        .root_module = protocol_module,
+        .root_module = core_test_module,
     });
 
     // Run tests (native only — cross targets just compile)

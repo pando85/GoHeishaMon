@@ -96,6 +96,26 @@ Each entry has:
 | Rationale | The stored value is unchanged, so a corrected file behaves identically to Go; only the degenerate zero case differs, and there an endless busy loop on a heat-pump controller is a failure mode, not a feature. |
 | Test | `config.test.negative interval parses, then clamps at the accessor`, `config.test.stall timeout follows Go's max(5*interval, 30s)`, `config.test.empty configuration leaves every option at its zero value` |
 
+### CE-009: A saturated MQTT outbox defers telemetry instead of blocking the reader
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `readSerial` decodes a frame and calls `publish` for every changed topic; `publish` waits up to `publishTimeout` (1 s) for the Paho token. With a slow or unreachable broker that wait happens on the serial reader goroutine, so up to 95 s of reads can be stuck behind one frame while the kernel's tty buffer fills and frames are lost. The availability transition is lost the same way: `publishSerialStatus` gives up after 1 s and only logs. |
+| Zig behavior | The loop hands messages to the MQTT outbox and never waits for delivery. When the outbox is full, `telemetry.Cache` leaves the affected slots un-cached and `loop.Loop` retries them with the next frame; the refused count is exported as `Stats.telemetry_deferred`. A refused `Status` publish keeps `offline_pending` set and is retried every `STATUS_RETRY_MS`, and a valid frame outranks a pending `offline` because it is direct proof of the link. |
+| Rationale | The roadmap requires the loop to never block serial reads on the broker, and telemetry values are latest-wins: republishing from the cache is lossless, unlike dropping. The value a subscriber sees can be one poll interval older than in the Go case, which is the same delay an unreachable broker already imposes. |
+| Test | `loop_test.test.a full outbox defers telemetry without stopping the poll`, `loop_test.test.a refused offline status is retried until the broker takes it`, `telemetry.test.a refusing sink stops the diff and the cache keeps the old value` |
+
+### CE-010: Commands are consumed at the moment they are written, not after delivery
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `sendNextQueuedCommand` peeks, writes, and calls `consumeCommand` unless the error is `ErrNotOpen`. The three goroutines reach the queue through `commandsMu`, so a handler can enqueue between the peek and the consume. |
+| Zig behavior | One owner: the loop is the only writer and reader of `queue.CommandQueue`, so the peek/send/consume sequence cannot interleave. `queue.CommandQueue.consume` is kept as a separate step, and an ambiguous write (`PartialWrite`, `LinkLost`) consumes the command exactly like Go, while `NotOpen` leaves it queued. |
+| Rationale | Removing the mutex removes the race, and the ambiguity rule is a safety property, not an optimisation: replaying a partially written command can put the heat pump into a state nobody requested. Recorded because the code shape differs even though the observable behaviour matches. |
+| Test | `loop_test.test.an ambiguous write consumes the command and it is never replayed`, `loop_test.test.a command stays queued while the port is down and costs no pause`, `loop_test.test.queued commands expire on the loop clock` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture

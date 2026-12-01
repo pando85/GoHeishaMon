@@ -12,6 +12,27 @@ const checksum = @import("checksum.zig");
 pub const COMMAND_PAYLOAD_LEN: usize = 110;
 pub const COMMAND_FRAME_LEN: usize = 111; // payload + checksum
 
+/// The status request the daemon sends when nothing is queued: Go's
+/// `panasonicQuery`, which reads `0x71 0x6c 0x01 0x10` followed by zeros. It
+/// starts with the read opcode 0x71, unlike the write commands below, which
+/// start with 0xF1.
+pub const PERIODIC_QUERY: [COMMAND_PAYLOAD_LEN]u8 = blk: {
+    var q = [_]u8{0} ** COMMAND_PAYLOAD_LEN;
+    q[0] = 0x71;
+    q[1] = 0x6c;
+    q[2] = 0x01;
+    q[3] = 0x10;
+    break :blk q;
+};
+
+test "periodic query matches Go's panasonicQuery and its checksum" {
+    // Go appends calcChecksum(command) = (sum ^ 0xFF) + 1; the sum of the four
+    // header bytes is 0xEE, so the wire byte is 0x12.
+    try std.testing.expectEqual(@as(u8, 0x12), checksum.calcChecksum(&PERIODIC_QUERY));
+    try std.testing.expectEqual(@as(u8, 0x71), PERIODIC_QUERY[0]);
+    for (PERIODIC_QUERY[4..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
 /// Command handler identifiers matching Go handler names.
 pub const CommandId = enum {
     set_heatpump,

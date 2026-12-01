@@ -14,4 +14,5 @@ comptime {
     _ = @import("policy_test.zig");
     _ = @import("serial_test.zig");
     _ = @import("config_test.zig");
+    _ = @import("loop_test.zig");
 }
