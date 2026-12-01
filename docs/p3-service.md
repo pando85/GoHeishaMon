@@ -55,8 +55,8 @@ GOMIPS=softfloat go build -ldflags "-s -w" -a ./src`).
 
 | Build | Raw | UPX |
 | --- | --- | --- |
-| Zig, native `ReleaseSmall` (x86-64) | 565,192 | 158,720 |
-| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,940 | 203,728 |
+| Zig, native `ReleaseSmall` (x86-64) | 565,192 | 158,752 |
+| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,956 | 203,760 |
 | Go, current main, `make build-mips` | 8,061,119 | 1,981,184 |
 | Go, release 1.2.0 published artifact | 6,947,031 | 1,687,460 |
 
@@ -90,7 +90,7 @@ INFO  starting: device=/dev/ttyUSB0 broker=tcp://127.0.0.1:1883
 INFO  client id GoHeishaMon-pub keepalive 60s base panasonic_heat_pump/main
 WARN  config: the broker connection is not encrypted
 WARN  config: EnableCommand is set; this build does not implement OSCommand
-INFO  entropy: entropy gate open
+INFO  entropy gate open
 INFO  serial port open
 WARN  broker not connected: tcp
 INFO  47 telemetry values changed
@@ -138,20 +138,20 @@ loop step would be 7,200 lines a minute about one fact.
 
 ## Testing
 
-Four suites, 305 tests, run by `zig build test`:
+Four suites, 307 tests, run by `zig build test`:
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
 | `zig/tests/root.zig` | 150 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
 | `zig/src/self_test.zig` | 75 | The `test` blocks inside the core modules, which `zig test` only runs if a root references them. |
 | `zig/net/tests.zig` | 61 (4 skipped) | MQTT, TLS and the broker composite, against loopbacks and a TLS server. |
-| `zig/src/daemon_test.zig` | 19 | The daemon with injected files, clock, serial and broker: no sockets, no threads. |
+| `zig/src/daemon_test.zig` | 21 | The daemon with injected files, clock, serial and broker: no sockets, no threads. |
 
 The four skips are the server-role TLS tests: `ghm_mbedtls_config.h` does not build
 `MBEDTLS_SSL_SRV_C`, and the client-side handshake is what ships.
 
 The same suites compile for `mips-linux-musleabi`, and the binaries run under
-`qemu-mips-static` (150, 75, 57 + 4 skipped, 19 pass). Two assertions are gated on
+`qemu-mips-static` (150, 75, 57 + 4 skipped, 21 pass). Two assertions are gated on
 the host: the `SO_ERROR` mapping to `conn_refused`, and the PTY tests. qemu-user
 passes the host kernel's errno numbers and the host's termios ioctls through
 untranslated, so those two prove nothing about the device and would be lies if they

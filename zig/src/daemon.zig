@@ -328,7 +328,11 @@ pub const Daemon = struct {
         self.boot_ms = now_ms;
         self.logConfig();
         const report = self.opts.gate.boot(self.opts.entropy_files, now_ms);
-        self.logf(if (report.gate_open) .info else .err, "entropy: {s}", .{report.detail()});
+        // The transition line in `step` says when the gate opens later; a gate that was
+        // already open at boot has nothing to transition, and printing both would say the
+        // same fact twice within one iteration.
+        self.gate_was_ready = report.gate_open;
+        self.logf(if (report.gate_open) .info else .err, "{s}", .{report.detail()});
         self.subscribeCommands();
         self.sess.setHandler(.{ .ptr = @ptrCast(self), .on_message = onMqttMessage });
         self.sess.start(now_ms);

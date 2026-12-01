@@ -156,12 +156,16 @@ const Logs = struct {
 /// An entropy source that is ready: 32 bytes from the pool and a full estimate.
 /// Without it the gate stays shut and every TLS decision in the daemon is
 /// exercised in its "cannot happen yet" form, which is not what these tests are
-/// about (the gate itself is tested in tests/entropy_test.zig).
+/// about (the gate itself is tested in tests/entropy_test.zig). `ready` is flipped
+/// by the two tests that are about the gate's logging.
+var entropy_ready = true;
+
 const Entropy = struct {
     fn reader() entropy.Reader {
         return .{ .ptr = undefined, .read = readFn };
     }
     fn readFn(_: *anyopaque, path: []const u8, buf: []u8) entropy.ReadError!usize {
+        if (!entropy_ready) return entropy.ReadError.Unavailable;
         const seed = "abcdefghijklmnopqrstuvwxyz012345"; // 32 bytes
         const avail = "4096\n";
         const text: []const u8 = if (std.mem.indexOf(u8, path, "urandom") != null)
@@ -825,4 +829,34 @@ test "a log line is the level tag, the message and a newline" {
     try testing.expectEqualStrings("WARN  outbox full\n", daemon.formatLine(.warn, "outbox full", &buf));
     try testing.expectEqualStrings("ERROR no device\n", daemon.formatLine(.err, "no device", &buf));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, daemon.formatLine(.info, "x", &buf), ":"));
+}
+
+test "a gate that opened at boot says so once" {
+    entropy_ready = true;
+    var h: Harness = .{};
+    h.build(base_config);
+    h.step();
+
+    // The boot report and the transition line describe the same event when the pool was
+    // ready at startup, which is every successful startup on a device that has run before.
+    // Two lines, one fact, and the operator learns nothing from the second.
+    try testing.expectEqual(@as(usize, 1), h.logs.mentions_count("entropy gate open"));
+    try testing.expect(h.logs.mentions("entropy gate open; TLS may proceed") == false);
+}
+
+test "a gate that opens later reports the transition, not the boot state again" {
+    entropy_ready = false;
+    var h: Harness = .{};
+    h.build(base_config);
+    h.step();
+    try testing.expect(h.logs.mentions("entropy gate closed: /dev/urandom unreadable"));
+    try testing.expectEqual(@as(usize, 0), h.logs.mentions_count("entropy gate open"));
+
+    // The daemon's device boots with an unseeded pool, so this is the line that says TLS
+    // became possible; it is worth one, and only one.
+    entropy_ready = true;
+    h.settle(8);
+    try testing.expectEqual(@as(usize, 1), h.logs.mentions_count("entropy gate open"));
+    try testing.expect(h.logs.mentions("entropy gate open; TLS may proceed"));
+    entropy_ready = true;
 }

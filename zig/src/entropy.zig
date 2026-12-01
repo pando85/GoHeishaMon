@@ -181,14 +181,16 @@ pub const Report = struct {
     pool_bits: ?u16 = null,
     gate_open: bool = false,
 
-    /// One-line explanation for the daemon log.
+    /// One-line explanation for the daemon log. Self-describing at both levels: the
+    /// daemon prints it as the line, so the wording must not need a prefix to say what
+    /// subsystem it belongs to, and a closed gate has to say what is missing.
     pub fn detail(self: Report) []const u8 {
         return switch (self.reason) {
             .ok => "entropy gate open",
-            .os_unavailable => "/dev/urandom unreadable",
-            .os_short => "/dev/urandom returned too few bytes",
-            .pool_low => "entropy pool below threshold",
-            .pool_unknown => "entropy pool estimate unavailable",
+            .os_unavailable => "entropy gate closed: /dev/urandom unreadable",
+            .os_short => "entropy gate closed: too few bytes from /dev/urandom",
+            .pool_low => "entropy gate closed: pool below threshold",
+            .pool_unknown => "entropy gate closed: pool estimate unavailable",
         };
     }
 };
