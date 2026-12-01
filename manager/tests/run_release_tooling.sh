@@ -758,6 +758,33 @@ else
 fi
 [ ! -e "$WORK/refused" ] || bad "a refused build left a directory behind"
 
+# ---------------------------------------------------------------------------
+# component=app without --app-binary must fail closed
+# ---------------------------------------------------------------------------
+# The bundle script no longer builds anything for component=app; it requires the workflow
+# to supply the Zig daemon via --app-binary. A missing --app-binary is a configuration
+# error, not a silent fallback to Go. The build_bundle helper always passes --app-binary,
+# so this test calls the script directly.
+if (cd "$ROOT" && SOURCE_DATE_EPOCH="$EPOCH" sh scripts/build-release-bundle.sh \
+        --version 1.0.0 --counter 1 --channel stable --notes "no app binary" \
+        --component app --allow-dirty --output "$WORK/no-app-binary") >"$WORK/no-app-binary.log" 2>&1; then
+    bad "component=app without --app-binary built (it should have failed)"
+else
+    ok "component=app without --app-binary is refused"
+    grep -qi "component=app requires --app-binary" "$WORK/no-app-binary.log" &&
+        ok "and it says why (requires --app-binary)" ||
+        bad "the message does not say why (looked for 'requires --app-binary')"
+fi
+
+# ---------------------------------------------------------------------------
+# a non-MIPS artifact is rejected
+# ---------------------------------------------------------------------------
+# The ABI check reads the bytes, not the caller's intentions. An x86 ELF cannot be
+# mistaken for MIPS32r2 BE O32 soft-float.
+host_binary="$WORK/host-binary"
+cp /usr/bin/env "$host_binary"
+refuse_build "a non-MIPS artifact" "not a MIPS32r2" --app-binary "$host_binary"
+
 printf 'RESULT: %s failure(s)\n' "$FAILS"
 [ "$FAILS" -eq 0 ] || exit 1
 printf 'all release-tooling checks passed\n'

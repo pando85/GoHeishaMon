@@ -83,6 +83,35 @@ jobs:
           MBEDTLS_DIR: ${{ env.MBEDTLS_WORK }}
         run: scripts/build_mbedtls.sh mips
 
+      # Fetch coreMQTT for the Zig daemon's secure transport. Pinned by digest, as in
+      # .github/workflows/zig.yml, because a moved tag would change the binary without
+      # changing anything in this tree. Mbed TLS 3.6.2 is already at MBEDTLS_WORK.
+      - name: Fetch coreMQTT 2.1.1
+        run: |
+          COREMQTT_VER=2.1.1
+          curl --fail --location --silent --show-error \
+            "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" \
+            -o /tmp/coremqtt.tar.gz
+          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  /tmp/coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/coremqtt.tar.gz -C "$MBEDTLS_WORK"
+          printf 'coreMQTT %s at %s\n' "$COREMQTT_VER" "$MBEDTLS_WORK/coreMQTT-${COREMQTT_VER}"
+
+      # The application component is the Zig daemon, not the Go binary. The workflow builds
+      # it explicitly and passes it to the bundle builder, which does not build anything.
+      # Target: mips-linux-musleabi/mips32r2, ReleaseFast (O3, soft-float, static).
+      - name: Build Zig daemon (application component)
+        working-directory: zig
+        env:
+          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-3.6.2
+          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-2.1.1
+        run: |
+          [ -d "$MBEDTLS_SRC" ] || { echo "Mbed TLS source not found at $MBEDTLS_SRC"; exit 1; }
+          [ -d "$COREMQTT_SRC" ] || { echo "coreMQTT source not found at $COREMQTT_SRC"; exit 1; }
+          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseFast \
+            -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
+          file zig-out/bin/goheishamon-zig
+          ls -lh zig-out/bin/goheishamon-zig
+
       # Pin the build date so the two bundles are byte-comparable. The MIPS binary is
       # already timestamp-independent; this is what makes buildinfo, sbom.json and the
       # manifest's `issued` field reproducible too.
@@ -107,6 +136,7 @@ jobs:
             --channel "$REL_CHANNEL" \
             --notes "$REL_NOTES" \
             --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --app-binary zig/zig-out/bin/goheishamon-zig \
             $pack \
             --output /tmp/bundle-a
 
@@ -126,6 +156,7 @@ jobs:
             --channel "$REL_CHANNEL" \
             --notes "$REL_NOTES" \
             --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --app-binary zig/zig-out/bin/goheishamon-zig \
             $pack \
             --output /tmp/bundle-b
 

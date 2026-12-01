@@ -29,7 +29,7 @@
 #   --notes <text>          Release notes, ≤200 chars, printable ASCII only
 #   --key-id <id>           Signing key identifier   (default: from release-info)
 #   --component <name>      app|manager|base         (default: app)
-#   --app-binary <path>     Use this artifact instead of building with make
+#   --app-binary <path>     Required for component=app; the Zig daemon built by the workflow
 #   --upx                   Pack the app with upx (UPX 4.x, as the Makefile demands)
 #   --output <dir>          Output directory         (default: ./release-bundle)
 #   --allow-dirty           Skip dirty-tree check
@@ -376,15 +376,161 @@ if [ -n "$app_binary" ]; then
     app_provenance="supplied: $app_binary"
     printf '==> using the supplied artifact %s\n' "$app_binary"
 elif [ "$component" = "app" ]; then
-    command -v make >/dev/null 2>&1 || die "make is required to build the application"
-    printf '==> building the application with make build-mips\n'
-    (cd "$repo_root" && make build-mips)
-    source_artifact="$repo_root/dist/GoHeishaMon_MIPS"
-    [ -f "$source_artifact" ] || die "make build-mips did not produce $source_artifact"
-    app_provenance="make build-mips"
+    # The application component is the Zig daemon (goheishamon-zig), not the Go binary.
+    # The workflow builds it explicitly and passes it via --app-binary. A bundle without
+    # a supplied artifact is a bundle without an application, which is not a release.
+    die "component=app requires --app-binary with the built Zig daemon; the workflow builds it from zig/build.zig"
 else
     die "component=$component ships the manager binary; pass --app-binary with the built $artifact_name"
 fi
+
+# ---------------------------------------------------------------------------
+# the artifact's own ABI, read from its bytes
+# ---------------------------------------------------------------------------
+# The device is MIPS32 Release 2, big-endian, O32 and soft-float. An artifact for any
+# other configuration runs nowhere: a little-endian binary is a different machine
+# (mipsel), a hard-float one asks for coprocessor registers this SoC does not have, and
+# an N32 or MIPS64 binary is refused at exec time rather than here. The check reads the
+# bytes instead of the caller's intentions, so mixing up build directories cannot pass
+# it, and it compares against the manager binary this same run built with the same
+# pinned Zig -- a reference that exists on the trust of the toolchain, not of a comment.
+#
+# What this proves is the target the bytes were written for. It does not prove where they
+# came from: an ELF header carries no source provenance. `app_source` below therefore
+# records the path this run was handed, and the Zig version, the commit and the pinned
+# library digests are recorded as facts about this run, not as claims read off the
+# artifact.
+# An artifact that is already UPX-packed has no .MIPS.abiflags section (UPX 4.2.4 removes
+# it), so the soft-float check below cannot run on the section. Detect that case first: if
+# the source is already packed, skip the full ABI check and only verify the ELF header.
+already_packed=0
+if upx -t "$source_artifact" >/dev/null 2>&1; then
+    already_packed=1
+    printf '  the artifact is already UPX-packed; skipping the .MIPS.abiflags check\n'
+fi
+
+printf '==> checking the artifact is a MIPS32r2 big-endian O32 soft-float executable\n'
+python3 - "$source_artifact" "$zig_bin" "$already_packed" <<'PYABI' || die "the artifact is not a MIPS32r2 BE O32 soft-float executable"
+import struct
+import sys
+
+
+def header(fh):
+    """(class, endian, machine, e_flags, section table) for an ELF32 file, or None."""
+    fh.seek(0)
+    ident = fh.read(16)
+    if len(ident) < 16 or ident[:4] != b"\x7fELF":
+        return None
+    klass, endian = ident[4], ident[5]
+    fmt = "<" if endian == 1 else ">"
+    if klass != 1:
+        return dict(klass=klass, endian=endian, machine=None, flags=None,
+                    shoff=0, shentsize=0, shnum=0, shstrndx=0)
+    fh.seek(16)
+    raw = fh.read(36)
+    if len(raw) < 36:
+        return None
+    # From e_type: e_type e_machine e_version e_entry e_phoff e_shoff e_flags, 24 bytes,
+    # so f[5] is e_shoff and f[6] is e_flags. Then 6 bytes of padding to e_shentsize@46,
+    # e_shnum@48, e_shstrndx@50.
+    f = struct.unpack(fmt + "HHIIIII", raw[:24])
+    shentsize, shnum, shstrndx = struct.unpack(fmt + "HHH", raw[30:36])
+    return dict(klass=klass, endian=endian, machine=f[1], flags=f[6], shoff=f[5],
+                shentsize=shentsize, shnum=shnum, shstrndx=shstrndx)
+
+
+def abi_section(fh, h):
+    """The bytes of .MIPS.abiflags, or None when the file has no such section."""
+    if h["shoff"] == 0 or h["shnum"] == 0:
+        return None
+    fmt = "<" if h["endian"] == 1 else ">"
+    fh.seek(h["shoff"] + h["shstrndx"] * h["shentsize"])
+    strhdr = fh.read(h["shentsize"])
+    if len(strhdr) < 24:
+        return None
+    str_off, str_size = struct.unpack(fmt + "II", strhdr[16:24])
+    fh.seek(str_off)
+    names = fh.read(str_size)
+    for i in range(h["shnum"]):
+        fh.seek(h["shoff"] + i * h["shentsize"])
+        sh = fh.read(h["shentsize"])
+        if len(sh) < 24:
+            continue
+        name_off, _type, _flags, _addr, off, size = struct.unpack(fmt + "IIIIII", sh[:24])
+        end = names.find(b"\0", name_off)
+        if end < 0 or name_off > end:
+            continue
+        if names[name_off:end] == b".MIPS.abiflags":
+            fh.seek(off)
+            return fh.read(size)
+    return None
+
+
+def inspect(path):
+    with open(path, "rb") as fh:
+        h = header(fh)
+        if h is None:
+            return None
+        h["abi"] = abi_section(fh, h)
+    return h
+
+
+def mips32r2_be_o32(d):
+    """ELF32, big endian, EM_MIPS, EF_MIPS_ARCH_32R2, and an O32 ABI field."""
+    if d is None or d["klass"] != 1 or d["endian"] != 2 or d["machine"] != 8:
+        return False
+    flags = d["flags"] or 0
+    if (flags & 0xF0000000) != 0x70000000:  # EF_MIPS_ARCH_32R2
+        return False
+    # EF_MIPS_ABI: 0 (unspecified) or 0x1000 (O32). N32 (0x4000) and N64 are not this device.
+    return (flags & 0x0000F000) in (0x00000000, 0x00001000)
+
+
+def soft_float(d):
+    """No coprocessor registers, read from .MIPS.abiflags.
+
+    The offset is derived rather than remembered. The same tiny C program, built with
+    `zig cc -target mips-linux-musleabi` and `-target mips-linux-musleabihf`
+    (both -mcpu=mips32r2 -static), gives:
+        soft: 00 00 20 02 01 00 00 03   readelf: CPR1 size 0,  FP ABI: Soft float
+        hard: 00 00 20 02 01 01 00 01   readelf: CPR1 size 32, FP ABI: Hard float (double)
+    The first differing byte, index 5, is the encoded CPR1 size. A nonzero value asks for
+    floating-point registers this SoC does not have; the kernel's answer is ENOEXEC, the
+    device's answer is a dead application.
+    """
+    abi = d.get("abi") if d else None
+    return abi is not None and len(abi) >= 8 and abi[5] == 0
+
+
+want = inspect(sys.argv[1])
+ref = inspect(sys.argv[2])
+already_packed = sys.argv[3] == "1"
+if not mips32r2_be_o32(want):
+    print("  artifact: not an ELF32 big-endian MIPS32r2 O32 executable")
+    sys.exit(1)
+if not already_packed and not soft_float(want):
+    print("  artifact: .MIPS.abiflags missing or coprocessor registers requested (hard float)")
+    sys.exit(1)
+if not mips32r2_be_o32(ref) or not soft_float(ref):
+    # The reference is the manager this run built from the same pinned Zig and target. If it
+    # is not what this file says it is, the comparison is worthless and so is the bundle.
+    print("  reference manager binary is not MIPS32r2 BE O32 soft-float: nothing to compare to")
+    sys.exit(1)
+if want["flags"] != ref["flags"]:
+    print("  artifact e_flags %#010x != the manager built here %#010x" % (want["flags"], ref["flags"]))
+    sys.exit(1)
+if already_packed:
+    # The packed artifact has no .MIPS.abiflags; only the ELF header survives.
+    print("  ok: ELF32 big-endian MIPS32r2 O32, e_flags %#010x (packed; .MIPS.abiflags absent)"
+          % want["flags"])
+else:
+    if want["abi"][:8] != ref["abi"][:8]:
+        print("  artifact .MIPS.abiflags %r != the manager's %r" % (want["abi"][:8], ref["abi"][:8]))
+        sys.exit(1)
+    print("  ok: ELF32 big-endian MIPS32r2 O32 soft-float, e_flags %#010x, ABI flags %s (as the manager)"
+          % (want["flags"], "+".join("%02x" % b for b in want["abi"][:8])))
+sys.exit(0)
+PYABI
 
 if [ -n "$want_upx" ]; then
     # UPX 4.x specifically: the device's kernel cannot decompress the output of
@@ -419,22 +565,41 @@ fi
 chmod 755 "$output_dir/$artifact_name"
 
 # A manifest whose artifact is an x86 ELF is a release that bricks nothing but
-# installs nothing either, and the digest will not match anything the device
-# expected. Checking the machine field of the bytes is cheap and closes that hole.
-python3 - "$output_dir/$artifact_name" <<'PYEOF' || die "the artifact is not a 32-bit MIPS executable"
+# installs nothing either, and the digest will not match anything the device expected.
+# The full ABI check above ran on the bytes before packing; it is repeated here for the
+# bytes that ship, because UPX is not required to preserve anything. It cannot: UPX
+# 4.2.4 removes .MIPS.abiflags and the section header table from a packed MIPS
+# executable (measured -- `readelf -x .MIPS.abiflags` on the packed artifact says the
+# section does not exist). What survives is the ELF header, so that is what is compared,
+# and it is compared against the source artifact rather than against a constant.
+python3 - "$output_dir/$artifact_name" "$source_artifact" <<'PYPACKED' || die "packing changed the artifact's class, endianness, machine or MIPS flags"
 import struct
 import sys
 
-with open(sys.argv[1], 'rb') as fh:
-    head = fh.read(20)
-if len(head) < 20 or head[:4] != b'\x7fELF':
+
+def head_of(path):
+    with open(path, "rb") as fh:
+        ident = fh.read(16)
+        if len(ident) < 16 or ident[:4] != b"\x7fELF":
+            return None
+        fh.seek(16)
+        raw = fh.read(24)
+        if len(raw) < 24:
+            return None
+        fmt = "<" if ident[5] == 1 else ">"
+        f = struct.unpack(fmt + "HHIIIII", raw)
+        return ident[4], ident[5], f[1], f[6]
+
+
+packed = head_of(sys.argv[1])
+source = head_of(sys.argv[2])
+if packed is None or source is None:
     sys.exit(1)
-little = head[5] == 1
-machine = struct.unpack('<H' if little else '>H', head[18:20])[0]
-klass = head[4]
-# EM_MIPS is 8. 32-bit because the device is MIPS32R2 with an o32 userland.
-sys.exit(0 if machine == 8 and klass == 1 else 1)
-PYEOF
+klass, endian, machine, flags = packed
+if klass != 1 or endian != 2 or machine != 8 or (flags & 0xF0000000) != 0x70000000:
+    sys.exit(1)
+sys.exit(0 if packed == source else 1)
+PYPACKED
 
 # ---------------------------------------------------------------------------
 # build metadata
@@ -474,12 +639,16 @@ commit=$(cd "$repo_root" && git rev-parse HEAD 2>/dev/null || printf 'unknown')
     printf 'source_date_epoch=%s\n' "$build_epoch"
     printf 'build_date=%s\n' "$issued"
     if [ "$component" = "app" ]; then
-        # What the bytes are made of, not what the script would have done by default: a bundle
-        # built from a supplied binary says so, because "make build-mips" in this file is a claim
-        # about provenance that an owner cannot otherwise check after the fact.
+        # The artifact is the Zig daemon, built by the workflow from zig/build.zig. This bundle
+        # does not build it; it receives it via --app-binary and records where it came from. The
+        # manifest's target triple is read from the ELF header, so this provenance field cannot
+        # claim something the binary contradicts.
         printf 'app_source=%s\n' "$app_provenance"
-        printf 'app_build=make build-mips (CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat -ldflags -s -w -a)\n'
-        printf 'go_version=%s\n' "$go_version"
+        printf 'app_build=zig build (P3 daemon, mips-linux-musleabi/mips32r2)\n'
+        if [ -n "$go_version" ]; then
+            printf 'go_version_present=%s\n' "$go_version"
+            printf 'go_version_note=the workflow builds Zig, not Go; go is present but unused\n'
+        fi
     fi
     printf 'manager_toolchain=zig\n'
     printf 'manager_toolchain_version=%s\n' "$zig_version"

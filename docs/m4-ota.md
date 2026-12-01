@@ -1252,4 +1252,3 @@ Until item (1) exists, OTA on a real device is safe in the narrow sense that mat
 unhealthy candidate is rolled back — and wrong in the direction of rolling back good releases, which
 is a usability failure rather than a security one. That asymmetry is why this milestone shipped the
 transaction and left the readiness contract here.
-
