@@ -15,7 +15,7 @@ of it against a real broker and a simulated heat pump.
 | File | Responsibility |
 | --- | --- |
 | `zig/src/clock.zig` | One monotonic sample per loop iteration, shared by every deadline (CE-008's clamps included). |
-| `zig/src/serial_posix.zig` | `open`/`tcsetattr`/`read`/`write` on the UART: raw, 19200 8N1, non-blocking, `CLOCAL`. |
+| `zig/src/serial_posix.zig` | `open`/`tcsetattr`/`read`/`write` on the UART: raw, 9600 8E1, non-blocking, `CLOCAL`. |
 | `zig/src/serial.zig` | Framing, the bounded receive buffer (CE-005), stall detection, bounded reopen (CE-006). |
 | `zig/src/loop.zig` | The single-owner poll loop: one clock sample, refresh, serial, availability, commands, then the broker hook. |
 | `zig/src/config.zig` | The TOML subset Go uses, decoded to the same values and in the same order (CE-007, CE-008, CE-026). |
@@ -55,8 +55,8 @@ GOMIPS=softfloat go build -ldflags "-s -w" -a ./src`).
 
 | Build | Raw | UPX |
 | --- | --- | --- |
-| Zig, native `ReleaseSmall` (x86-64) | 564,376 | 158,424 |
-| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 812,884 | 203,264 |
+| Zig, native `ReleaseSmall` (x86-64) | 565,048 | 158,688 |
+| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,780 | 203,616 |
 | Go, current main, `make build-mips` | 8,061,119 | 1,981,184 |
 | Go, release 1.2.0 published artifact | 6,947,031 | 1,687,460 |
 
@@ -122,13 +122,21 @@ Commands are consumed at the moment their frame is written (CE-010); a queue ent
 whose deadline passed is dropped rather than sent late. Backpressure from a full
 outbox defers telemetry instead of blocking the reader (CE-009).
 
+A port that will not come back is one of the few failures this device can have that the
+operator can do something about, so the reason survives the trip from the syscall to the
+log: `serial reopen failed: NoDevice`, `Permission`, `Busy`, `Termios` or `OpenFailed`.
+One line per attempt, and the attempts are what the reopen backoff rate limits — 1 s,
+then 2, 4, 8, 16, and every 30 s after that. A pulled USB adapter therefore says so
+six times in the first minute and twice a minute forever, which is legible; a line per
+loop step would be 7,200 lines a minute about one fact.
+
 ## Testing
 
-Four suites, 300 tests, run by `zig build test`:
+Four suites, 302 tests, run by `zig build test`:
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
-| `zig/tests/root.zig` | 145 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
+| `zig/tests/root.zig` | 147 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
 | `zig/src/self_test.zig` | 75 | The `test` blocks inside the core modules, which `zig test` only runs if a root references them. |
 | `zig/net/tests.zig` | 61 (4 skipped) | MQTT, TLS and the broker composite, against loopbacks and a TLS server. |
 | `zig/src/daemon_test.zig` | 19 | The daemon with injected files, clock, serial and broker: no sockets, no threads. |
@@ -137,7 +145,7 @@ The four skips are the server-role TLS tests: `ghm_mbedtls_config.h` does not bu
 `MBEDTLS_SSL_SRV_C`, and the client-side handshake is what ships.
 
 The same suites compile for `mips-linux-musleabi`, and the binaries run under
-`qemu-mips-static` (145, 75, 57 + 4 skipped, 19 pass). Two assertions are gated on
+`qemu-mips-static` (147, 75, 57 + 4 skipped, 19 pass). Two assertions are gated on
 the host: the `SO_ERROR` mapping to `conn_refused`, and the PTY tests. qemu-user
 passes the host kernel's errno numbers and the host's termios ioctls through
 untranslated, so those two prove nothing about the device and would be lies if they
