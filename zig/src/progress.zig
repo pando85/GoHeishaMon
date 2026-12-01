@@ -66,9 +66,10 @@ const BOOT_ID_LEN: usize = 37;
 pub const DEFAULT_INTERVAL_MS: i64 = 1_000;
 pub const MIN_INTERVAL_MS: i64 = 250;
 pub const MAX_INTERVAL_MS: i64 = 60_000;
-/// Floor applied when the target turns out not to be tmpfs or ramfs. The signal is
-/// meant to be free; if it is landing on flash, write it slowly and say so.
-pub const FLASH_MIN_INTERVAL_MS: i64 = 5_000;
+// There is deliberately no "flash" interval here. A target that `fstatfs` shows to be
+// neither tmpfs nor ramfs is refused outright (see `openDir`); it is not written slowly.
+// Frequent persistent updates are exactly what the roadmap forbids, so a nonvolatile
+// location is a configuration error, not a rate-limit decision.
 
 /// Event-loop iterations that must have completed before the first record. One step
 /// proves `step()` returned once; two prove the process is in its loop and not merely
@@ -433,13 +434,51 @@ fn captureIdentity() ?Identity {
 // Where the signal lives
 // ---------------------------------------------------------------------------
 
+/// Filesystem magic numbers for volatile filesystems. These are stable across
+/// kernel versions and architectures.
+const TMPFS_MAGIC = 0x01021994;
+const RAMFS_MAGIC = 0x858458f6;
+
+/// Minimal statfs for filesystem-type detection. Only `f_type` is read, but its size is
+/// the target's `__fsword_t` — a C `long`, 4 bytes on 32-bit MIPS and 8 on x86-64. Using
+/// `c_long` rather than a fixed `i64` is what makes the check ABI-correct on the device;
+/// a fixed width would read the magic from the wrong offset on the 32-bit target and
+/// misclassify tmpfs. The trailing room only guarantees the buffer is at least as large
+/// as `struct statfs`; the fields are never inspected.
+const Statfs = extern struct {
+    f_type: c_long,
+    _padding: [24]c_long = [_]c_long{0} ** 24,
+};
+
+/// Checks if the opened directory is on a volatile filesystem (tmpfs or ramfs).
+/// Returns true if volatile, false otherwise. Uses fstatfs to query the actual
+/// filesystem, not lexical path matching.
+///
+/// The magic values are kernel constants that exceed a 32-bit signed range (RAMFS_MAGIC),
+/// so they are compared after reinterpreting `f_type` as the unsigned integer of the same
+/// width. That is correct whether `c_long` is 32-bit (MIPS O32) or 64-bit (x86-64): the
+/// kernel stores the magic in the low bits and zero-extends on the wider ABI.
+fn isVolatileFs(dirfd: i32) bool {
+    var statfs: Statfs = .{ .f_type = 0 };
+    const rc = linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(&statfs));
+    // Check if the syscall returned an error (negative value)
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    const Signed = @TypeOf(statfs.f_type);
+    const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(Signed));
+    const magic: Unsigned = @bitCast(statfs.f_type);
+    return magic == @as(Unsigned, TMPFS_MAGIC) or magic == @as(Unsigned, RAMFS_MAGIC);
+}
+
 /// Whether `path` sits on a filesystem that loses its contents at reboot — the only
-/// kind this signal is willing to be fast on. Reads `/proc/mounts` text, so it needs no
+/// kind this signal is willing to write to. Reads `/proc/mounts` text, so it needs no
 /// target-specific syscall or struct knowledge and behaves the same on a 3.14 kernel as
 /// on a 6.x one.
 ///
 /// Null means unknown, which the caller treats as non-volatile: an unreadable
 /// `/proc/mounts` is not a licence to write to flash four times a second.
+///
+/// This is used to verify the parent directory before creating a new runtime directory.
+/// For an already-opened directory, use isVolatileFs() instead.
 pub fn volatileMount(mounts: []const u8, path: []const u8) ?bool {
     var best_len: usize = 0;
     var best_type: ?[]const u8 = null;
@@ -516,6 +555,9 @@ pub const Reason = enum {
     proc,
     write,
     rename,
+    fs,
+    mode,
+    claim,
 };
 
 fn reasonText(r: Reason) []const u8 {
@@ -526,6 +568,9 @@ fn reasonText(r: Reason) []const u8 {
         .proc => "no /proc",
         .write => "write rejected",
         .rename => "rename rejected",
+        .fs => "non-volatile filesystem",
+        .mode => "insecure directory mode",
+        .claim => "the record belongs to something else",
     };
 }
 
@@ -542,8 +587,6 @@ pub const Writer = struct {
     tmp_buf: [MAX_PATH]u8 = undefined,
     tmp_len: usize = 0,
     dirfd: i32 = -1,
-    /// False when the record lives on something that survives a reboot.
-    on_volatile_fs: bool = true,
     reason: Reason = .none,
     failures: u32 = 0,
     closed: bool = false,
@@ -590,6 +633,17 @@ pub const Writer = struct {
             self.reason = .dir;
             return false;
         };
+        // A record that is not ours — a symlink to somewhere else, a directory, another
+        // user's file — is not something this daemon removes or writes over. The rename
+        // would land our bytes at a path we did not choose, so the location is refused and
+        // the signal simply stays off while the daemon carries on polling.
+        if (self.at(self.baseSlice()) == .foreign) {
+            self.reason = .claim;
+            log.at(.err, "signal: {s} is a link or another user's file, refusing", .{path});
+            _ = linux.close(self.dirfd);
+            self.dirfd = -1;
+            return false;
+        }
         return true;
     }
 
@@ -612,15 +666,116 @@ pub const Writer = struct {
 
     /// Opens the directory, creating it if it is not there. Mode 0700: a record anyone
     /// on the box can write is a claim no supervisor can use.
+    ///
+    /// Refuses nonvolatile filesystems entirely: the signal is runtime state and belongs
+    /// on tmpfs, where a write is a memcpy and the flash is never touched. A path on
+    /// persistent storage is a configuration error, not a reason to write slowly.
+    ///
+    /// Verifies the directory is owned by the intended writer and has private permissions.
+    /// A preexisting directory with world-readable mode or a different owner is a claim
+    /// no supervisor can trust.
     fn openDir(dir: [:0]const u8, log: Log) ?i32 {
-        if (tryDir(dir)) |fd| return fd;
-        _ = linux.mkdir(dir, 0o700);
-        const fd = tryDir(dir) orelse {
-            log.at(.err, "signal: cannot open {s}", .{dir});
+        const uid = linux.getuid();
+
+        // Try to open an existing directory first.
+        if (tryDir(dir)) |fd| {
+            // Verify it's on a volatile filesystem.
+            if (!isVolatileFs(fd)) {
+                _ = linux.close(fd);
+                log.at(.err, "signal: {s} is not on tmpfs or ramfs, refusing", .{dir});
+                return null;
+            }
+            // Verify ownership and mode.
+            if (!verifyDirMode(fd, uid, log)) {
+                _ = linux.close(fd);
+                return null;
+            }
+            return fd;
+        }
+
+        // Directory does not exist. Verify the parent is volatile before creating.
+        // The parent is opened with symlinks followed: the supported layout is a
+        // runtime alias such as `/var/run -> /run` (tmpfs), and `mkdir` resolves
+        // that symlink anyway. The child we create is a real directory, and it is
+        // re-opened without NOFOLLOW and re-checked below, so following here cannot
+        // smuggle a record onto a persistent filesystem.
+        const parent = std.fs.path.dirname(dir) orelse ".";
+        var parent_z: [MAX_PATH:0]u8 = undefined;
+        if (parent.len >= MAX_PATH) {
+            log.at(.err, "signal: parent path too long", .{});
+            return null;
+        }
+        @memcpy(parent_z[0..parent.len], parent);
+        parent_z[parent.len] = 0;
+        const parent_fd = tryDirFollow(parent_z[0..parent.len :0]) orelse {
+            log.at(.err, "signal: cannot open parent {s}", .{parent});
             return null;
         };
-        log.at(.info, "signal: created {s} mode 0700", .{dir});
+        defer _ = linux.close(parent_fd);
+
+        if (!isVolatileFs(parent_fd)) {
+            log.at(.err, "signal: parent {s} is not on tmpfs or ramfs, refusing to create {s}", .{ parent, dir });
+            return null;
+        }
+
+        // Parent is volatile; safe to create.
+        _ = linux.mkdir(dir, 0o700);
+        const fd = tryDir(dir) orelse {
+            // Either the name is there and is not a real directory — a symlink to one, for
+            // instance, which we refuse to follow for the writer's own directory — or it
+            // appeared between the two attempts. Nothing was created or removed either way.
+            log.at(.err, "signal: {s} is not an openable directory", .{dir});
+            return null;
+        };
+        // Re-verify what we just created: on a volatile filesystem, owned by us, private.
+        // A race with another process that pre-created the name is caught here.
+        if (!isVolatileFs(fd)) {
+            _ = linux.close(fd);
+            log.at(.err, "signal: {s} is not on tmpfs or ramfs after creation", .{dir});
+            return null;
+        }
+        if (!verifyDirMode(fd, uid, log)) {
+            _ = linux.close(fd);
+            return null;
+        }
+        log.at(.info, "signal: created {s} mode 0700 on tmpfs", .{dir});
         return fd;
+    }
+
+    /// Opens a directory following a final symlink. Only for the parent of a path we
+    /// are about to create, so `/var/run`-style runtime aliases resolve; the record
+    /// directory itself is always opened with `tryDir` (NOFOLLOW) and re-checked.
+    fn tryDirFollow(dir: [:0]const u8) ?i32 {
+        return posix.openat(posix.AT.FDCWD, dir, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+        }, 0) catch null;
+    }
+
+    /// Verifies the directory is owned by `uid` and has mode 0700. A directory with
+    /// world-readable permissions or a different owner is a claim no supervisor can trust.
+    fn verifyDirMode(dirfd: i32, uid: u32, log: Log) bool {
+        var statx_buf: linux.Statx = undefined;
+        const mask = linux.STATX{ .MODE = true, .UID = true };
+        const rc = linux.statx(dirfd, "", linux.AT.EMPTY_PATH, mask, &statx_buf);
+        // Check if the syscall returned an error (negative value)
+        if (@as(isize, @bitCast(rc)) < 0) {
+            log.at(.err, "signal: cannot stat directory", .{});
+            return false;
+        }
+        // Check ownership: must be our UID.
+        if (statx_buf.uid != uid) {
+            log.at(.err, "signal: directory owned by {d}, not {d}", .{ statx_buf.uid, uid });
+            return false;
+        }
+        // Check mode: must be 0700 (owner rwx, no group/other).
+        const mode = statx_buf.mode & 0o777;
+        if (mode != 0o700) {
+            log.at(.err, "signal: directory mode is {o}, not 0700", .{mode});
+            return false;
+        }
+        return true;
     }
 
     fn tryDir(dir: [:0]const u8) ?i32 {
@@ -703,20 +858,41 @@ pub const Writer = struct {
     /// Drops what an earlier instance left behind, so the first record to appear after
     /// start is this one's. Best effort: a leftover that cannot be removed is still
     /// outrun by the first real write, and the identity fields keep it honest.
+    ///
+    /// Only what is ours is removed. A record that survives as someone else's file — a
+    /// symlink, a directory, another user's inode — is left exactly where it is, because
+    /// deleting it would be a write this daemon has no business making.
     fn removeStale(self: *Writer) void {
-        _ = linux.unlinkat(self.dirfd, self.baseSlice(), 0);
-        _ = linux.unlinkat(self.dirfd, self.tmpSlice(), 0);
+        if (self.at(self.baseSlice()) == .ours) _ = linux.unlinkat(self.dirfd, self.baseSlice(), 0);
+        if (self.at(self.tmpSlice()) == .ours) _ = linux.unlinkat(self.dirfd, self.tmpSlice(), 0);
     }
 
     /// Removes the record at a clean stop, and only if it names this process. A crash
     /// leaves it behind, where it ages out — which is the point: absence and staleness
     /// are the only negative signals, and neither needs cooperation from the dead.
     fn removeOwned(self: *Writer, pid: i64, start_ticks: u64) void {
+        if (self.at(self.baseSlice()) != .ours) return;
         var buf: [MAX_TEXT]u8 = undefined;
         if (readAt(self.dirfd, self.baseSlice(), &buf)) |text| {
             if (!belongsTo(text, pid, start_ticks)) return;
         }
         _ = linux.unlinkat(self.dirfd, self.baseSlice(), 0);
+    }
+
+    /// What sits at a name in our directory, judged without following a symlink: nothing,
+    /// a regular file carrying our uid, or something that is not ours — a symlink, a
+    /// directory, a fifo, another user's file, or an inode we cannot even stat.
+    const At = enum { absent, ours, foreign };
+
+    fn at(self: *const Writer, which: [:0]const u8) At {
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(self.dirfd, which, linux.AT.SYMLINK_NOFOLLOW,
+            linux.STATX{ .MODE = true, .UID = true }, &st);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) return if (err == .NOENT) .absent else .foreign;
+        if (!posix.S.ISREG(st.mode)) return .foreign; // a link, a directory, a fifo
+        if (st.uid != linux.geteuid()) return .foreign;
+        return .ours;
     }
 };
 
@@ -770,14 +946,9 @@ pub const Signal = struct {
         };
         s.id = id;
 
-        var mounts: [MOUNTS_MAX]u8 = undefined;
-        const text = readSmall("/proc/mounts", &mounts) orelse "";
-        s.w.on_volatile_fs = volatileMount(text, opts.path) orelse false;
-        const floor = if (s.w.on_volatile_fs) MIN_INTERVAL_MS else FLASH_MIN_INTERVAL_MS;
-        s.interval_ms = clampInterval(opts.interval_ms, floor);
-        if (!s.w.on_volatile_fs and opts.interval_ms < FLASH_MIN_INTERVAL_MS) {
-            log.at(.warn, "signal: not on tmpfs, interval raised to {d}ms", .{FLASH_MIN_INTERVAL_MS});
-        }
+        // The directory was verified volatile by `openDir`, so every write here is a tmpfs
+        // memcpy: the flash is never touched.
+        s.interval_ms = clampInterval(opts.interval_ms, MIN_INTERVAL_MS);
 
         s.min_steps = if (opts.min_steps == 0) 1 else opts.min_steps;
         s.nonce_len = @min(opts.nonce.len, MAX_NONCE);
@@ -1215,6 +1386,197 @@ test "an unusable location disables the signal without disabling the daemon" {
     var far: [MAX_PATH + 8]u8 = undefined;
     @memset(&far, 'x');
     try std.testing.expect(Signal.begin(.{ .path = &far }, 0, lines) == null);
+}
+
+test "a preexisting directory that is not private is refused, and left untouched" {
+    // A directory anyone on the box can write is a claim no supervisor can use, even
+    // when it sits on tmpfs. The refusal must not create, overwrite, or unlink anything.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    // This only proves anything if the scratch root really is volatile; otherwise the
+    // non-volatile path is exercised by its own test.
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-openmode-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+
+    _ = linux.mkdir(dir_text, 0o755);
+    // Force the world-accessible mode regardless of the process umask.
+    _ = linux.chmod(dir_text, 0o755);
+    const forged = "{\"v\":1,\"seq\":99,\"pid\":1,\"start_ticks\":1}\n";
+    try writeAt(file_text, forged);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    // A signal must not begin in an insecure directory.
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 0, lines) == null);
+
+    // And nothing was written or unlinked: the forged record is still there verbatim.
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+    const after = readFileAt(file_text, &readbuf) orelse return error.RecordsVanished;
+    try std.testing.expectEqualStrings(forged, after);
+}
+
+test "a target on persistent storage is refused outright" {
+    // The whole point of the change: a path that survives reboot must never be written,
+    // not even slowly. Skip when the host has no such scratch location.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    const probe = "/var/tmp/ghm-progress-probe";
+    if (volatileMount(text, probe) != false) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/var/tmp/ghm-signal-flash-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 0, lines) == null);
+    // The refusal must not have created the directory on flash.
+    var dz: [128:0]u8 = undefined;
+    @memcpy(dz[0..dir_text.len], dir_text);
+    dz[dir_text.len] = 0;
+    try std.testing.expect(linux.errno(linux.access(&dz, linux.F_OK)) != .SUCCESS);
+}
+
+test "the filesystem of an opened directory is read from the kernel, not the name" {
+    // isVolatileFs answers for a live descriptor: a real tmpfs directory is volatile
+    // whatever it is called, and it is the check the writer relies on before any write.
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-fsprobe-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    _ = linux.mkdir(dir_text, 0o700);
+    defer _ = linux.rmdir(dir_text);
+
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    const fd = posix.openat(posix.AT.FDCWD, dir_text, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+    }, 0) catch return error.SkipZigTest;
+    defer _ = linux.close(fd);
+    try std.testing.expect(isVolatileFs(fd));
+}
+
+test "the record itself is not allowed to be a symlink" {
+    // The directory is followed through a runtime alias, but a final component that is
+    // already a symlink points wherever its owner likes, off the volatile filesystem.
+    // Refusing it costs the daemon nothing it needs.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-symdir-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var real: [160:0]u8 = undefined;
+    const real_text = std.fmt.bufPrintZ(&real, "{s}-real", .{dir_text}) catch
+        return error.SkipZigTest;
+    var link: [160:0]u8 = undefined;
+    const link_text = std.fmt.bufPrintZ(&link, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    if (linux.mkdir(dir_text, 0o700) != 0) return error.SkipZigTest;
+    // The directory itself is private, so nothing here is refused for its mode; only the
+    // final component being a symlink is the problem.
+    if (linux.symlink(real_text, link_text) != 0) {
+        _ = linux.rmdir(dir_text);
+        return error.SkipZigTest;
+    }
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, link_text, 0);
+        _ = linux.unlinkat(posix.AT.FDCWD, real_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    // A symlinked record is not something we open, write, or remove: `openat` with
+    // SYMLINK_NOFOLLOW sees the link, and the signal is disabled where it points is not
+    // ours to judge.
+    const lines = Log{ .ptr = undefined, .write = discard };
+    try std.testing.expect(Signal.begin(.{ .path = link_text, .interval_ms = 250 }, 0, lines) == null);
+    // The link is still a link, pointing where it did, and nothing was created or removed.
+    var buf: [160]u8 = undefined;
+    var rz: [160:0]u8 = undefined;
+    @memcpy(rz[0..link_text.len], link_text);
+    rz[link_text.len] = 0;
+    const rc: isize = @bitCast(linux.readlinkat(posix.AT.FDCWD, &rz, &buf, buf.len));
+    if (rc <= 0) return error.SkipZigTest; // no symlink support here
+    try std.testing.expectEqualStrings(real_text, buf[0..@intCast(rc)]);
+}
+
+test "a runtime alias whose parent is a symlink still publishes" {
+    // The shape OpenWrt ships: `/var/run` is a symlink to `/run`, and the record lives in
+    // a directory the daemon creates under it. The symlink is on the path, not the record
+    // itself, so this has to work — it is exactly what lexical matching got wrong.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var base: [128:0]u8 = undefined;
+    const base_text = std.fmt.bufPrintZ(&base, "/tmp/ghm-alias-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var real: [160:0]u8 = undefined;
+    const real_text = std.fmt.bufPrintZ(&real, "{s}.real", .{base_text}) catch
+        return error.SkipZigTest;
+    var run: [256:0]u8 = undefined;
+    const run_text = std.fmt.bufPrintZ(&run, "{s}/daemon", .{real_text}) catch
+        return error.SkipZigTest;
+    var direct_file: [300:0]u8 = undefined;
+    const direct_text = std.fmt.bufPrintZ(&direct_file, "{s}/record.json", .{run_text}) catch
+        return error.SkipZigTest;
+    var via: [320:0]u8 = undefined;
+    const via_text = std.fmt.bufPrintZ(&via, "{s}/daemon/record.json", .{base_text}) catch
+        return error.SkipZigTest;
+
+    if (linux.mkdir(real_text, 0o700) != 0) return error.SkipZigTest;
+    if (linux.symlink(real_text, base_text) != 0) {
+        _ = linux.rmdir(real_text);
+        return error.SkipZigTest;
+    }
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, via_text, 0);
+        _ = linux.rmdir(run_text);
+        _ = linux.unlinkat(posix.AT.FDCWD, base_text, 0);
+        _ = linux.rmdir(real_text);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var sig = Signal.begin(.{ .path = via_text, .interval_ms = 250 }, 1_000, lines) orelse
+        return error.SkipZigTest;
+    defer sig.finish(lines);
+    // Two steps: the first proves the loop ran, the second proves it kept running, and
+    // only then is anything claimed.
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+    // Reachable under the alias the supervisor was given, and under the real name the
+    // kernel resolves it to: the same bytes either way, one file, not a link.
+    const got = readFileAt(via_text, &readbuf) orelse return error.SkipZigTest;
+    var direct: [MAX_TEXT + 16]u8 = undefined;
+    const other = readFileAt(direct_text, &direct) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(got, other);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"seq\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"steps\":2") != null);
+
+    // And the daemon created a real directory, not a link it was talked into.
+    var rz: [300:0]u8 = undefined;
+    @memcpy(rz[0..run_text.len], run_text);
+    rz[run_text.len] = 0;
+    var lbuf: [8]u8 = undefined;
+    const link_rc: isize = @bitCast(linux.readlinkat(posix.AT.FDCWD, &rz, &lbuf, lbuf.len));
+    try std.testing.expect(link_rc < 0); // EINVAL: not a symlink
 }
 
 fn discard(_: *anyopaque, _: loop.Level, _: []const u8) void {}

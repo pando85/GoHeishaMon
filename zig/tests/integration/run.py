@@ -849,7 +849,14 @@ def scenario_progress(report, binary, runner):
               sorted(os.listdir(sig_dir)) == ["record.json"], str(os.listdir(sig_dir)))
 
         # --- a stop must not leave a claim behind ---------------------------
-        stale_path = os.path.join(wd, "forged.json")
+        # These paths live in a private 0700 directory, exactly as the contract requires.
+        # The scenario's own workdir is 0755 (mosquitto reads configs from it), and the
+        # daemon now refuses a world-accessible record directory, so the record cannot go
+        # there. A supervisor precreating /run/ghm with mode 0700 is the supported shape.
+        priv_dir = os.path.join(wd, "priv")
+        os.makedirs(priv_dir, exist_ok=True)
+        os.chmod(priv_dir, 0o700)
+        stale_path = os.path.join(priv_dir, "forged.json")
         forged = json.dumps({"v": 1, "seq": 4242, "steps": 999, "mono_ms": _mono_ms(),
                              "pid": 1, "uid": 0, "start_ticks": 1, "nonce": "old",
                              "interval_ms": 250, "stale_ms": 5000, "cfg_hash": "0" * 16,
@@ -941,7 +948,7 @@ def scenario_progress(report, binary, runner):
         live.terminate()
         live.wait(timeout=20)
         # Use a separate path for the crash test to avoid conflicts.
-        crash_path = os.path.join(wd, "crash.json")
+        crash_path = os.path.join(priv_dir, "crash.json")
         crashed = spawn(["--progress-file", crash_path, "--progress-interval", "250", cfg],
                         tag="crashed")
         # Wait for the crashed process to start and write at least one record.
@@ -1005,40 +1012,96 @@ def scenario_progress(report, binary, runner):
         by_env.terminate()
         by_env.wait(timeout=20)
 
-        # --- a location on flash is written slowly, and says so --------------
+        # --- a location on flash is refused entirely -------------------------
         spill = "/var/tmp/ghm-progress-%d/record.json" % os.getpid()
         kind = _mount_type("/var/tmp")
         if kind in ("tmpfs", "ramfs"):
-            check("flash-friendly clamp (skipped: /var/tmp is %s)" % kind, True)
+            check("non-volatile refusal (skipped: /var/tmp is %s)" % kind, True)
         else:
             shutil.rmtree(os.path.dirname(spill), ignore_errors=True)
             noisy = spawn(["--progress-file", spill, "--progress-interval", "250", cfg],
                           tag="spill")
-            end = time.monotonic() + 20.0 * slow
-            spilled = None
-            while time.monotonic() < end:
-                text, data = _record_read(spill)
-                if data is not None:
-                    spilled = data
-                    break
-                time.sleep(0.1 * slow)
-            check("a non-tmpfs target is refused the fast interval",
-                  spilled is not None and spilled["interval_ms"] >= 5000,
-                  "mount=%s record=%s" % (kind, json.dumps(spilled or {})[:140]))
-            check("and the daemon warns about it",
-                  "not on tmpfs" in log_of("spill"), log_of("spill")[-160:])
-            if spilled is not None:
-                time.sleep(2.0 * slow)
-                _, later = _record_read(spill)
-                check("writes there are capped at the raised interval",
-                      later is None or later["seq"] <= spilled["seq"] + 1,
-                      "seq %s -> %s" % (spilled["seq"], (later or {}).get("seq")))
+            # Wait for the daemon to start and attempt to open the directory.
+            time.sleep(2.0 * slow)
+            check("a non-tmpfs target produces no record",
+                  not os.path.exists(spill),
+                  "mount=%s found=%s" % (kind, os.path.exists(spill)))
+            check("and the daemon refuses with a clear message",
+                  "not on tmpfs or ramfs" in log_of("spill") or "refusing" in log_of("spill"),
+                  log_of("spill")[-200:])
+            check("the daemon keeps running despite the refusal",
+                  noisy.poll() is None, "exit=%s" % noisy.poll())
             noisy.terminate()
             try:
                 noisy.wait(timeout=20)
             except Exception:
                 noisy.kill()
             shutil.rmtree(os.path.dirname(spill), ignore_errors=True)
+
+        # --- a private runtime path on tmpfs works, and is proven volatile -----
+        # The `configured` run above already writes into a daemon-created 0700 dir under
+        # SCRATCH; assert here that SCRATCH really is volatile, so that positive case means
+        # what it says (fstatfs, not the name).
+        check("the scratch runtime path is volatile",
+              _mount_type(H.SCRATCH) in ("tmpfs", "ramfs"),
+              "mount=%s" % _mount_type(H.SCRATCH))
+
+        # --- a world-accessible existing directory is refused, untouched -------
+        # A record directory anyone can write is a claim no supervisor can use. The daemon
+        # must refuse it and must not overwrite or remove a preexisting file there.
+        open_dir = os.path.join(H.SCRATCH, "insecure-%d" % os.getpid())
+        os.makedirs(open_dir, exist_ok=True)
+        os.chmod(open_dir, 0o755)
+        held = os.path.join(open_dir, "record.json")
+        sentinel = json.dumps({"v": 1, "seq": 77, "pid": 1, "start_ticks": 1}) + "\n"
+        with open(held, "w") as fh:
+            fh.write(sentinel)
+        insecure = spawn(["--progress-file", held, "--progress-interval", "250", cfg],
+                         tag="insecure")
+        time.sleep(2.0 * slow)
+        with open(held) as fh:
+            kept2 = fh.read()
+        check("a world-accessible directory is refused",
+              kept2 == sentinel and insecure.poll() is None,
+              "exit=%s changed=%s" % (insecure.poll(), kept2 != sentinel))
+        check("with a clear mode message",
+              "not on tmpfs" in log_of("insecure") or "0700" in log_of("insecure")
+              or "refus" in log_of("insecure"),
+              log_of("insecure")[-200:])
+        insecure.terminate()
+        try:
+            insecure.wait(timeout=20)
+        except Exception:
+            insecure.kill()
+        shutil.rmtree(open_dir, ignore_errors=True)
+
+        # --- a record that is a symlink is refused, and left a symlink ---------
+        # Renaming over a link would replace the link (never write through it), but the
+        # honest answer is that a path we did not create is not ours to claim: no record,
+        # no unlink, and nothing appears where the link points.
+        link_dir = os.path.join(H.SCRATCH, "symlink-%d" % os.getpid())
+        os.makedirs(link_dir, exist_ok=True)
+        os.chmod(link_dir, 0o700)
+        target = os.path.join(link_dir, "target.txt")
+        held = os.path.join(link_dir, "record.json")
+        os.symlink(target, held)
+        linked = spawn(["--progress-file", held, "--progress-interval", "250", cfg],
+                       tag="linked")
+        time.sleep(2.0 * slow)
+        check("a symlinked record is not claimed",
+              os.path.islink(held) and not os.path.exists(target),
+              "link=%s target=%s" % (os.path.islink(held), os.path.exists(target)))
+        check("and the daemon says so once, then carries on",
+              linked.poll() is None and ("refusing" in log_of("linked") or "link" in log_of("linked")),
+              "exit=%s log=%s" % (linked.poll(), log_of("linked")[-160:]))
+        linked.terminate()
+        try:
+            linked.wait(timeout=20)
+        except Exception:
+            linked.kill()
+        check("the stop unlinked nothing either", os.path.islink(held), "gone")
+        os.unlink(held)
+        shutil.rmtree(link_dir, ignore_errors=True)
     finally:
         for fh in procs:
             try:
