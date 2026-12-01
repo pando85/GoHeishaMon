@@ -23,9 +23,11 @@ pub fn build(b: *std.Build) void {
         .root_module = test_module,
     });
 
+    // Run tests (native only — cross targets just compile)
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    // Allow tests to access testdata from the repo root
     run_unit_tests.setCwd(.{ .cwd_relative = ".." });
+    // Skip foreign execution when cross-compiling
+    run_unit_tests.skip_foreign_checks = true;
 
     const test_step = b.step("test", "Run unit and differential tests");
     test_step.dependOn(&run_unit_tests.step);

@@ -29,6 +29,6 @@ jobs:
         working-directory: zig
         run: zig build test --summary all
 
-      - name: Cross-build MIPS32r2 BE
+      - name: Cross-compile MIPS32r2 BE test binary
         working-directory: zig
         run: zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 test --summary all
