@@ -13,7 +13,6 @@
 /// Raw mode plus `O_NONBLOCK` also means `VMIN`/`VTIME` are irrelevant: the
 /// kernel returns `EAGAIN` when the input queue is empty, which the link state
 /// machine turns into "nothing to do this cycle".
-
 const std = @import("std");
 const builtin = @import("builtin");
 const serial = @import("serial.zig");
@@ -140,14 +139,29 @@ pub const Device = struct {
     }
 
     fn configureGeneric(self: *Device, detail: ?*Detail) OpenError!void {
-        var t = std.posix.tcgetattr(self.fd) catch |err| return failed(err, "tcgetattr", detail);
+        // The raw ioctls rather than `std.posix.tcgetattr`/`tcsetattr`, for the same reason
+        // `open` above is raw: std only names the errnos it expects here — `.INVAL` is even an
+        // `unreachable` — and folds the rest into `error.Unexpected`, which is precisely the
+        // thing an operator cannot act on. A hosted runner's devpts has been observed to
+        // refuse the set while accepting the get; whether that is ENOTTY, ENODEV or ERESTARTSYS
+        // decides what to do about it, and only the kernel can say.
+        var t: std.posix.termios = std.mem.zeroes(std.posix.termios);
+        const get = std.os.linux.tcgetattr(self.fd, &t);
+        const get_e = std.os.linux.errno(get);
+        if (get_e != .SUCCESS) return errno_to(get_e, "tcgetattr", detail);
+
         applyFlags(&t.cflag, self.settings);
         t.iflag = .{};
         t.oflag = .{};
         t.lflag = .{};
         t.ispeed = self.settings.baud;
         t.ospeed = self.settings.baud;
-        std.posix.tcsetattr(self.fd, .NOW, t) catch |err| return failed(err, "tcsetattr", detail);
+
+        // `t` carries the `c_cc` array TCGETS filled, so the driver's per-character settings
+        // survive; only the flags and the speed are replaced.
+        const set = std.os.linux.tcsetattr(self.fd, .NOW, &t);
+        const set_e = std.os.linux.errno(set);
+        if (set_e != .SUCCESS) return errno_to(set_e, "tcsetattr", detail);
     }
 
     fn configureMips(self: *Device, detail: ?*Detail) OpenError!void {

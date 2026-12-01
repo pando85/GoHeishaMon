@@ -4,7 +4,6 @@
 /// (`src/serial/reconnect_test.go`): mid-frame reconnects, short writes, stall
 /// detection and the reopen backoff schedule. The PTY cases drive the real
 /// POSIX transport over a pseudo-terminal.
-
 const std = @import("std");
 const cfg = @import("test_cfg");
 const protocol = @import("protocol");
@@ -636,14 +635,16 @@ test "a failed open says which call failed and what the kernel answered" {
         try std.testing.expectEqualStrings("open:NOENT", d.slice());
     }
 
-    // A real file that is not a tty: the open succeeds, the termios call is what fails,
-    // and the log has to say so. Which name appears depends on how std reports ENOTTY
-    // for the target, so only the stage is asserted here.
+    // A real file that is not a tty: the open succeeds, the termios call is what fails, and
+    // the log has to say so. The errno is named rather than the stage alone because the termios
+    // calls are raw ioctls now: std folded anything it did not expect into `error.Unexpected`,
+    // which reads the same for ENOTTY, ENODEV and ERESTARTSYS — three failures with three
+    // different fixes. `/dev/null` has no ioctl, so this is ENOTTY on every target we build.
     var d2: serial_posix.Detail = .{};
     const wrong = serial_posix.Device.openDetail("/dev/null", .{}, &d2);
     if (wrong) |_| return error.UnexpectedOpen else |err| {
         try std.testing.expectEqual(serial.OpenError.Termios, err);
-        try std.testing.expect(std.mem.startsWith(u8, d2.slice(), "tcgetattr:"));
+        try std.testing.expectEqualStrings("tcgetattr:NOTTY", d2.slice());
     }
 }
 
