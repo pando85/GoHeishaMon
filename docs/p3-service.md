@@ -55,16 +55,16 @@ GOMIPS=softfloat go build -ldflags "-s -w" -a ./src`).
 
 | Build | Raw | UPX |
 | --- | --- | --- |
-| Zig, native `ReleaseSmall` (x86-64) | 572,888 | 161,776 |
-| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 823,444 | 207,268 |
+| Zig, native `ReleaseSmall` (x86-64) | 573,480 | 161,592 |
+| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 823,476 | 207,232 |
 | Go, current main, `make build-mips` | 8,061,119 | 1,981,184 |
 | Go, release 1.2.0 published artifact | 6,947,031 | 1,687,460 |
 
-Certificate date validation and the reason text cost 9,488 bytes raw and 3,508 packed on
-MIPS over the build before them: `gmtime_r`, the calendar conversion, and the words that
-make `-0x2700` mean something to whoever is reading `logread` at 20:00 because the heat pump
-stopped reporting. That is 1.7% of the binary for the difference between a TLS client that
-accepts an expired chain and one that does not.
+Certificate date validation and the reason text cost 9,520 bytes raw and 3,472 packed on
+MIPS over the build before them: the calendar conversion, and the words that make `-0x2700`
+mean something to whoever is reading `logread` at 20:00 because the heat pump stopped
+reporting. That is 1.7% of the binary for the difference between a TLS client that accepts an
+expired chain and one that does not.
 
 The last row is quoted from `docs/zig-migration.md`, which notes that published
 artifact sizes are historical and not a build of current main; the third row is
