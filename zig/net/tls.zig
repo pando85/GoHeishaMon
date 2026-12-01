@@ -105,6 +105,17 @@ comptime {
             "MBEDTLS_SSL_SESSION_TICKETS is enabled; the minimal config must disable it.",
         );
     }
+    // Certificate dates must be checked. This one is a floor, not a ceiling: without
+    // MBEDTLS_HAVE_TIME_DATE the expired/not-yet-valid comparisons are compiled out of
+    // x509_crt_verify_chain entirely and an expired chain verifies cleanly, which reads
+    // as a working TLS client. `tls_dates_test.zig` is the runtime proof; this is the
+    // build-time one, because the failure mode is silent.
+    if (!@hasDecl(c, "MBEDTLS_HAVE_TIME_DATE")) {
+        @compileError(
+            "MBEDTLS_HAVE_TIME_DATE is not defined; Mbed TLS would accept expired and " ++
+            "not-yet-valid certificates. See lib-config/ghm_mbedtls_config.h.",
+        );
+    }
 }
 
 

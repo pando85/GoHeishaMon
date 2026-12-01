@@ -25,6 +25,13 @@
 
 // --- System / platform -------------------------------------------------------
 #define MBEDTLS_HAVE_TIME
+// Date validation. `MBEDTLS_HAVE_TIME` alone only gives Mbed TLS `time()` for
+// differences; the expired and not-yet-valid checks in `x509_crt_verify_chain`
+// (library/x509_crt.c, 3.6.2) are compiled under `MBEDTLS_HAVE_TIME_DATE`, so
+// without this define an expired certificate verifies cleanly and the roadmap's
+// "fail closed on expired certificates" is not implemented. Costs `gmtime_r` and
+// the calendar conversion; a few hundred bytes.
+#define MBEDTLS_HAVE_TIME_DATE
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_MEMORY_BUFFER_ALLOC_C

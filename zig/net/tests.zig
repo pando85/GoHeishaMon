@@ -6,6 +6,7 @@ const std = @import("std");
 comptime {
     _ = @import("mqtt_test.zig");
     _ = @import("tls_test.zig");
+    _ = @import("tls_dates_test.zig");
     _ = @import("tls_handshake_test.zig");
     _ = @import("broker_test.zig");
 }
