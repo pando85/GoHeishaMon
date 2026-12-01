@@ -381,13 +381,18 @@ def scenario_tls_dates(report, binary, runner):
     roadmap asks for ("if trustworthy time is unavailable, do not establish TLS"), and the
     daemon's job is to keep polling the pump and retry rather than to relax.
     """
+    # `says` is what the daemon has to name. "certificate validation failed" is the same
+    # six ways (expiry, future start, unknown issuer, name mismatch, revocation, weak key),
+    # so the scenario asserts the reason Mbed TLS actually raised, plus the clock it compared
+    # against: on a board with no RTC, `not valid yet @1970-...` is the only thing that
+    # distinguishes a missing NTP answer from a bogus certificate.
     phases = [
-        ("expired", H.EXPIRED_CERT, H.EXPIRED_KEY, False),
-        ("future", H.FUTURE_CERT, H.FUTURE_KEY, False),
+        ("expired", H.EXPIRED_CERT, H.EXPIRED_KEY, False, "expired @"),
+        ("future", H.FUTURE_CERT, H.FUTURE_KEY, False, "not valid yet @"),
         # Control: same CA, same shape of certificate, window currently open.
-        ("valid", H.DATES_VALID_CERT, H.DATES_VALID_KEY, True),
+        ("valid", H.DATES_VALID_CERT, H.DATES_VALID_KEY, True, ""),
     ]
-    for label, cert, key, expect_online in phases:
+    for label, cert, key, expect_online, says in phases:
         name = "tls_dates_%s" % label
         s = Scenario(name, report, binary, runner)
         s.broker_up("tls", cert=cert, key=key, ca=H.DATES_CA)
@@ -431,6 +436,11 @@ def scenario_tls_dates(report, binary, runner):
             s.check("%s: never connects" % label, not online, "daemon: " + tail(d.log()))
             refused = s.wait(lambda: "certificate validation failed" in d.log(), 20)
             s.check("%s: names the certificate as the reason" % label, refused, "daemon: " + tail(d.log()))
+            s.check(
+                "%s: and says which fault, with the clock it used" % label,
+                s.wait(lambda: says in d.log(), 5),
+                "want %r | daemon: %s" % (says, tail(d.log())),
+            )
             # The broker's record of the session, by client id rather than by absence of any
             # CONNACK: this is what proves nothing reached Home Assistant, and it holds even
             # if another client is connected. A plaintext fallback would appear here too, on
