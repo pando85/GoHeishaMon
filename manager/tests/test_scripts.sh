@@ -1871,6 +1871,29 @@ case_usb_settings_not_applied() {
     t_eq "it survives only on the stick" "usb/settings.txt " "$_hits"
 }
 
+case_layout_nextboot_imports_nothing() {
+    t_start "layout: the boot provisioning script cannot install a configuration from USB"
+    # `make enable-nextboot` copies this file to /etc/gh/nextboot.sh, which rc.local runs as
+    # root on the next boot. Whatever it does to a device is what a flashed image does.
+    _nb=$ROOT/OS/RootFS/etc/gh/nextboot.sh.disabled
+    _copy=$(grep -n 'settings\.txt' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "the stick's settings file is mentioned nowhere but a comment" "" "$_copy"
+    _writes=$(grep -n 'goheishamon\.toml' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "and neither is the collector's configuration" "" "$_writes"
+    t_present "the stick is handed to the hardened reader" "$_nb" "/usr/bin/usb_recovery.sh"
+    t_present "and its exit status is reported" "$_nb" "USB recovery did not complete"
+    t_present "a completed run still says nothing was imported" "$_nb" \
+        "imports no configuration"
+    # The unmount stays: without usb_recovery.sh installed, nothing else would drop the
+    # stick, and the legacy scripts in the base image read /mnt/usb without checking it.
+    t_present "the fallback unmount is still there" "$_nb" "umount /mnt/usb"
+    _cmd=$(grep -n 'EnableCommand' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "the command channel is named nowhere outside a comment" "" "$_cmd"
+}
+
 # --------------------------------------------------------------------------
 # check_buttons.sh: the physical-presence witness
 # --------------------------------------------------------------------------
@@ -2444,6 +2467,7 @@ run_case case_executed_guard
 run_case case_layout_collector_config
 run_case case_layout_reset_artifact
 run_case case_layout_wifi_sections
+run_case case_layout_nextboot_imports_nothing
 run_case case_reset_strips_every_section
 
 PASS=$(grep -c '^P$' "$COUNTS")

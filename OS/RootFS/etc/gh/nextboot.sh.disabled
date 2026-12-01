@@ -7,15 +7,35 @@
 #
 # To use: copy this file to /etc/gh/nextboot.sh before flashing.
 #
-# M3 will implement full provisioning bundle validation and import.
+# Nothing in this file reads or installs anything from the stick, and that is deliberate.
+# usb_recovery.sh owns the whole USB path: it powers the port, mounts read-only, validates
+# names and sizes, refuses rather than improvises, and unmounts again on the way out (its
+# EXIT trap). By the time the line below returns, /mnt/usb is normally empty, so a file
+# this script copied from it would have come from a mount it neither took nor checked.
+#
+# This file used to do exactly that: `cp /mnt/usb/settings.txt
+# /etc/config/goheishamon.toml`. That was a root write of an unvalidated file from
+# removable media, ahead of any transaction or rollback: it replaced the collector's whole
+# configuration with whatever the stick held, including `EnableCommand = true` — the one
+# setting gh_settings.sh and gh_factory_reset.sh pin off, because it hands the device's
+# shell to anything that can publish to the broker. The copy could also silently do
+# nothing, depending on whether the stick happened to still be mounted.
+#
+# Importing a configuration from USB is a cutover blocker, not a boot script's job: it
+# needs the manager's candidate/rollback transaction so a bad file can be undone. Until it
+# exists, say so out loud instead of half-doing it. See docs/m3-config-recovery.md.
 
 /usr/bin/usb_recovery.sh
-
-if [ -f /mnt/usb/settings.txt ]; then
-    cp /mnt/usb/settings.txt /etc/config/goheishamon.toml
+_rc=$?
+if [ "$_rc" -ne 0 ]; then
+    logger -t nextboot "USB recovery did not complete (exit $_rc): no configuration was imported"
+else
+    logger -t nextboot "USB recovery ran; this build validates the stick and imports no configuration"
 fi
 
-# Explicit unmount after processing
+# Fallback unmount for the case where usb_recovery.sh is not installed or died before its
+# own trap could run. An abandoned read-only mount is not a danger; a stick left mounted
+# for the legacy writers is, because the next thing that reads it will not validate it.
 if mount | grep -q "on /mnt/usb "; then
     umount /mnt/usb
 fi
