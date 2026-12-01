@@ -267,9 +267,377 @@ async function exportCert() {
   window.location.assign('/api/cert');
 }
 
+/* ------------------------------------------------------------- M3: network */
+
+/* The confirmation window is the same widget on /network and /status-free pages
+ * that show it, driven only by what the device reports about its own state. The
+ * countdown is local: it exists so an operator watching it can tell that the
+ * device will undo the change by itself, and when it reaches zero the only honest
+ * message is "reload and see". */
+let pendingDeadline = 0;
+let pendingTimer = null;
+
+function secondsLeft(ms) {
+  if (ms === null || ms === undefined) return 0;
+  return Math.max(0, Math.ceil(ms / 1000));
+}
+
+function renderPending(pending) {
+  const card = document.getElementById('pending-card');
+  if (!card) return;
+  if (pendingTimer) { clearInterval(pendingTimer); pendingTimer = null; }
+  pendingDeadline = 0;
+  card.hidden = !pending;
+  if (!pending) return;
+  setText('pending-id', pending.id);
+  const hidden = document.getElementById('confirm-id');
+  if (hidden) hidden.value = pending.id || '';
+  const link = document.getElementById('pending-url');
+  if (link && pending.url) {
+    // The URL is built by the device from the address its own candidate pins, so
+    // it is the one thing on this page the operator cannot get wrong by typing.
+    link.href = pending.url;
+    link.textContent = pending.address || pending.url;
+  }
+  pendingDeadline = Date.now() + secondsLeft(pending.remaining_ms) * 1000;
+  tickPending();
+  pendingTimer = setInterval(tickPending, 1000);
+}
+
+function tickPending() {
+  const left = secondsLeft(pendingDeadline - Date.now());
+  setText('pending-remaining', left);
+  if (left === 0) {
+    if (pendingTimer) { clearInterval(pendingTimer); pendingTimer = null; }
+    note('pending-note', 'The window has closed. The device has restored the previous ' +
+      'configuration on its own; reload this page to see what it fell back to.', 'warn');
+  }
+}
+
+let networkPrefilled = false;
+
+async function loadNetwork() {
+  const r = await api('/api/network');
+  if (r.status !== 200) { note('network-note', 'Network settings unavailable: ' + errCode(r), 'bad'); return; }
+  const d = r.data;
+
+  setText('net-protocol', d.protocol);
+  setText('net-ssid', d.ssid ? d.ssid : 'none (wired)');
+  setText('net-psk', d.psk_present ? ('stored — ' + d.psk) : 'none');
+  setText('net-ip', d.ip);
+  setText('net-netmask', d.netmask);
+  setText('net-gateway', d.gateway);
+  setText('net-dns', d.dns);
+  setText('net-hostname', d.hostname);
+  setText('configured', d.configured ? 'yes' : 'no (nothing applied yet)');
+
+  const eff = d.effective;
+  if (eff) {
+    setText('eff-interface', eff.interface);
+    setText('eff-address', eff.address);
+    setText('eff-state', eff.state);
+    setText('eff-carrier', eff.carrier);
+    setText('eff-quality', eff.link_quality);
+    setText('eff-hostname', eff.hostname);
+  } else {
+    for (const id of ['eff-interface', 'eff-address', 'eff-state', 'eff-carrier', 'eff-quality', 'eff-hostname']) {
+      setText(id, 'not reported');
+    }
+  }
+
+  // Prefill the editable fields from the stored configuration once, so a page
+  // reload cannot type over something the operator is in the middle of editing.
+  if (!networkPrefilled) {
+    const protocol = document.getElementById('protocol');
+    if (protocol && d.protocol) protocol.value = d.protocol;
+    setInputIfEmpty('ssid', d.ssid);
+    setInputIfEmpty('ip', d.ip);
+    setInputIfEmpty('netmask', d.netmask);
+    setInputIfEmpty('gateway', d.gateway);
+    setInputIfEmpty('dns', d.dns);
+    setInputIfEmpty('hostname', d.hostname);
+    showStatic();
+    networkPrefilled = true;
+  }
+  renderPending(d.pending);
+  const txn = d.txn;
+  if (txn && txn.window_open) {
+    note('network-note', 'A change is waiting (' + txn.kind + '/' + txn.phase +
+      '). Until it is confirmed this configuration is provisional.', 'warn');
+  }
+}
+
+function setInputIfEmpty(id, value) {
+  const el = document.getElementById(id);
+  if (el && !el.value && value) el.value = value;
+}
+
+function showStatic() {
+  const protocol = document.getElementById('protocol');
+  const box = document.getElementById('static-fields');
+  if (protocol && box) box.hidden = protocol.value !== 'static';
+}
+
+function networkFields(form) {
+  const out = { protocol: form.protocol.value };
+  // Only send what the operator actually wrote, except the addressing mode. An
+  // empty passphrase means "keep the stored one", and that is what the field is
+  // for; an empty SSID means "I did not touch it" and is left out entirely.
+  for (const name of ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname']) {
+    const el = form.elements.namedItem(name);
+    if (el && el.value) out[name] = el.value;
+  }
+  const psk = form.elements.namedItem('psk');
+  if (psk && psk.value) out.psk = psk.value;
+  if (document.getElementById('wifi-remove') && document.getElementById('wifi-remove').checked) {
+    out.ssid = 'clear';
+    out.psk = '';
+  }
+  return out;
+}
+
+async function applyNetwork(event) {
+  event.preventDefault();
+  const form = event.target;
+  const fields = networkFields(form);
+  note('network-note', 'Applying…', '');
+  const r = await api('/api/network/apply', { method: 'POST', form: fields });
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    const left = secondsLeft(d.pending ? d.pending.remaining_ms : 0);
+    if (d.pending) {
+      note('network-note', 'Applied as a candidate. Open ' + (d.pending.url || 'the new address') +
+        ', sign in again, and confirm within about ' + left + ' seconds — otherwise the device ' +
+        'puts the old configuration back by itself.', 'warn');
+    } else {
+      note('network-note', 'Applied and kept (' + d.reason + ').', 'ok');
+    }
+    if (d.candidate_hostname) setText('eff-hostname', d.candidate_hostname + ' (pending)');
+  } else {
+    note('network-note', 'Nothing was changed: ' + (d.reason || errCode(r)), 'bad');
+  }
+  await loadNetwork();
+}
+
+async function confirmTxn(event) {
+  event.preventDefault();
+  const form = event.target;
+  const id = document.getElementById('confirm-id');
+  const kind = form.elements.namedItem('kind');
+  const r = await api('/api/txn/confirm', {
+    method: 'POST',
+    form: { kind: kind ? kind.value : 'network', id: id ? id.value : '' },
+  });
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('pending-note', 'Confirmed — this configuration is now the stored one. If the ' +
+      'hostname changed, the HTTPS certificate was re-issued for it.', 'ok');
+  } else {
+    note('pending-note', 'Not confirmed: ' + (d.reason || errCode(r)) +
+      '. The device restores the previous configuration when the window closes.', 'bad');
+  }
+  await loadNetwork();
+}
+
+function revertTxn(kind, noteId, reload) {
+  return async function (event) {
+    event.preventDefault();
+    const r = await api('/api/txn/revert', { method: 'POST', form: { kind: kind } });
+    const d = r.data || {};
+    if (r.status === 200 && d.ok) {
+      note(noteId, 'Reverted to the previous configuration (' + d.reason + ').', 'ok');
+    } else {
+      note(noteId, 'Not reverted: ' + (d.reason || errCode(r)), 'bad');
+    }
+    if (reload) await reload();
+  };
+}
+
+/* ------------------------------------------------------------- M3: MQTT */
+
+let mqttPrefilled = false;
+
+async function loadMqtt() {
+  const r = await api('/api/mqtt');
+  if (r.status !== 200) { note('mqtt-note', 'MQTT settings unavailable: ' + errCode(r), 'bad'); return; }
+  const d = r.data;
+  setText('mqtt-configured', d.configured ? 'yes' : 'no (the collector publishes nothing)');
+  setText('mqtt-host', d.host);
+  setText('mqtt-port', d.port);
+  setText('mqtt-topic', d.topic_base);
+  setText('mqtt-set', d.set_base ? d.set_base : 'none (read-only)');
+  setText('mqtt-client', d.client_id);
+  setText('mqtt-user', d.username);
+  setText('mqtt-password', d.password_present ? ('stored — ' + d.password) : 'none');
+  setText('mqtt-tls', d.tls ? 'enabled' : 'disabled');
+  setText('mqtt-readonly', d.readonly ? 'read-only (commands refused)' : 'writes allowed');
+  setText('mqtt-keepalive', d.keepalive);
+  setText('mqtt-ca', d.ca);
+  setText('mqtt-clientcert', d.client_cert);
+  setText('mqtt-clientkey', d.client_key);
+
+  if (!mqttPrefilled) {
+    setInputIfEmpty('host', d.host);
+    setInputIfEmpty('port', d.port);
+    setInputIfEmpty('topic_base', d.topic_base);
+    setInputIfEmpty('set_base', d.set_base);
+    setInputIfEmpty('client_id', d.client_id);
+    setInputIfEmpty('username', d.username);
+    const tls = document.getElementById('tls');
+    if (tls) tls.checked = !!d.tls;
+    const ro = document.getElementById('readonly');
+    if (ro) ro.checked = !!d.readonly;
+    mqttPrefilled = true;
+  }
+  const txn = d.txn;
+  if (txn && txn.window_open) {
+    note('mqtt-note', 'An MQTT change is open (' + txn.phase + '). MQTT does not gate access, ' +
+      'so it is kept unless you revert it.', 'warn');
+  }
+}
+
+function mqttFormFields(form) {
+  const out = {};
+  for (const name of ['host', 'port', 'topic_base', 'set_base', 'client_id', 'username', 'keepalive']) {
+    const el = form.elements.namedItem(name);
+    if (el && el.value) out[name] = el.value;
+  }
+  const pw = form.elements.namedItem('password');
+  if (pw && pw.value) out.password = pw.value;
+  if (document.getElementById('ca-remove').checked) out.ca_pem = 'clear';
+  out.tls = document.getElementById('tls').checked ? 'true' : 'false';
+  out.readonly = document.getElementById('readonly').checked ? 'true' : 'false';
+  return out;
+}
+
+/* Reads one of the file inputs as text, refusing anything over the manager's own
+ * limit before it leaves the browser. The server re-checks size and parses the
+ * PEM; this only saves an operator from watching a 413. */
+async function pemText(id, limit, label) {
+  const el = document.getElementById(id);
+  if (!el || !el.files || el.files.length === 0) return null;
+  const file = el.files[0];
+  if (file.size > limit) {
+    throw new Error(label + ' is ' + bytes(file.size) + ', over the ' + bytes(limit) + ' limit');
+  }
+  return await file.text();
+}
+
+const PEM_LIMIT = 16384;
+
+async function applyMqtt(event) {
+  event.preventDefault();
+  const form = event.target;
+  let fields;
+  try {
+    fields = mqttFormFields(form);
+    const ca = await pemText('ca-file', PEM_LIMIT, 'CA certificate');
+    if (ca !== null) fields.ca_pem = ca;
+    const removePair = document.getElementById('cert-remove').checked;
+    const cert = await pemText('cert-file', PEM_LIMIT, 'Client certificate');
+    const key = await pemText('key-file', PEM_LIMIT, 'Client key');
+    if (removePair) {
+      if (cert !== null || key !== null) throw new Error('deselect "remove" if you are uploading new material');
+      fields.cert_pem = 'clear';
+      fields.key_pem = 'clear';
+    } else if ((cert === null) !== (key === null)) {
+      // Sent together or not at all: half a pair authenticates nothing, and the
+      // device refuses it. Saying so here saves the round trip.
+      throw new Error('a client certificate and its key must be chosen together');
+    } else if (cert !== null) {
+      fields.cert_pem = cert;
+      fields.key_pem = key;
+    }
+  } catch (e) {
+    note('pem-note', 'Not applied: ' + e.message, 'bad');
+    return;
+  }
+  note('pem-note', 'Applying…', '');
+  const r = await api('/api/mqtt/apply', { method: 'POST', form: fields });
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('mqtt-note', 'Applied (' + d.reason + '). The collector needs a restart to use it.', 'ok');
+    note('pem-note', '', '');
+  } else {
+    note('mqtt-note', 'Nothing was changed: ' + (d.reason || errCode(r)), 'bad');
+    note('pem-note', '', '');
+  }
+  const caFile = document.getElementById('ca-file');
+  if (caFile) caFile.value = '';
+  const certFile = document.getElementById('cert-file');
+  if (certFile) certFile.value = '';
+  const keyFile = document.getElementById('key-file');
+  if (keyFile) keyFile.value = '';
+  await loadMqtt();
+}
+
+/* -------------------------------------------------------- M3: recovery, reset */
+
+async function loadRecovery() {
+  const r = await api('/api/recovery');
+  if (r.status !== 200) { note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad'); return; }
+  const d = r.data;
+  setText('ap-state', d.ap_active ? ('on — ' + d.ap_state) : d.ap_state);
+  setText('ap-reason', d.ap_reason);
+  setText('ap-ssid', d.ssid);
+  setText('ap-iface', d.iface);
+  setText('ap-remaining', d.remaining_ms === null ? 'not running' : (secondsLeft(d.remaining_ms) + 's'));
+  setText('ap-witness', d.witnessed
+    ? ('yes — ' + (d.gesture || 'unknown gesture') + (d.boot_matches ? ' (this boot)' : ' (older boot, ignored)'))
+    : 'no — hold WPS for five seconds');
+  setText('cred-state', d.credential_present ? 'one is stored' : 'none yet');
+  setText('cred-fingerprint', d.credential_fingerprint);
+}
+
+async function rotateCredential(event) {
+  event.preventDefault();
+  const form = event.target;
+  const r = await api('/api/recovery/rotate', {
+    method: 'POST',
+    form: { confirm: 'ROTATE', password: form.password.value },
+  });
+  form.reset();
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('recovery-note', 'New recovery credential generated (fingerprint ' + d.credential_fingerprint +
+      '). It is on the device only: hand it out with `goheishamon-manager re-enroll --export DIR` on a USB stick, ' +
+      'or read it from ' + app_file_path + '. The old one no longer works.', 'ok');
+  } else {
+    note('recovery-note', 'Not rotated: ' + (d.reason || errCode(r)), 'bad');
+  }
+  await loadRecovery();
+}
+
+const app_file_path = '/etc/gh/manager/recovery-credential';
+
+async function factoryReset(event) {
+  event.preventDefault();
+  const form = event.target;
+  if (!confirm('This destroys the administrator password, every SSH key, the stored Wi-Fi ' +
+      'passphrase, broker credentials and the recovery credential. Continue?')) return;
+  const r = await api('/api/reset', {
+    method: 'POST',
+    form: { confirm: form.confirm.value, password: form.password.value },
+  });
+  form.reset();
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('reset-note', 'Device reset. Every session is gone — enroll a new bundle (or sign in ' +
+      'again if you kept a credential).', 'ok');
+    await boot();
+    return;
+  }
+  note('reset-note', 'Not reset: ' + (d.reason || errCode(r)), 'bad');
+}
+
+async function loadAccess() {
+  await loadKeys();
+  await loadRecovery();
+}
+
 /* ------------------------------------------------------------- navigation */
 
-const PAGE_LOADERS = { status: loadStatus, access: loadKeys };
+const PAGE_LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt };
 
 document.addEventListener('DOMContentLoaded', function () {
   const loginForm = document.getElementById('login-form');
@@ -285,7 +653,7 @@ document.addEventListener('DOMContentLoaded', function () {
   const passwordForm = document.getElementById('password-form');
   if (passwordForm) passwordForm.addEventListener('submit', changePassword);
   const refresh = document.getElementById('refresh');
-  if (refresh) refresh.addEventListener('click', loadStatus);
+  if (refresh) refresh.addEventListener('click', function () { loadStatus(); });
   const cert = document.getElementById('export-cert');
   if (cert) cert.addEventListener('click', exportCert);
   const apply = document.getElementById('apply-keys-form');
@@ -294,5 +662,26 @@ document.addEventListener('DOMContentLoaded', function () {
   if (sshStart) sshStart.addEventListener('submit', postOp('/api/ssh/start', 'keys-note', 'SSH server started (key-only).'));
   const sshStop = document.getElementById('ssh-stop-form');
   if (sshStop) sshStop.addEventListener('submit', postOp('/api/ssh/stop', 'keys-note', 'SSH server stopped.'));
+
+  // M3
+  const protocol = document.getElementById('protocol');
+  if (protocol) protocol.addEventListener('change', showStatic);
+  const networkForm = document.getElementById('network-form');
+  if (networkForm) networkForm.addEventListener('submit', applyNetwork);
+  const confirmForm = document.getElementById('confirm-form');
+  if (confirmForm) confirmForm.addEventListener('submit', confirmTxn);
+  const revertNetwork = document.getElementById('revert-network-form');
+  if (revertNetwork) revertNetwork.addEventListener('submit', revertTxn('network', 'pending-note', loadNetwork));
+  const revertMqtt = document.getElementById('revert-mqtt-form');
+  if (revertMqtt) revertMqtt.addEventListener('submit', revertTxn('mqtt', 'revert-note', loadMqtt));
+  const mqttForm = document.getElementById('mqtt-form');
+  if (mqttForm) mqttForm.addEventListener('submit', applyMqtt);
+  const apStop = document.getElementById('ap-stop-form');
+  if (apStop) apStop.addEventListener('submit', postOp('/api/recovery/stop', 'recovery-note', 'Recovery access point stopped.'));
+  const rotate = document.getElementById('cred-rotate-form');
+  if (rotate) rotate.addEventListener('submit', rotateCredential);
+  const reset = document.getElementById('reset-form');
+  if (reset) reset.addEventListener('submit', factoryReset);
   boot();
 });
+
