@@ -55,6 +55,27 @@ WLAN_NET="wlan"
 
 REPORT_SEQ_FILE="/tmp/gh-op-report.seq"
 
+# Collector keys whose value this script decides, never a record: `Readonly` comes from
+# the candidate's own field, and `EnableCommand` (the legacy `<set_base>/OSCommand`
+# root shell) and `MqttTLSInsecure` are always off. A candidate or a rollback record
+# that carries one of these as an "extra" key is not obeyed and not duplicated into the
+# file — a repeated key makes the collector's TOML unparseable — it is dropped and named
+# in the log. See apply_mqtt_toml for what each pinned value is.
+PINNED_KEYS='EnableCommand Readonly MqttTLSInsecure'
+
+# Compares on a normalised key: a carried-through collector line is written the way the
+# collector writes it, with spaces around the '=', so the name arrives as "EnableCommand ".
+# shellcheck disable=SC2086  # the list is a fixed set of key names, split on purpose
+is_pinned_key() {
+    _want=$(printf '%s' "$1" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    for _p in $PINNED_KEYS; do
+        if [ "$(printf '%s' "$_p" | tr 'A-Z' 'a-z')" = "$_want" ] && [ -n "$_want" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 log() {
     logger -t gh_settings "$1" 2>/dev/null
 }
@@ -155,7 +176,16 @@ read_candidate() {
                     return 3
                 fi
                 # ghm-mqtt carries the collector's own keys through unchanged, so
-                # they are collected, not rejected.
+                # they are collected, not rejected. The two exceptions are the keys
+                # this script pins for itself: letting one through would put a second
+                # copy of it in the file, which either breaks the collector's TOML
+                # parse or lets a stale record re-enable the OSCommand channel.
+                if is_pinned_key "$_key"; then
+                    # Named in the log without the spacing the collector writes.
+                    _pin=$(printf '%s' "$_key" | tr -d '[:space:]')
+                    CFG_PINNED="${CFG_PINNED}${CFG_PINNED:+ }${_pin}"
+                    continue
+                fi
                 CFG_EXTRA="${CFG_EXTRA}${_line}
 "
                 ;;
@@ -187,6 +217,7 @@ reset_cfg() {
     CFG_CLIENT_CERT=""
     CFG_CLIENT_KEY=""
     CFG_EXTRA=""
+    CFG_PINNED=""
 }
 
 # --------------------------------------------------------------------------
@@ -523,7 +554,10 @@ do_network() {
 # --------------------------------------------------------------------------
 
 # The keys this manager owns, in the collector's own names. Everything else in the
-# file belongs to the collector and is copied through untouched.
+# file belongs to the collector and is copied through untouched. `Readonly`,
+# `EnableCommand` and `MqttTLSInsecure` are in this list and are additionally refused as
+# carry-through keys (see PINNED_KEYS before read_candidate): their value is decided
+# here, never by a record.
 MANAGED_KEYS='^[[:space:]]*\(MqttServer\|MqttPort\|MqttLogin\|MqttPass\|MqttClientID\|MqttKeepalive\|MqttUseTLS\|MqttTLSInsecure\|MqttCaCertFile\|MqttClientCertFile\|MqttClientKeyFile\|Mqtt_topic_base\|Mqtt_set_base\|Readonly\|EnableCommand\)[[:space:]]*='
 
 strip_managed_keys() {
@@ -583,10 +617,18 @@ apply_mqtt_toml() {
             true|on|1) printf 'Readonly = true\n' ;;
             *) printf 'Readonly = false\n' ;;
         esac
-        case "$CFG_READONLY" in
-            true|on|1) printf 'EnableCommand = false\n' ;;
-            *) printf 'EnableCommand = true\n' ;;
-        esac
+        # The heat-pump write topics and the legacy shell channel are two different
+        # options and neither is derived from the other. `EnableCommand` is what makes
+        # the collector subscribe to `<set_base>/OSCommand`, and that handler execs
+        # whatever a payload says as root (src/taw2mqtt.go HandleOSCommand): with it
+        # on, any publisher on the broker is root on this device. An operator who
+        # turns `Readonly` off is asking to control the heat pump over MQTT, not to
+        # hand the operating system to whoever can reach port 1883, so this manager
+        # pins it off unconditionally. Removing the legacy channel is the point of the
+        # management plan (docs/device-management.md); the removal contract in
+        # docs/recovery-access.md is explicit that it never comes back on, and nothing
+        # in this file offers a way to ask for it.
+        printf 'EnableCommand = false\n'
         case "$CFG_TLS" in
             on|true|1)
                 printf 'MqttUseTLS = true\n'
@@ -721,6 +763,11 @@ do_mqtt() {
     fi
     # The broker host is not a secret; the credentials are, and they are never logged.
     log "$_op: applied host=$CFG_HOST port=$CFG_PORT tls=$CFG_TLS"
+    if [ -n "$CFG_PINNED" ]; then
+        # Key names only, never their values: a record that tried to re-pin one of these
+        # is worth seeing in the log, and it was not obeyed.
+        log "$_op: ignored carry-through of pinned collector keys: $CFG_PINNED"
+    fi
     return 0
 }
 

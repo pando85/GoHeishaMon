@@ -649,7 +649,8 @@ case_settings_mqtt() {
     t_present "tls is on" "$W/goheishamon.toml" "MqttUseTLS = true"
     t_present "the trust anchor is referenced by path" "$W/goheishamon.toml" \
         "MqttCaCertFile = \"$W/state/upload-ca.pem\""
-    t_present "readonly also forbids writes" "$W/goheishamon.toml" "EnableCommand = false"
+    t_present "readonly is written from its own field" "$W/goheishamon.toml" "Readonly = true"
+    t_present "the legacy command channel is off" "$W/goheishamon.toml" "EnableCommand = false"
     t_present "an unknown key of the old file survives" "$W/goheishamon.toml" "LogLevel = \"info\""
     t_present "the device path survives" "$W/goheishamon.toml" "Device = \"/dev/ttyS1\""
     t_present "discovery survives" "$W/goheishamon.toml" "HAAutoDiscover = true"
@@ -706,8 +707,100 @@ case_settings_mqtt_restore() {
 }
 
 # --------------------------------------------------------------------------
-# gh_recovery_ap.sh
+# gh_settings.sh: the legacy OSCommand channel
 # --------------------------------------------------------------------------
+#
+# `EnableCommand` makes the collector subscribe to `<set_base>/OSCommand`, and that
+# handler runs the payload as root (src/taw2mqtt.go HandleOSCommand). Turning the
+# heat pump's `Readonly` off is a request to control the heat pump; it is not a request
+# for a remote root shell, and no manager operation offers one. Everything a record can
+# say about this key is ignored, in both directions of the transaction.
+
+mqtt_pinned_case() {
+    # Sources the script with the usual overrides and captures what it logged.
+    _w=$1
+    shift
+    W=$_w
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    toml_base "$W/goheishamon.toml"
+    log() { printf '%s\n' "$1" >>"$W/log"; }
+    : >"$W/log"
+}
+
+# How often a key appears in a generated TOML file, and its value. A repeated key is not
+# a harmless later-wins line for the collector: BurntSushi/toml refuses the document.
+toml_count() { grep -c "^[[:space:]]*$2[[:space:]]*=" "$1" 2>/dev/null; }
+toml_value() { grep "^[[:space:]]*$2[[:space:]]*=" "$1" 2>/dev/null | head -n 1 | sed -e 's/.*=[[:space:]]*//'; }
+
+case_settings_mqtt_writable_keeps_command_off() {
+    t_start "settings: a writable heat pump does not open the OSCommand channel"
+    mqtt_pinned_case "$WORK/mqtt_writable"
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=New-Secret-Value-2" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear"
+    do_mqtt candidate-mqtt apply-mqtt
+    _rc=$?
+    t_eq "the apply succeeds" 0 "$_rc"
+    t_present "readonly is off, as asked" "$W/goheishamon.toml" "Readonly = false"
+    t_present "and EnableCommand stays off" "$W/goheishamon.toml" "EnableCommand = false"
+    t_absent "the two options are not derived from each other" "$W/goheishamon.toml" \
+        "EnableCommand = true"
+    t_eq "EnableCommand is written exactly once" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "Readonly is written exactly once" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_eq "report result" "ok" "$(t_kv "$W/report" result)"
+}
+
+case_settings_mqtt_record_cannot_reenable() {
+    t_start "settings: a record that carries EnableCommand is not obeyed"
+    mqtt_pinned_case "$WORK/mqtt_pinned"
+    # This is the shape an old record has on a device that ran with the legacy channel
+    # on: the key arrives as a carried-through collector line, not as a managed field.
+    printf 'EnableCommand = true\n' >>"$W/goheishamon.toml"
+    printf 'Readonly = true\n' >>"$W/goheishamon.toml"
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=New-Secret-Value-2" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear" "EnableCommand = true" "MqttTLSInsecure = true" \
+        "SleepAfterCommand = 5"
+    do_mqtt candidate-mqtt apply-mqtt
+    _rc=$?
+    t_eq "the apply still succeeds" 0 "$_rc"
+    t_absent "the pinned key from the record is not written" "$W/goheishamon.toml" \
+        "EnableCommand = true"
+    t_eq "EnableCommand is off, exactly once" "false" \
+        "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "and not duplicated into an unparseable file" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "Readonly is not duplicated either" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_eq "Readonly still follows the field, not the record" "false" \
+        "$(toml_value "$W/goheishamon.toml" Readonly)"
+    t_absent "insecure TLS is not carried through" "$W/goheishamon.toml" "MqttTLSInsecure = true"
+    t_eq "insecure TLS stays pinned false" "false" \
+        "$(toml_value "$W/goheishamon.toml" MqttTLSInsecure)"
+    t_present "a key nobody pinned survives" "$W/goheishamon.toml" "SleepAfterCommand = 5"
+    t_present "the dropped key is named in the log" "$W/log" "EnableCommand"
+    t_absent "and only named: its value is not echoed" "$W/log" "EnableCommand = true"
+}
+
+case_settings_mqtt_restore_cannot_reenable() {
+    t_start "settings: the rollback of an old record cannot restore the command channel"
+    mqtt_pinned_case "$WORK/mqtt_restore"
+    printf 'EnableCommand = true\n' >>"$W/goheishamon.toml"
+    mqtt_candidate "$W/state/rollback-mqtt" "host=192.0.2.1" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=Old-Secret-Value-1" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear" "EnableCommand = true"
+    do_mqtt rollback-mqtt restore-mqtt
+    t_eq "the rollback succeeds" 0 "$?"
+    t_eq "the old broker is back" "\"192.0.2.1\"" "$(toml_value "$W/goheishamon.toml" MqttServer)"
+    t_eq "the old channel is not" "false" "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "report result" "restored" "$(t_kv "$W/report" result)"
+}
+
 
 case_ap_no_witness() {
     t_start "ap: no gesture, no network"
@@ -1041,20 +1134,17 @@ case_ap_credential_never_leaks() {
 # gh_factory_reset.sh
 # --------------------------------------------------------------------------
 
-case_reset() {
-    t_start "reset: the owner's half is destroyed, the base is not"
-    W=$WORK/reset
-    setup "$W"
-    TX=$W/uci
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_factory_reset.sh"
+# The reset's overrides: the same scratch tree, and the AP script pointed at a stub so a
+# reset never signals a real hostapd. The optional argument is the script a reset is told
+# to call, which lets a case check both "the AP is stopped" and "no AP script at all".
+reset_overrides() {
     STATE_DIR=$W/state
     COLLECTOR_CONFIG=$W/goheishamon.toml
     DROPBEAR_KEYS=$W/authorized_keys
     REPORT_FILE=$W/report
     UPTIME_PROC=$W/uptime
     # shellcheck disable=SC2034
-    RECOVERY_AP_SCRIPT=$W/bin/fake_ap.sh
+    RECOVERY_AP_SCRIPT=${1:-$W/bin/none}
     AP_TMP_DIR=$W/ap
     AP_HOSTAPD_CONF=$W/hostapd.conf
     AP_DHCP_CONF=$W/udhcpd.conf
@@ -1064,12 +1154,22 @@ case_reset() {
     UPLOAD_TMP_DIR=$W
     RUN_WPA_CONF=$W/wpa-run.conf
     stub_core
+}
+
+case_reset() {
+    t_start "reset: the owner's half is destroyed, the base is not"
+    W=$WORK/reset
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    printf '%s\n' '#!/bin/sh' 'printf "ap %s\n" "$*" >>"$GHM_TX"' >"$W/bin/fake_ap.sh"
+    chmod 755 "$W/bin/fake_ap.sh"
+    reset_overrides "$W/bin/fake_ap.sh"
     toml_base "$W/goheishamon.toml"
     printf 'ssh-ed25519 AAAAold owner@elsewhere\nssh-rsa AAAAalso-old\n' >"$W/authorized_keys"
     chmod 600 "$W/authorized_keys"
     printf 'R3COVERY-Credential-Value-0123456789AB\n' >"$W/state/recovery-credential"
-    printf '%s\n' '#!/bin/sh' 'printf "ap %s\n" "$*" >>"$GHM_TX"' >"$W/bin/fake_ap.sh"
-    chmod 755 "$W/bin/fake_ap.sh"
     GHM_TX=$W/uci
     export GHM_TX
     net_candidate "$W/state/candidate-network" "protocol=static" "ip=192.0.2.30" \
@@ -1114,27 +1214,43 @@ case_reset_only_managed_keys() {
     TX=$W/uci
     # shellcheck disable=SC1091,SC1090
     . "$SCRIPTS/gh_factory_reset.sh"
-    STATE_DIR=$W/state
-    COLLECTOR_CONFIG=$W/goheishamon.toml
-    DROPBEAR_KEYS=$W/authorized_keys
-    REPORT_FILE=$W/report
-    UPTIME_PROC=$W/uptime
-    RECOVERY_AP_SCRIPT=$W/bin/none
-    AP_TMP_DIR=$W/ap
-    AP_HOSTAPD_CONF=$W/hostapd.conf
-    AP_DHCP_CONF=$W/udhcpd.conf
-    WITNESS_FILE=$W/witness
-    EFFECTIVE_FILE=$W/effective
-    REPORT_SEQ_FILE=$W/seq
-    UPLOAD_TMP_DIR=$W
-    RUN_WPA_CONF=$W/wpa-run.conf
-    stub_core
+    reset_overrides
     printf 'MqttServer = "192.0.2.1"\nMqttPass = "Old-Secret-Value-1"\n' \
         >"$W/goheishamon.toml"
     do_reset
     t_eq "the reset succeeds" 0 "$?"
     t_absent "every credential is gone" "$W/goheishamon.toml" "MqttPass"
     t_present "and the file is still valid toml" "$W/goheishamon.toml" "MqttServer = \"\""
+}
+
+case_reset_pins_command_channel() {
+    t_start "reset: a reset device has no OSCommand channel and no stale duplicate"
+    W=$WORK/reset_pinned
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    # A device from before the manager existed: the legacy channel was on in the image
+    # default, and the previous owner turned the heat pump's readonly off.
+    {
+        printf 'LogLevel = "info"\n'
+        printf 'Device = "/dev/ttyS1"\n'
+        printf 'MqttServer = "192.0.2.1"\n'
+        printf 'MqttPass = "Old-Secret-Value-1"\n'
+        printf 'Readonly = false\n'
+        printf 'EnableCommand = true\n'
+        printf 'HAAutoDiscover = true\n'
+    } >"$W/goheishamon.toml"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    t_eq "the command channel is off" "false" "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "and it is in the file exactly once" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "readonly is back to the default" "true" "$(toml_value "$W/goheishamon.toml" Readonly)"
+    t_eq "Readonly appears exactly once" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_absent "the previous owner's password is gone" "$W/goheishamon.toml" "MqttPass"
+    t_present "the application's own keys survive" "$W/goheishamon.toml" "Device = \"/dev/ttyS1\""
+    t_present "and discovery survives" "$W/goheishamon.toml" "HAAutoDiscover = true"
 }
 
 case_reset_missing_files() {
@@ -1530,7 +1646,43 @@ $_t
         done
     done
 
-    # Only the access point script maintains a state file; the loop covers both so a
+    # The legacy OSCommand channel must be unreachable from any configuration these two
+    # scripts can produce: `EnableCommand` is written false and never true, and every key
+    # either script pins for itself is also in the strip pattern it applies to the file it
+    # is rewriting. Without that second half, the pinned line and a preserved copy of the
+    # old one would both end up in the TOML, which the collector cannot parse.
+    for _s in gh_settings.sh gh_factory_reset.sh; do
+        if grep -qF "printf 'EnableCommand = false" "$SCRIPTS/$_s"; then
+            t_ok "$_s pins EnableCommand off"
+        else
+            t_bad "$_s does not pin EnableCommand" "$_s writes the collector's TOML"
+        fi
+        if grep -qF "printf 'EnableCommand = true" "$SCRIPTS/$_s"; then
+            t_bad "$_s can write EnableCommand = true" "the OSCommand channel is root over MQTT"
+        else
+            t_ok "$_s never writes EnableCommand = true"
+        fi
+        _strip=$(grep '^MANAGED_KEYS=' "$SCRIPTS/$_s" | head -n 1)
+        for _k in $(grep -oE "printf '[A-Za-z_]+ = " "$SCRIPTS/$_s" |
+            sed -e "s/printf '//" -e 's/ = //' | sort -u); do
+            case "$_strip" in
+                *"$_k"*) t_ok "$_s strips the key it writes: $_k" ;;
+                *) t_bad "$_s writes $_k without stripping it" "duplicate key in the collector TOML" ;;
+            esac
+        done
+    done
+    # The list the parser drops carry-through keys against is the same list the writer
+    # pins; a key added to one and not the other would be written twice.
+    for _k in $(grep '^PINNED_KEYS=' "$SCRIPTS/gh_settings.sh" | sed -e "s/.*='//" -e "s/'//" |
+        tr ' ' '\n'); do
+        if grep -qF "printf '$_k = " "$SCRIPTS/gh_settings.sh"; then
+            t_ok "gh_settings.sh pins a value for the dropped carry-through key $_k"
+        else
+            t_bad "gh_settings.sh drops $_k but never writes it" "the key would vanish from the file"
+        fi
+    done
+
+    # Only the access point script maintains a state file; the loop covers both so a loop covers both so a
     # second one that ever grows a state file is checked by the same rule.
     for _s in gh_recovery_ap.sh gh_settings.sh; do
         for _t in $(grep -hE '^[[:space:]]*write_state ' "$SCRIPTS/$_s" |
@@ -1601,6 +1753,9 @@ run_case case_settings_restore
 run_case case_settings_mqtt
 run_case case_settings_mqtt_tls_no_anchor
 run_case case_settings_mqtt_restore
+run_case case_settings_mqtt_writable_keeps_command_off
+run_case case_settings_mqtt_record_cannot_reenable
+run_case case_settings_mqtt_restore_cannot_reenable
 run_case case_ap_no_witness
 run_case case_ap_wrong_boot
 run_case case_ap_stale

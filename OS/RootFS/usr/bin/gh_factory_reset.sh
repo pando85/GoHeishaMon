@@ -146,6 +146,16 @@ reset_collector_config() {
         printf 'MqttCaCertFile = ""\n'
         printf 'MqttClientCertFile = ""\n'
         printf 'MqttClientKeyFile = ""\n'
+        # Pinned, not merely absent. The strip above already removed whatever the
+        # previous owner had, and Go's zero values would be off too — but a reset is the
+        # one operation that must not be able to hand the next owner an open root shell
+        # because the two lists drifted apart. `EnableCommand` is the collector's
+        # subscription to `<set_base>/OSCommand`, which execs its payload as root; a
+        # factory-reset device does not have that channel, and `Readonly` goes back to
+        # the documented default (the manager's own default too, manager/src/settings.zig)
+        # so the heat pump is not writable before the new owner asks for it.
+        printf 'Readonly = true\n'
+        printf 'EnableCommand = false\n'
     } >>"$_tmp"
     chmod 600 "$_tmp" 2>/dev/null
     mv "$_tmp" "$COLLECTOR_CONFIG" || return 1
