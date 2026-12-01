@@ -126,6 +126,66 @@ Each entry has:
 | Rationale | The CZ-TAW1B has no RTC, no hwrng, and runs kernel 3.14, which predates `getrandom(2)` (`spike/REPORT.md` §1.2). Zig's own secure default falls back to seeding from PID plus `CLOCK_REALTIME` on that kernel and reports success, which is why this module never asks `std.Random` for randomness. Waiting to publish telemetry over a weak session key is better than establishing one: plaintext is a configuration choice, a predictable key is a silent failure. Cold boot after a power cut is therefore the case where MQTT starts late, and the seed file exists precisely to shorten it. |
 | Test | `entropy.test.a cold pool keeps the gate closed`, `entropy.test.an unreadable pool estimate closes the gate unless allowed`, `entropy.test.a closed gate retries on a bounded backoff, not every call`, `entropy.test.a stale gate is refreshed, and a failed refresh closes it`, `entropy.test.the generator is closed until a full seed arrives` |
 
+### CE-012: Broker host names resolve through a non-blocking stub resolver
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | The broker dial goes through libc `getaddrinfo`, which blocks until the resolver answers or gives up: with the shipped `resolv.conf` that is up to five seconds per attempt, per server, per address family. Go runs it on a goroutine so only the MQTT connect is delayed. |
+| Zig behavior | `net/dns.zig` sends one A/AAAA query per `service` call on a non-blocking UDP socket, validates the transaction ID and the question section, rotates to the next `nameserver` after a timeout and doubles the timeout up to a cap. Failures are named (`no_servers`, `timeout`, `nxdomain`, `truncated`, `name_too_long`) and the deadline the resolver still needs is exported so the loop can sleep until it matters. A numeric address never reaches the resolver: `parseIpLiteral` turns it into a socket address directly. |
+| Rationale | The daemon owns exactly one thread, and that thread also has to read the serial port every second. A blocking resolver means a DNS outage is a polling outage, which the watchdog cannot tell apart from a dead pump. The device has no RTC and a 3.14 kernel, so even the retries are cheap in wall-clock terms only if nothing blocks. |
+| Test | `dns_test.test.timeout exhausts retries then fails as timeout`, `dns_test.test.server rotation after timeouts cycles to next server`, `dns_test.test.exponential backoff doubles timeout`, `dns_test.test.resolver fails with no_servers when none configured`, `dns_test.test.buildQuery produces valid header` |
+
+### CE-013: /etc/hosts and search domains are not consulted
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | `getaddrinfo` answers from `/etc/hosts` before any query, and appends each `search` suffix (subject to `options ndots`) until one resolves. |
+| Zig behavior | `parseResolvConf` reads `nameserver` lines and ignores `search`, `domain`, `options` and everything malformed. The name in `[mqtt] broker_url` is queried exactly as written. |
+| Rationale | The only name the daemon resolves is the broker, which is a configuration value the installer typed; a host alias that only exists in `/etc/hosts` is not something this device can be shipped with, and appending search suffixes would send an internal host name to whatever resolver the ISP handed out. Failing fast on the literal name turns a typo into one log line instead of four timeouts. |
+| Test | `dns_test.test.parseResolvConf ignores search, domain, options, empty`, `dns_test.test.parseResolvConf garbage file yields zero servers`, `dns_test.test.resolver fails with name_too_long` |
+
+### CE-014: The answer wins in the order the server sent it, A before AAAA
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | The dual-stack dialer queries both families and interleaves the results (Happy Eyeballs), preferring IPv6 when a route exists. |
+| Zig behavior | The resolver returns one address: the first A record in the answer, or the first AAAA only when the answer carries no A record. |
+| Rationale | The resolver has one socket and one outstanding query; keeping two candidate families alive would mean a connect state machine that retries between addresses, which is the part of the design the loop cannot afford. The heat pump network this device joins is IPv4, and the difference only shows up on a broker host with both records — where the IPv4 answer is the one the operator can reach. |
+| Test | `dns_test.test.A preferred over AAAA when both are in the response`, `dns_test.test.well-formed A answer resolves to expected 4 bytes`, `dns_test.test.well-formed AAAA answer resolves to expected 16 bytes` |
+
+### CE-015: A truncated answer is an error, and is not retried over TCP
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | The Go resolver advertises EDNS0 and, on `TC=1`, re-asks over a TCP connection with a 1240-byte UDP payload advertised. |
+| Zig behavior | `truncated` is a query failure: the resolver abandons that answer and tries again, with the next server and a longer timeout. There is no TCP path in the resolver. |
+| Rationale | A broker host record answered from a normal authoritative server is a handful of bytes; truncation here means the server is doing something else (anycast, a captive portal, a reflected flood). Retrying is the right reaction, and a TCP fallback would put a second connection state machine inside a resolver whose whole purpose is to never own a blocking socket. |
+| Test | `dns_test.test.truncated flag (TC=1) fails as truncated`, `dns_test.test.packet shorter than header is rejected as malformed`, `dns_test.test.malformed RDLENGTH beyond packet is rejected`, `dns_test.test.CNAME chain exceeding hop limit fails as cname_loop` |
+
+### CE-016: Response forgery is answered by TLS, not by the resolver
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | The libc resolver randomizes the source port and may use `options edns0`/0x20 query-case encoding, and a system could have `trust-anchor` configured; whatever it does, Go never checks that the answer matches anything other than the name it asked for. |
+| Zig behavior | Validation is the 16-bit transaction ID drawn from `entropy.Gate`, plus a byte-exact match of the question name and type, plus the restriction that the datagram must come from a configured `nameserver`. There is no 0x20 QNAME casing and no DNSSEC. |
+| Rationale | A forged answer can only change which host the daemon opens a socket to. With `mqtt+tls://` that host must then present a certificate that chains to the configured CA and matches the configured name, and the TLS layer refuses to start without either (CE-018), so a DNS-level attack does not become a man-in-the-middle of the session. A resolver hardening path would be theatre next to that check, and DNSSEC anchors on a device with no RTC cannot be validated anyway. |
+| Test | `dns_test.test.wrong transaction ID causes retry, not resolution`, `dns_test.test.wrong question type in response does not resolve`, `dns_test.test.random byte stream never panics and never returns resolved for wrong name` |
+
+### CE-017: IPv4 addresses written inside an IPv6 literal are not accepted
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | `net.ParseIP("::ffff:1.2.3.4")` succeeds and yields the IPv4 address 1.2.3.4. |
+| Zig behavior | `parseIpLiteral` rejects the mixed form; an IPv6 literal must be written in hex groups. |
+| Rationale | The mixed form exists to let one address type be spelled in another's notation, and the daemon would then have to decide which family to dial from a string that claims both. An operator who writes it gets "this is not an address" from the configuration error, not a silently different socket family. |
+| Test | `dns_test.test.parseIpLiteral rejects an IPv4 address written inside IPv6`, `dns_test.test.parseIpLiteral accepts IPv6 forms`, `dns_test.test.parseIpLiteral rejects malformed IPv6` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture

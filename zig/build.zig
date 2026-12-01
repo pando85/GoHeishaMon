@@ -24,6 +24,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Network layer that needs no C library: the transport interface, the
+    // non-blocking socket, and the resolver. These are testable on their own,
+    // without the two libraries below.
+    const net_module = b.createModule(.{
+        .root_source_file = b.path("net/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Unit + differential tests
     const test_module = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
@@ -32,6 +41,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     test_module.addImport("protocol", protocol_module);
+    test_module.addImport("net", net_module);
     test_module.addImport("test_cfg", test_cfg);
 
     const unit_tests = b.addTest(.{
