@@ -382,6 +382,12 @@ ap_common() {
     RECOVERY_IFACE=wlan0
     stub_core
     start_watchdog() { printf 'start_watchdog\n' >>"$TX"; }
+    # /tmp/gh-recovery-ap exists because a start created it: do_stop only ever runs after the
+    # AP came up, and write_state's sequence counter has nowhere to go without the directory.
+    # Without this line a stop case prints "No such file or directory" from the script while
+    # still passing, which is a diagnostic nobody asked for and a thing to mistake for a real
+    # failure when reading the log.
+    mkdir -p "$AP_DIR"
     printf 'ghm-test\n' >"$W/hostname"
     printf 'R3COVERY-Credential-Value-0123456789AB\n' >"$W/state/recovery-credential"
     chmod 600 "$W/state/recovery-credential"
