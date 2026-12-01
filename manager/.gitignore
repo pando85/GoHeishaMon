@@ -3,3 +3,6 @@ zig-out-*/
 .zig-cache/
 *.o
 *.a
+# A unit-test crash must not leave a memory image next to the
+# sources it came from: it would hold the test credentials verbatim.
+core.*
