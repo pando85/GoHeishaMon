@@ -71,6 +71,19 @@ const c = @cImport({
 // `pub const` integers; if the wrong config is in use, the build fails here
 // rather than shipping a daemon that violates the security mandate.
 comptime {
+    // Certificate dates must be checked, and this check comes first on purpose: when the
+    // config file is not the one we think it is, translate-c produces a degraded c import
+    // and every check below fires as well. The one an operator needs to read first is this.
+    // It is a floor, not a ceiling: without MBEDTLS_HAVE_TIME_DATE the expired and
+    // not-yet-valid comparisons are compiled out of `x509_crt_verify_chain` entirely, so an
+    // expired chain verifies cleanly and the client looks healthy. `tls_dates_test.zig` is
+    // the runtime proof; this is the build-time one, because the failure mode is silent.
+    if (!@hasDecl(c, "MBEDTLS_HAVE_TIME_DATE")) {
+        @compileError(
+            "MBEDTLS_HAVE_TIME_DATE is not defined; Mbed TLS would accept expired and " ++
+                "not-yet-valid certificates. See lib-config/ghm_mbedtls_config.h.",
+        );
+    }
     // TLS 1.3 must be off: the protocol floor and ceiling are both 1.2.
     if (@hasDecl(c, "MBEDTLS_SSL_PROTO_TLS1_3")) {
         @compileError(
@@ -102,17 +115,6 @@ comptime {
     if (@hasDecl(c, "MBEDTLS_SSL_SESSION_TICKETS")) {
         @compileError(
             "MBEDTLS_SSL_SESSION_TICKETS is enabled; the minimal config must disable it.",
-        );
-    }
-    // Certificate dates must be checked. This one is a floor, not a ceiling: without
-    // MBEDTLS_HAVE_TIME_DATE the expired/not-yet-valid comparisons are compiled out of
-    // x509_crt_verify_chain entirely and an expired chain verifies cleanly, which reads
-    // as a working TLS client. `tls_dates_test.zig` is the runtime proof; this is the
-    // build-time one, because the failure mode is silent.
-    if (!@hasDecl(c, "MBEDTLS_HAVE_TIME_DATE")) {
-        @compileError(
-            "MBEDTLS_HAVE_TIME_DATE is not defined; Mbed TLS would accept expired and " ++
-                "not-yet-valid certificates. See lib-config/ghm_mbedtls_config.h.",
         );
     }
 }
