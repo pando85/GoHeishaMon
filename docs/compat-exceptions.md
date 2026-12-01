@@ -76,6 +76,26 @@ Each entry has:
 | Rationale | On a non-blocking descriptor a 0-byte read means end of file, i.e. the tty peer is gone and every later read will report the same thing. Waiting for the stall timer only delays recovery. Real adapter removal reports `EIO` instead, which Go already treats as fatal, so both paths converge on the same action sooner. |
 | Test | `serial_test.test.pty: closing the master mid-frame loses the link and clears the buffer` |
 
+### CE-007: Configuration parse errors are fatal, not logged and ignored
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `ReadConfig` calls `toml.DecodeFile`, logs the error with `logger.Error` and returns the struct anyway. A file that fails to decode part-way leaves the remaining options at their zero values and the daemon keeps running: a typo in `MqttUseTLS`, `MqttCaCertFile` or `Mqtt_topic_base` silently changes the security posture or the topic layout. A missing file is treated the same way (logged, then run with an empty config). |
+| Zig behavior | `config.parse` reports the first syntax, type, duplicate-key or range problem with its line number, and the caller must not use the partially filled struct. The daemon exits instead of starting. A missing file is still survivable (it is the first-boot state before USB provisioning) and only warns. |
+| Rationale | The roadmap requires "fail closed ... never silently downgrade to plaintext" and "explicitly warn/error on deprecated insecure options rather than silently ignoring them" (docs/zig-migration.md § Security requirements, § Compatibility). Falling back to zero values is a downgrade path. Unknown keys stay ignored, exactly like Go's `MetaData.Undecoded()`, so forward-compatible files keep working. |
+| Test | `config_test.test.unknown keys are ignored and reported in document order` (unknown keys still accepted); `config.test.wrong type is rejected, not coerced`, `config.test.duplicate keys are rejected`, `config.test.unsupported value shapes are rejected` (previously silent downgrade paths) |
+
+### CE-008: Poll and refresh intervals are clamped instead of spinning
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `PoolInterval := time.Second * time.Duration(config.ReadInterval)` and `ClearActData` sleeps for `time.Duration(config.ForceRefreshTime) * time.Second`. With the option absent (zero) both become 0, so the poll loop sends queries as fast as the serial write returns and the refresh loop clears the published-value cache in a hot loop on a single-core MIPS device. |
+| Zig behavior | `config.pollIntervalMs` clamps to a 1 s minimum, `forceRefreshMs` returns 0 meaning "refresh disabled", and `config.parse` records `Warning.read_interval_invalid` so the operator sees the misconfiguration at startup. `stallTimeoutMs` keeps Go's `max(5 * ReadInterval, 30 s)` formula on the clamped value. |
+| Rationale | The stored value is unchanged, so a corrected file behaves identically to Go; only the degenerate zero case differs, and there an endless busy loop on a heat-pump controller is a failure mode, not a feature. |
+| Test | `config.test.negative interval parses, then clamps at the accessor`, `config.test.stall timeout follows Go's max(5*interval, 30s)`, `config.test.empty configuration leaves every option at its zero value` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture
