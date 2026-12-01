@@ -40,6 +40,18 @@ CLIENT_KEY = os.path.join(PKI, "test_client_key.pem")
 WRONG_CERT = os.path.join(PKI, "test_wrong_cert.pem")
 WRONG_KEY = os.path.join(PKI, "test_wrong_key.pem")
 
+# Certificates that differ from the ones above only in their validity window, from their
+# own throwaway CA (see zig/net/gen_test_date_certs.sh). Mbed TLS compiles the expiry check
+# out unless MBEDTLS_HAVE_TIME_DATE is defined, so refusing these is the only way to see
+# whether the build actually looks at dates.
+DATES_CA = os.path.join(PKI, "test_dates_ca.pem")
+EXPIRED_CERT = os.path.join(PKI, "test_expired_cert.pem")
+EXPIRED_KEY = os.path.join(PKI, "test_expired_cert.key")
+FUTURE_CERT = os.path.join(PKI, "test_future_cert.pem")
+FUTURE_KEY = os.path.join(PKI, "test_future_cert.key")
+DATES_VALID_CERT = os.path.join(PKI, "test_valid_cert.pem")
+DATES_VALID_KEY = os.path.join(PKI, "test_valid_cert.key")
+
 
 def free_port() -> int:
     """A port nothing holds. Binding to 0 and closing again is racy anywhere else,
@@ -94,7 +106,7 @@ class Report:
 class Mosquitto:
     """A broker on an ephemeral loopback port, with its log kept for assertions."""
 
-    def __init__(self, workdir, port, mode="plain", cert=SERVER_CERT, key=SERVER_KEY):
+    def __init__(self, workdir, port, mode="plain", cert=SERVER_CERT, key=SERVER_KEY, ca=CA):
         assert mode in ("plain", "tls", "mtls")
         self.port = port
         self.mode = mode
@@ -112,7 +124,7 @@ class Mosquitto:
             lines += [
                 "certfile %s" % cert,
                 "keyfile %s" % key,
-                "cafile %s" % CA,
+                "cafile %s" % ca,
                 "require_certificate %s" % ("true" if mode == "mtls" else "false"),
                 "tls_version tlsv1.2",
             ]

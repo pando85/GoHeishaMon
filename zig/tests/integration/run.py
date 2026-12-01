@@ -366,6 +366,106 @@ def scenario_tls_verify(report, binary, runner):
 
 
 
+def scenario_tls_dates(report, binary, runner):
+    """A broker whose certificate is not valid *today*: refused, in both directions.
+
+    `tls_verify` covers the name in the certificate; this covers the dates. Mbed TLS only
+    compares them when the build defines MBEDTLS_HAVE_TIME_DATE, and without it an expired
+    chain completes the handshake, so the scenario exists to fail when the config loses the
+    define. Three phases, because a negative assertion needs an instrument that can read a
+    positive: the last one serves the same CA and the same key material with a certificate
+    inside its window, and the daemon connects.
+
+    The future case is not academic. This device has no RTC, so at cold boot its clock reads
+    1970 and every real certificate starts in the future; refusing then is the behaviour the
+    roadmap asks for ("if trustworthy time is unavailable, do not establish TLS"), and the
+    daemon's job is to keep polling the pump and retry rather than to relax.
+    """
+    phases = [
+        ("expired", H.EXPIRED_CERT, H.EXPIRED_KEY, False),
+        ("future", H.FUTURE_CERT, H.FUTURE_KEY, False),
+        # Control: same CA, same shape of certificate, window currently open.
+        ("valid", H.DATES_VALID_CERT, H.DATES_VALID_KEY, True),
+    ]
+    for label, cert, key, expect_online in phases:
+        name = "tls_dates_%s" % label
+        s = Scenario(name, report, binary, runner)
+        s.broker_up("tls", cert=cert, key=key, ca=H.DATES_CA)
+        device = s.pump_up()
+        client_id = "ghm-it-dates-%s-%d" % (label, os.getpid())
+        if expect_online:
+            # Watching over TLS with this CA: a plain subscriber could not see the telemetry
+            # even if the daemon published it, which would make the check vacuous.
+            s.subscribe("tls", ca=H.DATES_CA)
+        else:
+            # No TLS client can watch this broker either: `mosquitto_sub` refuses an expired
+            # certificate for the same reason the daemon does, so the subscriber is a
+            # bystander here and the broker's own log is the witness.
+            s.subscribe("tls", ca=H.DATES_CA, wait=False)
+        queries_before = 0
+        d = None
+        try:
+            d = s.daemon_up(
+                H.base_options(
+                    device,
+                    s.port,
+                    MqttUseTLS=True,
+                    MqttCaCertFile=H.DATES_CA,
+                    ReadInterval=1,
+                    MqttClientID=client_id,
+                )
+            )
+            online = d.wait_for_log("broker online", timeout=12 if expect_online else 2)
+            if expect_online:
+                s.check(
+                    "%s: the control certificate is accepted" % label,
+                    online,
+                    "daemon: " + tail(d.log()),
+                )
+                s.check(
+                    "%s: telemetry flows, so the checks above could have failed" % label,
+                    s.sub.wait_for("%s/Main_Outlet_Temp" % BASE, timeout=20) is not None,
+                )
+                continue
+
+            s.check("%s: never connects" % label, not online, "daemon: " + tail(d.log()))
+            refused = s.wait(lambda: "certificate validation failed" in d.log(), 20)
+            s.check("%s: names the certificate as the reason" % label, refused, "daemon: " + tail(d.log()))
+            # The broker's record of the session, by client id rather than by absence of any
+            # CONNACK: this is what proves nothing reached Home Assistant, and it holds even
+            # if another client is connected. A plaintext fallback would appear here too, on
+            # the same port the daemon was told is TLS.
+            blog = s.broker.log()
+            s.check(
+                "%s: the broker accepted no session for it" % label,
+                " as %s (" % client_id not in blog,
+                "broker: " + tail(blog),
+            )
+            # Refusing the broker must not stop the pump being polled: the serial loop and
+            # the network session are separate, and a device with a wrong clock still has to
+            # report temperatures.
+            if s.has_serial:
+                queries_before = s.sim.queries
+                polled = s.wait(lambda: s.sim.queries > queries_before + 1, 15)
+                s.check(
+                    "%s: the heat pump is still polled" % label,
+                    polled,
+                    "queries %d -> %d | %s" % (queries_before, s.sim.queries, s.diag()),
+                )
+            s.check("%s: stays alive to retry" % label, d.alive())
+            # The invariant the whole TLS story rests on: a refusal is retried as TLS and
+            # never quietly downgraded. The retry lines name the transport they attempted,
+            # so a fallback to plaintext would show up as an online event on `tcp`.
+            s.check(
+                "%s: retries stay on TLS, never plaintext" % label,
+                "broker not connected: tls" in d.log() and "online (tcp)" not in d.log(),
+                "daemon: " + tail(d.log()),
+            )
+        finally:
+            if d is not None:
+                s.check("%s: exited cleanly" % label, d.stop() == 0, "exit code")
+            s.close()
+
 def scenario_tls_no_ca(report, binary, runner):
     """Fail closed the other way: TLS without a trust anchor must not dial out."""
     s = Scenario("tls_no_ca", report, binary, runner)
@@ -507,6 +607,7 @@ SCENARIOS = {
     "tls": scenario_tls,
     "mtls": scenario_mtls,
     "tls_verify": scenario_tls_verify,
+    "tls_dates": scenario_tls_dates,
     "tls_no_ca": scenario_tls_no_ca,
     "serial": scenario_serial_faults,
     "config": scenario_config_errors,
