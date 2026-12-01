@@ -7,18 +7,43 @@
 #
 # To use: copy this file to /etc/gh/nextboot.sh before flashing.
 #
-# M3 will implement full provisioning bundle validation and import.
+# Nothing in this file reads or installs anything from the stick, and that is deliberate.
+# usb_recovery.sh owns the whole USB path: it powers the port, mounts read-only at its own
+# staging point, validates names and sizes, refuses rather than improvises, and unmounts the
+# mount it made on the way out (its EXIT trap). So a file this script copied out of the
+# mount point would have come from a mount it neither took nor checked, and would be a second
+# name for the same stick on every image where the legacy scripts got there first.
+#
+# This file used to do exactly that: `cp /mnt/usb/settings.txt
+# /etc/config/goheishamon.toml`. That was a root write of an unvalidated file from
+# removable media, ahead of any transaction or rollback: it replaced the collector's whole
+# configuration with whatever the stick held, including `EnableCommand = true` — the one
+# setting gh_settings.sh and gh_factory_reset.sh pin off, because it hands the device's
+# shell to anything that can publish to the broker. The copy could also silently do
+# nothing, depending on whether the stick happened to still be mounted.
+#
+# Importing a configuration from USB is a cutover blocker, not a boot script's job: it
+# needs the manager's candidate/rollback transaction so a bad file can be undone. Until it
+# exists, say so out loud instead of half-doing it. See docs/m3-config-recovery.md.
 
 /usr/bin/usb_recovery.sh
+_rc=$?
+# usb_recovery.sh exits 0 only for a stick it actually imported. The distinction is kept
+# here because this is the one run nobody is watching with buttons in hand: if first boot
+# leaves a log line that says "recovery completed" for a stick that changed nothing, the
+# next person to read the log will believe the device was configured.
+case "$_rc" in
+    0) logger -t nextboot "usb_recovery: a provisioning bundle was imported and applied" ;;
+    7) logger -t nextboot "usb_recovery: the stick was validated only — nothing was applied by this build" ;;
+    2) logger -t nextboot "usb_recovery: no device on the powered port; nothing to import" ;;
+    *) logger -t nextboot "usb_recovery: failed (exit $_rc); no configuration was imported" ;;
+esac
 
-if [ -f /mnt/usb/settings.txt ]; then
-    cp /mnt/usb/settings.txt /etc/config/goheishamon.toml
-fi
-
-# Explicit unmount after processing
-if mount | grep -q "on /mnt/usb "; then
-    umount /mnt/usb
-fi
+# No unmounting here on purpose. usb_recovery.sh mounts at its own staging point, tracks
+# which mount it owns, and takes that mount down again on every way out; the fallback this
+# file used to keep was `umount /mnt/usb` whenever anything happened to be mounted there,
+# which is a boot script unmounting somebody else's filesystem — the vendor scripts and
+# usb_mount.sh use that path and none of the checks here.
 
 reload_config
 /etc/init.d/dropbear start

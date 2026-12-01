@@ -9,8 +9,11 @@
 #   ---------------------+--------+-------------------------------------------
 #   Reset short          | <1s    | Supervisor restart (/etc/init.d/goheishamon restart)
 #   WPS long             | >=5s   | Recovery AP (M3): witness + gh_recovery_ap.sh
-#   WPS+Reset long       | >=10s  | USB recovery mode (mount + validate)
-#   All three long       | >=10s  | Validated firmware side switch
+#   WPS+Reset long       | >=10s  | USB recovery (mount + validate); the LED answers
+#                        |        | "did the device change?" — green only for an import,
+#                        |        | yellow for a stick read with nothing applied (exit 7)
+#   All three long       | >=10s  | Firmware side switch — inert until validated (see
+#                        |        | FIRMWARE_SIDE_SWITCH_VALIDATED)
 #
 # Combinations take priority over single presses. The entire gesture is
 # recognized before acting; act once per release. No shorter destructive
@@ -42,6 +45,26 @@ WPS_LONG_TICKS=5        # WPS held >= 5s
 # that long would stop the daemon indicator from ever coming back.
 AP_LED_HOLD_TICKS=30
 COMBO_LONG_TICKS=10     # WPS+Reset or all-three held >= 10s
+
+# Whether A/B firmware side switching has been validated on this board. It has not.
+#
+# `fwupdate` is the vendor's uClinux utility, and this handler is the only thing in the
+# image that would call it destructively: `fwupdate sw` flips the boot side and the device
+# reboots into whichever kernel and rootfs the other slot holds. Nothing here has ever
+# established that both slots are programmed on a shipped device, that the alternate side
+# carries a collector and manager that work, or that the rollback the operator would then
+# need is reachable. On a device whose second slot is the factory image, the gesture means
+# "leave the configuration you just recovered and boot something older", and a mis-timed
+# three-button hold is all it takes.
+#
+# So the gesture is recognised and refused: the LED pattern says nothing happened, the log
+# says why, and no flash is written and no reboot issued. The operator keeps a device that
+# boots the system they configured. This constant becomes 1 through a board validation that
+# proves both sides boot and that a failed side can be recovered from — see
+# docs/m3-config-recovery.md. Flipping it here is the only change that enables the action;
+# manager/tests/test_scripts.sh asserts the packaged value stays 0 and that a run with it
+# 0 never reaches fwupdate or reboot.
+FIRMWARE_SIDE_SWITCH_VALIDATED=0
 
 # (USB recovery uses its own lock — see usb_recovery.sh)
 
@@ -268,6 +291,7 @@ WITNESS_SEQ_FILE="/tmp/gh-recovery-witness.seq"
 BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 UPTIME_PROC="/proc/uptime"
 RECOVERY_AP_SCRIPT="/usr/bin/gh_recovery_ap.sh"
+USB_RECOVERY_SCRIPT="/usr/bin/usb_recovery.sh"
 
 uptime_ms() {
     _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
@@ -358,26 +382,51 @@ action_recovery_ap() {
 action_usb_recovery() {
     logger -t check_buttons "Gesture: WPS+Reset 10s — USB recovery mode"
     led_green
-    if [ -f /usr/bin/usb_recovery.sh ]; then
-        /usr/bin/usb_recovery.sh
-        _rc=$?
-        if [ "$_rc" -eq 0 ]; then
-            logger -t check_buttons "USB recovery completed successfully"
+    if [ ! -x "$USB_RECOVERY_SCRIPT" ]; then
+        logger -t check_buttons "ERROR: $USB_RECOVERY_SCRIPT not found or not executable"
+        led_red
+        sleep 2
+        led_off
+        return 1
+    fi
+    "$USB_RECOVERY_SCRIPT"
+    _rc=$?
+    # The LED is the operator's only feedback while holding buttons, so it has to answer the
+    # question they are actually asking — "did the device change?" — and not "did the script
+    # finish?". usb_recovery.sh distinguishes these and exits 7 for a stick it read and
+    # applied nothing from; showing that as the success blink would teach people that a
+    # settings.txt on a stick does something on this build, which it does not.
+    case "$_rc" in
+        0)
+            logger -t check_buttons "USB recovery imported a provisioning bundle: the device changed"
             led_blink led_green 3
-        else
+            ;;
+        7)
+            logger -t check_buttons "USB recovery applied nothing: the stick was validated only (yellow: read, not applied)"
+            led_blink led_yellow 3
+            ;;
+        *)
             logger -t check_buttons "USB recovery failed (exit $_rc)"
             led_red
             sleep 2
-        fi
-    else
-        logger -t check_buttons "ERROR: usb_recovery.sh not found"
-        led_red
-        sleep 2
-    fi
+            ;;
+    esac
     led_off
+    return "$_rc"
 }
 
 action_side_switch() {
+    # Nothing in this function may run before the gate below. Not the status read: calling
+    # a vendor flash utility to find out whether this build is allowed to use it is exactly
+    # the kind of "harmless" step that turns into a write when the utility's no-argument
+    # behaviour differs on the device.
+    if [ "$FIRMWARE_SIDE_SWITCH_VALIDATED" != "1" ]; then
+        logger -t check_buttons "Gesture: All three 10s — side switch NOT PERFORMED: A/B firmware switching is not validated on this board (FIRMWARE_SIDE_SWITCH_VALIDATED=$FIRMWARE_SIDE_SWITCH_VALIDATED)"
+        led_blink led_red 5
+        led_off
+        return 1
+    fi
+
     logger -t check_buttons "Gesture: All three 10s — validated side switch"
     led_red
 
