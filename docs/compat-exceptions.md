@@ -205,6 +205,106 @@ Each entry has:
 | Zig behavior | `Session.offer` writes into a fixed 48-slot outbox keyed by topic: a new value for a topic that is already waiting replaces the old one, and the packet identifier for a QoS 1 publish is only taken when the message actually goes out. `Status` has priority over telemetry, so the availability message is not stuck behind 95 sensor values, and an unacknowledged QoS 1 publish is re-sent from the same slot. |
 | Rationale | Every message the daemon publishes is a statement about the current state of the pump, so an old value is not history, it is a lie about now. Coalescing is what keeps the outbox bounded on a device with 64 MiB of RAM and no swap: a broker that stays down for an hour costs 48 slots, not an unbounded queue. |
 | Test | `mqtt_test.test.publishes queued during an outage coalesce to one value per topic`, `mqtt_test.test.status overtakes telemetry and qos 1 waits for its ack`, `mqtt_test.test.an unacknowledged qos 1 publish is re-sent, then the session is dropped`, `mqtt_test.test.outbox pressure is reported as backpressure` |
+### CE-020: TLS 1.2, and nothing else
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `crypto/tls` with no `MinVersion`/`MaxVersion` set: the client offers TLS 1.2 and TLS 1.3 and settles on the newest the broker allows. |
+| Zig behavior | The Mbed TLS build omits TLS 1.3 and the client pins `min = max = TLS 1.2` (`ghm_mbedtls_config.h`, `net/tls.zig`). A broker that speaks only 1.3, or only 1.0/1.1, fails the handshake; the daemon retries and never downgrades below 1.2. |
+| Rationale | TLS 1.3 in Mbed TLS 3.6 costs flash the 512 KiB overlay does not have, and every broker this device talks to is Mosquitto configured with `tls_version tlsv1.2`. 1.2 with the AEAD suites in the config header has no known downgrade problem. Failing loudly is the point: a client that quietly accepted 1.0 would be worse than one that refuses to connect. |
+| Test | `tls_test.test.integration: the ClientHello on the wire is TLS 1.2 and carries the SNI name`, `tls_handshake_test.test.integration: a full TLS 1.2 handshake, application data, clean shutdown`, and `run.py`'s `tls`/`mtls` scenarios against Mosquitto |
+
+### CE-021: `UseTLS` needs a CA file; the system trust store is not consulted
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `CaFile` empty leaves `tls.Config.RootCAs` nil, which means "use the operating system's trust store" - and on a device whose CA bundle is missing or stale, whether the connection verifies depends on files the daemon never looks at. |
+| Zig behavior | With `UseTLS` set and no `CaFile`, the daemon exits before it opens a socket: `ERROR fatal: NoCaFile`. With a `CaFile` it cannot read or parse, the connection attempt fails with `ca_unreadable` / `ca_invalid` and nothing is put on the wire. |
+| Rationale | There is no trust anchor on this device that the daemon can assume: the overlay has 244 KiB free, the image ships no bundle, and an update cannot be relied on to maintain one. Refusing to start says in one line what the alternative says after a week of failed reconnects. |
+| Test | `tls_test.test.load: missing CA file returns CaUnreadable, nothing half-loaded`, `broker_test.test.an unreadable CA stops the attempt before it reaches the network`, `run.py`'s `tls_no_ca` scenario |
+
+### CE-022: `InsecureSkipVerify` skips verification, not the CA
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `InsecureSkipVerify: true` disables chain and name verification and `CaFile` is never read. A typo in the file is invisible. |
+| Zig behavior | Credentials are loaded before the handshake in both modes. `insecure_skip_verify` changes `MBEDTLS_SSL_VERIFY_NONE` for the peer's certificate; the CA still has to exist, parse and fit in `MAX_PEM_SIZE`, or the attempt fails. |
+| Rationale | The option exists for a broker with a self-signed certificate, where the operator has the CA and wants the name check off, not for connecting to nothing in particular. Loading the file anyway keeps the two failure modes apart: "I pointed at the wrong file" is reported as such instead of showing up later as an unexplained handshake error. |
+| Test | `tls_test.test.insecure_skip_verify: still requires the CA to be loadable`, `tls_handshake_test.test.integration: insecure_skip_verify connects to that same untrusted peer`, `run.py`'s `tls_verify` scenario |
+
+### CE-023: `OSCommand` is not implemented
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | With `EnableCommand = true`, the daemon subscribes to `<set_base>/OSCommand` and runs the payload with `exec.Command(argv[0], argv[1:]...)`, publishing the combined output to `<set_base>/OSCommand/out`. The process runs as the daemon, which is root on this device. MQTT credentials are in the same config file the broker is. |
+| Zig behavior | The topic is never subscribed. A message that reaches the daemon anyway - the compatibility wildcard filter still matches it - is counted in `Stats.commands_refused`, reported as `OSCommand refused: not implemented in this build`, and nothing is executed. Startup logs `config: EnableCommand is set; this build does not implement OSCommand` once, so a configuration that expects it learns at start rather than after a silent no-op. |
+| Rationale | Arbitrary command execution as root, reachable by whoever can publish to the broker, is the largest privilege the old daemon had, and docs/recovery-access.md removes it from the design. Anything that needs a shell on this device already has SSH. |
+| Test | `daemon_test.test.OSCommand is not subscribed and is refused when it arrives anyway`, `daemon_test.test.every set topic is subscribed at QoS 2, with the compatibility filter` |
+
+### CE-024: A command payload that is not a number is refused, not sent as zero
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | Every handler reads the payload with `strconv.Atoi`; every one checks the error but `HandleSetOperationMode`, which does `a, _ := strconv.Atoi(...)`. An empty or garbled payload there becomes mode 0 and the daemon writes the "Heat" frame to the heat pump. |
+| Zig behavior | `parseI32` returns `error.InvalidPayload`, `policy.validateAndEncode` maps it to `PolicyError.InvalidValue`, and the command never enters the serial queue. It is counted in `Stats.commands_refused` and logged once per step as `command refused: payload is not valid for that command`. |
+| Rationale | A message that arrived by accident, was published before a variable was set, or was replayed from a retained value should not change the state of an appliance. The refusal is visible in both the log and the statistics, so the operator can tell "nothing happened" from "the daemon disagreed". |
+| Test | `command_test.test.a payload that is not a number is refused, not encoded as zero`, `daemon_test.test.a payload the encoder rejects never reaches the queue` |
+
+### CE-025: Whitespace and a zero fraction are accepted in a numeric payload
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | `strconv.Atoi` is given the payload bytes exactly as they arrived: `"45 "` from `mosquitto_pub -m "45 "` and `"45.0"` from a Home Assistant number entity both fail, and the command is dropped. |
+| Zig behavior | The payload is trimmed of surrounding whitespace, and an integer written with a fraction that is all zeros is accepted and means the same integer. `1_0`, `0x10`, `1e2` and `45.5` are still refused: Zig's `parseInt` would have accepted the first two, and a fraction that is not zero says nothing about what was meant. |
+| Rationale | The producer of these payloads is rarely a hand-typed `mosquitto_pub`: it is an automation that renders a number, and a daemon that silently drops the command because of a trailing newline looks like a broken link instead. The accepted forms are the ones whose value is not in question. |
+| Test | `command_test.test.an integer with a zero fraction is accepted, and is the same value`, `daemon_test.test.a payload the encoder rejects never reaches the queue` |
+
+### CE-026: Unknown configuration keys are reported
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | The TOML decoder collects undecoded keys and the program never looks at them. `MqttSrever = "…"` starts a daemon that connects to the default host and says nothing about the typo. |
+| Zig behavior | The keys are collected in document order exactly as Go's decoder reports them (the fixture test still has to match), and each one is then logged: `WARN  unknown config option: <key>`. |
+| Rationale | Parity where parity matters - the decoded values and their order - and a warning where silence costs an hour of debugging on a device you have to SSH into. Nothing is refused: an unknown key from a newer version must not stop an older daemon from polling the pump. |
+| Test | `config_test.test.unknown keys are ignored and reported in document order`, `config_test.test.shipped sample config matches the Go decode of the same file`, `run.py`'s `config: an unknown key is reported` |
+
+### CE-027: A log line is the level tag, the message and a newline
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | The logger prefixes each line with a date and time from the device clock, which on a board with no RTC and no NTP answer yet is 1970-ish and wrong. |
+| Zig behavior | `daemon.formatLine` writes `INFO `, `WARN ` or `ERROR` followed by the message and a newline, and nothing else. In service, stdout goes to `logger` through the init script (OS/RootFS/etc/init.d/goheishamon-zig), which stamps the line with the system log's time. |
+| Rationale | A timestamp that is wrong is worse than none, because it is believed. Where the timestamp belongs is the place that knows what time it is: syslog. Running the binary by hand still produces output that can be read in order, and a caller that wants times can pipe through `awk` or `ts`. |
+| Test | `daemon_test.test.a log line is the level tag, the message and a newline` |
+
+### CE-028: Discovery documents are paced, and a deferred run says so once
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `PublishTopicsToAutoDiscover` calls `publish` 103 times in a row at startup. Paho queues them in an unbounded slice on a machine with 64 MiB of RAM and no swap, and a broker that is not accepting them yet means the queue grows and the 1 s token wait blocks the caller. |
+| Zig behavior | The run offers `DISCOVERY_PER_STEP` documents per loop step into the coalescing outbox (CE-019), and stops when a slot cannot be taken. The first deferral in a run logs `discovery deferred: broker outbox full`; later ones do not, and the completion line says `discovery complete: 103 documents`. Nothing is dropped: the next step resumes from `disc_next`. |
+| Rationale | One packet is written per service round, so an unbounded burst at the moment the broker comes back would fill the outbox with the least useful thing - old values - while the pump's current state waits behind it. A warning repeated once per document is 96 lines that say one thing, on a device whose log lives in 244 KiB of free overlay. |
+| Test | `daemon_test.test.coming online publishes the discovery documents, a few per step`, `daemon_test.test.a saturated outbox defers discovery instead of dropping it` |
+
+### CE-029: A stop says goodbye, and SIGHUP means stop
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | No signal handler at all: SIGTERM kills the process, the TCP connection drops, and the broker publishes the Last Will (`<base>/Status` = `offline`, retained, QoS 1). SIGHUP does the same. |
+| Zig behavior | SIGTERM, SIGINT and SIGHUP request the graceful end: stop polling, publish `<base>/Status` = `offline` retained at QoS 1 ahead of what else is queued, flush within `FLUSH_BUDGET_MS`, send DISCONNECT, exit 0. `stopping: <n> message(s) queued` reports what was still waiting, `stopped after <n>ms of flush` how long it took. If the socket will not accept the goodbye the deferral is logged and the Will is left to the broker; if the broker never answers, the flush budget expires and the process still exits. |
+| Rationale | A DISCONNECT tells the broker not to publish the Will, so a graceful stop that published nothing would leave Home Assistant showing a pump that was stopped on purpose as online. Taking the same action on SIGHUP is what procd's restart does, and an upgrade that had to be killed to take effect is an upgrade with a stale dashboard. |
+| Test | `daemon_test.test.a stop flushes, sends DISCONNECT and finishes`, `daemon_test.test.a stop against a broker that stopped reading still finishes`, `run.py`'s `SIGTERM exits cleanly` and `goodbye marks the pump offline` checks |
+
 
 ## Valid input parity
 
