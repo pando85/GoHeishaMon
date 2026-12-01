@@ -293,7 +293,7 @@ pub const Link = struct {
         self.stats.total_reads += 1;
         if (!checksum.isValidReceiveChecksum(self.rx[0..hc.length])) {
             self.stats.checksum_errors += 1;
-            self.consume(1);
+            self.consume(hc.length);
             return null;
         }
 
