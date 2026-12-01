@@ -98,7 +98,10 @@ jobs:
 
       # The application component is the Zig daemon, not the Go binary. The workflow builds
       # it explicitly and passes it to the bundle builder, which does not build anything.
-      # Target: mips-linux-musleabi/mips32r2, ReleaseFast (O3, soft-float, static).
+      # Target: mips-linux-musleabi/mips32r2, ReleaseSmall (size-optimized, soft-float, static).
+      # This matches the factory path documented in docs/p3-service.md and measured there.
+      # Zig's safety checks (bounds, overflow) are disabled at all Release* levels; enabling
+      # them is a roadmap decision that requires device-side profiling.
       - name: Build Zig daemon (application component)
         working-directory: zig
         env:
@@ -107,7 +110,7 @@ jobs:
         run: |
           [ -d "$MBEDTLS_SRC" ] || { echo "Mbed TLS source not found at $MBEDTLS_SRC"; exit 1; }
           [ -d "$COREMQTT_SRC" ] || { echo "coreMQTT source not found at $COREMQTT_SRC"; exit 1; }
-          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseFast \
+          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
             -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
           file zig-out/bin/goheishamon-zig
           ls -lh zig-out/bin/goheishamon-zig

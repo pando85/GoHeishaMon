@@ -668,23 +668,23 @@ else
     tail -6 "$WORK/build4.log" | sed -n 's/^/        /p'
 fi
 
-# --upx on an artifact that is already packed must not double-pack it (upx refuses that without
-# -ff) and must not die on it either: an owner who packs in the Go step and asks for --upx out of
-# habit gets the bytes they have, self-tested, rather than a confusing failure.
+# --upx on an artifact that is already packed must refuse it: the builder needs raw input
+# so it can validate the ABI (including soft-float from .MIPS.abiflags) before packing.
+# A packed artifact has no .MIPS.abiflags section (UPX removes it), so the builder cannot
+# verify the ABI and must refuse rather than skip the check.
 RETRY="$WORK/bundle-repacked"
-if [ -f "$PACKED/$part" ] &&
-    build_bundle "$RETRY" 9.9.12 909012 --upx --app-binary "$PACKED/$part" >"$WORK/build5.log" 2>&1; then
-    ok "an already-packed artifact is accepted by --upx"
-    check "and the bytes are passed through, not packed twice" "$(sha "$PACKED/$part")" \
-        "$(sha "$RETRY/$part")"
-    if upx -t "$RETRY/$part" >/dev/null 2>&1; then
-        ok "and the passed-through artifact still self-tests"
+if [ -f "$PACKED/$part" ]; then
+    if build_bundle "$RETRY" 9.9.12 909012 --upx --app-binary "$PACKED/$part" >"$WORK/build5.log" 2>&1; then
+        bad "an already-packed artifact was accepted (it should be refused)"
     else
-        bad "the passed-through artifact fails upx -t"
+        ok "an already-packed artifact is refused by --upx"
+        if grep -q "already UPX-packed" "$WORK/build5.log"; then
+            ok "and it says why (requires raw input)"
+        else
+            bad "the message does not say why (looked for 'already UPX-packed')"
+            tail -6 "$WORK/build5.log" | sed -n 's/^/        /p'
+        fi
     fi
-elif [ -f "$PACKED/$part" ]; then
-    bad "an already-packed artifact broke the build"
-    tail -6 "$WORK/build5.log" | sed -n 's/^/        /p'
 fi
 
 # ---------------------------------------------------------------------------
@@ -784,6 +784,53 @@ fi
 host_binary="$WORK/host-binary"
 cp /usr/bin/env "$host_binary"
 refuse_build "a non-MIPS artifact" "not a MIPS32r2" --app-binary "$host_binary"
+
+# ---------------------------------------------------------------------------
+# the app component SBOM does not claim Go dependencies
+# ---------------------------------------------------------------------------
+# The SBOM for component=app must describe the Zig daemon and its pinned dependencies
+# (coreMQTT, Mbed TLS, musl), not Go. A claim that Go was used to compile the app is a
+# lie: the workflow builds Zig, not Go.
+if build_bundle "$WORK/sbom-check" 1.0.0 1 >"$WORK/sbom-check.log" 2>&1; then
+    if [ -f "$WORK/sbom-check/sbom.json" ]; then
+        if "$PY" -c '
+import json, sys
+sbom = json.load(open(sys.argv[1]))
+components = {c.get("name"): c for c in sbom.get("components", [])}
+# Check that the app component is goheishamon-zig, not goheishamon
+app = components.get("goheishamon-zig")
+if not app:
+    print("sbom.json does not describe goheishamon-zig")
+    sys.exit(1)
+# Check that coreMQTT and Mbed TLS are listed
+if "coreMQTT" not in components:
+    print("sbom.json does not list coreMQTT")
+    sys.exit(1)
+if "Mbed TLS" not in components:
+    print("sbom.json does not list Mbed TLS")
+    sys.exit(1)
+# Check that Go is not listed as a platform
+platforms = [c for c in sbom.get("components", []) if c.get("type") == "platform"]
+go_platforms = [p for p in platforms if p.get("name") == "go"]
+if go_platforms:
+    print("sbom.json claims Go was used to compile the app")
+    sys.exit(1)
+print("sbom.json describes Zig dependencies, not Go")
+sys.exit(0)
+' "$WORK/sbom-check/sbom.json" >"$WORK/sbom-check.verify" 2>&1; then
+            ok "the app component SBOM does not claim Go dependencies"
+            has "and it describes the Zig dependencies" "$WORK/sbom-check.verify" "Zig dependencies"
+        else
+            bad "the app component SBOM has problems"
+            cat "$WORK/sbom-check.verify" | sed 's/^/        /'
+        fi
+    else
+        bad "the bundle did not produce sbom.json"
+    fi
+else
+    bad "the SBOM check bundle did not build"
+    tail -6 "$WORK/sbom-check.log" | sed -n 's/^/        /p'
+fi
 
 printf 'RESULT: %s failure(s)\n' "$FAILS"
 [ "$FAILS" -eq 0 ] || exit 1

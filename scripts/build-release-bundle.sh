@@ -400,17 +400,16 @@ fi
 # records the path this run was handed, and the Zig version, the commit and the pinned
 # library digests are recorded as facts about this run, not as claims read off the
 # artifact.
-# An artifact that is already UPX-packed has no .MIPS.abiflags section (UPX 4.2.4 removes
-# it), so the soft-float check below cannot run on the section. Detect that case first: if
-# the source is already packed, skip the full ABI check and only verify the ELF header.
-already_packed=0
+# The artifact must be raw (unpacked). A UPX-packed binary has no .MIPS.abiflags section
+# (UPX 4.2.4 removes it), so the soft-float check cannot run on the section. Refusing
+# packed input means the builder validates the bytes it will pack, not bytes that have
+# already been packed by an unknown tool with unknown flags.
 if upx -t "$source_artifact" >/dev/null 2>&1; then
-    already_packed=1
-    printf '  the artifact is already UPX-packed; skipping the .MIPS.abiflags check\n'
+    die "the artifact is already UPX-packed; the builder requires raw input so it can validate the ABI before packing"
 fi
 
 printf '==> checking the artifact is a MIPS32r2 big-endian O32 soft-float executable\n'
-python3 - "$source_artifact" "$zig_bin" "$already_packed" <<'PYABI' || die "the artifact is not a MIPS32r2 BE O32 soft-float executable"
+python3 - "$source_artifact" "$zig_bin" <<'PYABI' || die "the artifact is not a MIPS32r2 BE O32 soft-float executable"
 import struct
 import sys
 
@@ -504,11 +503,10 @@ def soft_float(d):
 
 want = inspect(sys.argv[1])
 ref = inspect(sys.argv[2])
-already_packed = sys.argv[3] == "1"
 if not mips32r2_be_o32(want):
     print("  artifact: not an ELF32 big-endian MIPS32r2 O32 executable")
     sys.exit(1)
-if not already_packed and not soft_float(want):
+if not soft_float(want):
     print("  artifact: .MIPS.abiflags missing or coprocessor registers requested (hard float)")
     sys.exit(1)
 if not mips32r2_be_o32(ref) or not soft_float(ref):
@@ -519,16 +517,11 @@ if not mips32r2_be_o32(ref) or not soft_float(ref):
 if want["flags"] != ref["flags"]:
     print("  artifact e_flags %#010x != the manager built here %#010x" % (want["flags"], ref["flags"]))
     sys.exit(1)
-if already_packed:
-    # The packed artifact has no .MIPS.abiflags; only the ELF header survives.
-    print("  ok: ELF32 big-endian MIPS32r2 O32, e_flags %#010x (packed; .MIPS.abiflags absent)"
-          % want["flags"])
-else:
-    if want["abi"][:8] != ref["abi"][:8]:
-        print("  artifact .MIPS.abiflags %r != the manager's %r" % (want["abi"][:8], ref["abi"][:8]))
-        sys.exit(1)
-    print("  ok: ELF32 big-endian MIPS32r2 O32 soft-float, e_flags %#010x, ABI flags %s (as the manager)"
-          % (want["flags"], "+".join("%02x" % b for b in want["abi"][:8])))
+if want["abi"][:8] != ref["abi"][:8]:
+    print("  artifact .MIPS.abiflags %r != the manager's %r" % (want["abi"][:8], ref["abi"][:8]))
+    sys.exit(1)
+print("  ok: ELF32 big-endian MIPS32r2 O32 soft-float, e_flags %#010x, ABI flags %s (as the manager)"
+      % (want["flags"], "+".join("%02x" % b for b in want["abi"][:8])))
 sys.exit(0)
 PYABI
 
@@ -746,44 +739,77 @@ chmod 644 "$manifest_file.sig.REQUIRED"
 # SBOM (CycloneDX JSON, offline, deterministic)
 # ---------------------------------------------------------------------------
 
-sbom_components=$(python3 - "$repo_root/go.mod" "$component" "$version" "$go_version" <<'PYEOF'
+# The SBOM describes what this bundle contains. For component=app, the artifact is the Zig
+# daemon built from zig/build.zig with pinned Zig, coreMQTT and Mbed TLS. For
+# component=manager, the artifact is the Zig-built manager. Neither component is built with
+# Go; the workflow builds Zig, not Go. The SBOM records the pinned versions, not claims
+# inferred from the artifact's bytes.
+sbom_components=$(python3 - "$component" "$version" "$zig_version" <<'PYEOF'
 import json
-import re
 import sys
 
-path, component, version, go_version = sys.argv[1:5]
-requires = []
-try:
-    with open(path, encoding='utf-8') as fh:
-        body = fh.read()
-except OSError:
-    body = ''
-for name, ver in re.findall(r'\s([\w./~-]+)\s+(v[0-9][^\s]*)', body):
-    if name in ('module', 'go', 'require'):
-        continue
-    requires.append({
-        'type': 'library',
-        'name': name,
-        'version': ver,
-        'purl': 'pkg:generic/%s@%s' % (name, ver),
-    })
+component, version, zig_version = sys.argv[1:4]
 
-name = 'goheishamon' if component == 'app' else 'goheishamon-%s' % component
-components = [{
-    'type': 'application',
-    'name': name,
-    'version': version,
-    'purl': 'pkg:generic/%s@%s' % (name, version),
-}]
-if go_version:
-    components.append({
+# The application component is the Zig daemon. Its dependencies are the pinned Zig
+# toolchain, coreMQTT 2.1.1, Mbed TLS 3.6.2, and musl libc (linked statically via
+# -Dtarget=mips-linux-musleabi). The manager component is also Zig-built, with the same
+# toolchain and libc.
+if component == 'app':
+    name = 'goheishamon-zig'
+    description = 'Zig daemon for the HeatHeishaMon heat pump controller'
+    dependencies = [
+        {
+            'type': 'library',
+            'name': 'coreMQTT',
+            'version': '2.1.1',
+            'description': 'MQTT client library, pinned by digest in the workflow',
+            'purl': 'pkg:generic/freertos/coreMQTT@2.1.1',
+        },
+        {
+            'type': 'library',
+            'name': 'Mbed TLS',
+            'version': '3.6.2',
+            'description': 'TLS library, pinned by digest in the workflow',
+            'purl': 'pkg:generic/mbed-tls/mbedtls@3.6.2',
+        },
+        {
+            'type': 'library',
+            'name': 'musl',
+            'version': 'target-libc',
+            'description': 'musl libc, linked statically via mips-linux-musleabi target',
+            'purl': 'pkg:generic/musl-libc/musl@target-libc',
+        },
+    ]
+else:
+    name = 'goheishamon-%s' % component
+    description = 'Zig-built %s for the HeatHeishaMon heat pump controller' % component
+    dependencies = [
+        {
+            'type': 'library',
+            'name': 'musl',
+            'version': 'target-libc',
+            'description': 'musl libc, linked statically via mips-linux-musleabi target',
+            'purl': 'pkg:generic/musl-libc/musl@target-libc',
+        },
+    ]
+
+components = [
+    {
+        'type': 'application',
+        'name': name,
+        'version': version,
+        'description': description,
+        'purl': 'pkg:generic/pando85/GoHeishaMon/%s@%s' % (name, version),
+    },
+    {
         'type': 'platform',
-        'name': 'go',
-        'version': go_version.lstrip('go'),
-        'description': 'Go toolchain used to compile, statically linked',
-        'purl': 'pkg:generic/golang@%s' % go_version.lstrip('go'),
-    })
-components += sorted(requires, key=lambda c: c['name'])
+        'name': 'zig',
+        'version': zig_version,
+        'description': 'Zig toolchain, pinned in the workflow',
+        'purl': 'pkg:generic/ziglang/zig@%s' % zig_version,
+    },
+]
+components += sorted(dependencies, key=lambda c: c['name'])
 print(json.dumps(components, indent=2, sort_keys=False)[1:-1].strip())
 PYEOF
 )

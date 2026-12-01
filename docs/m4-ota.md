@@ -786,12 +786,18 @@ wrong are now stated here because they were wrong:
   bytes arrived, which is also what makes the step testable without a Go toolchain: the tooling
   suite packs the cross-built manager as a stand-in application and checks that the manifest's
   `size` and `sha256`, `SHA256SUMS`, and `upx -t` all describe the *packed* file.
-* An artifact that is already packed is passed through rather than double-packed (`upx` refuses the
-  latter without `-ff`), after the same self-test.
+* An artifact that is already packed is refused. The builder requires raw input so it can validate
+  the ABI (including soft-float from `.MIPS.abiflags`) before packing. A packed artifact has no
+  `.MIPS.abiflags` section (UPX removes it), so the builder cannot verify the ABI and must refuse
+  rather than skip the check.
 
-`buildinfo` records `packed_with_upx=yes|no` and `app_source=`, which is either `make build-mips` or
-the path that was supplied. Provenance belongs in the bundle because the alternative is an owner
-guessing, a release of the month later, whether the published bytes were built or fetched.
+`buildinfo` records `packed_with_upx=yes|no` and `app_source=supplied: <path>`. Provenance belongs
+in the bundle because the alternative is an owner guessing, a release of the month later, whether
+the published bytes were built or fetched.
+
+`sbom.json` describes the Zig daemon and its pinned dependencies (Zig 0.16.0, coreMQTT 2.1.1,
+Mbed TLS 3.6.2, musl libc). It does not claim Go was used to compile the application; the workflow
+builds Zig, not Go.
 
 A CI bundle is unsigned *structurally*: it contains `manifest-stable.json.sig.REQUIRED`, a
 note saying what the missing file has to be, and no `manifest-stable.json.sig`. Naming the
