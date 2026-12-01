@@ -82,5 +82,7 @@ test "full packet decode from fixture" {
         pass_count += 1;
     }
 
-    std.debug.print("  full packet decode: {d} topics verified\n", .{pass_count});
+    // Prove all 95 topic slots were decoded and compared. Printed progress
+    // output corrupts Zig's --listen=- test-runner protocol.
+    try std.testing.expectEqual(@as(usize, topics.NUMBER_OF_TOPICS), pass_count);
 }

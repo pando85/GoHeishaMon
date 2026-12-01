@@ -92,7 +92,9 @@ test "command encoding from fixture" {
         pass_count += 1;
     }
 
-    std.debug.print("  command test: {d} vectors passed\n", .{pass_count});
+    // Prove every fixture vector was encoded and compared (36 vectors). Printed
+    // progress output corrupts Zig's --listen=- test-runner protocol.
+    try std.testing.expectEqual(@as(usize, 36), pass_count);
 }
 
 test "raw value encoding from fixture" {
