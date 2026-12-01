@@ -32,6 +32,14 @@
 # shellcheck disable=SC2034,SC2154
 set -u
 
+# Refuse to run as root. The suite sources scripts that include reset helpers and
+# other destructive operations; running as root would let a bug or a misdirected
+# assertion damage the host. The tests are designed to run unprivileged.
+if [ "$(id -u)" = "0" ]; then
+    printf 'refusing to run as root: the suite includes destructive helpers\n' >&2
+    exit 1
+fi
+
 TESTS=$(cd -- "$(dirname -- "$0")" && pwd)
 MGR=$(dirname -- "$TESTS")
 ROOT=$(dirname -- "$MGR")
@@ -201,6 +209,13 @@ stub_core() {
     mtd() { printf 'DANGER mtd %s\n' "$*" >>"$TX"; }
     sysupgrade() { printf 'DANGER sysupgrade %s\n' "$*" >>"$TX"; }
     flash_erase() { printf 'DANGER flash_erase %s\n' "$*" >>"$TX"; }
+    # The vendor's firmware tool. Everything it can do here is destructive — `fwupdate sw`
+    # flips the boot side and `fwupdate fw-write` overwrites a slot — so a host test that
+    # ever reached it would leave a marker instead of touching flash.
+    fwupdate() {
+        printf 'DANGER fwupdate %s\n' "$*" >>"$TX"
+        printf 'active side: a\n'
+    }
     kill() { printf 'kill %s\n' "$*" >>"$TX"; }
     sleep() { :; }
     find() { printf ''; }
@@ -216,6 +231,18 @@ stub_core() {
                 ;;
         esac
         printf 'uci %s\n' "$*" >>"$TX"
+        # Reads, when a case described a layout: this is how the wireless-section contract
+        # is tested at all, and the answer comes from the described image rather than from
+        # anything the script under test can influence. Without UCI_DB set, a read gets no
+        # value and returns non-zero, which is how `uci -q get` answers a missing key.
+        if [ "$1" = "-q" ] && [ "$2" = "get" ] && [ -n "${UCI_DB:-}" ]; then
+            _uci_val=$(grep -m1 -F "$3=" "$UCI_DB" 2>/dev/null | sed -e 's/^[^=]*=//')
+            if [ -n "$_uci_val" ]; then
+                printf '%s\n' "$_uci_val"
+                return 0
+            fi
+            return 1
+        fi
         return 0
     }
     ip() {
@@ -231,6 +258,89 @@ stub_core() {
         printf 'iptables %s\n' "$*" >>"$TX"
         return 0
     }
+}
+
+# Describes the wireless configuration a case pretends the device has. `shipped` is the
+# image's real layout, taken from what usr/bin/wifi_startup.sh and usr/bin/wifi_init.sh
+# leave behind: an anonymous wifi-iface bound to the `wlan` network in station mode, and no
+# `ifname` option at all. The other descriptions are the variants a hand-edited or older
+# configuration can have, and the resolver has to answer each one without guessing.
+# shellcheck disable=SC2034  # read by the uci stub, not by this file
+uci_layout() {
+    mkdir -p "$W"
+    UCI_DB=$W/uci.db
+    : >"$UCI_DB"
+    case "${1:-shipped}" in
+        # The packaged layout: bound to wlan, mode sta, no ifname.
+        shipped)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' \
+                'wireless.@wifi-iface[0].encryption=psk2' \
+                'wireless.@wifi-iface[0].ssid=GHM-Lab' \
+                'wireless.@wifi-iface[0].key=Station-Passphrase-2' \
+                'wireless.radio0.channel=1' >>"$UCI_DB"
+            ;;
+        # A configuration that also names the station netdev.
+        ifname-wlan0)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=wlan0' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # This generation of OpenWrt names the radio, not the netdev, when it writes
+        # ifname at all: `radio0` must not make the station unfindable.
+        ifname-radio0)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=radio0' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # Nothing at all: a device whose radio has no configuration yet.
+        none) : ;;
+        # A section that exists but is bound to another interface: the radio is not the
+        # manager's to rename.
+        bound-elsewhere)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=lan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # Two sections bound to wlan: which one carries the management address is not
+        # knowable, and guessing would put the operator's network on a radio they did not
+        # choose while the real station kept its old one.
+        ambiguous)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' \
+                'wireless.@wifi-iface[1]=wifi-iface' \
+                'wireless.@wifi-iface[1].network=wlan' \
+                'wireless.@wifi-iface[1].mode=sta' >>"$UCI_DB"
+            ;;
+        # The section bound to wlan is an access point, not the manager's station.
+        ap-mode)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=ap' >>"$UCI_DB"
+            ;;
+        # The owner's own access point listed first, the station second: the index the
+        # manager writes has to come from the layout, not from a constant.
+        station-and-ap)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=radio1' \
+                'wireless.@wifi-iface[0].network=lan' \
+                'wireless.@wifi-iface[0].mode=ap' \
+                'wireless.@wifi-iface[1]=wifi-iface' \
+                'wireless.@wifi-iface[1].network=wlan' \
+                'wireless.@wifi-iface[1].mode=sta' >>"$UCI_DB"
+            ;;
+    esac
 }
 
 # The settings half of the shared setup: same scratch tree, same overrides, plus the
@@ -250,6 +360,7 @@ settings_common() {
         >"$IWINFO_BIN"
     chmod 755 "$IWINFO_BIN"
     stub_core
+    uci_layout "${GHM_WIFI_LAYOUT:-shipped}"
     reload_network() {
         printf 'reload_network\n' >>"$TX"
         return 0
@@ -279,6 +390,12 @@ ap_common() {
     RECOVERY_IFACE=wlan0
     stub_core
     start_watchdog() { printf 'start_watchdog\n' >>"$TX"; }
+    # /tmp/gh-recovery-ap exists because a start created it: do_stop only ever runs after the
+    # AP came up, and write_state's sequence counter has nowhere to go without the directory.
+    # Without this line a stop case prints "No such file or directory" from the script while
+    # still passing, which is a diagnostic nobody asked for and a thing to mistake for a real
+    # failure when reading the log.
+    mkdir -p "$AP_DIR"
     printf 'ghm-test\n' >"$W/hostname"
     printf 'R3COVERY-Credential-Value-0123456789AB\n' >"$W/state/recovery-credential"
     chmod 600 "$W/state/recovery-credential"
@@ -394,8 +511,8 @@ case_settings_dhcp() {
     t_eq "dhcp apply exits 0" 0 "$_rc"
     t_present "lan proto is dhcp" "$W/uci" "uci set network.lan.proto=dhcp"
     t_present "the stale static block is dropped" "$W/uci" "uci delete network.lan.ipaddr"
-    t_present "wireless is disabled" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the station key is deleted" "$W/uci" "uci delete wireless.wlan.key"
+    t_present "wireless is disabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the station key is deleted" "$W/uci" "uci delete wireless.@wifi-iface[0].key"
     t_present "the hostname goes to UCI" "$W/uci" "uci set system.@system[0].hostname=ghm-new"
     t_present "network is committed" "$W/uci" "uci commit network"
     t_present "wireless is committed" "$W/uci" "uci commit wireless"
@@ -425,9 +542,9 @@ case_settings_static() {
     t_present "netmask is set" "$W/uci" "uci set network.lan.netmask=255.255.255.0"
     t_present "gateway is set" "$W/uci" "uci set network.lan.gateway=192.0.2.1"
     t_present "dns is a list entry" "$W/uci" "uci add_list network.lan.dns=192.0.2.53"
-    t_present "ssid is set" "$W/uci" "uci set wireless.wlan.ssid=GHM-Lab"
-    t_present "encryption is psk2" "$W/uci" "uci set wireless.wlan.encryption=psk2"
-    t_present "the station is enabled" "$W/uci" "uci set wireless.wlan.disabled=0"
+    t_present "ssid is set" "$W/uci" "uci set wireless.@wifi-iface[0].ssid=GHM-Lab"
+    t_present "encryption is psk2" "$W/uci" "uci set wireless.@wifi-iface[0].encryption=psk2"
+    t_present "the station is enabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=0"
     t_absent "an open network is never written" "$W/uci" "encryption=none"
     t_eq "report result" "ok" "$(t_kv "$W/report" result)"
     # The passphrase belongs in exactly one place: the wireless configuration.
@@ -469,9 +586,9 @@ case_settings_bad_ssid() {
         "psk=Passw0rd-Label-99"
     do_network candidate-network apply-network
     t_eq "a quote in an ssid is a legal value" 0 "$?"
-    _lines=$(grep -c "^uci set wireless.wlan.ssid" "$W/uci")
+    _lines=$(grep -cF "uci set wireless.@wifi-iface[0].ssid" "$W/uci")
     t_eq "exactly one ssid write" "1" "$_lines"
-    t_present "stored as the one value it is" "$W/uci" "set wireless.wlan.ssid=Bad\"X"
+    t_present "stored as the one value it is" "$W/uci" "set wireless.@wifi-iface[0].ssid=Bad\"X"
     t_absent "and never split into extra arguments" "$W/uci" "ARGC-DANGER"
 }
 
@@ -503,8 +620,8 @@ case_settings_clear() {
     do_network candidate-network apply-network
     t_eq "clearing optional values succeeds" 0 "$?"
     t_present "the gateway is deleted" "$W/uci" "uci delete network.lan.gateway"
-    t_present "wifi is turned off" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the ssid is removed" "$W/uci" "uci delete wireless.wlan.ssid"
+    t_present "wifi is turned off" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[0].ssid"
     t_absent "the token is never stored as a gateway" "$W/uci" "gateway=clear"
     t_absent "nor as an ssid" "$W/uci" "ssid=clear"
 }
@@ -649,7 +766,8 @@ case_settings_mqtt() {
     t_present "tls is on" "$W/goheishamon.toml" "MqttUseTLS = true"
     t_present "the trust anchor is referenced by path" "$W/goheishamon.toml" \
         "MqttCaCertFile = \"$W/state/upload-ca.pem\""
-    t_present "readonly also forbids writes" "$W/goheishamon.toml" "EnableCommand = false"
+    t_present "readonly is written from its own field" "$W/goheishamon.toml" "Readonly = true"
+    t_present "the legacy command channel is off" "$W/goheishamon.toml" "EnableCommand = false"
     t_present "an unknown key of the old file survives" "$W/goheishamon.toml" "LogLevel = \"info\""
     t_present "the device path survives" "$W/goheishamon.toml" "Device = \"/dev/ttyS1\""
     t_present "discovery survives" "$W/goheishamon.toml" "HAAutoDiscover = true"
@@ -703,6 +821,237 @@ case_settings_mqtt_restore() {
     t_present "cleared material is not referenced" "$W/goheishamon.toml" "MqttCaCertFile = \"\""
     t_absent "no certificate path is left pointing at deleted material" \
         "$W/goheishamon.toml" "upload-ca.pem"
+}
+
+# --------------------------------------------------------------------------
+# gh_settings.sh: the legacy OSCommand channel
+# --------------------------------------------------------------------------
+#
+# `EnableCommand` makes the collector subscribe to `<set_base>/OSCommand`, and that
+# handler runs the payload as root (src/taw2mqtt.go HandleOSCommand). Turning the
+# heat pump's `Readonly` off is a request to control the heat pump; it is not a request
+# for a remote root shell, and no manager operation offers one. Everything a record can
+# say about this key is ignored, in both directions of the transaction.
+
+mqtt_pinned_case() {
+    # Sources the script with the usual overrides and captures what it logged.
+    _w=$1
+    shift
+    W=$_w
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    toml_base "$W/goheishamon.toml"
+    log() { printf '%s\n' "$1" >>"$W/log"; }
+    : >"$W/log"
+}
+
+# How often a key appears in a generated TOML file, and its value. A repeated key is not
+# a harmless later-wins line for the collector: BurntSushi/toml refuses the document.
+toml_count() { grep -c "^[[:space:]]*$2[[:space:]]*=" "$1" 2>/dev/null; }
+toml_value() { grep "^[[:space:]]*$2[[:space:]]*=" "$1" 2>/dev/null | head -n 1 | sed -e 's/.*=[[:space:]]*//'; }
+
+case_settings_mqtt_writable_keeps_command_off() {
+    t_start "settings: a writable heat pump does not open the OSCommand channel"
+    mqtt_pinned_case "$WORK/mqtt_writable"
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=New-Secret-Value-2" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear"
+    do_mqtt candidate-mqtt apply-mqtt
+    _rc=$?
+    t_eq "the apply succeeds" 0 "$_rc"
+    t_present "readonly is off, as asked" "$W/goheishamon.toml" "Readonly = false"
+    t_present "and EnableCommand stays off" "$W/goheishamon.toml" "EnableCommand = false"
+    t_absent "the two options are not derived from each other" "$W/goheishamon.toml" \
+        "EnableCommand = true"
+    t_eq "EnableCommand is written exactly once" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "Readonly is written exactly once" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_eq "report result" "ok" "$(t_kv "$W/report" result)"
+}
+
+case_settings_mqtt_record_cannot_reenable() {
+    t_start "settings: a record that carries EnableCommand is not obeyed"
+    mqtt_pinned_case "$WORK/mqtt_pinned"
+    # This is the shape an old record has on a device that ran with the legacy channel
+    # on: the key arrives as a carried-through collector line, not as a managed field.
+    printf 'EnableCommand = true\n' >>"$W/goheishamon.toml"
+    printf 'Readonly = true\n' >>"$W/goheishamon.toml"
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=New-Secret-Value-2" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear" "EnableCommand = true" "MqttTLSInsecure = true" \
+        "SleepAfterCommand = 5"
+    do_mqtt candidate-mqtt apply-mqtt
+    _rc=$?
+    t_eq "the apply still succeeds" 0 "$_rc"
+    t_absent "the pinned key from the record is not written" "$W/goheishamon.toml" \
+        "EnableCommand = true"
+    t_eq "EnableCommand is off, exactly once" "false" \
+        "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "and not duplicated into an unparseable file" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "Readonly is not duplicated either" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_eq "Readonly still follows the field, not the record" "false" \
+        "$(toml_value "$W/goheishamon.toml" Readonly)"
+    t_absent "insecure TLS is not carried through" "$W/goheishamon.toml" "MqttTLSInsecure = true"
+    t_eq "insecure TLS stays pinned false" "false" \
+        "$(toml_value "$W/goheishamon.toml" MqttTLSInsecure)"
+    t_present "a key nobody pinned survives" "$W/goheishamon.toml" "SleepAfterCommand = 5"
+    t_present "the dropped key is named in the log" "$W/log" "EnableCommand"
+    t_absent "and only named: its value is not echoed" "$W/log" "EnableCommand = true"
+}
+
+case_settings_mqtt_restore_cannot_reenable() {
+    t_start "settings: the rollback of an old record cannot restore the command channel"
+    mqtt_pinned_case "$WORK/mqtt_restore"
+    printf 'EnableCommand = true\n' >>"$W/goheishamon.toml"
+    mqtt_candidate "$W/state/rollback-mqtt" "host=192.0.2.1" "port=1883" \
+        "topic_base=ghm/ghm-1" "username=ghm" "password=Old-Secret-Value-1" \
+        "tls=off" "readonly=false" "keepalive=30" "ca=clear" "client_cert=clear" \
+        "client_key=clear" "EnableCommand = true"
+    do_mqtt rollback-mqtt restore-mqtt
+    t_eq "the rollback succeeds" 0 "$?"
+    t_eq "the old broker is back" "\"192.0.2.1\"" "$(toml_value "$W/goheishamon.toml" MqttServer)"
+    t_eq "the old channel is not" "false" "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "report result" "restored" "$(t_kv "$W/report" result)"
+}
+
+# --------------------------------------------------------------------------
+# gh_settings.sh: the wireless section is resolved, never assumed
+# --------------------------------------------------------------------------
+#
+# `wireless.wlan` does not exist on this device. The image ships the station as an
+# anonymous wifi-iface section — the vendor's own scripts write
+# `wireless.@wifi-iface[0].ssid` and bind it with
+# `wireless.@wifi-iface[0].network=wlan` — so a script that addressed a named section
+# would create an orphan the radio ignores while the operator is told their Wi-Fi
+# changed. These cases run the resolver against described layouts, and the layouts come
+# from the shipped scripts rather than from the script under test.
+
+# One case's scratch tree with the wireless configuration of `$_layout` in place. `W` is
+# reassigned rather than kept in a second variable: every path the sourced script must not
+# touch is derived from it, so a case that described two layouts in a row has to move both
+# the description and the tree.
+wifi_setup() {
+    _layout=$2
+    W=$WORK/$1
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    uci_layout "$_layout"
+}
+
+# Writes the candidate the manager would have staged for an ssid + psk apply.
+wifi_ssid_candidate() {
+    net_candidate "$W/state/candidate-network" "protocol=dhcp" "ssid=GHM-Lab" \
+        "psk=Passw0rd-Label-99"
+}
+
+case_wifi_shipped_layout() {
+    t_start "wifi: the station is the anonymous section the image actually ships"
+    wifi_setup wifi_shipped shipped
+    resolve_wifi_section
+    t_eq "the shipped layout resolves" 0 "$?"
+    t_eq "and it is addressed by index, not by name" "wireless.@wifi-iface[0]" "$WLAN_SECTION"
+
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "an ssid apply works on the real layout" 0 "$?"
+    t_present "the ssid goes to the section bound to wlan" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].ssid=GHM-Lab"
+    t_present "and the mode is asserted there" "$W/uci" "uci set wireless.@wifi-iface[0].mode=sta"
+    t_absent "no orphan wireless.wlan section is created" "$W/uci" "uci set wireless.wlan"
+    t_absent "nor a delete against one" "$W/uci" "uci delete wireless.wlan"
+    t_present "the wlan netifd interface is still named, because that name is real" \
+        "$W/uci" "uci set network.wlan=interface"
+}
+
+case_wifi_ifname_variants() {
+    t_start "wifi: the radio option never decides whether the station is found"
+    for _l in ifname-wlan0 ifname-radio0; do
+        wifi_setup "wifi_$_l" "$_l"
+        resolve_wifi_section
+        t_eq "a section with $_l resolves" 0 "$?"
+        t_eq "and the index is the section itself" "wireless.@wifi-iface[0]" "$WLAN_SECTION"
+    done
+    # The other direction: a station that names wlan0 but is bound to some other interface
+    # is not the manager's connection, and refusing is better than moving it.
+    wifi_setup wifi_bound_elsewhere bound-elsewhere
+    resolve_wifi_section
+    t_eq "a section bound elsewhere is not a candidate" 1 "$?"
+    t_eq "and no selector was invented" "" "$WLAN_SECTION"
+}
+
+case_wifi_no_section() {
+    t_start "wifi: with no station section an ssid is refused, and turning nothing off is not a failure"
+    wifi_setup wifi_none none
+    resolve_wifi_section
+    t_eq "there is nothing to address" 1 "$?"
+    t_eq "and no selector was invented" "" "$WLAN_SECTION"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "a network with nowhere to be written is refused" 1 "$?"
+    t_eq "report result" "invalid" "$(t_kv "$W/report" result)"
+    t_absent "nothing at all was staged before the refusal" "$W/uci" "uci set network"
+    t_absent "no wireless section was created" "$W/uci" "uci set wireless"
+    t_absent "and the stack was not reloaded" "$W/uci" "reload_network"
+
+    # The other half: a wired-only change on a device with no radio has nothing to turn
+    # off, and that is the one case where writing no wireless option is the honest answer.
+    wifi_setup wifi_none_wired none
+    net_candidate "$W/state/candidate-network" "protocol=dhcp"
+    do_network candidate-network apply-network
+    t_eq "a wired-only change on a device with no radio works" 0 "$?"
+    t_absent "and no phantom wireless write is attempted" "$W/uci" "uci set wireless"
+    t_present "the wired change is still committed" "$W/uci" "uci commit network"
+}
+
+case_wifi_ambiguous() {
+    t_start "wifi: two sections on the station radio is a refusal, not a coin toss"
+    for _ssid in with without; do
+        wifi_setup wifi_ambiguous_$_ssid ambiguous
+        resolve_wifi_section
+        t_eq "the resolver calls it ambiguous ($_ssid ssid)" 2 "$?"
+        if [ "$_ssid" = with ]; then
+            wifi_ssid_candidate
+        else
+            net_candidate "$W/state/candidate-network" "protocol=dhcp" "ssid=clear" "psk=clear"
+        fi
+        do_network candidate-network apply-network
+        t_eq "and the apply refuses rather than picking one ($_ssid ssid)" 1 "$?"
+        t_eq "nothing was staged ($_ssid ssid)" "0" "$(grep -c 'uci set' "$W/uci")"
+        t_absent "so no commit can follow ($_ssid ssid)" "$W/uci" "uci commit"
+    done
+}
+
+case_wifi_ap_not_the_station() {
+    t_start "wifi: an access point bound to wlan is not the manager's station"
+    wifi_setup wifi_ap ap-mode
+    resolve_wifi_section
+    t_eq "an ap section is not a candidate" 1 "$?"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "and the manager will not quietly convert it" 1 "$?"
+    t_absent "the owner's ap is never turned into a station" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].mode=sta"
+
+    # A station that is not section 0: the index has to come from the layout, never from
+    # a constant, or the write lands on whichever section the owner built first.
+    wifi_setup wifi_station_ap station-and-ap
+    resolve_wifi_section
+    t_eq "the station is found even when another section comes first" 0 "$?"
+    t_eq "and it is the second one" "wireless.@wifi-iface[1]" "$WLAN_SECTION"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "the apply succeeds" 0 "$?"
+    t_present "the ssid lands on the station" "$W/uci" \
+        "uci set wireless.@wifi-iface[1].ssid=GHM-Lab"
+    t_absent "and never on the owner's access point" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].ssid"
 }
 
 # --------------------------------------------------------------------------
@@ -1022,41 +1371,36 @@ case_ap_credential_never_leaks() {
     UDHCPD_PROG=$W/bin/hostapd
     witness_now_wps
     do_start >/dev/null 2>&1
-    # Measured while the access point is up: the credential's only resting place is the
-    # hostapd configuration, which is the one file that has to exist for WPA2 to work.
+    # While the network is up, the credential is in exactly one file. This has to be
+    # checked before the stop: `take_down` removes the generated configuration, and
+    # asserting on it afterwards would be asserting on its absence.
     t_present "the only file with it is hostapd.conf" "$W/hostapd.conf" \
         "R3COVERY-Credential-Value"
+    do_stop confirmed >/dev/null 2>&1
     for _f in report ap.state effective uci witness hostname boot_id; do
         if [ -e "$W/$_f" ]; then
             t_absent "$_f carries no credential" "$W/$_f" "R3COVERY-Credential-Value"
         fi
     done
     t_absent "the transcripts carry no credential" "$W/uci" "R3COVERY-Credential-Value"
-    do_stop confirmed >/dev/null 2>&1
-    # And stopping takes the file away: "it was only ever in one place" is only a guarantee
-    # if that place does not outlive the network it protected.
-    if [ -e "$W/hostapd.conf" ]; then _conf=present; else _conf=gone; fi
-    t_eq "stopping removes the file that held the credential" gone "$_conf"
+    t_not_exists "and the stop removed the file that did hold it" "$W/hostapd.conf"
 }
 
 # --------------------------------------------------------------------------
 # gh_factory_reset.sh
 # --------------------------------------------------------------------------
 
-case_reset() {
-    t_start "reset: the owner's half is destroyed, the base is not"
-    W=$WORK/reset
-    setup "$W"
-    TX=$W/uci
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_factory_reset.sh"
+# The reset's overrides: the same scratch tree, and the AP script pointed at a stub so a
+# reset never signals a real hostapd. The optional argument is the script a reset is told
+# to call, which lets a case check both "the AP is stopped" and "no AP script at all".
+reset_overrides() {
     STATE_DIR=$W/state
     COLLECTOR_CONFIG=$W/goheishamon.toml
     DROPBEAR_KEYS=$W/authorized_keys
     REPORT_FILE=$W/report
     UPTIME_PROC=$W/uptime
     # shellcheck disable=SC2034
-    RECOVERY_AP_SCRIPT=$W/bin/fake_ap.sh
+    RECOVERY_AP_SCRIPT=${1:-$W/bin/none}
     AP_TMP_DIR=$W/ap
     AP_HOSTAPD_CONF=$W/hostapd.conf
     AP_DHCP_CONF=$W/udhcpd.conf
@@ -1066,12 +1410,23 @@ case_reset() {
     UPLOAD_TMP_DIR=$W
     RUN_WPA_CONF=$W/wpa-run.conf
     stub_core
+    uci_layout "${GHM_WIFI_LAYOUT:-shipped}"
+}
+
+case_reset() {
+    t_start "reset: the owner's half is destroyed, the base is not"
+    W=$WORK/reset
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    printf '%s\n' '#!/bin/sh' 'printf "ap %s\n" "$*" >>"$GHM_TX"' >"$W/bin/fake_ap.sh"
+    chmod 755 "$W/bin/fake_ap.sh"
+    reset_overrides "$W/bin/fake_ap.sh"
     toml_base "$W/goheishamon.toml"
     printf 'ssh-ed25519 AAAAold owner@elsewhere\nssh-rsa AAAAalso-old\n' >"$W/authorized_keys"
     chmod 600 "$W/authorized_keys"
     printf 'R3COVERY-Credential-Value-0123456789AB\n' >"$W/state/recovery-credential"
-    printf '%s\n' '#!/bin/sh' 'printf "ap %s\n" "$*" >>"$GHM_TX"' >"$W/bin/fake_ap.sh"
-    chmod 755 "$W/bin/fake_ap.sh"
     GHM_TX=$W/uci
     export GHM_TX
     net_candidate "$W/state/candidate-network" "protocol=static" "ip=192.0.2.30" \
@@ -1085,8 +1440,8 @@ case_reset() {
     t_mode "with the mode dropbear expects" "$W/authorized_keys" "-rw-------"
     t_present "the wired port goes back to dhcp" "$W/uci" "uci set network.lan.proto=dhcp"
     t_present "the static address is removed" "$W/uci" "uci delete network.lan.ipaddr"
-    t_present "wireless is disabled" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the ssid is removed" "$W/uci" "uci delete wireless.wlan.ssid"
+    t_present "wireless is disabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[0].ssid"
     t_present "the hostname is the documented default" "$W/uci" \
         "uci set system.@system[0].hostname=goheishamon"
     t_present "network is committed" "$W/uci" "uci commit network"
@@ -1116,27 +1471,43 @@ case_reset_only_managed_keys() {
     TX=$W/uci
     # shellcheck disable=SC1091,SC1090
     . "$SCRIPTS/gh_factory_reset.sh"
-    STATE_DIR=$W/state
-    COLLECTOR_CONFIG=$W/goheishamon.toml
-    DROPBEAR_KEYS=$W/authorized_keys
-    REPORT_FILE=$W/report
-    UPTIME_PROC=$W/uptime
-    RECOVERY_AP_SCRIPT=$W/bin/none
-    AP_TMP_DIR=$W/ap
-    AP_HOSTAPD_CONF=$W/hostapd.conf
-    AP_DHCP_CONF=$W/udhcpd.conf
-    WITNESS_FILE=$W/witness
-    EFFECTIVE_FILE=$W/effective
-    REPORT_SEQ_FILE=$W/seq
-    UPLOAD_TMP_DIR=$W
-    RUN_WPA_CONF=$W/wpa-run.conf
-    stub_core
+    reset_overrides
     printf 'MqttServer = "192.0.2.1"\nMqttPass = "Old-Secret-Value-1"\n' \
         >"$W/goheishamon.toml"
     do_reset
     t_eq "the reset succeeds" 0 "$?"
     t_absent "every credential is gone" "$W/goheishamon.toml" "MqttPass"
     t_present "and the file is still valid toml" "$W/goheishamon.toml" "MqttServer = \"\""
+}
+
+case_reset_pins_command_channel() {
+    t_start "reset: a reset device has no OSCommand channel and no stale duplicate"
+    W=$WORK/reset_pinned
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    # A device from before the manager existed: the legacy channel was on in the image
+    # default, and the previous owner turned the heat pump's readonly off.
+    {
+        printf 'LogLevel = "info"\n'
+        printf 'Device = "/dev/ttyS1"\n'
+        printf 'MqttServer = "192.0.2.1"\n'
+        printf 'MqttPass = "Old-Secret-Value-1"\n'
+        printf 'Readonly = false\n'
+        printf 'EnableCommand = true\n'
+        printf 'HAAutoDiscover = true\n'
+    } >"$W/goheishamon.toml"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    t_eq "the command channel is off" "false" "$(toml_value "$W/goheishamon.toml" EnableCommand)"
+    t_eq "and it is in the file exactly once" "1" "$(toml_count "$W/goheishamon.toml" EnableCommand)"
+    t_eq "readonly is back to the default" "true" "$(toml_value "$W/goheishamon.toml" Readonly)"
+    t_eq "Readonly appears exactly once" "1" "$(toml_count "$W/goheishamon.toml" Readonly)"
+    t_absent "the previous owner's password is gone" "$W/goheishamon.toml" "MqttPass"
+    t_present "the application's own keys survive" "$W/goheishamon.toml" "Device = \"/dev/ttyS1\""
+    t_present "and discovery survives" "$W/goheishamon.toml" "HAAutoDiscover = true"
 }
 
 case_reset_missing_files() {
@@ -1165,6 +1536,796 @@ case_reset_missing_files() {
     t_eq "resetting an unconfigured device is not an error" 0 "$?"
     t_eq "report result" "ok" "$(t_kv "$W/report" result)"
     t_not_exists "no collector config was invented" "$W/goheishamon.toml"
+}
+
+# --------------------------------------------------------------------------
+# the layout the shipped image actually has
+# --------------------------------------------------------------------------
+#
+# Every case above drives a script with its packaged constants reassigned, which is what
+# makes them runnable here without root and without a radio. The price is that a constant
+# pointing somewhere the daemons never look would pass all of them. These cases read the
+# shipped artifacts instead of running them: the collector's own source, the init script in
+# OS/RootFS, and the vendor Wi-Fi scripts, which are the only description of this device's
+# configuration layout that cannot drift from the image.
+
+# Value of a `NAME = "value"` / `NAME="value"` assignment in a shipped file, in shell or
+# in Zig (`pub const`).
+shipped_const() {
+    sed -n -e "s/^[[:space:]]*\(pub \)\?const $2 *= *\"\([^\"]*\)\".*/\2/p" \
+        -e "s/^$2=\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1
+}
+
+case_layout_collector_config() {
+    t_start "layout: every writer targets the collector configuration that exists"
+    _go=$ROOT/src/taw2mqtt.go
+    _init=$ROOT/OS/RootFS/etc/init.d/goheishamon
+    _daemon=$(grep -oE 'configfile = "[^"]+"' "$_go" | sed -e 's/.*"\(.*\)"/\1/' | head -n 1)
+    t_eq "the Go daemon reads /etc/config/goheishamon.toml" "/etc/config/goheishamon.toml" "$_daemon"
+    # The init script is the second witness: it refuses to build an instance without that
+    # file, so a configuration written anywhere else never reaches the collector at all.
+    _inits=$(grep -oE '/etc/config/goheishamon\.toml' "$_init" | sort -u | tr '\n' ' ')
+    t_eq "and the packaged init script names exactly that one" "/etc/config/goheishamon.toml " "$_inits"
+
+    for _f in OS/RootFS/usr/bin/gh_settings.sh OS/RootFS/usr/bin/gh_factory_reset.sh; do
+        _v=$(shipped_const "$ROOT/$_f" COLLECTOR_CONFIG)
+        t_eq "$_f writes the file the daemon reads" "$_daemon" "$_v"
+        # Not just the constant: any second hardcoded copy would be a path a packaging
+        # change leaves behind, and a factory reset that misses it keeps the old secrets.
+        _extra=$(grep -n 'goheishamon\.toml' "$ROOT/$_f" |
+            grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE '^[0-9]+:COLLECTOR_CONFIG=' |
+            sed -e 's/:.*//' | tr '\n' ' ')
+        t_eq "$_f names no other collector path outside comments" "" "$_extra"
+    done
+    _zig=$(shipped_const "$SRC/app.zig" default_config_path)
+    t_eq "manager/src/app.zig agrees with the daemon" "$_daemon" "$_zig"
+}
+
+case_layout_reset_artifact() {
+    t_start "layout: the owner reset wipes the artifact under the real directory"
+    W=$WORK/layout_reset
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    # The packaged layout, mirrored under the scratch root: /etc/config/goheishamon.toml
+    # rather than /etc/goheishamon.toml. A reset that hardcoded the wrong directory would
+    # write its result here and leave the owner's credentials where the collector reads.
+    mkdir -p "$W/etc/config"
+    COLLECTOR_CONFIG=$W/etc/config/goheishamon.toml
+    printf '%s\n' 'LogLevel = "info"' 'MqttServer = "192.0.2.1"' \
+        'MqttPass = "Old-Secret-Value-1"' 'EnableCommand = true' 'Readonly = false' \
+        >"$COLLECTOR_CONFIG"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    t_absent "the credential is gone from that artifact" "$COLLECTOR_CONFIG" "MqttPass"
+    t_present "the broker is cleared there" "$COLLECTOR_CONFIG" "MqttServer = \"\""
+    t_eq "the command channel is off there" "false" "$(toml_value "$COLLECTOR_CONFIG" EnableCommand)"
+    t_eq "and it is the only copy of that key" "1" "$(toml_count "$COLLECTOR_CONFIG" EnableCommand)"
+    t_present "the application's own keys still survive" "$COLLECTOR_CONFIG" "LogLevel = \"info\""
+    # The temp name the reset writes must not be left behind either: a `.reset` file in
+    # /etc/config holds the old credentials on a device whose filesystem failed mid-move.
+    t_not_exists "no half-written copy is left next to it" "$COLLECTOR_CONFIG.reset"
+}
+
+case_layout_wifi_sections() {
+    t_start "layout: the vendor scripts own anonymous wifi-iface sections, not wireless.wlan"
+    # Every shipped script that touches the radio, other than the manager's own three, has
+    # to agree on how the station is addressed: that is what the resolver keys on and what
+    # a factory reset has to clear.
+    _users=""
+    for _f in "$SCRIPTS"/*.sh; do
+        case "$(basename "$_f")" in gh_*) continue ;; esac
+        if grep -q 'wireless\.' "$_f"; then
+            _users="$_users $_f"
+        fi
+    done
+    _count=$(printf '%s\n' $_users | grep -c . | tr -d ' ')
+    if [ "$_count" -gt 2 ]; then
+        t_ok "$_count shipped scripts configure the radio"
+    else
+        t_bad "the radio layout is barely attested in the image" "$_count scripts"
+    fi
+    _named=0
+    for _f in $_users; do
+        _c=$(grep -c 'wireless\.wlan\.' "$_f")
+        _named=$((_named + _c))
+    done
+    t_eq "no shipped script addresses a named wireless.wlan section" "0" "$_named"
+    # Of those, the ones that configure an interface rather than the radio itself
+    # (wifi_enable.sh only clears wireless.radio0.disabled) all use the same form.
+    _iface=""
+    for _f in $_users; do
+        if grep -q 'wireless\.@wifi-iface\[' "$_f"; then
+            _iface="$_iface $_f"
+        fi
+    done
+    _itotal=$(printf '%s\n' $_users | grep -c . | tr -d ' ')
+    _inumber=$(printf '%s\n' $_iface | grep -c . | tr -d ' ')
+    _other=""
+    for _f in $_users; do
+        if ! grep -q 'wireless\.@wifi-iface\[' "$_f"; then
+            _other="$_other $(basename "$_f")"
+        fi
+    done
+    t_eq "the only shipped script that touches wireless without an interface section" \
+        " wifi_enable.sh" "$_other"
+    if [ "$_inumber" -gt 3 ]; then
+        t_ok "$_inumber of $_itotal shipped scripts address the station by index"
+    else
+        t_bad "the anonymous layout is barely attested" "$_inumber of $_itotal"
+    fi
+    # The binding, not the radio option, is what identifies the station: the image writes
+    # `network=wlan` and never an ifname, and the `wlan0` the rest of the scripts use is the
+    # netdev that binding produces (iw dev wlan0, wpa_supplicant-wlan0.conf).
+    _bind=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.network=wlan' $_users |
+        sed -e "s#$SCRIPTS/##" | sort | tr '\n' ' ')
+    t_eq "the station is bound to wlan by name in" \
+        "network_init.sh uci_wps_setting.sh wifi_init.sh wifi_startup.sh wps_mode.sh " "$_bind"
+    _iface=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.ifname=' $_users |
+        sed -e "s#$SCRIPTS/##" | tr '\n' ' ')
+    t_eq "no shipped script names the radio on a wifi-iface" "" "$_iface"
+    _sta=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.mode=sta' $_users |
+        sed -e "s#$SCRIPTS/##" | sort | tr '\n' ' ')
+    t_eq "and the station mode is what they set there" \
+        "network_init.sh uci_wps_setting.sh wifi_init.sh wifi_startup.sh wps_mode.sh " "$_sta"
+    # The same rule for the manager's own scripts: no phantom section, and the wireless
+    # configuration is only ever reached through an index. `wlan` remains a legitimate name
+    # on the netifd side, which is why gh_settings.sh may write network.wlan and must never
+    # write wireless.wlan.
+    for _f in gh_settings.sh gh_factory_reset.sh; do
+        _phantom=$(grep -n 'wireless\.wlan' "$SCRIPTS/$_f" |
+            grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+        t_eq "$_f never addresses a wireless.wlan section" "" "$_phantom"
+        _sel=$(grep -c 'wireless\.@wifi-iface\[' "$SCRIPTS/$_f")
+        if [ "$_sel" -gt 0 ]; then
+            t_ok "$_f reaches the radio through an indexed section ($_sel)"
+        else
+            t_bad "$_f addresses no wifi-iface section" "0 matches"
+        fi
+    done
+    t_present "gh_settings.sh still binds the wlan network the vendor uses" \
+        "$SCRIPTS/gh_settings.sh" 'network.$WLAN_NET=interface'
+    t_present "and keys its resolver on the same binding" "$SCRIPTS/gh_settings.sh" \
+        'if [ "$_net" = "$WLAN_NET" ]'
+    # Both scripts scan the same bounded range. If one of them stops at 4 and the other at
+    # 8, a station configured as the fifth section is written by one and missed by the
+    # reset, and the device then comes back with the previous owner's network.
+    t_eq "the two scripts scan the same number of sections" \
+        "$(shipped_const "$SCRIPTS/gh_settings.sh" WLAN_MAX_SECTIONS)" \
+        "$(shipped_const "$SCRIPTS/gh_factory_reset.sh" WLAN_MAX_SECTIONS)"
+}
+
+case_reset_strips_every_section() {
+    t_start "reset: every wireless section loses its material, not just the first"
+    W=$WORK/reset_wifi
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    log() { printf '%s\n' "$1" >>"$W/log"; }
+    : >"$W/log"
+    # The layout the reset must survive: the owner's access point listed first, the
+    # station second, and a passphrase in both. The stub answers reads from this
+    # description, so the script has to find the sections the way UCI would.
+    printf '%s\n' \
+        'wireless.@wifi-iface[0]=wifi-iface' \
+        'wireless.@wifi-iface[0].ifname=wlan1' \
+        'wireless.@wifi-iface[0].ssid=Owner-Home' \
+        'wireless.@wifi-iface[0].key=Owner-AP-Passphrase-3' \
+        'wireless.@wifi-iface[1]=wifi-iface' \
+        'wireless.@wifi-iface[1].ifname=wlan0' \
+        'wireless.@wifi-iface[1].network=wlan' \
+        'wireless.@wifi-iface[1].mode=sta' \
+        'wireless.@wifi-iface[1].ssid=GHM-Lab' \
+        'wireless.@wifi-iface[1].key=Station-Passphrase-2' >"$UCI_DB"
+    printf 'network-option=Station-Passphrase-2\n' >>"$UCI_DB"
+    touch "$RUN_WPA_CONF"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    for _i in 0 1; do
+        t_present "section $_i is disabled" "$W/uci" "uci set wireless.@wifi-iface[$_i].disabled=1"
+        t_present "and its ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].ssid"
+        t_present "and its key is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].key"
+        t_present "and its psk alias is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].psk"
+    done
+    t_not_exists "the supplicant's runtime copy is gone" "$RUN_WPA_CONF"
+    # A reset that echoed the passphrase into its own log or report would trade one secret
+    # for another: those files are readable by the manager and end up in the transcript.
+    # `uci.db` is the description of the device's own configuration — the thing being
+    # cleared, written by this case and never by the script — so it is excluded.
+    _leaks=$(grep -rl 'Owner-AP-Passphrase-3\|Station-Passphrase-2' "$W" 2>/dev/null |
+        sed -e "s#$W/##" -e '/^uci\.db$/d' | sort | tr '\n' ' ')
+    t_eq "no passphrase was written anywhere by the reset" "" "$_leaks"
+    t_present "the log counts what it cleared without naming it" "$W/log" \
+        "wireless: 2 section(s) disabled and stripped"
+}
+
+case_usb_apply_missing_manager() {
+    t_start "usb: with no manager there is no import, and the script says so"
+    usb_apply_setup "$WORK/usb_nomanager"
+    MANAGER_BIN=$W/bin/not-installed
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 0
+    }
+    bundle_write "$W/bundle" 'ghm-bundle v=2' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    check_bundle "$W/bundle" >/dev/null 2>&1
+    apply_bundle "$W/bundle"
+    t_eq "the import step fails loudly" 1 "$?"
+    t_present "the log says nothing was imported" "$W/log" "nothing was imported"
+    t_absent "and it is not worded as a choice that worked" "$W/log" "SKIP"
+    t_absent "no export was prepared for an import that cannot run" "$W/uci" "prepare_export_dir"
+    t_not_exists "no physical witness is left for an import that cannot run" "$W/witness"
+}
+
+# --------------------------------------------------------------------------
+# usb_recovery.sh: power sequencing, the bound, and what a run may claim
+# --------------------------------------------------------------------------
+
+case_usb_recovery_led() {
+    t_start "buttons: the USB gesture reports what happened to the device"
+    W=$WORK/usb_led
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/check_buttons.sh"
+    stub_core
+    LOG=$W/log
+    logger() {
+        if [ "$1" = "-t" ]; then
+            shift 2
+        fi
+        printf 'log %s\n' "$*" >>"$LOG"
+    }
+    led_red() { printf 'led_red\n' >>"$TX"; }
+    led_green() { printf 'led_green\n' >>"$TX"; }
+    led_yellow() { printf 'led_yellow\n' >>"$TX"; }
+    led_blue() { printf 'led_blue\n' >>"$TX"; }
+    led_off() { printf 'led_off\n' >>"$TX"; }
+    led_blink() { printf 'led_blink %s\n' "$1" >>"$TX"; }
+    sleep() { printf 'sleep %s\n' "$1" >>"$TX"; }
+
+    # The handler has to name the script through a variable, or there is no way to test the
+    # outcomes on a host without replacing a file under /usr/bin.
+    t_present "the recovery script is a variable" "$SCRIPTS/check_buttons.sh" \
+        'USB_RECOVERY_SCRIPT='
+    _hard=$(grep -n '^[[:space:]]*/usr/bin/usb_recovery.sh' "$SCRIPTS/check_buttons.sh" |
+        sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "and it is never invoked by a hardcoded path" "" "$_hard"
+
+    _fake=$W/fake-usb.sh
+    USB_RECOVERY_SCRIPT="$_fake"
+    fake_usb_exit() {
+        printf '#!/bin/sh\nexit %s\n' "$1" >"$_fake"
+        chmod 755 "$_fake"
+    }
+
+    # exit 0 — a bundle was imported: the device changed.
+    : >"$TX"
+    : >"$LOG"
+    fake_usb_exit 0
+    action_usb_recovery
+    t_eq "an imported bundle is a success" 0 "$?"
+    t_present "shown as the success blink" "$TX" "led_blink led_green"
+    t_absent "and not as a warning" "$TX" "led_yellow"
+    t_present "the log says the device changed" "$LOG" "imported a provisioning bundle"
+
+    # exit 7 — the stick was read and nothing was applied. This is the case the operator
+    # actually hits with a settings.txt on this build, and it used to be green.
+    : >"$TX"
+    : >"$LOG"
+    fake_usb_exit 7
+    action_usb_recovery
+    # The handler does not flatten this to success: exit 7 is how the log and any caller
+    # downstream distinguish "read the stick" from "changed the device". What has to change is
+    # the operator-facing signal, which used to be a green blink.
+    t_eq "the distinct code reaches the caller" 7 "$?"
+    t_present "it is shown in yellow: read, not applied" "$TX" "led_blink led_yellow"
+    t_absent "and never with the success blink" "$TX" "led_blink led_green"
+    t_absent "nor as a failure" "$TX" "led_red"
+    t_present "the log says the stick was validated only" "$LOG" "validated only"
+    t_absent "the operator is never told the recovery succeeded" "$LOG" "completed successfully"
+
+    # exit 2/4/6 — nothing on the stick reached the device.
+    for _code in 2 4 5 6; do
+        : >"$TX"
+        : >"$LOG"
+        fake_usb_exit $_code
+        action_usb_recovery
+        _rc=$?
+        t_eq "exit $_code is passed on as a failure" "$_code" "$_rc"
+        t_present "and shown in red" "$TX" "led_red"
+        t_absent "never as success" "$TX" "led_blink led_green"
+        t_present "the log carries the code" "$LOG" "exit $_code"
+    done
+
+    # The handler must not claim anything about a script that is not there: on this image
+    # usb_recovery.sh is in RootFS but the manager it needs is not, so both the missing-file
+    # and the missing-importer outcomes have to be visible.
+    : >"$TX"
+    : >"$LOG"
+    USB_RECOVERY_SCRIPT=$W/not-installed.sh
+    action_usb_recovery
+    t_eq "a missing recovery script is a failure" 1 "$?"
+    t_present "named as such in the log" "$LOG" "not found or not executable"
+    t_present "and shown in red" "$TX" "led_red"
+
+    # The exit codes the handler branches on must be the ones the script documents, or the
+    # two files drift apart exactly as the path constants did.
+    _documented=$(grep -oE '^#[[:space:]]+[0-9]+ =' "$SCRIPTS/usb_recovery.sh" |
+        grep -oE '[0-9]+')
+    t_eq "the header table lists 0 through 7" "0 1 2 3 4 5 6 7" \
+        "$(printf '%s\n' $_documented | sort -un | paste -sd' ' -)"
+    _undocumented=""
+    for _c in $(grep -nE 'exit [0-9]+' "$SCRIPTS/usb_recovery.sh" |
+        grep -v '^[0-9]*:[[:space:]]*#' | grep -oE 'exit [0-9]+' | awk '{print $2}' |
+        sort -un); do
+        if printf '%s\n' "$_documented" | grep -qx "$_c"; then
+            t_ok "exit $_c is documented and handled"
+        else
+            _undocumented="$_undocumented $_c"
+        fi
+    done
+    t_eq "nothing exits with a code the header does not document" "" "$_undocumented"
+    _branches=$(grep -oE '^[[:space:]]+[0-9]+\)' "$SCRIPTS/check_buttons.sh" | grep -oE '[0-9]+')
+    for _c in 0 7; do
+        if printf '%s\n' "$_branches" | grep -qx "$_c"; then
+            t_ok "the handler branches on exit $_c by name"
+        else
+            t_bad "the handler does not branch on exit $_c" ""
+        fi
+    done
+}
+
+# Stubs for driving main() as a whole. Nothing here reaches /dev, /sys or the real mount
+# table: the lock is a directory in the scratch tree, the GPIO writes are transcript lines,
+# and the mount is a model — a file with /proc/mounts' columns plus a directory whose contents
+# appear when it says something is mounted and disappear when it says it is not. That is what
+# lets the real usb_mount and usb_umount run here, because which mount this invocation owns is
+# the thing that has to be tested, and overriding them would test nothing.
+fake_mount_add() {
+    printf '%s %s %s %s 0 0\n' "$1" "$2" "$3" "$4" >>"$MOUNTS_FILE"
+}
+
+fake_mount_remove() {
+    _keep=$(awk -v m="$1" '$2 != m' "$MOUNTS_FILE" 2>/dev/null)
+    if [ -n "$_keep" ]; then
+        printf '%s\n' "$_keep" >"$MOUNTS_FILE"
+    else
+        : >"$MOUNTS_FILE"
+    fi
+}
+
+# What the fake kernel has at a path, as `source options`.
+fake_mount_at() {
+    awk -v m="$1" '$2 == m { print $1 " " $4; exit }' "$MOUNTS_FILE"
+}
+
+# Puts a file on the stick. It becomes visible only once the stick is mounted.
+stick_put() {
+    _f=$1
+    shift
+    mkdir -p "$STICK"
+    printf '%s\n' "$@" >"$STICK/$_f"
+}
+
+# Tells the presence probe that a stick is there. The probe's own bound and its ordering
+# against the power are tested by case_usb_power_order with the real function; a host test
+# cannot make a block device appear.
+stick_present() {
+    check_usb_present() {
+        printf 'check_usb_present\n' >>"$TX"
+        return 0
+    }
+}
+
+usb_run_setup() {
+    W=$1
+    shift
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/usb_recovery.sh"
+    USB_MOUNT=$W/mnt/gh-recovery
+    USB_LOCK=$W/lock
+    USB_DEV=$W/stick-dev
+    MOUNTS_FILE=$W/mounts
+    STICK=$W/stickfs
+    IDENTITY_DIR=$W/identity
+    MANAGER_BIN=$W/bin/no-manager
+    ENROLL_OUT=$W/enroll.out
+    WITNESS_FILE=$W/witness
+    WITNESS_SEQ_FILE=$W/seq
+    mkdir -p "$W/identity" "$W/bin" "$STICK"
+    : >"$MOUNTS_FILE"
+    printf '%s\n' "$DEV_ID" >"$W/identity/device-id"
+    stub_core
+    log_msg() { printf 'log %s\n' "$1" >>"$TX"; }
+    usb_power_on() { printf 'usb_power_on\n' >>"$TX"; }
+    usb_power_off() { printf 'usb_power_off\n' >>"$TX"; }
+    sleep() { printf 'sleep %s\n' "$1" >>"$TX"; }
+    # A model of mount(8), not a stub: the whole point of the ownership rules is what the
+    # kernel's table says after a mount or a remount, so `mount` and `umount` update a fake
+    # /proc/mounts and move the stick's contents in and out of the mount point the way a real
+    # mount hides and restores a directory. That lets the real usb_mount, usb_umount and
+    # prepare_export_dir run here.
+    mount() {
+        printf 'mount %s\n' "$*" >>"$TX"
+        if [ -n "${MOUNT_RC:-}" ]; then
+            return "$MOUNT_RC"
+        fi
+        _all="$*"
+        _dev=""
+        _mp=""
+        _skip=""
+        for _a in "$@"; do
+            if [ -n "$_skip" ]; then
+                _skip=""
+                continue
+            fi
+            case "$_a" in
+                -o | -t)
+                    _skip=1
+                    continue
+                    ;;
+                -*) continue ;;
+            esac
+            if [ -z "$_dev" ]; then _dev="$_a"; fi
+            _mp="$_a"
+        done
+        if [ "$_dev" = "$_mp" ]; then
+            # One operand only: mounting by mount point, or a remount. The device is whatever
+            # the table already has there.
+            _dev=$(fake_mount_at "$_mp" | cut -d' ' -f1)
+        fi
+        [ -n "$_dev" ] || _dev=$USB_DEV
+        _opts=ro,noexec,nodev,nosuid
+        case "$_all" in
+            *remount,rw*) _opts=rw,noexec,nodev,nosuid ;;
+            *remount,ro*) _opts=ro,noexec,nodev,nosuid ;;
+        esac
+        # MOUNT_OPTS makes the fake kernel ignore what was asked for: the case where a
+        # filesystem accepts the mount and not the flags.
+        if [ -n "${MOUNT_OPTS:-}" ]; then
+            _opts=$MOUNT_OPTS
+        fi
+        case "$_all" in
+            *remount*)
+                fake_mount_remove "$_mp"
+                fake_mount_add "$_dev" "$_mp" vfat "$_opts"
+                return 0
+                ;;
+        esac
+        fake_mount_remove "$_mp"
+        fake_mount_add "$_dev" "$_mp" vfat "$_opts"
+        mkdir -p "$_mp" || return 1
+        if [ -d "$STICK" ]; then
+            mv "$STICK"/* "$_mp"/ 2>/dev/null
+        fi
+        return 0
+    }
+    umount() {
+        printf 'umount %s\n' "$*" >>"$TX"
+        if [ -n "${UMOUNT_RC:-}" ]; then
+            return "$UMOUNT_RC"
+        fi
+        _mp=""
+        for _a in "$@"; do
+            case "$_a" in
+                -*) continue ;;
+            esac
+            _mp="$_a"
+        done
+        # A tripwire for the one mistake that would matter on a build host: unmounting a path
+        # this case did not create.
+        case "$_mp" in
+            "$W"/*) ;;
+            *)
+                printf 'DANGER umount-outside %s\n' "$_mp" >>"$TX"
+                return 1
+                ;;
+        esac
+        fake_mount_remove "$_mp"
+        mkdir -p "$STICK"
+        mv "$_mp"/* "$STICK"/ 2>/dev/null
+        rm -rf "$_mp"
+        return 0
+    }
+    : >"$TX"
+}
+
+# Position of the first line matching a pattern in the transcript (0 when absent).
+tx_line() { grep -n "$1" "$TX" 2>/dev/null | head -n 1 | cut -d: -f1; }
+
+case_usb_power_order() {
+    t_start "usb: the port is powered before the stick is probed, within a bound"
+    usb_run_setup "$WORK/usb_absent"
+    # No device ever appears: the probe must wait, bounded, and then give up.
+    ( main )
+    _rc=$?
+    _p=$(tx_line '^usb_power_on$')
+    _s=$(tx_line '^sleep ')
+    t_eq "an absent stick is still exit 2" 2 "$_rc"
+    t_present "the run says it powered the port" "$TX" "usb_power_on"
+    _n=$(grep -c '^sleep ' "$TX")
+    t_eq "the probe is bounded by USB_PROBE_TRIES" "$(( (USB_PROBE_TRIES - 1) * USB_PROBE_DELAY ))" "$((_n * USB_PROBE_DELAY))"
+    if [ -n "$_p" ] && [ -n "$_s" ] && [ "$_p" -lt "$_s" ]; then
+        t_ok "the port is powered before the first probe"
+    else
+        t_bad "the probe ran before the port was powered" "power=$_p first-sleep=$_s"
+    fi
+    t_absent "an absent stick is never mounted" "$TX" "mount -t vfat"
+    t_present "the log says which case it was" "$TX" "no device on the powered port"
+}
+
+case_usb_cleanup() {
+    t_start "usb: every way out puts the port and the lock back"
+    usb_run_setup "$WORK/usb_mountfail"
+    # A stick that is there: the probe is told so, and the mount then fails, which is the
+    # earliest path that leaves the port powered and the lock held.
+    stick_present
+    MOUNT_RC=1
+    ( main )
+    _rc=$?
+    t_eq "a mount failure is exit 4" 4 "$_rc"
+    _p=$(tx_line '^usb_power_on$')
+    _c=$(tx_line '^check_usb_present$')
+    if [ -n "$_p" ] && [ -n "$_c" ] && [ "$_p" -lt "$_c" ]; then
+        t_ok "power comes before the probe on this path too"
+    else
+        t_bad "the probe ran before the port was powered" "power=$_p probe=$_c"
+    fi
+    t_present "the trap turned the port back off" "$TX" "usb_power_off"
+    t_absent "and a mount it never made is not taken down" "$TX" "umount "
+    t_not_exists "and the lock directory is gone" "$W/lock"
+    t_not_exists "with the mount point removed again, since this run made it" "$W/mnt/gh-recovery"
+}
+
+case_usb_import_cannot_happen() {
+    t_start "usb: an import that cannot happen is a failed run, not a green LED"
+    usb_run_setup "$WORK/usb_nomgr"
+    # The manager is not installed — which is the state of this image today. The stick and
+    # its bundle are otherwise perfect, so the only thing missing is the importer.
+    stick_present
+    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'hostname=ghm-test' "device=$DEV_ID" \
+        "admin_password=$DEV_PW"
+    ( main )
+    _rc=$?
+    t_eq "the run fails" 6 "$_rc"
+    t_present "the log names the missing manager" "$TX" "not installed"
+    t_present "and says nothing was imported" "$TX" "nothing was imported"
+    t_present "the summary calls it a failure, not a completion" "$TX" "the bundle was not imported"
+    t_absent "the run never claims success" "$TX" "completed"
+    t_not_exists "no witness was written for an import that did not run" "$W/witness"
+    t_present "the mount it did make is taken down" "$TX" "umount "
+    t_present "cleanup still happened" "$TX" "usb_power_off"
+}
+
+case_usb_settings_not_applied() {
+    t_start "usb: a settings.txt stick is a run that applied nothing, and exits as one"
+    usb_run_setup "$WORK/usb_settings"
+    stick_present
+    stick_put settings.txt 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1'
+    ( main )
+    _rc=$?
+    # The number is the whole point: check_buttons.sh and nextboot.sh branch on it, and an
+    # exit 0 here is what used to be reported to the operator as a completed recovery.
+    t_eq "a stick that changed nothing is not reported as success" 7 "$_rc"
+    t_present "the log says the file was not applied" "$TX" "settings.txt NOT APPLIED"
+    t_present "and the summary says nothing was applied" "$TX" "applied NOTHING"
+    t_absent "it never claims the recovery succeeded" "$TX" "completed"
+    t_present "the mount this run made is taken down" "$TX" "umount "
+    # The stick's passphrase must not have made it out of the stick at all — which is exactly
+    # what an "import" that was never implemented used to promise.
+    _hits=$(grep -rl 'A-Secret-Passphrase-1' "$W" 2>/dev/null | sed -e "s#$W/##" | sort |
+        tr '\n' ' ')
+    t_eq "it survives only on the stick" "stickfs/settings.txt " "$_hits"
+}
+
+case_usb_bundle_applied() {
+    t_start "usb: exit 0 means an actually imported bundle, not a validated one"
+    usb_run_setup "$WORK/usb_enrol"
+    stick_present
+    MANAGER_BIN=$W/bin/manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "enroll: ok"' \
+        >"$W/bin/manager"
+    chmod 755 "$W/bin/manager"
+    GHM_TX=$W/uci
+    export GHM_TX
+    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'intent=enrol' "device=$DEV_ID" \
+        'hostname=ghm-test' \
+        'ssh_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm ghm@laptop'
+    ( main )
+    _rc=$?
+    t_eq "a bundle the manager accepted is success" 0 "$_rc"
+    t_present "the manager was asked to import it" "$TX" "manager enroll --bundle"
+    t_present "the log names the file it imported" "$TX" "Bundle imported from ghm-bundle.txt"
+    t_present "and says the device changed" "$TX" "a provisioning bundle was imported"
+    _n=$(grep -c '^mount -o remount' "$TX")
+    t_eq "an enrol bundle never needs a writable stick" 0 "$_n"
+    t_present "cleanup unmounted the stick" "$TX" "umount "
+}
+
+# --------------------------------------------------------------------------
+# usb_recovery.sh: mount ownership
+#
+# /mnt/usb was the shared name: the vendor scripts (usb_mount.sh, usbupd.sh,
+# specify_ssid_connect.sh) mount there with none of the checks in usb_recovery.sh, so a run
+# that accepted whatever was already mounted could read a stick it never validated, export a
+# recovery credential onto somebody else's filesystem, and unmount it out from under them on a
+# path where it had mounted nothing. These cases drive the real usb_mount, usb_umount and
+# prepare_export_dir against a modelled mount table.
+# --------------------------------------------------------------------------
+
+case_usb_foreign_mount() {
+    t_start "usb: a mount this run did not make is neither used nor taken down"
+    usb_run_setup "$WORK/usb_foreign"
+    stick_present
+    # Something else already has this directory mounted, from another device, read-write.
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    printf 'someone else\n' >"$_mp/settings.txt"
+    fake_mount_add /dev/sdb1 "$_mp" vfat rw,nodiratime
+
+    ( main )
+    _rc=$?
+    t_eq "the run refuses rather than reading it" 4 "$_rc"
+    t_present "and says the mount is not this run's" "$TX" "not using it, not unmounting it"
+    t_absent "it never asks the kernel to unmount it" "$TX" "umount "
+    t_present "the foreign entry is still in the table" "$MOUNTS_FILE" "/dev/sdb1"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and nothing else was remounted in its place" "/dev/sdb1 rw,nodiratime" "$_line"
+    _hits=$(grep -rl 'someone else' "$W" 2>/dev/null | wc -l | tr -d ' ')
+    t_eq "the foreign content was not moved or deleted" 1 "$_hits"
+    t_absent "nothing was read off it" "$TX" "settings.txt NOT APPLIED"
+    t_present "the port is still powered back off" "$TX" "usb_power_off"
+}
+
+case_usb_adopt_leftover() {
+    t_start "usb: the leftovers of a killed run are adopted, read, then taken down"
+    usb_run_setup "$WORK/usb_adopt"
+    stick_present
+    # A run that was killed before its EXIT trap (SIGKILL runs no traps) leaves the stick
+    # mounted by the device this script would have mounted, read-only and hardened. Refusing
+    # here would wedge USB recovery until a reboot, so it is adopted — and ownership recorded,
+    # which is what makes the cleanup allowed to unmount it.
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    printf '%s\n' 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1' >"$_mp/settings.txt"
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,loop
+
+    ( main )
+    _rc=$?
+    t_eq "the stick is read and nothing is applied" 7 "$_rc"
+    t_present "the log says the mount was adopted, not assumed" "$TX" "Adopting the mount"
+    t_present "settings.txt was seen on it" "$TX" "settings.txt NOT APPLIED"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and the trap took it down again" "" "$_line"
+}
+
+case_usb_unhardened_mount() {
+    t_start "usb: a mount that did not take the hardening flags is not kept"
+    usb_run_setup "$WORK/usb_hard"
+    stick_present
+    stick_put settings.txt 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1'
+    # The filesystem is accepted and the flags are not: exactly the case where trusting the
+    # exit status of mount(8) would let executable, device-bearing, writable media into a
+    # read-only, noexec pipeline.
+    MOUNT_OPTS=rw
+
+    ( main )
+    _rc=$?
+    t_eq "the run fails rather than reading it" 4 "$_rc"
+    t_present "the log says the mount is not hardened as asked" "$TX" "not read-only and hardened"
+    t_present "and it unmounts the mount it did make" "$TX" "umount "
+    _line=$(fake_mount_at "$W/mnt/gh-recovery")
+    t_eq "leaving nothing mounted behind it" "" "$_line"
+    t_absent "the stick's contents were never processed" "$TX" "settings.txt NOT APPLIED"
+}
+
+case_export_needs_owned_mount() {
+    t_start "usb: the handout remount only ever touches this run's mount"
+    usb_run_setup "$WORK/usb_export"
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    fake_mount_add /dev/sdb1 "$_mp" vfat ro,noexec,nodev,nosuid
+
+    # A mount this run did not make, however well hardened, is not its to make writable.
+    USB_MOUNT_OWNED=0
+    prepare_export_dir
+    t_eq "remounting it read-write is refused" 1 "$?"
+    t_absent "and no remount is even attempted" "$TX" "mount -o remount"
+
+    # Now the same mount, adopted by this run because the source and flags match.
+    fake_mount_remove "$_mp"
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid
+    USB_MOUNT_OWNED=1
+    prepare_export_dir
+    t_eq "an owned mount is made writable for the handout" 0 "$?"
+    t_present "with the hardening flags kept in the request" "$TX" "remount,rw,noexec,nodev,nosuid"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and the table now says read-write" "$USB_DEV rw,noexec,nodev,nosuid" "$_line"
+
+    # And a remount the kernel accepted without the flags is not believed.
+    fake_mount_remove "$_mp"
+    fake_mount_add "$USB_DEV" "$_mp" vfat rw
+    MOUNT_OPTS=rw
+    USB_MOUNT_OWNED=1
+    prepare_export_dir
+    t_eq "a writable mount without noexec is refused" 1 "$?"
+}
+
+case_layout_nextboot_imports_nothing() {
+    t_start "layout: the boot provisioning script cannot install a configuration from USB"
+    # `make enable-nextboot` copies this file to /etc/gh/nextboot.sh, which rc.local runs as
+    # root on the next boot. Whatever it does to a device is what a flashed image does.
+    _nb=$ROOT/OS/RootFS/etc/gh/nextboot.sh.disabled
+    _copy=$(grep -n 'settings\.txt' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "the stick's settings file is mentioned nowhere but a comment" "" "$_copy"
+    _writes=$(grep -n 'goheishamon\.toml' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "and neither is the collector's configuration" "" "$_writes"
+    t_present "the stick is handed to the hardened reader" "$_nb" "/usr/bin/usb_recovery.sh"
+    # The log line has to carry the difference between a bundle that was imported and a stick
+    # that was only validated, because this run is the one nobody is watching with buttons in
+    # hand; a person reading the boot log later is deciding whether the device is configured.
+    t_present "an applied bundle is reported as applied" "$_nb" "was imported and applied"
+    t_present "and a validated-only stick is reported as that" "$_nb" "validated only"
+    _success_words=$(grep -n 'recovery completed\|completed successfully' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "nothing in the file says a run completed without saying what it did" "" \
+        "$_success_words"
+    # Not one line of unmounting: the fallback this file used to keep was `umount /mnt/usb`
+    # whenever anything happened to be mounted there, which is a boot script taking down a
+    # filesystem it never mounted and that the vendor scripts may still be reading.
+    _umount=$(grep -n 'umount' "$_nb" | grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' |
+        tr '\n' ' ')
+    t_eq "it unmounts nothing itself" "" "$_umount"
+    _cmd=$(grep -n 'EnableCommand' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "the command channel is named nowhere outside a comment" "" "$_cmd"
+}
+
+case_layout_mount_is_private() {
+    t_start "layout: USB recovery stages at a mount point of its own"
+    # The shared name is what makes a mount dangerous: other scripts in the image mount
+    # removable media at /mnt/usb with none of the checks in usb_recovery.sh, so a run that
+    # used that name could read content it never validated, write a recovery credential onto
+    # somebody else's filesystem, or take their mount away.
+    _usb=$SCRIPTS/usb_recovery.sh
+    _assign=$(grep -n '^[[:space:]]*USB_MOUNT=' "$_usb" | wc -l | tr -d ' ')
+    t_eq "the staging point is assigned exactly once" 1 "$_assign"
+    _val=$(grep -m1 '^[[:space:]]*USB_MOUNT=' "$_usb" | cut -d= -f2- | tr -d '"')
+    t_eq "and it is not the vendor path" "/mnt/gh-recovery" "$_val"
+    _vendor=$(grep -n '^[^#]*"/mnt/usb"' "$_usb" | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "usb_recovery.sh never names the vendor path outside a comment" "" "$_vendor"
+    # Ownership is what gates the two destructive actions, so both must ask it. The behaviour
+    # itself is tested by case_usb_foreign_mount and case_export_needs_owned_mount; this only
+    # stops a later edit from dropping the check without a test noticing.
+    for _fn in usb_umount prepare_export_dir; do
+        _body=$(sed -n "/^$_fn()/,/^}/p" "$_usb")
+        if printf '%s' "$_body" | grep -qF 'USB_MOUNT_OWNED'; then
+            t_ok "$_fn is gated on mount ownership"
+        else
+            t_bad "$_fn no longer asks who owns the mount" \
+                "extracted $(printf '%s\n' "$_body" | wc -l | tr -d ' ') lines"
+        fi
+    done
+    # And the mount is believed only from the kernel's own table, never from the exit status
+    # of the tool that asked for it.
+    t_present "the table it reads is the kernel's" "$_usb" "MOUNTS_FILE=/proc/mounts"
+    _checks=$(grep -c 'usb_mount_state' "$_usb")
+    if [ "$_checks" -ge 5 ]; then
+        t_ok "mount state is re-checked, not assumed ($_checks uses)"
+    else
+        t_bad "mount state is checked once at most" "uses=$_checks"
+    fi
+    t_present "flags are verified, not trusted" "$_usb" "usb_mount_flags_ok"
 }
 
 # --------------------------------------------------------------------------
@@ -1217,6 +2378,69 @@ sequence"
     write_witness wps-5s
     t_eq "a device without a boot id writes no witness" 1 "$?"
     t_not_exists "and nothing was left behind" "$W2/witness"
+}
+
+case_buttons_side_switch_inert() {
+    t_start "buttons: the firmware side switch is inert until the board is validated"
+    W=$WORK/side_switch
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/check_buttons.sh"
+    stub_core
+    LOG=$W/log
+    logger() {
+        # The button handler logs as `logger -t check_buttons "…"`, so the message is the
+        # third argument, not the first.
+        if [ "$1" = "-t" ]; then
+            shift 2
+        fi
+        printf 'log %s\n' "$*" >>"$LOG"
+    }
+    led_red() { printf 'led_red\n' >>"$TX"; }
+    led_green() { printf 'led_green\n' >>"$TX"; }
+    led_off() { printf 'led_off\n' >>"$TX"; }
+    led_blink() { printf 'led_blink %s\n' "$1" >>"$TX"; }
+    : >"$TX"
+    : >"$LOG"
+
+    t_eq "the packaged image does not claim a validated A/B switch" 0 \
+        "$FIRMWARE_SIDE_SWITCH_VALIDATED"
+    # The guard has to come first in the file, not just first in the function's execution:
+    # a status read added above it would be a call to a vendor flash utility from a build
+    # that has no business making one.
+    _guard=$(grep -n 'FIRMWARE_SIDE_SWITCH_VALIDATED" != "1"' "$SCRIPTS/check_buttons.sh" |
+        head -n 1 | cut -d: -f1)
+    _call=$(grep -n '^\s*fwupdate ' "$SCRIPTS/check_buttons.sh" | head -n 1 | cut -d: -f1)
+    if [ -n "$_guard" ] && [ -n "$_call" ] && [ "$_guard" -lt "$_call" ]; then
+        t_ok "the gate ($_guard) is above the first fwupdate call ($_call)"
+    else
+        t_bad "the side switch can reach fwupdate before it is gated" "guard=$_guard call=$_call"
+    fi
+
+    action_side_switch
+    _rc=$?
+    t_eq "the gesture refuses" 1 "$_rc"
+    t_absent "it does not even read the firmware status" "$W/uci" "fwupdate"
+    t_absent "it does not switch sides" "$W/uci" "DANGER fwupdate sw"
+    t_absent "and it does not reboot the device" "$W/uci" "DANGER reboot"
+    t_present "the log says the gesture was not performed" "$LOG" "NOT PERFORMED"
+    t_present "and names what is missing" "$LOG" "not validated on this board"
+    t_present "the operator still sees that something was refused" "$W/uci" "led_blink"
+    t_absent "and the refused run leaves no destructive marker at all" "$W/uci" "DANGER"
+
+    # What the gate is holding back. With the constant flipped, the same code path does
+    # reach the vendor tool — which is the point: enabling this is a board-validation
+    # decision recorded in docs/m3-config-recovery.md, not a state to be reached by
+    # accident. The calls land on the tripwire stub, never on flash.
+    FIRMWARE_SIDE_SWITCH_VALIDATED=1
+    : >"$TX"
+    : >"$LOG"
+    action_side_switch
+    t_eq "and it is the gate alone that stops it" 0 "$?"
+    t_present "unmasked, the path reads the status" "$W/uci" "DANGER fwupdate"
+    t_present "then switches the side" "$W/uci" "DANGER fwupdate sw"
+    t_present "and reboots" "$W/uci" "DANGER reboot"
 }
 
 # --------------------------------------------------------------------------
@@ -1945,7 +3169,43 @@ $_t
         done
     done
 
-    # Only the access point script maintains a state file; the loop covers both so a
+    # The legacy OSCommand channel must be unreachable from any configuration these two
+    # scripts can produce: `EnableCommand` is written false and never true, and every key
+    # either script pins for itself is also in the strip pattern it applies to the file it
+    # is rewriting. Without that second half, the pinned line and a preserved copy of the
+    # old one would both end up in the TOML, which the collector cannot parse.
+    for _s in gh_settings.sh gh_factory_reset.sh; do
+        if grep -qF "printf 'EnableCommand = false" "$SCRIPTS/$_s"; then
+            t_ok "$_s pins EnableCommand off"
+        else
+            t_bad "$_s does not pin EnableCommand" "$_s writes the collector's TOML"
+        fi
+        if grep -qF "printf 'EnableCommand = true" "$SCRIPTS/$_s"; then
+            t_bad "$_s can write EnableCommand = true" "the OSCommand channel is root over MQTT"
+        else
+            t_ok "$_s never writes EnableCommand = true"
+        fi
+        _strip=$(grep '^MANAGED_KEYS=' "$SCRIPTS/$_s" | head -n 1)
+        for _k in $(grep -oE "printf '[A-Za-z_]+ = " "$SCRIPTS/$_s" |
+            sed -e "s/printf '//" -e 's/ = //' | sort -u); do
+            case "$_strip" in
+                *"$_k"*) t_ok "$_s strips the key it writes: $_k" ;;
+                *) t_bad "$_s writes $_k without stripping it" "duplicate key in the collector TOML" ;;
+            esac
+        done
+    done
+    # The list the parser drops carry-through keys against is the same list the writer
+    # pins; a key added to one and not the other would be written twice.
+    for _k in $(grep '^PINNED_KEYS=' "$SCRIPTS/gh_settings.sh" | sed -e "s/.*='//" -e "s/'//" |
+        tr ' ' '\n'); do
+        if grep -qF "printf '$_k = " "$SCRIPTS/gh_settings.sh"; then
+            t_ok "gh_settings.sh pins a value for the dropped carry-through key $_k"
+        else
+            t_bad "gh_settings.sh drops $_k but never writes it" "the key would vanish from the file"
+        fi
+    done
+
+    # Only the access point script maintains a state file; the loop covers both so a loop covers both so a
     # second one that ever grows a state file is checked by the same rule.
     for _s in gh_recovery_ap.sh gh_settings.sh; do
         for _t in $(grep -hE '^[[:space:]]*write_state ' "$SCRIPTS/$_s" |
@@ -2016,6 +3276,14 @@ run_case case_settings_restore
 run_case case_settings_mqtt
 run_case case_settings_mqtt_tls_no_anchor
 run_case case_settings_mqtt_restore
+run_case case_settings_mqtt_writable_keeps_command_off
+run_case case_settings_mqtt_record_cannot_reenable
+run_case case_settings_mqtt_restore_cannot_reenable
+run_case case_wifi_shipped_layout
+run_case case_wifi_ifname_variants
+run_case case_wifi_no_section
+run_case case_wifi_ambiguous
+run_case case_wifi_ap_not_the_station
 run_case case_ap_no_witness
 run_case case_ap_wrong_boot
 run_case case_ap_stale
@@ -2034,8 +3302,20 @@ run_case case_reset
 run_case case_reset_only_managed_keys
 run_case case_reset_missing_files
 run_case case_buttons_witness
+run_case case_buttons_side_switch_inert
+run_case case_usb_recovery_led
 run_case case_usb_bundle
 run_case case_usb_apply
+run_case case_usb_apply_missing_manager
+run_case case_usb_power_order
+run_case case_usb_cleanup
+run_case case_usb_import_cannot_happen
+run_case case_usb_settings_not_applied
+run_case case_usb_bundle_applied
+run_case case_usb_foreign_mount
+run_case case_usb_adopt_leftover
+run_case case_usb_unhardened_mount
+run_case case_export_needs_owned_mount
 run_case case_executed_guard
 run_case case_update_no_argv
 run_case case_update_unknown_verb
@@ -2051,6 +3331,12 @@ run_case case_update_restore_happy
 run_case case_update_restore_missing_factory
 run_case case_update_busy
 run_case case_update_rom_never_written
+run_case case_layout_collector_config
+run_case case_layout_reset_artifact
+run_case case_layout_wifi_sections
+run_case case_layout_nextboot_imports_nothing
+run_case case_layout_mount_is_private
+run_case case_reset_strips_every_section
 
 PASS=$(grep -c '^P$' "$COUNTS")
 FAIL=$(grep -c '^F$' "$COUNTS")

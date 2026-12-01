@@ -15,7 +15,7 @@
 #   /etc/config/wireless              the Wi-Fi passphrase, in the copy root keeps
 #   /etc/config/network               the static address block, in the copy root keeps
 #   /etc/config/system                the hostname the owner chose
-#   /etc/goheishamon.toml             broker host, credentials, certificate paths
+#   /etc/config/goheishamon.toml      broker host, credentials, certificate paths
 #   /tmp/gh-recovery-*                the AP, its configuration, the witness, the reports
 #
 # What it does NOT touch (and this is the difference between a reset and a brick):
@@ -40,7 +40,10 @@
 # The host-side test suite (manager/tests/test_scripts.sh) reads this file with `.`
 # and reassigns the ones it must not touch, which is how the whole script can be
 # driven without root and without touching a live device.
-COLLECTOR_CONFIG="/etc/goheishamon.toml"
+# The file the collector reads (src/taw2mqtt.go, and the packaged init script refuses to
+# start a service without it). Resetting any other path would leave the owner's broker
+# credentials and certificate references exactly where they were, and report success.
+COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
 DROPBEAR_KEYS="/etc/dropbear/authorized_keys"
 REPORT_FILE="/tmp/gh-op-report"
 RECOVERY_AP_SCRIPT=/usr/bin/gh_recovery_ap.sh
@@ -103,6 +106,37 @@ wipe_ssh() {
 # network it is plugged into, wireless is off, and the hostname is the documented
 # default. This is the same state a device is in on the bench with a cable attached,
 # which is exactly what the next owner is expected to have.
+#
+# The wireless half cannot name a section. This image ships the station as an anonymous
+# wifi-iface (usr/bin/wifi_startup.sh writes `wireless.@wifi-iface[0]`, and there is no
+# `wireless.wlan`), and a reset that only deleted `wireless.wlan.*` would create that
+# orphan section, leave the previous owner's passphrase in the real one, and report a
+# destroyed credential that is still on the device. So every wireless section that exists
+# is turned off and stripped of its material, whichever name it was written under: an
+# access point the owner made goes too, because a factory reset returns the whole radio.
+WLAN_MAX_SECTIONS=8
+
+reset_wireless() {
+    _rc=0
+    _sections=0
+    _i=0
+    while [ "$_i" -lt "$WLAN_MAX_SECTIONS" ]; do
+        _sel="wireless.@wifi-iface[$_i]"
+        if [ "$(uci -q get "$_sel" 2>/dev/null)" = "wifi-iface" ]; then
+            _sections=$((_sections + 1))
+            uci set "$_sel.disabled=1" || _rc=1
+            uci delete "$_sel.ssid" 2>/dev/null
+            uci delete "$_sel.key" 2>/dev/null
+            uci delete "$_sel.encryption" 2>/dev/null
+            uci delete "$_sel.psk" 2>/dev/null
+        fi
+        _i=$((_i + 1))
+    done
+    # Counts only: which section it was is not information a reset needs to leave behind.
+    log "wireless: $_sections section(s) disabled and stripped"
+    return "$_rc"
+}
+
 reset_network_config() {
     if ! command -v uci >/dev/null 2>&1; then
         return 1
@@ -112,11 +146,10 @@ reset_network_config() {
     uci delete network.lan.netmask 2>/dev/null
     uci delete network.lan.gateway 2>/dev/null
     uci delete network.lan.dns 2>/dev/null
-    uci set wireless.wlan.disabled=1 2>/dev/null || uci set "wireless.@wifi-iface[0].disabled=1" 2>/dev/null
-    uci delete wireless.wlan.ssid 2>/dev/null
-    uci delete wireless.wlan.key 2>/dev/null
-    uci delete wireless.wlan.encryption 2>/dev/null
-    uci delete wireless.wlan.psk 2>/dev/null
+    # Disabled and stripped, never re-created: a reset device has no station configuration,
+    # and adding a `network.wlan` interface it does not need would have netifd wait for a
+    # radio that is switched off.
+    reset_wireless || return 1
     uci set system.@system[0].hostname=goheishamon
     uci commit network || return 1
     uci commit wireless 2>/dev/null
@@ -146,6 +179,16 @@ reset_collector_config() {
         printf 'MqttCaCertFile = ""\n'
         printf 'MqttClientCertFile = ""\n'
         printf 'MqttClientKeyFile = ""\n'
+        # Pinned, not merely absent. The strip above already removed whatever the
+        # previous owner had, and Go's zero values would be off too — but a reset is the
+        # one operation that must not be able to hand the next owner an open root shell
+        # because the two lists drifted apart. `EnableCommand` is the collector's
+        # subscription to `<set_base>/OSCommand`, which execs its payload as root; a
+        # factory-reset device does not have that channel, and `Readonly` goes back to
+        # the documented default (the manager's own default too, manager/src/settings.zig)
+        # so the heat pump is not writable before the new owner asks for it.
+        printf 'Readonly = true\n'
+        printf 'EnableCommand = false\n'
     } >>"$_tmp"
     chmod 600 "$_tmp" 2>/dev/null
     mv "$_tmp" "$COLLECTOR_CONFIG" || return 1

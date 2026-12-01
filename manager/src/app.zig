@@ -394,7 +394,13 @@ pub const default_bind = "0.0.0.0";
 pub const default_port: u16 = 8443;
 pub const default_hostname = "goheishamon";
 pub const default_log_path = "/tmp/log/messages";
-pub const default_config_path = "/etc/goheishamon.toml";
+/// The collector's own configuration. This is the path the daemon reads and nothing
+/// else: src/taw2mqtt.go sets `configfile = "/etc/config/goheishamon.toml"` for every
+/// non-Windows build, and manager/tests/test_scripts.sh asserts this constant against
+/// that line so the two halves cannot drift apart again. A manager that wrote the other
+/// path would appear to work — it would restart a collector that kept reading its old
+/// file, and report `ok` for a change nobody has.
+pub const default_config_path = "/etc/config/goheishamon.toml";
 pub const default_helper_socket = "/run/goheishamon-helper.sock";
 pub const default_app_init_script = "/etc/init.d/goheishamon";
 pub const default_ssh_init_script = "/etc/init.d/dropbear";

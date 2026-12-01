@@ -39,7 +39,11 @@
 # and reassigns the ones it must not touch, which is how the whole script can be
 # driven without root and without touching a live device.
 STATE_DIR="/etc/gh/manager"
-COLLECTOR_CONFIG="/etc/goheishamon.toml"
+# The file the collector actually reads: src/taw2mqtt.go sets configfile to
+# /etc/config/goheishamon.toml on every non-Windows build. Writing anywhere else would
+# produce a configuration that is applied, restarted and reported as applied while the
+# running daemon reads the old file.
+COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
 HOSTNAME_PROC="/proc/sys/kernel/hostname"
 UPTIME_PROC="/proc/uptime"
 SYS_CLASS_NET="/sys/class/net"
@@ -53,7 +57,39 @@ LAN_NET="lan"
 WLAN_IFACE="wlan0"
 WLAN_NET="wlan"
 
+# Which wireless section the station's options live in is not one of those names, and it is
+# not knowable statically: this image has no `wireless.wlan` section, and the option that
+# ties a section to the `wlan0` netdev is `network=wlan` rather than `ifname` (which, when
+# an image writes it at all, names the radio). Every wireless write below therefore goes
+# through $WLAN_SECTION, which resolve_wifi_section fills in by asking the device.
+WLAN_SECTION=""
+# UCI has no "how many sections are there" in the busybox build, so the scan is bounded by
+# a number larger than anything this device ships. A section beyond it is not found, which
+# fails closed: the apply is refused rather than guessed at.
+WLAN_MAX_SECTIONS=8
+
 REPORT_SEQ_FILE="/tmp/gh-op-report.seq"
+
+# Collector keys whose value this script decides, never a record: `Readonly` comes from
+# the candidate's own field, and `EnableCommand` (the legacy `<set_base>/OSCommand`
+# root shell) and `MqttTLSInsecure` are always off. A candidate or a rollback record
+# that carries one of these as an "extra" key is not obeyed and not duplicated into the
+# file — a repeated key makes the collector's TOML unparseable — it is dropped and named
+# in the log. See apply_mqtt_toml for what each pinned value is.
+PINNED_KEYS='EnableCommand Readonly MqttTLSInsecure'
+
+# Compares on a normalised key: a carried-through collector line is written the way the
+# collector writes it, with spaces around the '=', so the name arrives as "EnableCommand ".
+# shellcheck disable=SC2086  # the list is a fixed set of key names, split on purpose
+is_pinned_key() {
+    _want=$(printf '%s' "$1" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    for _p in $PINNED_KEYS; do
+        if [ "$(printf '%s' "$_p" | tr 'A-Z' 'a-z')" = "$_want" ] && [ -n "$_want" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 log() {
     logger -t gh_settings "$1" 2>/dev/null
@@ -155,7 +191,16 @@ read_candidate() {
                     return 3
                 fi
                 # ghm-mqtt carries the collector's own keys through unchanged, so
-                # they are collected, not rejected.
+                # they are collected, not rejected. The two exceptions are the keys
+                # this script pins for itself: letting one through would put a second
+                # copy of it in the file, which either breaks the collector's TOML
+                # parse or lets a stale record re-enable the OSCommand channel.
+                if is_pinned_key "$_key"; then
+                    # Named in the log without the spacing the collector writes.
+                    _pin=$(printf '%s' "$_key" | tr -d '[:space:]')
+                    CFG_PINNED="${CFG_PINNED}${CFG_PINNED:+ }${_pin}"
+                    continue
+                fi
                 CFG_EXTRA="${CFG_EXTRA}${_line}
 "
                 ;;
@@ -187,6 +232,7 @@ reset_cfg() {
     CFG_CLIENT_CERT=""
     CFG_CLIENT_KEY=""
     CFG_EXTRA=""
+    CFG_PINNED=""
 }
 
 # --------------------------------------------------------------------------
@@ -345,7 +391,106 @@ lan_interface() {
 # network
 # --------------------------------------------------------------------------
 
+# Finds the wireless section that owns the station connection and sets $WLAN_SECTION to the
+# selector that addressed it.
+#
+# There is no `wireless.wlan` section on this device. The station is an anonymous
+# wifi-iface, which is what the image's own scripts write and read:
+#
+#   usr/bin/wifi_startup.sh      uci set wireless.@wifi-iface[0].network=wlan
+#                                uci set wireless.@wifi-iface[0].mode=sta
+#   usr/bin/specify_ssid_connect uci set wireless.@wifi-iface[0].ssid=...
+#   usr/bin/wifi_init.sh         uci set wireless.@wifi-iface[0].encryption=psk2
+#   usr/bin/network_init.sh, usr/bin/wps_mode.sh, usr/bin/uci_wps_setting.sh  (the same)
+#
+# UCI treats a section name and its index as two spellings of one section, and `@type[N]`
+# indexes named sections too, so the index form works whichever way a given image was
+# written — but only once something says which index is the station. On this generation of
+# OpenWrt that cannot be `ifname`: the vendor scripts never set it, and where a config does
+# carry it, the value is the radio (`radio0`), not the station netdev (`wlan0`). The
+# `wlan0` the rest of this script uses is a kernel netdev name, seen in
+# `iw dev wlan0 link` and /var/run/wpa_supplicant-wlan0.conf. What binds a section to that
+# netdev is its `network` option, so `network=wlan` is the test, and `ifname=wlan0` only
+# breaks a tie.
+#
+# A section that is not bound to `wlan` belongs to another interface — an access point the
+# owner made, a second radio — and is left alone: writing the manager's network onto it
+# would rename somebody else's Wi-Fi and leave the device's own management connection
+# untouched, which is the failure that reports success.
+#
+#   0  exactly one station section, now in $WLAN_SECTION
+#   1  the configuration has no station section bound to wlan
+#   2  more than one section is bound to wlan — writing any of them would be a guess
+#
+# A section whose mode is set and is not `sta` is never a candidate, even when it is bound
+# to wlan: turning an access point into a station would take down the owner's network.
+#
+# Writing `wireless.wlan.ssid` instead — which is what this script used to do — created a
+# second, orphan section: `uci set` happily adds a named section no radio binds to, the
+# real station kept its old network, and the operator was told their Wi-Fi had changed.
+resolve_wifi_section() {
+    _found=""
+    _exact=""
+    _n=0
+    _i=0
+    while [ "$_i" -lt "$WLAN_MAX_SECTIONS" ]; do
+        _sel="wireless.@wifi-iface[$_i]"
+        if [ "$(uci -q get "$_sel" 2>/dev/null)" = "wifi-iface" ]; then
+            _if=$(uci -q get "$_sel.ifname" 2>/dev/null)
+            _net=$(uci -q get "$_sel.network" 2>/dev/null)
+            _mode=$(uci -q get "$_sel.mode" 2>/dev/null)
+            if [ "$_net" = "$WLAN_NET" ]; then
+                case "$_mode" in
+                    '' | sta)
+                        _n=$((_n + 1))
+                        _found="$_sel"
+                        if [ "$_if" = "$WLAN_IFACE" ]; then
+                            _exact="$_sel"
+                        fi
+                        ;;
+                esac
+            fi
+        fi
+        _i=$((_i + 1))
+    done
+    if [ "$_n" -gt 1 ]; then
+        WLAN_SECTION=""
+        return 2
+    fi
+    if [ "$_n" -eq 0 ]; then
+        WLAN_SECTION=""
+        return 1
+    fi
+    # One section is bound to wlan. Prefer the one that also names the station radio: on a
+    # config where both spellings exist that is the section netifd will answer for.
+    if [ -n "$_exact" ]; then
+        WLAN_SECTION="$_exact"
+    else
+        WLAN_SECTION="$_found"
+    fi
+    return 0
+}
+
 apply_network_uci() {
+    # Wi-Fi first, before anything is staged. The section that owns the station radio has
+    # to be known before this function writes a single option: `uci set` only stages, so a
+    # refusal here means nothing was changed at all, and the manager can roll back to a
+    # configuration it never touched.
+    #
+    #   rc 2 (ambiguous) is always a refusal, and so is an SSID with no section (rc 1):
+    #   writing a network onto a radio that is not the station would leave the operator
+    #   with a device that reported a Wi-Fi change while its real connection stayed as it
+    #   was. A candidate that asks for no Wi-Fi on a device that has none is the one case
+    #   with nothing to do, and it is not a failure.
+    resolve_wifi_section
+    _wifi=$?
+    if [ "$_wifi" -eq 2 ]; then
+        return 2
+    fi
+    if [ "$_wifi" -ne 0 ] && [ -n "$CFG_SSID" ] && [ "$CFG_SSID" != "clear" ]; then
+        return 2
+    fi
+
     # Addressing. dhcp drops the static block entirely: a stale address on a dhcp
     # interface is a broken configuration, not a preserved preference.
     case "$CFG_PROTOCOL" in
@@ -402,18 +547,21 @@ apply_network_uci() {
         if [ -z "$CFG_PSK" ] || [ "$CFG_PSK" = "clear" ]; then
             return 2
         fi
-        uci set "wireless.$WLAN_NET.ssid=$CFG_SSID" || return 1
-        uci set "wireless.$WLAN_NET.key=$CFG_PSK" || return 1
-        uci set "wireless.$WLAN_NET.encryption=psk2" || return 1
-        uci set "wireless.$WLAN_NET.mode=sta" || return 1
-        uci set "wireless.$WLAN_NET.disabled=0" || return 1
+        uci set "$WLAN_SECTION.ssid=$CFG_SSID" || return 1
+        uci set "$WLAN_SECTION.key=$CFG_PSK" || return 1
+        uci set "$WLAN_SECTION.encryption=psk2" || return 1
+        uci set "$WLAN_SECTION.mode=sta" || return 1
+        uci set "$WLAN_SECTION.disabled=0" || return 1
+        # The netifd side is a real name: wifi_startup.sh binds @wifi-iface[0] to a
+        # `wlan` interface and gives it dhcp, and that interface is what carries the
+        # device's default route once the station associates.
         uci set "network.$WLAN_NET=interface" 2>/dev/null
         uci set "network.$WLAN_NET.proto=dhcp" || return 1
-    else
-        uci set "wireless.$WLAN_NET.disabled=1" || return 1
-        uci delete "wireless.$WLAN_NET.key" 2>/dev/null
-        uci delete "wireless.$WLAN_NET.ssid" 2>/dev/null
-        uci delete "wireless.$WLAN_NET.encryption" 2>/dev/null
+    elif [ "$_wifi" -eq 0 ]; then
+        uci set "$WLAN_SECTION.disabled=1" || return 1
+        uci delete "$WLAN_SECTION.key" 2>/dev/null
+        uci delete "$WLAN_SECTION.ssid" 2>/dev/null
+        uci delete "$WLAN_SECTION.encryption" 2>/dev/null
     fi
 
     if [ -n "$CFG_HOSTNAME" ]; then
@@ -523,7 +671,10 @@ do_network() {
 # --------------------------------------------------------------------------
 
 # The keys this manager owns, in the collector's own names. Everything else in the
-# file belongs to the collector and is copied through untouched.
+# file belongs to the collector and is copied through untouched. `Readonly`,
+# `EnableCommand` and `MqttTLSInsecure` are in this list and are additionally refused as
+# carry-through keys (see PINNED_KEYS before read_candidate): their value is decided
+# here, never by a record.
 MANAGED_KEYS='^[[:space:]]*\(MqttServer\|MqttPort\|MqttLogin\|MqttPass\|MqttClientID\|MqttKeepalive\|MqttUseTLS\|MqttTLSInsecure\|MqttCaCertFile\|MqttClientCertFile\|MqttClientKeyFile\|Mqtt_topic_base\|Mqtt_set_base\|Readonly\|EnableCommand\)[[:space:]]*='
 
 strip_managed_keys() {
@@ -583,10 +734,18 @@ apply_mqtt_toml() {
             true|on|1) printf 'Readonly = true\n' ;;
             *) printf 'Readonly = false\n' ;;
         esac
-        case "$CFG_READONLY" in
-            true|on|1) printf 'EnableCommand = false\n' ;;
-            *) printf 'EnableCommand = true\n' ;;
-        esac
+        # The heat-pump write topics and the legacy shell channel are two different
+        # options and neither is derived from the other. `EnableCommand` is what makes
+        # the collector subscribe to `<set_base>/OSCommand`, and that handler execs
+        # whatever a payload says as root (src/taw2mqtt.go HandleOSCommand): with it
+        # on, any publisher on the broker is root on this device. An operator who
+        # turns `Readonly` off is asking to control the heat pump over MQTT, not to
+        # hand the operating system to whoever can reach port 1883, so this manager
+        # pins it off unconditionally. Removing the legacy channel is the point of the
+        # management plan (docs/device-management.md); the removal contract in
+        # docs/recovery-access.md is explicit that it never comes back on, and nothing
+        # in this file offers a way to ask for it.
+        printf 'EnableCommand = false\n'
         case "$CFG_TLS" in
             on|true|1)
                 printf 'MqttUseTLS = true\n'
@@ -721,6 +880,11 @@ do_mqtt() {
     fi
     # The broker host is not a secret; the credentials are, and they are never logged.
     log "$_op: applied host=$CFG_HOST port=$CFG_PORT tls=$CFG_TLS"
+    if [ -n "$CFG_PINNED" ]; then
+        # Key names only, never their values: a record that tried to re-pin one of these
+        # is worth seeing in the log, and it was not obeyed.
+        log "$_op: ignored carry-through of pinned collector keys: $CFG_PINNED"
+    fi
     return 0
 }
 

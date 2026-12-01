@@ -16,20 +16,46 @@
 - Actions execute once per release cycle
 - LED patterns indicate state (see below)
 - Supervisor restart via `/etc/init.d/goheishamon restart` (respects procd supervision)
-- Side switch validates `fwupdate` status before executing, refuses if unknown
+- Firmware side switching is gated off: the all-three gesture is recognised and refused
+  until A/B switching has been validated on the board (`FIRMWARE_SIDE_SWITCH_VALIDATED=0`;
+  see [m3-config-recovery.md](m3-config-recovery.md) §12). It replaced an unconditional
+  `fwupdate sw` + reboot, whose only precondition was that `fwupdate` printed a line
+  containing "active", "side" or "current"
 
 ### 2. USB recovery (`OS/RootFS/usr/bin/usb_recovery.sh`)
 
 **New hardened script replacing `usb_mount.sh` for the button-triggered path:**
-- Mounts read-only with `noexec,nodev,nosuid`
+- Mounts read-only with `noexec,nodev,nosuid`, at a staging point of its own
+  (`/mnt/gh-recovery`). `/mnt/usb` is left to the vendor scripts, which mount there with
+  none of the checks in this file: reading, remounting or unmounting a filesystem this run
+  did not create is not something a root script gets to do by arriving second
 - File validation: names, types, regular file check, bounded sizes
 - Symlink rejection
 - Lock serialization via atomic `mkdir` (POSIX)
-- GPIO 11 power sequencing preserved
+- Mount ownership: the run records whether it made the mount (or adopted a provably-identical
+  leftover from a killed run) and consults `/proc/mounts` for the source and the flag list.
+  A foreign or unhardened mount is refused and left exactly where it is; the cleanup unmounts
+  only an owned mount; only an owned mount is ever remounted read-write, and only to hand a
+  new recovery credential back to the stick it came from
+- GPIO 11 power sequencing: the port is powered **before** the stick is looked for,
+  because the supply is off until this script turns it on and an unpowered port is
+  indistinguishable from an absent stick. The fixed `sleep 3` that used to hide inside
+  `usb_power_on` is a bounded probe instead — `USB_PROBE_TRIES` looks, `USB_PROBE_DELAY`
+  seconds apart — so an absent stick is a refusal rather than a hang
 - Explicit unmount on all exit paths via trap
-- Fast exit (code 2) with no log spam when no USB device present — critical for
-  the 5-minute polling loop from the Go daemon
-- Exit codes: 0=success, 2=no device, 3=lock held, 4=mount failure, 5=validation failure
+- An absent stick is one log line and a fast exit (code 2) after that bounded probe —
+  critical for the polling loop from the Go daemon
+- Exit codes: 0=a provisioning bundle was imported, 2=no device on the powered port,
+  3=lock held, 4=mount failure (including a mount point this run does not own),
+  5=validation failure, 6=a bundle was found and not imported (it belongs to another
+  device, or the manager that would import it is not installed), 7=the stick was read and
+  nothing was applied. Nothing in the file returns 0 for a stick that changed the device in
+  no way. A run that cannot import is a failure, not a green LED: `apply_bundle` refuses
+  without `$MANAGER_BIN`, and `process_settings` says `settings.txt NOT APPLIED` because this
+  build imports nothing from USB
+- `check_buttons.sh` turns those codes into what the operator sees: green blink only for an
+  import that happened, yellow for a stick that was validated only, red for 2/4/5/6 — with the
+  code in the log
 
 ### 3. Device identity (`OS/RootFS/usr/bin/device_identity.sh`)
 
@@ -60,7 +86,7 @@
 | Reset (short) | <5s, released | Yellow blink ×3 | `/etc/init.d/goheishamon restart` |
 | WPS (long) | >=5s | Blue blink ×5 | Recovery AP placeholder (M3) — logs and exits |
 | WPS + Reset | >=10s | Green blink ×3 on success, red on failure | USB recovery mode via `usb_recovery.sh` |
-| All three | >=10s | Red blink ×3 then reboot | Validate `fwupdate` status → `fwupdate sw` → sync → reboot |
+| All three | >=10s | Red blink ×5 | Refused: `fwupdate sw` + reboot is gated until validated (§12 of the M3 document) |
 
 **Priority:** all-three > WPS+Reset > WPS > Reset-short. Combinations are recognized
 before singles. No action fires until all buttons are released.
@@ -74,7 +100,7 @@ before singles. No action fires until all buttons are released.
 | Yellow | Supervisor restart in progress |
 | Blue | Recovery AP / waiting state |
 | Green | USB recovery active |
-| Red | Side switch / failure indication |
+| Red | Failure indication; also the refusal pattern for the gated side switch |
 | Blink pattern | Confirmation of completed action (200ms on/off) |
 
 GPIO mapping (CZ-TAW1B): gpio2=red, gpio13=green, gpio15=blue, gpio3=CNCNT link.
@@ -96,7 +122,7 @@ All three new/modified scripts pass clean:
 3. WPS 5s → recovery_ap ✓
 4. WPS below threshold → none ✓
 5. WPS+Reset 10s → usb_recovery ✓
-6. All three 10s → side_switch ✓
+6. All three 10s → side_switch ✓ (recognised; the action itself is gated)
 7. All-three priority over WPS+Reset ✓
 8. Check glitch (1 tick) ignored during WPS+Reset ✓
 9. No buttons → none ✓
@@ -118,8 +144,8 @@ These can ONLY be validated on real CZ-TAW1B hardware:
 | Reset short vs long | 5s threshold practical? | Multiple operators, various press styles |
 | WPS+Reset 10s | Achievable with two hands | Ergonomic test on physical board |
 | All-three 10s | Achievable, not accidental | Verify no false triggers |
-| fwupdate status output | Grep pattern matches actual output | Run `fwupdate` and capture output |
-| USB GPIO 11 power | Device enumerates in 3s | Hotplug test with multiple USB sticks |
+| fwupdate side switching | Both slots boot; the switch and the way back work | Spare hardware only. Until this is done the handler keeps `FIRMWARE_SIDE_SWITCH_VALIDATED=0` and refuses the gesture |
+| USB GPIO 11 power | Device enumerates within the bounded probe (`USB_PROBE_TRIES` × `USB_PROBE_DELAY`) | Hotplug test with multiple USB sticks |
 | USB mount ro,noexec,nodev,nosuid | Accepted by kernel on FAT | Mount test on actual filesystem |
 | Entropy availability | 128 bits by first rc.local | Boot-time measurement (no RTC, cold boot) |
 | Identity persistence | Survives reboot + app update | Reboot ×10, update app, check file |

@@ -2,20 +2,24 @@ name: Zig Tests
 
 on:
   push:
-    branches: [main, feat/zig-core]
+    branches: [main, feat/zig-core, feat/zig-service]
   pull_request:
     branches: [main]
 
+env:
+  ZIG_VER: 0.16.0
+  COREMQTT_VER: 2.1.1
+  MBEDTLS_VER: 3.6.2
+
 jobs:
   zig-test:
-    name: Zig Protocol Tests
+    name: Zig protocol and service tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Zig 0.16.0
         run: |
-          ZIG_VER=0.16.0
           ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
           curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
           mkdir -p "$HOME/.local"
@@ -25,10 +29,106 @@ jobs:
       - name: Verify Zig version
         run: zig version
 
+      # Two C libraries the repo does not carry. Pinned by digest, because the
+      # build's feature set is `zig/lib-config/ghm_mbedtls_config.h` applied to
+      # their sources, and a moved tag would change the binary without changing
+      # anything in this tree.
+      - name: Fetch coreMQTT and Mbed TLS
+        run: |
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" -o coremqtt.tar.gz
+          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf coremqtt.tar.gz
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VER}.tar.gz" -o mbedtls.tar.gz
+          echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  mbedtls.tar.gz" | sha256sum -c -
+          tar -xzf mbedtls.tar.gz
+
       - name: Run native tests
         working-directory: zig
-        run: zig build test --summary all
+        run: |
+          zig build test --summary all \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
 
-      - name: Cross-compile MIPS32r2 BE test binary
+      # Zig will not exec a foreign target's test binaries, so this step compiles
+      # them and reports the run step as skipped: what it proves here is that the C
+      # libraries and every module build for mips-linux-musleabi big-endian. The
+      # execution of the same binaries under qemu-user is recorded in
+      # docs/p3-service.md, because a runner image has no MIPS translator installed.
+      - name: Cross-compile MIPS32r2 BE tests
         working-directory: zig
-        run: zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 test --summary all
+        run: |
+          zig build test --summary all \
+            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
+
+  # The same scenarios the developer runs by hand, against a real broker. This is
+  # the job that catches the class of bug the unit suites cannot see: a daemon that
+  # compiles, passes every mock, and never finishes a TLS handshake.
+  integration:
+    name: Daemon integration scenarios
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Install Mosquitto
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto mosquitto-clients
+
+      # The runner image confines /usr/sbin/mosquitto with an AppArmor profile that
+      # only lets the packaged broker read the packaged config, so every scenario's
+      # generated config and test certificates come back EACCES (the profile is not in
+      # the mosquitto package; it comes with this image). Put that one profile into
+      # complain mode: it stays loaded and keeps logging, it stops refusing, and it dies
+      # with the VM. A developer running the same scenarios needs none of this.
+      - name: Let the test broker read its config
+        run: |
+          if ! command -v aa-complain >/dev/null; then
+            sudo apt-get install -y --no-install-recommends apparmor-utils
+          fi
+          sudo aa-complain /usr/sbin/mosquitto
+          sudo aa-status 2>/dev/null | grep -i mosquitto || true
+
+      - name: Fetch coreMQTT and Mbed TLS
+        run: |
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" -o coremqtt.tar.gz
+          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf coremqtt.tar.gz
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VER}.tar.gz" -o mbedtls.tar.gz
+          echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  mbedtls.tar.gz" | sha256sum -c -
+          tar -xzf mbedtls.tar.gz
+
+      - name: Build the daemon
+        working-directory: zig
+        run: |
+          zig build -Doptimize=ReleaseSmall \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
+
+      # A known scratch directory, so the broker logs, pump frames and daemon output
+      # of a failing run can be attached to the job. Not `runner.temp`: that tree
+      # belongs to the agent, and the broker has to be able to read a config out of
+      # wherever the test put it. Passing --keep stops the harness from deleting them
+      # after a failure; a green run tidies up after itself.
+      - name: Run the scenarios
+        working-directory: zig
+        env:
+          GHM_IT_TMP: /tmp/ghm-it
+        run: python3 tests/integration/run.py --keep
+
+      - name: Attach the scenario logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-logs
+          path: /tmp/ghm-it
+          if-no-files-found: warn
