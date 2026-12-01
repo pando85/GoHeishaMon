@@ -56,6 +56,26 @@ Each entry has:
 | Rationale | No deviation from Go behavior. This entry documents the policy choice: preserving already-queued commands (which were closer to execution) rather than replacing them with newer ones that arrived later. This matches Go and prevents command reordering. |
 | Test | `queue_test.test.queue full rejection` |
 
+### CE-005: Bounded receive buffer, frameless bytes discarded
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `Comms.buffer` is a `bytes.Buffer` that grows without limit. Every byte read from the port is appended, and bytes before a `0x71` sync marker stay buffered until a marker appears. A port that emits continuous non-protocol noise (a wrong device on the adapter, a line fault) grows the buffer until the process is OOM-killed, and a partial frame from a dead connection can be completed by bytes from the next one. |
+| Zig behavior | `serial.Link` owns a fixed `RX_CAPACITY` (1024 bytes, > one 203-byte frame). On each extract, bytes before the first `0x71` are dropped, and if the buffer holds no `0x71` at all it is discarded whole (`Stats.discarded_bytes`). A link loss drops the buffered partial frame immediately (`Stats.stale_frames`), so the next connection starts from an empty buffer. |
+| Rationale | The device has 64 MiB of RAM and no swap; an unbounded buffer turns a noisy line into a reboot loop. Dropping frameless bytes cannot lose telemetry: a byte sequence with no `0x71` can never be a valid frame, because every frame starts with that sync byte. Dropping the partial frame on reconnect matches what Go's own `readSerial` does when a command is answered after a reconnect — a frame assembled across two connections is not a real device response. |
+| Test | `serial_test.test.garbage without a sync byte is dropped, keeping the buffer bounded`, `serial_test.test.reconnect discards the partial previous packet`, `serial_test.test.frame split across reads is assembled` (a frame that does span reads is still reassembled) |
+
+### CE-006: End-of-file on the serial descriptor loses the link at once
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `readToBuffer` ignores `io.EOF` (`if err != nil && err != io.EOF`) and only reopens the port once the stall timeout expires, up to 30 s later. |
+| Zig behavior | `serial_posix.Device.read` reports a 0-byte read as `ReadError.Io`, so the link closes, the partial frame is dropped and a reopen is attempted immediately (rate limited by the reopen backoff). |
+| Rationale | On a non-blocking descriptor a 0-byte read means end of file, i.e. the tty peer is gone and every later read will report the same thing. Waiting for the stall timer only delays recovery. Real adapter removal reports `EIO` instead, which Go already treats as fatal, so both paths converge on the same action sooner. |
+| Test | `serial_test.test.pty: closing the master mid-frame loses the link and clears the buffer` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture
