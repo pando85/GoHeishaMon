@@ -121,6 +121,16 @@ pub fn isReserved(value: []const u8) bool {
     return std.mem.eql(u8, value, app.secret_mask);
 }
 
+/// The explicit "remove this" token, shared by the network form and the certificate
+/// fields of the MQTT form. Like the mask, it is a reserved word: a value that means
+/// this in one place cannot silently mean it in another, so a stored SSID, hostname or
+/// passphrase is never allowed to be the literal "clear".
+pub const clear_token = "clear";
+
+pub fn isClear(value: []const u8) bool {
+    return std.mem.eql(u8, value, clear_token);
+}
+
 pub fn validNetmask(m: []const u8) !bool {
     const octets = sys_parseIpv4(m) orelse return error.AddressInvalid;
     return isContiguousMask(octets);
@@ -289,7 +299,8 @@ pub const Network = struct {
             // "No automatic open setup network" — an SSID without a passphrase is
             // refused outright, including one produced by a merge.
             if (!self.hasPsk()) return error.OpenNetworkRefused;
-            if (isReserved(self.pskText()) or isReserved(self.ssidText())) return error.PskInvalid;
+            if (isReserved(self.pskText()) or isReserved(self.ssidText()) or
+                isClear(self.pskText()) or isClear(self.ssidText())) return error.PskInvalid;
             if (!validPsk(self.pskText())) return error.PskInvalid;
         } else if (self.hasPsk()) {
             return error.SsidInvalid;
@@ -317,7 +328,9 @@ pub const Network = struct {
                 }
             },
         }
-        if (self.hostname_len > 0 and !validHostname(self.hostnameText())) return error.HostnameInvalid;
+        if (self.hostname_len > 0 and (isClear(self.hostnameText()) or !validHostname(self.hostnameText()))) {
+            return error.HostnameInvalid;
+        }
     }
 
     /// The address a confirmation must arrive at, when the candidate defines one.
@@ -478,8 +491,15 @@ fn parsePemAction(v: []const u8) ?PemAction {
 /// Parse a candidate/known-good file. `store` must outlive the result.
 pub fn parseNetwork(store: []u8, text: []const u8) Error!Network {
     if (text.len > store.len or text.len > app.max_settings_file_bytes) return error.TooLarge;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    // The parsed values point into `store`, so the text has to live there. The
+    // ordinary caller read the file into this very buffer, which would make this
+    // a copy onto itself: an aliasing violation that aborts a debug build.
+    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
+        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
+    const owned = if (inside) text else blk: {
+        @memcpy(store[0..text.len], text);
+        break :blk store[0..text.len];
+    };
     var n = Network{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -541,8 +561,15 @@ pub fn parseNetwork(store: []u8, text: []const u8) Error!Network {
 
 pub fn parseMqtt(store: []u8, text: []const u8) Error!Mqtt {
     if (text.len > store.len or text.len > app.max_settings_file_bytes) return error.TooLarge;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    // The parsed values point into `store`, so the text has to live there. The
+    // ordinary caller read the file into this very buffer, which would make this
+    // a copy onto itself: an aliasing violation that aborts a debug build.
+    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
+        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
+    const owned = if (inside) text else blk: {
+        @memcpy(store[0..text.len], text);
+        break :blk store[0..text.len];
+    };
     var m = Mqtt{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -1031,6 +1058,32 @@ test "candidate files round-trip and preserve unknown keys" {
     try std.testing.expectEqual(@as(u64, 1883), mback.port);
     try std.testing.expectEqual(@as(usize, 1), mback.unknown_count);
     try std.testing.expect(std.mem.indexOf(u8, try renderMqtt(&mdst, &mback), "serial=/dev/ttyUSB0") != null);
+}
+
+// The engine hands the parser the same buffer it read the file into, because these
+// are static arrays on a 4 MiB device and the parsed strings point into them. A
+// parser that copied the text onto itself aborted the debug build, which is the
+// worst possible way for a settings file to fail: not at validation, at first read.
+test "parsing a record already in its own store does not alias" {
+    var store: [4096]u8 = undefined;
+    const text = "ghm-net v=1\nprotocol=dhcp\nssid=Kitchen\npsk=long-enough-passphrase\n";
+    @memcpy(store[0..text.len], text);
+    const n = try parseNetwork(store[0..text.len], store[0..text.len]);
+    try std.testing.expectEqualStrings("Kitchen", n.ssidText());
+
+    var mstore: [4096]u8 = undefined;
+    const mtext = "ghm-mqtt v=1\nhost=192.168.1.9\nport=8883\ntls=1\nunknown_key=keep-me\n";
+    @memcpy(mstore[0..mtext.len], mtext);
+    const m = try parseMqtt(mstore[0..mtext.len], mstore[0..mtext.len]);
+    try std.testing.expectEqual(@as(u16, 8883), m.port);
+
+    // The parser is a parser: it accepts what the format allows and says nothing
+    // about meaning. A record that carries a reserved word as a value is refused by
+    // validation, which every candidate passes through, so a hand-edited file can be
+    // read but never applied.
+    var s2: [4096]u8 = undefined;
+    const bad = try parseNetwork(&s2, "ghm-net v=1\nprotocol=dhcp\nssid=clear\npsk=long-enough-passphrase\n");
+    try std.testing.expectError(Error.PskInvalid, bad.validate());
 }
 
 test "settings files refuse corruption" {

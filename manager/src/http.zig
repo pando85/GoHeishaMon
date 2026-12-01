@@ -477,6 +477,36 @@ test "form parsing decodes and bounds" {
     try std.testing.expectEqualStrings("ab cd", r2[0].value);
 }
 
+// The documented worst case for a form body: an MQTT apply that moves all three
+// certificate files at once alongside its ordinary fields. If this stops fitting, the
+// request fails as field-too-large and an operator cannot install a client certificate
+// at all, so the bound is asserted here instead of trusted from arithmetic in a comment.
+test "three maximum-size uploads fit the field buffer" {
+    var fields: [app.max_fields]QueryField = undefined;
+    var buf: [app.max_field_storage]u8 = undefined;
+    var sink = FieldSink.init(&buf);
+    // Exactly max_pem_field_bytes long: 28 + body + 29.
+    const pem = "-----BEGIN CERTIFICATE-----\n" ++
+        ("A" ** (app.max_pem_field_bytes - 57)) ++ "\n-----END CERTIFICATE-----\n";
+    const body = "ca_pem=" ++ pem ++ "&cert_pem=" ++ pem ++ "&key_pem=" ++ pem ++
+        "&host=192.168.1.9&port=8883&tls=true&readonly=false";
+    const got = sink.decodeAll(&fields, body);
+    try std.testing.expectEqual(@as(usize, 0), sink.dropped);
+    try std.testing.expectEqual(@as(usize, 7), got.len);
+    try std.testing.expectEqualStrings("192.168.1.9", got[3].value);
+    try std.testing.expectEqualStrings("false", got[6].value);
+}
+
+test "an over-long field value is counted, never truncated" {
+    var fields: [app.max_fields]QueryField = undefined;
+    var buf: [app.max_field_storage]u8 = undefined;
+    var sink = FieldSink.init(&buf);
+    const huge = "x=" ++ ("a" ** (app.max_field_value + 1)) ++ "&y=1";
+    const got = sink.decodeAll(&fields, huge);
+    try std.testing.expectEqual(@as(usize, 0), got.len);
+    try std.testing.expectEqual(@as(usize, 1), sink.dropped);
+}
+
 test "urlDecode strictness" {
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("a b", urlDecode(&buf, "a%20b").?);

@@ -172,9 +172,13 @@ pub const mqtt_keepalive_min = 10;
 pub const mqtt_keepalive_max = 3600;
 /// Certificate material upload: one CA bundle, one client certificate, one key.
 pub const max_pem_field_bytes = 16 * 1024;
-/// Storage for decoded form fields: enough for one maximum-size PEM plus the
-/// small fields that accompany it.
-pub const max_field_storage = 40 * 1024;
+/// Storage for decoded form fields. The worst case is one MQTT request that moves
+/// all three certificates at once: 3 x max_pem_field_bytes = 48 KiB of PEM, plus the
+/// ordinary fields that accompany them (topics, port, hostname, password). Sizing this
+/// below that total would make a legitimate triple upload fail as "field-too-large",
+/// and sizing it above max_body_bytes would be dead space, since the body cap is what
+/// an attacker actually runs into first.
+pub const max_field_storage = 56 * 1024;
 pub const max_pem_files = 3;
 
 /// Mask the API returns in place of a stored secret. A submitted value equal to

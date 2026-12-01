@@ -135,6 +135,15 @@ pub const Engine = struct {
         return true;
     }
 
+    /// What certificate material is present in the state directory, right now.
+    pub fn material(self: *Engine) Material {
+        return .{
+            .ca = pemStored(self.dir, self.sc, .ca),
+            .client_cert = pemStored(self.dir, self.sc, .client_cert),
+            .client_key = pemStored(self.dir, self.sc, .client_key),
+        };
+    }
+
     // -----------------------------------------------------------------------
     // records
     // -----------------------------------------------------------------------
@@ -206,7 +215,7 @@ pub const Engine = struct {
                 s.hostname = net_candidate.hostnameText();
             },
             .mqtt => {
-                mqtt_candidate = mergeMqtt(if (known.mqtt) |k| k else null, fields) catch |e| {
+                mqtt_candidate = mergeMqtt(if (known.mqtt) |k| k else null, fields, self.material()) catch |e| {
                     s.reason = settings.reasonOf(e);
                     return s;
                 };
@@ -578,10 +587,18 @@ fn setField(dst: []u8, at: *usize, value: []const u8) settings.Error!void {
 
 /// Merge submitted network fields onto the stored configuration.
 ///
-/// Secret rule: an empty or masked `psk` keeps the stored passphrase.
-/// Non-secret rules: an empty field clears, except that switching to dhcp
-/// discards the static addressing block outright (a stale address on a dhcp
-/// interface is a broken configuration, not a preserved preference).
+/// Three rules, applied the same way everywhere in this manager:
+///   - absent, empty or masked  → keep what is stored
+///   - the literal `clear`      → remove it (for `ssid` and `psk` that means both,
+///     because an SSID with no passphrase is refused outright, so the pair always
+///     moves together; `hostname`, `ip` and `netmask` cannot be cleared — the
+///     addressing block goes away by switching to dhcp instead)
+///   - anything else            → validate and replace
+///
+/// The `clear` word is reserved in every stored field exactly like the mask is, so a
+/// network actually named "clear" cannot be entered here — the same structural
+/// trade-off the mask already makes, chosen so that no submitted value can ever be
+/// ambiguous about what it means.
 pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) settings.Error!settings.Network {
     var n = base orelse settings.Network{};
     const proto = find(fields, "protocol") orelse "";
@@ -601,11 +618,23 @@ pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) se
         return error.ProtocolInvalid;
     }
 
+    var wifi_off = false;
     if (find(fields, "ssid")) |v| {
-        if (!settings.keepSubmitted(v) or n.ssid_len == 0) try setField(&n.ssid, &n.ssid_len, v);
+        if (settings.isClear(v)) wifi_off = true;
     }
     if (find(fields, "psk")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.psk, &n.psk_len, v);
+        if (settings.isClear(v)) wifi_off = true;
+    }
+    if (wifi_off) {
+        n.ssid_len = 0;
+        n.psk_len = 0;
+    } else {
+        if (find(fields, "ssid")) |v| {
+            if (!settings.keepSubmitted(v) or n.ssid_len == 0) try setField(&n.ssid, &n.ssid_len, v);
+        }
+        if (find(fields, "psk")) |v| {
+            if (!settings.keepSubmitted(v)) try setField(&n.psk, &n.psk_len, v);
+        }
     }
     if (find(fields, "ip")) |v| {
         if (!settings.keepSubmitted(v)) try setField(&n.ip, &n.ip_len, v);
@@ -614,10 +643,10 @@ pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) se
         if (!settings.keepSubmitted(v)) try setField(&n.netmask, &n.netmask_len, v);
     }
     if (find(fields, "gateway")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.gw, &n.gw_len, v);
+        if (settings.isClear(v)) n.gw_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.gw, &n.gw_len, v);
     }
     if (find(fields, "dns")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.dns, &n.dns_len, v);
+        if (settings.isClear(v)) n.dns_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.dns, &n.dns_len, v);
     }
     if (find(fields, "hostname")) |v| {
         if (!settings.keepSubmitted(v)) try setField(&n.hostname, &n.hostname_len, v);
@@ -626,7 +655,10 @@ pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) se
     return n;
 }
 
-pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField) settings.Error!settings.Mqtt {
+/// `stored` is what the device actually has on disk right now (see Engine.mqttMaterial).
+/// TLS is only valid with a trust anchor that exists after this request, and that is a
+/// fact about the filesystem, not about the submitted fields.
+pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField, stored: Material) settings.Error!settings.Mqtt {
     var m = base orelse settings.Mqtt{};
     if (find(fields, "host")) |v| {
         if (!settings.keepSubmitted(v)) try setField(&m.host, &m.host_len, v);
@@ -671,9 +703,31 @@ pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField) settings
     m.ca = pemAction(fields, "ca_pem", m.ca);
     m.client_cert = pemAction(fields, "cert_pem", m.client_cert);
     m.client_key = pemAction(fields, "key_pem", m.client_key);
+    if (m.tls) {
+        // Either uploaded by this request, or already on the device and kept. A
+        // client certificate is mutual TLS on top of a trust anchor, never a
+        // substitute for one: without it nothing verifies the broker.
+        const anchor = m.ca == .uploaded or (m.ca == .keep and stored.ca);
+        if (!anchor) return error.MqttTlsInvalid;
+        if (m.ca == .clear) return error.MqttTlsInvalid;
+    }
+    if (m.client_cert != m.client_key) {
+        // Mutual TLS is a pair or nothing: a client certificate whose key is not in
+        // the same request (or a key without its certificate) cannot authenticate
+        // anything, and the pair would sit on the device looking configured. The API
+        // takes them together; this is the second gate, not the only one.
+        return error.MqttTlsInvalid;
+    }
     try m.validate();
     return m;
 }
+
+/// Which certificate material the device holds right now.
+pub const Material = struct {
+    ca: bool = false,
+    client_cert: bool = false,
+    client_key: bool = false,
+};
 
 fn pemAction(fields: []const http.QueryField, name: []const u8, current: settings.PemAction) settings.PemAction {
     const v = find(fields, name) orelse return current;
@@ -1144,6 +1198,96 @@ test "switching to dhcp discards static addressing instead of keeping it stale" 
     try std.testing.expectEqualStrings("Stored-Secret-99", r.pskText());
 }
 
+test "TLS is refused without a trust anchor that exists" {
+    var base = settings.Mqtt{};
+    base.host_len = "192.168.1.9".len;
+    @memcpy(base.host[0.."192.168.1.9".len], "192.168.1.9");
+
+    // Nothing stored, nothing uploaded: turning TLS on is a refusal, not a
+    // configuration the collector would fail to bring up later.
+    var f = [_]http.QueryField{field("tls", "true")};
+    try std.testing.expectError(settings.Error.MqttTlsInvalid, mergeMqtt(base, &f, Material{}));
+
+    // A CA already on the device makes the same request valid.
+    const with_ca = Material{ .ca = true };
+    const r = try mergeMqtt(base, &f, with_ca);
+    try std.testing.expect(r.tls);
+
+    // Removing the anchor while TLS is on is refused: that is the state where the
+    // broker connection would silently stop verifying (or fail outright).
+    var g = [_]http.QueryField{ field("tls", "true"), field("ca_pem", "clear") };
+    try std.testing.expectError(settings.Error.MqttTlsInvalid, mergeMqtt(base, &g, with_ca));
+
+    // Turning TLS off may clear it in the same request.
+    var h = [_]http.QueryField{ field("tls", "false"), field("ca_pem", "clear") };
+    const off = try mergeMqtt(base, &h, with_ca);
+    try std.testing.expect(!off.tls);
+
+    // A client certificate and its key are a pair.
+    var i = [_]http.QueryField{ field("ca_pem", "clear"), field("cert_pem", "x") };
+    try std.testing.expectError(settings.Error.MqttTlsInvalid, mergeMqtt(base, &i, Material{}));
+    var j = [_]http.QueryField{ field("cert_pem", "x"), field("key_pem", "y") };
+    const pair = try mergeMqtt(base, &j, Material{ .ca = true });
+    try std.testing.expectEqual(settings.PemAction.uploaded, pair.client_cert);
+}
+
+test "clear removes Wi-Fi as a pair and clears optional addresses" {
+    var base = settings.Network{};
+    base.protocol = .static;
+    base.protocol_set = true;
+    base.ssid_len = "Kitchen".len;
+    @memcpy(base.ssid[0.."Kitchen".len], "Kitchen");
+    base.psk_len = "long-enough-passphrase".len;
+    @memcpy(base.psk[0.."long-enough-passphrase".len], "long-enough-passphrase");
+    base.ip_len = "192.168.7.9".len;
+    @memcpy(base.ip[0.."192.168.7.9".len], "192.168.7.9");
+    base.netmask_len = "255.255.255.0".len;
+    @memcpy(base.netmask[0.."255.255.255.0".len], "255.255.255.0");
+    base.gw_len = "192.168.7.1".len;
+    @memcpy(base.gw[0.."192.168.7.1".len], "192.168.7.1");
+    base.dns_len = "192.168.7.53".len;
+    @memcpy(base.dns[0.."192.168.7.53".len], "192.168.7.53");
+
+    // Nothing submitted for Wi-Fi: unchanged.
+    const keep = try mergeNetwork(base, &.{field("protocol", "static")});
+    try std.testing.expect(keep.hasSsid());
+    try std.testing.expect(keep.hasPsk());
+
+    // `ssid=clear` takes the passphrase with it. An SSID with no passphrase would be
+    // an open network, which this manager refuses to create, so the two move as one.
+    const off = try mergeNetwork(base, &.{ field("protocol", "static"), field("ssid", "clear") });
+    try std.testing.expect(!off.hasSsid());
+    try std.testing.expect(!off.hasPsk());
+
+    // Same the other way round: clearing the passphrase means "no Wi-Fi".
+    const off2 = try mergeNetwork(base, &.{ field("protocol", "static"), field("psk", "clear") });
+    try std.testing.expect(!off2.hasSsid());
+
+    // Optional addresses can be dropped; the mask is not "empty means keep".
+    const trimmed = try mergeNetwork(base, &.{
+        field("protocol", "static"),
+        field("gateway", "clear"),
+        field("dns", "clear"),
+    });
+    try std.testing.expectEqual(@as(usize, 0), trimmed.gw_len);
+    try std.testing.expectEqual(@as(usize, 0), trimmed.dns_len);
+    try std.testing.expectEqual(@as(usize, "192.168.7.9".len), trimmed.ip_len);
+
+    // Both halves asked for the same thing: still just "no Wi-Fi".
+    const off3 = try mergeNetwork(base, &.{
+        field("protocol", "static"),
+        field("ssid", "clear"),
+        field("psk", "clear"),
+    });
+    try std.testing.expect(!off3.hasSsid());
+    try std.testing.expect(!off3.hasPsk());
+
+    // The word is reserved where removal is not meaningful: it cannot become the
+    // device hostname.
+    try std.testing.expectError(settings.Error.HostnameInvalid,
+        mergeNetwork(base, &.{ field("protocol", "static"), field("hostname", "clear") }));
+}
+
 test "an invalid candidate is refused before any file exists" {
     var f = [_]http.QueryField{ field("protocol", "static"), field("ip", "192.168.7.9"), field("netmask", "255.0.255.0") };
     try std.testing.expectError(settings.Error.AddressInvalid, mergeNetwork(null, &f));
@@ -1170,20 +1314,20 @@ test "mqtt merge protects the broker password" {
     @memcpy(base.password[0.."broker-pw".len], "broker-pw");
 
     var f = [_]http.QueryField{ field("host", "10.1.1.2"), field("password", app.secret_mask) };
-    const r = try mergeMqtt(base, &f);
+    const r = try mergeMqtt(base, &f, Material{});
     try std.testing.expectEqualStrings("10.1.1.2", r.hostText());
     try std.testing.expectEqualStrings("broker-pw", r.passwordText());
 
     // A typed replacement wins, and clearing needs the explicit word.
     var g = [_]http.QueryField{ field("host", "10.1.1.2"), field("password", "brand-new-secret") };
-    const rg = try mergeMqtt(base, &g);
+    const rg = try mergeMqtt(base, &g, Material{});
     try std.testing.expectEqualStrings("brand-new-secret", rg.passwordText());
 
     // An oversized port or a wildcard topic is refused, not truncated.
     var h = [_]http.QueryField{ field("port", "70000") };
-    try std.testing.expectError(settings.Error.MqttPortInvalid, mergeMqtt(base, &h));
+    try std.testing.expectError(settings.Error.MqttPortInvalid, mergeMqtt(base, &h, Material{}));
     var i = [_]http.QueryField{ field("topic_base", "a/#") };
-    try std.testing.expectError(settings.Error.MqttTopicInvalid, mergeMqtt(base, &i));
+    try std.testing.expectError(settings.Error.MqttTopicInvalid, mergeMqtt(base, &i, Material{}));
 }
 
 test "certificate material actions are explicit" {
@@ -1191,14 +1335,19 @@ test "certificate material actions are explicit" {
     base.host_len = "192.168.1.9".len;
     @memcpy(base.host[0.."192.168.1.9".len], "192.168.1.9");
 
+    // The mask and an empty value both mean "keep"; "clear" means remove.
     var f = [_]http.QueryField{ field("ca_pem", app.secret_mask), field("cert_pem", ""), field("key_pem", "clear") };
-    const r = try mergeMqtt(base, &f);
+    // ...but a certificate kept while its key is removed is not a pair, so the
+    // combination is refused rather than stored.
+    try std.testing.expectError(settings.Error.MqttTlsInvalid, mergeMqtt(base, &f, Material{}));
+    var fpair = [_]http.QueryField{ field("ca_pem", app.secret_mask), field("cert_pem", "clear"), field("key_pem", "clear") };
+    const r = try mergeMqtt(base, &fpair, Material{});
     try std.testing.expect(r.ca == .keep);
-    try std.testing.expect(r.client_cert == .keep);
+    try std.testing.expect(r.client_cert == .clear);
     try std.testing.expect(r.client_key == .clear);
 
     var g = [_]http.QueryField{ field("ca_pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n") };
-    const rg = try mergeMqtt(base, &g);
+    const rg = try mergeMqtt(base, &g, Material{});
     try std.testing.expect(rg.ca == .uploaded);
 }
 

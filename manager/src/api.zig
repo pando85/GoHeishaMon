@@ -735,9 +735,10 @@ fn apiNetwork(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u6
         j.key("effective");
         j.raw("null");
     }
+    // An empty object would be a lie about the record: no transaction, no key.
+    j.key("txn");
     txnJson(&j, v.txn, e.boot, now);
     pendingJson(rt, &j, now);
-    j.keyStr("ap_state", "absent");
     j.raw("}");
     return json(scratch, 200, &j, .none, "");
 }
@@ -763,6 +764,7 @@ fn apiMqtt(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) 
     j.keyStr("ca", v.ca);
     j.keyStr("client_cert", v.client_cert);
     j.keyStr("client_key", v.client_key);
+    j.key("txn");
     txnJson(&j, v.txn, e.boot, now);
     j.raw("}");
     return json(scratch, 200, &j, .none, "");
@@ -773,6 +775,7 @@ fn apiTxn(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, local_ip: ?
     var e = rt.engine();
     var j = Json{ .buf = &scratch.body };
     j.raw("{");
+    j.key("network");
     txnJson(&j, e.record(.network), e.boot, now);
     j.key("mqtt");
     txnJson(&j, e.record(.mqtt), e.boot, now);
@@ -857,40 +860,34 @@ fn apiMqttApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Reques
     if (scratch.form_dropped != 0) return err(scratch, 413, "field-too-large");
     var e = rt.engine();
 
-    // Certificate material first: a candidate that turns TLS on has to find the
-    // files in place when it is validated, and an invalid upload must never leave
-    // a half-configured broker connection behind. An empty value removes the
-    // stored material (the client certificate and its key always go together: a
-    // certificate without its key is not a usable pair).
-    if (config.find(fields, "ca_pem")) |v| {
-        if (v.len == 0) {
-            config.dropPem(e.dir, e.sc, .ca);
-        } else {
-            const r = config.storePem(e.dir, e.sc, .ca, v);
-            if (!std.mem.eql(u8, r, "stored")) return err(scratch, settingsStatus(r), r);
-        }
+    // Certificate material first: the merge checks TLS against what is actually on
+    // the device, so the files have to be in place (or gone) before it runs. An
+    // upload is parsed before it is written, and a refusal here changes nothing.
+    //
+    // Values: PEM text = replace, the literal "clear" = remove, the mask or empty =
+    // keep. The client certificate and its key always move together — a certificate
+    // without its key is not a usable pair, and mergeMqtt refuses the combination.
+    const ca = config.find(fields, "ca_pem");
+    const cert = config.find(fields, "cert_pem");
+    const key = config.find(fields, "key_pem");
+    if (ca) |v| {
+        const r = pemField(e.dir, e.sc, .ca, v);
+        if (r != null) return err(scratch, settingsStatus(r.?), r.?);
     }
-    const cli = config.find(fields, "client_cert_pem");
-    const key = config.find(fields, "client_key_pem");
-    if (cli != null or key != null) {
-        const cert = cli orelse "";
-        const pkey = key orelse "";
-        if (cert.len == 0 and pkey.len == 0) {
+    const pair_bad = (cert != null) != (key != null) or
+        (cert != null and key != null and !sameIntent(cert.?, key.?));
+    if (pair_bad) return err(scratch, 400, "certificate-pair-incomplete");
+    if (cert) |v| {
+        const r = pemField(e.dir, e.sc, .client_cert, v);
+        if (r != null) return err(scratch, settingsStatus(r.?), r.?);
+    }
+    if (key) |v| {
+        const r = pemField(e.dir, e.sc, .client_key, v);
+        if (r != null) {
+            // The certificate is already stored; without its key it is useless, so
+            // the pair is withdrawn together and the operator sees one reason.
             config.dropPem(e.dir, e.sc, .client_cert);
-            config.dropPem(e.dir, e.sc, .client_key);
-        } else if (cert.len == 0 or pkey.len == 0) {
-            return err(scratch, 400, "certificate-pair-incomplete");
-        } else {
-            const r1 = config.storePem(e.dir, e.sc, .client_cert, cert);
-            if (!std.mem.eql(u8, r1, "stored")) return err(scratch, settingsStatus(r1), r1);
-            const r2 = config.storePem(e.dir, e.sc, .client_key, pkey);
-            if (!std.mem.eql(u8, r2, "stored")) {
-                // A key that does not match the certificate we just stored would
-                // produce a broker connection that cannot authenticate, so undo
-                // the certificate too: the pair changes atomically or not at all.
-                config.dropPem(e.dir, e.sc, .client_cert);
-                return err(scratch, settingsStatus(r2), r2);
-            }
+            return err(scratch, settingsStatus(r.?), r.?);
         }
     }
 
@@ -918,6 +915,25 @@ fn kindField(scratch: *Scratch, req: *const http.Request) ?txn.Kind {
     if (std.mem.eql(u8, v, "network")) return .network;
     if (std.mem.eql(u8, v, "mqtt")) return .mqtt;
     return null;
+}
+
+/// True for the two halves of a client pair that want the same thing: both removed,
+/// or both supplied. "clear" is a value the merge understands, and anything that is
+/// not a real body (the mask, empty) means keep.
+fn sameIntent(cert: []const u8, key: []const u8) bool {
+    return std.mem.eql(u8, cert, "clear") == std.mem.eql(u8, key, "clear");
+}
+
+/// Store, remove or ignore one uploaded PEM field. Null means "nothing to report".
+fn pemField(dir: []const u8, sc: *config.Scratch, kind: config.PemKind, value: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, value, "clear")) {
+        config.dropPem(dir, sc, kind);
+        return null;
+    }
+    if (settings.keepSubmitted(value)) return null;
+    const r = config.storePem(dir, sc, kind, value);
+    if (std.mem.eql(u8, r, "stored")) return null;
+    return r;
 }
 
 fn apiTxnConfirm(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, auth_idx: ?usize, local_ip: ?[4]u8, now: u64) []const u8 {
@@ -1027,6 +1043,7 @@ fn apiReset(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, n
 
 var test_scratch: Scratch = undefined;
 var test_rt: runtime.Runtime = undefined;
+var test_head: [512]u8 = undefined;
 
 /// Routing mints real session tokens, which needs the DRBG. Seeded here because
 /// the unit-test binary has no start-up path; a host without a usable
@@ -1133,6 +1150,127 @@ test "json writer escapes control characters and quotes" {
     j.raw("}");
     try std.testing.expect(!j.failed);
     try std.testing.expectEqualStrings("{\"k\":\"a\\\"b\\\\c\\nd\\u0001\"}", buf[0..j.n]);
+}
+
+/// The M3 views are assembled by hand, so "is this JSON?" is a property worth
+/// asserting rather than trusting: a missing key or comma is exactly the kind of
+/// error that a browser notices and a log does not.
+const JsonCheck = struct {
+    t: []const u8,
+    i: usize = 0,
+
+    fn ws(self: *JsonCheck) void {
+        while (self.i < self.t.len and (self.t[self.i] == ' ' or self.t[self.i] == '\t')) self.i += 1;
+    }
+
+    fn eat(self: *JsonCheck, c: u8) bool {
+        self.ws();
+        if (self.i >= self.t.len or self.t[self.i] != c) return false;
+        self.i += 1;
+        return true;
+    }
+
+    fn string(self: *JsonCheck) bool {
+        self.ws();
+        if (!self.eat('"')) return false;
+        while (self.i < self.t.len) {
+            const ch = self.t[self.i];
+            self.i += 1;
+            if (ch == '\\') {
+                if (self.i >= self.t.len) return false;
+                self.i += 1;
+            } else if (ch == '"') return true;
+        }
+        return false;
+    }
+
+    fn scalar(self: *JsonCheck) bool {
+        self.ws();
+        const start = self.i;
+        while (self.i < self.t.len) : (self.i += 1) {
+            const ch = self.t[self.i];
+            if (ch == ',' or ch == '}' or ch == ']') break;
+        }
+        const tok = std.mem.trim(u8, self.t[start..self.i], " \t\r\n");
+        if (tok.len == 0) return false;
+        if (std.mem.eql(u8, tok, "true") or std.mem.eql(u8, tok, "false") or std.mem.eql(u8, tok, "null")) return true;
+        for (tok) |ch| {
+            if (ch != '-' and ch != '.' and ch != 'e' and ch != 'E' and !(ch >= '0' and ch <= '9')) return false;
+        }
+        return true;
+    }
+
+    fn value(self: *JsonCheck) bool {
+        self.ws();
+        if (self.i >= self.t.len) return false;
+        switch (self.t[self.i]) {
+            '{' => return self.object(),
+            '[' => return self.array(),
+            '"' => return self.string(),
+            else => return self.scalar(),
+        }
+    }
+
+    fn object(self: *JsonCheck) bool {
+        if (!self.eat('{')) return false;
+        if (self.eat('}')) return true;
+        while (true) {
+            if (!self.string()) return false;
+            if (!self.eat(':')) return false;
+            if (!self.value()) return false;
+            if (self.eat(',')) continue;
+            return self.eat('}');
+        }
+    }
+
+    fn array(self: *JsonCheck) bool {
+        if (!self.eat('[')) return false;
+        if (self.eat(']')) return true;
+        while (true) {
+            if (!self.value()) return false;
+            if (self.eat(',')) continue;
+            return self.eat(']');
+        }
+    }
+};
+
+fn isJson(text: []const u8) bool {
+    var c = JsonCheck{ .t = text };
+    if (!c.value()) return false;
+    c.ws();
+    return c.i == c.t.len;
+}
+
+/// Everything after the header block.
+fn rspBody(rsp: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, rsp, "\r\n\r\n") orelse return "";
+    return rsp[sep + 4 ..];
+}
+
+test "the settings views are valid JSON and never carry a secret" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    // Sign in is impossible here (no enrolled state), so authenticate the way the
+    // handlers do: a session that the store itself minted.
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    for ([_][]const u8{ "/api/network", "/api/mqtt", "/api/txn", "/api/recovery" }) |path| {
+        const req = std.fmt.bufPrint(&test_head,
+            "GET {s} HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+            .{ path, app.session_cookie_name, tok[0..] },
+        ) catch continue;
+        const rsp = handle(&test_scratch, rt, req, "", 1_001, null);
+        if (std.mem.indexOf(u8, rsp, " 200 ") == null) {
+            std.debug.print("status for {s}: {s}\n", .{ path, rsp[0..@min(rsp.len, 40)] });
+            return error.TestUnexpectedResult;
+        }
+        const text = rspBody(rsp);
+        if (!isJson(text)) {
+            std.debug.print("not json: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+        // None of these views may name a secret, present or otherwise.
+        try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
+    }
 }
 
 test "key comment extraction is bounded" {
