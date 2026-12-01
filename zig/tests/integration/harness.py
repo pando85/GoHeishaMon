@@ -207,6 +207,28 @@ class Subscriber:
         self._thread = threading.Thread(target=self._pump, daemon=True)
         self._thread.start()
 
+    def wait_until_listening(self, broker, timeout=20):
+        """Blocks until the broker has recorded this subscriber's SUBSCRIBE.
+
+        Discovery configs are published QoS 0 and not retained, in Go
+        (`src/taw2mqtt.go:228`) exactly as here, so a subscriber that starts late
+        never sees them: the messages are simply gone. `mosquitto_sub` is a separate
+        process, and on a loaded runner it takes seconds to resolve, connect and
+        subscribe, which is long enough for the daemon to have finished publishing.
+        The broker's own log is the only place that says the subscription is live, so
+        the harness reads that instead of sleeping an arbitrary amount.
+        """
+        def subscribed():
+            return len([1 for line in broker.log().splitlines() if "Received SUBSCRIBE" in line])
+
+        want = subscribed()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if subscribed() > want:
+                return True
+            time.sleep(0.05)
+        return False
+
     def _pump(self):
         for line in self.proc.stdout:
             topic, _, payload = line.rstrip("\n").partition(" ")

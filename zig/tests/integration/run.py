@@ -76,8 +76,14 @@ class Scenario:
         self.sim = HeatPumpSim(values=dict(VALUES), **kwargs)
         return self.sim.start()
 
-    def subscribe(self, mode="plain", **kwargs):
+    def subscribe(self, mode="plain", wait=True, **kwargs):
         self.sub = H.Subscriber(self.port, mode, **kwargs)
+        # `wait=False` is for a subscriber that is not meant to connect: the negative TLS
+        # scenarios watch a TLS-only broker with a plaintext client to show that nothing
+        # reaches the topic tree. Any scenario that asserts a message *arrived* needs the
+        # subscription to be live before the daemon starts publishing.
+        if wait and self.broker is not None and not self.sub.wait_until_listening(self.broker):
+            raise RuntimeError("the subscriber never subscribed on port %d" % self.port)
 
     def daemon_up(self, options):
         self.daemon = H.Daemon(self.binary, self.dir, options, runner=self.runner)
@@ -329,7 +335,9 @@ def scenario_tls_verify(report, binary, runner):
     # while the daemon is dialling 127.0.0.1. Chain validity is not identity.
     s.broker_up("tls", cert=H.WRONG_CERT, key=H.WRONG_KEY)
     device = s.pump_up()
-    s.subscribe("plain")
+    # Plaintext on purpose: a client that trusts this CA would refuse the name just as the
+    # daemon does, and the point is to watch the topic tree, not the handshake.
+    s.subscribe("plain", wait=False)
     d = s.daemon_up(
         H.base_options(
             device,
@@ -343,13 +351,19 @@ def scenario_tls_verify(report, binary, runner):
         rejected = s.wait(lambda: "broker not connected" in d.log(), 30)
         s.check("rejects a certificate with the wrong name", rejected, d.log()[-400:])
         s.check("never claims to be online", "broker online" not in d.log())
+        # The subscriber above cannot connect (it speaks plaintext to a TLS listener), so it
+        # would pass this check whether the daemon published or not. The broker's own log is
+        # the witness that can: a refused handshake leaves no CONNACK and no PUBLISH.
+        blog = s.broker.log()
         s.check(
-            "publishes nothing",
-            not s.sub.wait_for_any(lambda t, p: t.startswith(BASE + "/sensor/"), 5),
+            "publishes nothing, because the broker never accepted the session",
+            "sent CONNACK" not in blog and "Received PUBLISH" not in blog,
+            "broker: " + tail(blog),
         )
         s.check("and stays alive to retry", d.alive())
     finally:
         s.close()
+
 
 
 def scenario_tls_no_ca(report, binary, runner):
@@ -357,7 +371,7 @@ def scenario_tls_no_ca(report, binary, runner):
     s = Scenario("tls_no_ca", report, binary, runner)
     s.broker_up("tls")
     device = s.pump_up()
-    s.subscribe("plain")
+    s.subscribe("plain", wait=False)
     d = s.daemon_up(
         H.base_options(device, s.port, MqttUseTLS=True, MqttClientID="ghm-it-noca-%d" % os.getpid())
     )
@@ -398,7 +412,7 @@ def scenario_serial_faults(report, binary, runner):
         s.check(
             "resynchronises past junk bytes",
             resync,
-            "" if resync else self.diag(),
+            "" if resync else s.diag(),
         )
         s.check("availability comes back", s.sub.wait_for(BASE + "/Status", lambda p: p == "online", 20) is not None)
 
