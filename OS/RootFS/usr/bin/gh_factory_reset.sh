@@ -106,6 +106,37 @@ wipe_ssh() {
 # network it is plugged into, wireless is off, and the hostname is the documented
 # default. This is the same state a device is in on the bench with a cable attached,
 # which is exactly what the next owner is expected to have.
+#
+# The wireless half cannot name a section. This image ships the station as an anonymous
+# wifi-iface (usr/bin/wifi_startup.sh writes `wireless.@wifi-iface[0]`, and there is no
+# `wireless.wlan`), and a reset that only deleted `wireless.wlan.*` would create that
+# orphan section, leave the previous owner's passphrase in the real one, and report a
+# destroyed credential that is still on the device. So every wireless section that exists
+# is turned off and stripped of its material, whichever name it was written under: an
+# access point the owner made goes too, because a factory reset returns the whole radio.
+WLAN_MAX_SECTIONS=8
+
+reset_wireless() {
+    _rc=0
+    _sections=0
+    _i=0
+    while [ "$_i" -lt "$WLAN_MAX_SECTIONS" ]; do
+        _sel="wireless.@wifi-iface[$_i]"
+        if [ "$(uci -q get "$_sel" 2>/dev/null)" = "wifi-iface" ]; then
+            _sections=$((_sections + 1))
+            uci set "$_sel.disabled=1" || _rc=1
+            uci delete "$_sel.ssid" 2>/dev/null
+            uci delete "$_sel.key" 2>/dev/null
+            uci delete "$_sel.encryption" 2>/dev/null
+            uci delete "$_sel.psk" 2>/dev/null
+        fi
+        _i=$((_i + 1))
+    done
+    # Counts only: which section it was is not information a reset needs to leave behind.
+    log "wireless: $_sections section(s) disabled and stripped"
+    return "$_rc"
+}
+
 reset_network_config() {
     if ! command -v uci >/dev/null 2>&1; then
         return 1
@@ -115,11 +146,10 @@ reset_network_config() {
     uci delete network.lan.netmask 2>/dev/null
     uci delete network.lan.gateway 2>/dev/null
     uci delete network.lan.dns 2>/dev/null
-    uci set wireless.wlan.disabled=1 2>/dev/null || uci set "wireless.@wifi-iface[0].disabled=1" 2>/dev/null
-    uci delete wireless.wlan.ssid 2>/dev/null
-    uci delete wireless.wlan.key 2>/dev/null
-    uci delete wireless.wlan.encryption 2>/dev/null
-    uci delete wireless.wlan.psk 2>/dev/null
+    # Disabled and stripped, never re-created: a reset device has no station configuration,
+    # and adding a `network.wlan` interface it does not need would have netifd wait for a
+    # radio that is switched off.
+    reset_wireless || return 1
     uci set system.@system[0].hostname=goheishamon
     uci commit network || return 1
     uci commit wireless 2>/dev/null

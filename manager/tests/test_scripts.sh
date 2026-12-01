@@ -216,6 +216,18 @@ stub_core() {
                 ;;
         esac
         printf 'uci %s\n' "$*" >>"$TX"
+        # Reads, when a case described a layout: this is how the wireless-section contract
+        # is tested at all, and the answer comes from the described image rather than from
+        # anything the script under test can influence. Without UCI_DB set, a read gets no
+        # value and returns non-zero, which is how `uci -q get` answers a missing key.
+        if [ "$1" = "-q" ] && [ "$2" = "get" ] && [ -n "${UCI_DB:-}" ]; then
+            _uci_val=$(grep -m1 -F "$3=" "$UCI_DB" 2>/dev/null | sed -e 's/^[^=]*=//')
+            if [ -n "$_uci_val" ]; then
+                printf '%s\n' "$_uci_val"
+                return 0
+            fi
+            return 1
+        fi
         return 0
     }
     ip() {
@@ -231,6 +243,89 @@ stub_core() {
         printf 'iptables %s\n' "$*" >>"$TX"
         return 0
     }
+}
+
+# Describes the wireless configuration a case pretends the device has. `shipped` is the
+# image's real layout, taken from what usr/bin/wifi_startup.sh and usr/bin/wifi_init.sh
+# leave behind: an anonymous wifi-iface bound to the `wlan` network in station mode, and no
+# `ifname` option at all. The other descriptions are the variants a hand-edited or older
+# configuration can have, and the resolver has to answer each one without guessing.
+# shellcheck disable=SC2034  # read by the uci stub, not by this file
+uci_layout() {
+    mkdir -p "$W"
+    UCI_DB=$W/uci.db
+    : >"$UCI_DB"
+    case "${1:-shipped}" in
+        # The packaged layout: bound to wlan, mode sta, no ifname.
+        shipped)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' \
+                'wireless.@wifi-iface[0].encryption=psk2' \
+                'wireless.@wifi-iface[0].ssid=GHM-Lab' \
+                'wireless.@wifi-iface[0].key=Station-Passphrase-2' \
+                'wireless.radio0.channel=1' >>"$UCI_DB"
+            ;;
+        # A configuration that also names the station netdev.
+        ifname-wlan0)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=wlan0' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # This generation of OpenWrt names the radio, not the netdev, when it writes
+        # ifname at all: `radio0` must not make the station unfindable.
+        ifname-radio0)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=radio0' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # Nothing at all: a device whose radio has no configuration yet.
+        none) : ;;
+        # A section that exists but is bound to another interface: the radio is not the
+        # manager's to rename.
+        bound-elsewhere)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=lan' \
+                'wireless.@wifi-iface[0].mode=sta' >>"$UCI_DB"
+            ;;
+        # Two sections bound to wlan: which one carries the management address is not
+        # knowable, and guessing would put the operator's network on a radio they did not
+        # choose while the real station kept its old one.
+        ambiguous)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=sta' \
+                'wireless.@wifi-iface[1]=wifi-iface' \
+                'wireless.@wifi-iface[1].network=wlan' \
+                'wireless.@wifi-iface[1].mode=sta' >>"$UCI_DB"
+            ;;
+        # The section bound to wlan is an access point, not the manager's station.
+        ap-mode)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].network=wlan' \
+                'wireless.@wifi-iface[0].mode=ap' >>"$UCI_DB"
+            ;;
+        # The owner's own access point listed first, the station second: the index the
+        # manager writes has to come from the layout, not from a constant.
+        station-and-ap)
+            printf '%s\n' \
+                'wireless.@wifi-iface[0]=wifi-iface' \
+                'wireless.@wifi-iface[0].ifname=radio1' \
+                'wireless.@wifi-iface[0].network=lan' \
+                'wireless.@wifi-iface[0].mode=ap' \
+                'wireless.@wifi-iface[1]=wifi-iface' \
+                'wireless.@wifi-iface[1].network=wlan' \
+                'wireless.@wifi-iface[1].mode=sta' >>"$UCI_DB"
+            ;;
+    esac
 }
 
 # The settings half of the shared setup: same scratch tree, same overrides, plus the
@@ -250,6 +345,7 @@ settings_common() {
         >"$IWINFO_BIN"
     chmod 755 "$IWINFO_BIN"
     stub_core
+    uci_layout "${GHM_WIFI_LAYOUT:-shipped}"
     reload_network() {
         printf 'reload_network\n' >>"$TX"
         return 0
@@ -394,8 +490,8 @@ case_settings_dhcp() {
     t_eq "dhcp apply exits 0" 0 "$_rc"
     t_present "lan proto is dhcp" "$W/uci" "uci set network.lan.proto=dhcp"
     t_present "the stale static block is dropped" "$W/uci" "uci delete network.lan.ipaddr"
-    t_present "wireless is disabled" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the station key is deleted" "$W/uci" "uci delete wireless.wlan.key"
+    t_present "wireless is disabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the station key is deleted" "$W/uci" "uci delete wireless.@wifi-iface[0].key"
     t_present "the hostname goes to UCI" "$W/uci" "uci set system.@system[0].hostname=ghm-new"
     t_present "network is committed" "$W/uci" "uci commit network"
     t_present "wireless is committed" "$W/uci" "uci commit wireless"
@@ -425,9 +521,9 @@ case_settings_static() {
     t_present "netmask is set" "$W/uci" "uci set network.lan.netmask=255.255.255.0"
     t_present "gateway is set" "$W/uci" "uci set network.lan.gateway=192.0.2.1"
     t_present "dns is a list entry" "$W/uci" "uci add_list network.lan.dns=192.0.2.53"
-    t_present "ssid is set" "$W/uci" "uci set wireless.wlan.ssid=GHM-Lab"
-    t_present "encryption is psk2" "$W/uci" "uci set wireless.wlan.encryption=psk2"
-    t_present "the station is enabled" "$W/uci" "uci set wireless.wlan.disabled=0"
+    t_present "ssid is set" "$W/uci" "uci set wireless.@wifi-iface[0].ssid=GHM-Lab"
+    t_present "encryption is psk2" "$W/uci" "uci set wireless.@wifi-iface[0].encryption=psk2"
+    t_present "the station is enabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=0"
     t_absent "an open network is never written" "$W/uci" "encryption=none"
     t_eq "report result" "ok" "$(t_kv "$W/report" result)"
     # The passphrase belongs in exactly one place: the wireless configuration.
@@ -469,9 +565,9 @@ case_settings_bad_ssid() {
         "psk=Passw0rd-Label-99"
     do_network candidate-network apply-network
     t_eq "a quote in an ssid is a legal value" 0 "$?"
-    _lines=$(grep -c "^uci set wireless.wlan.ssid" "$W/uci")
+    _lines=$(grep -cF "uci set wireless.@wifi-iface[0].ssid" "$W/uci")
     t_eq "exactly one ssid write" "1" "$_lines"
-    t_present "stored as the one value it is" "$W/uci" "set wireless.wlan.ssid=Bad\"X"
+    t_present "stored as the one value it is" "$W/uci" "set wireless.@wifi-iface[0].ssid=Bad\"X"
     t_absent "and never split into extra arguments" "$W/uci" "ARGC-DANGER"
 }
 
@@ -503,8 +599,8 @@ case_settings_clear() {
     do_network candidate-network apply-network
     t_eq "clearing optional values succeeds" 0 "$?"
     t_present "the gateway is deleted" "$W/uci" "uci delete network.lan.gateway"
-    t_present "wifi is turned off" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the ssid is removed" "$W/uci" "uci delete wireless.wlan.ssid"
+    t_present "wifi is turned off" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[0].ssid"
     t_absent "the token is never stored as a gateway" "$W/uci" "gateway=clear"
     t_absent "nor as an ssid" "$W/uci" "ssid=clear"
 }
@@ -801,6 +897,145 @@ case_settings_mqtt_restore_cannot_reenable() {
     t_eq "report result" "restored" "$(t_kv "$W/report" result)"
 }
 
+# --------------------------------------------------------------------------
+# gh_settings.sh: the wireless section is resolved, never assumed
+# --------------------------------------------------------------------------
+#
+# `wireless.wlan` does not exist on this device. The image ships the station as an
+# anonymous wifi-iface section — the vendor's own scripts write
+# `wireless.@wifi-iface[0].ssid` and bind it with
+# `wireless.@wifi-iface[0].network=wlan` — so a script that addressed a named section
+# would create an orphan the radio ignores while the operator is told their Wi-Fi
+# changed. These cases run the resolver against described layouts, and the layouts come
+# from the shipped scripts rather than from the script under test.
+
+# One case's scratch tree with the wireless configuration of `$_layout` in place. `W` is
+# reassigned rather than kept in a second variable: every path the sourced script must not
+# touch is derived from it, so a case that described two layouts in a row has to move both
+# the description and the tree.
+wifi_setup() {
+    _layout=$2
+    W=$WORK/$1
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    uci_layout "$_layout"
+}
+
+# Writes the candidate the manager would have staged for an ssid + psk apply.
+wifi_ssid_candidate() {
+    net_candidate "$W/state/candidate-network" "protocol=dhcp" "ssid=GHM-Lab" \
+        "psk=Passw0rd-Label-99"
+}
+
+case_wifi_shipped_layout() {
+    t_start "wifi: the station is the anonymous section the image actually ships"
+    wifi_setup wifi_shipped shipped
+    resolve_wifi_section
+    t_eq "the shipped layout resolves" 0 "$?"
+    t_eq "and it is addressed by index, not by name" "wireless.@wifi-iface[0]" "$WLAN_SECTION"
+
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "an ssid apply works on the real layout" 0 "$?"
+    t_present "the ssid goes to the section bound to wlan" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].ssid=GHM-Lab"
+    t_present "and the mode is asserted there" "$W/uci" "uci set wireless.@wifi-iface[0].mode=sta"
+    t_absent "no orphan wireless.wlan section is created" "$W/uci" "uci set wireless.wlan"
+    t_absent "nor a delete against one" "$W/uci" "uci delete wireless.wlan"
+    t_present "the wlan netifd interface is still named, because that name is real" \
+        "$W/uci" "uci set network.wlan=interface"
+}
+
+case_wifi_ifname_variants() {
+    t_start "wifi: the radio option never decides whether the station is found"
+    for _l in ifname-wlan0 ifname-radio0; do
+        wifi_setup "wifi_$_l" "$_l"
+        resolve_wifi_section
+        t_eq "a section with $_l resolves" 0 "$?"
+        t_eq "and the index is the section itself" "wireless.@wifi-iface[0]" "$WLAN_SECTION"
+    done
+    # The other direction: a station that names wlan0 but is bound to some other interface
+    # is not the manager's connection, and refusing is better than moving it.
+    wifi_setup wifi_bound_elsewhere bound-elsewhere
+    resolve_wifi_section
+    t_eq "a section bound elsewhere is not a candidate" 1 "$?"
+    t_eq "and no selector was invented" "" "$WLAN_SECTION"
+}
+
+case_wifi_no_section() {
+    t_start "wifi: with no station section an ssid is refused, and turning nothing off is not a failure"
+    wifi_setup wifi_none none
+    resolve_wifi_section
+    t_eq "there is nothing to address" 1 "$?"
+    t_eq "and no selector was invented" "" "$WLAN_SECTION"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "a network with nowhere to be written is refused" 1 "$?"
+    t_eq "report result" "invalid" "$(t_kv "$W/report" result)"
+    t_absent "nothing at all was staged before the refusal" "$W/uci" "uci set network"
+    t_absent "no wireless section was created" "$W/uci" "uci set wireless"
+    t_absent "and the stack was not reloaded" "$W/uci" "reload_network"
+
+    # The other half: a wired-only change on a device with no radio has nothing to turn
+    # off, and that is the one case where writing no wireless option is the honest answer.
+    wifi_setup wifi_none_wired none
+    net_candidate "$W/state/candidate-network" "protocol=dhcp"
+    do_network candidate-network apply-network
+    t_eq "a wired-only change on a device with no radio works" 0 "$?"
+    t_absent "and no phantom wireless write is attempted" "$W/uci" "uci set wireless"
+    t_present "the wired change is still committed" "$W/uci" "uci commit network"
+}
+
+case_wifi_ambiguous() {
+    t_start "wifi: two sections on the station radio is a refusal, not a coin toss"
+    for _ssid in with without; do
+        wifi_setup wifi_ambiguous_$_ssid ambiguous
+        resolve_wifi_section
+        t_eq "the resolver calls it ambiguous ($_ssid ssid)" 2 "$?"
+        if [ "$_ssid" = with ]; then
+            wifi_ssid_candidate
+        else
+            net_candidate "$W/state/candidate-network" "protocol=dhcp" "ssid=clear" "psk=clear"
+        fi
+        do_network candidate-network apply-network
+        t_eq "and the apply refuses rather than picking one ($_ssid ssid)" 1 "$?"
+        t_eq "nothing was staged ($_ssid ssid)" "0" "$(grep -c 'uci set' "$W/uci")"
+        t_absent "so no commit can follow ($_ssid ssid)" "$W/uci" "uci commit"
+    done
+}
+
+case_wifi_ap_not_the_station() {
+    t_start "wifi: an access point bound to wlan is not the manager's station"
+    wifi_setup wifi_ap ap-mode
+    resolve_wifi_section
+    t_eq "an ap section is not a candidate" 1 "$?"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "and the manager will not quietly convert it" 1 "$?"
+    t_absent "the owner's ap is never turned into a station" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].mode=sta"
+
+    # A station that is not section 0: the index has to come from the layout, never from
+    # a constant, or the write lands on whichever section the owner built first.
+    wifi_setup wifi_station_ap station-and-ap
+    resolve_wifi_section
+    t_eq "the station is found even when another section comes first" 0 "$?"
+    t_eq "and it is the second one" "wireless.@wifi-iface[1]" "$WLAN_SECTION"
+    wifi_ssid_candidate
+    do_network candidate-network apply-network
+    t_eq "the apply succeeds" 0 "$?"
+    t_present "the ssid lands on the station" "$W/uci" \
+        "uci set wireless.@wifi-iface[1].ssid=GHM-Lab"
+    t_absent "and never on the owner's access point" "$W/uci" \
+        "uci set wireless.@wifi-iface[0].ssid"
+}
+
+# --------------------------------------------------------------------------
+# gh_recovery_ap.sh
+# --------------------------------------------------------------------------
 
 case_ap_no_witness() {
     t_start "ap: no gesture, no network"
@@ -1154,6 +1389,7 @@ reset_overrides() {
     UPLOAD_TMP_DIR=$W
     RUN_WPA_CONF=$W/wpa-run.conf
     stub_core
+    uci_layout "${GHM_WIFI_LAYOUT:-shipped}"
 }
 
 case_reset() {
@@ -1183,8 +1419,8 @@ case_reset() {
     t_mode "with the mode dropbear expects" "$W/authorized_keys" "-rw-------"
     t_present "the wired port goes back to dhcp" "$W/uci" "uci set network.lan.proto=dhcp"
     t_present "the static address is removed" "$W/uci" "uci delete network.lan.ipaddr"
-    t_present "wireless is disabled" "$W/uci" "uci set wireless.wlan.disabled=1"
-    t_present "the ssid is removed" "$W/uci" "uci delete wireless.wlan.ssid"
+    t_present "wireless is disabled" "$W/uci" "uci set wireless.@wifi-iface[0].disabled=1"
+    t_present "the ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[0].ssid"
     t_present "the hostname is the documented default" "$W/uci" \
         "uci set system.@system[0].hostname=goheishamon"
     t_present "network is committed" "$W/uci" "uci commit network"
@@ -1354,21 +1590,136 @@ case_layout_reset_artifact() {
 
 case_layout_wifi_sections() {
     t_start "layout: the vendor scripts own anonymous wifi-iface sections, not wireless.wlan"
-    _start=$SCRIPTS/wifi_startup.sh
-    _conn=$SCRIPTS/specify_ssid_connect.sh
-    _named=$(grep -c 'wireless\.wlan\.' "$_start" "$_conn" | grep -v ':0$' | wc -l | tr -d ' ')
-    t_eq "neither vendor script uses a named wireless.wlan section" "0" "$_named"
-    _anon=$(grep -ho 'wireless\.@wifi-iface\[[0-9]\]' "$_start" "$_conn" | sort -u | tr '\n' ' ')
-    t_eq "both address the station through @wifi-iface[0]" "wireless.@wifi-iface[0] " "$_anon"
-    # The network name `wlan` is real — it is the netifd interface those scripts bind the
-    # section to — and gh_settings.sh may only use it for network.*, never for wireless.*.
+    # Every shipped script that touches the radio, other than the manager's own three, has
+    # to agree on how the station is addressed: that is what the resolver keys on and what
+    # a factory reset has to clear.
+    _users=""
+    for _f in "$SCRIPTS"/*.sh; do
+        case "$(basename "$_f")" in gh_*) continue ;; esac
+        if grep -q 'wireless\.' "$_f"; then
+            _users="$_users $_f"
+        fi
+    done
+    _count=$(printf '%s\n' $_users | grep -c . | tr -d ' ')
+    if [ "$_count" -gt 2 ]; then
+        t_ok "$_count shipped scripts configure the radio"
+    else
+        t_bad "the radio layout is barely attested in the image" "$_count scripts"
+    fi
+    _named=0
+    for _f in $_users; do
+        _c=$(grep -c 'wireless\.wlan\.' "$_f")
+        _named=$((_named + _c))
+    done
+    t_eq "no shipped script addresses a named wireless.wlan section" "0" "$_named"
+    # Of those, the ones that configure an interface rather than the radio itself
+    # (wifi_enable.sh only clears wireless.radio0.disabled) all use the same form.
+    _iface=""
+    for _f in $_users; do
+        if grep -q 'wireless\.@wifi-iface\[' "$_f"; then
+            _iface="$_iface $_f"
+        fi
+    done
+    _itotal=$(printf '%s\n' $_users | grep -c . | tr -d ' ')
+    _inumber=$(printf '%s\n' $_iface | grep -c . | tr -d ' ')
+    _other=""
+    for _f in $_users; do
+        if ! grep -q 'wireless\.@wifi-iface\[' "$_f"; then
+            _other="$_other $(basename "$_f")"
+        fi
+    done
+    t_eq "the only shipped script that touches wireless without an interface section" \
+        " wifi_enable.sh" "$_other"
+    if [ "$_inumber" -gt 3 ]; then
+        t_ok "$_inumber of $_itotal shipped scripts address the station by index"
+    else
+        t_bad "the anonymous layout is barely attested" "$_inumber of $_itotal"
+    fi
+    # The binding, not the radio option, is what identifies the station: the image writes
+    # `network=wlan` and never an ifname, and the `wlan0` the rest of the scripts use is the
+    # netdev that binding produces (iw dev wlan0, wpa_supplicant-wlan0.conf).
+    _bind=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.network=wlan' $_users |
+        sed -e "s#$SCRIPTS/##" | sort | tr '\n' ' ')
+    t_eq "the station is bound to wlan by name in" \
+        "network_init.sh uci_wps_setting.sh wifi_init.sh wifi_startup.sh wps_mode.sh " "$_bind"
+    _iface=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.ifname=' $_users |
+        sed -e "s#$SCRIPTS/##" | tr '\n' ' ')
+    t_eq "no shipped script names the radio on a wifi-iface" "" "$_iface"
+    _sta=$(grep -l 'wireless\.@wifi-iface\[[0-9]\]\.mode=sta' $_users |
+        sed -e "s#$SCRIPTS/##" | sort | tr '\n' ' ')
+    t_eq "and the station mode is what they set there" \
+        "network_init.sh uci_wps_setting.sh wifi_init.sh wifi_startup.sh wps_mode.sh " "$_sta"
+    # The same rule for the manager's own scripts: no phantom section, and the wireless
+    # configuration is only ever reached through an index. `wlan` remains a legitimate name
+    # on the netifd side, which is why gh_settings.sh may write network.wlan and must never
+    # write wireless.wlan.
     for _f in gh_settings.sh gh_factory_reset.sh; do
         _phantom=$(grep -n 'wireless\.wlan' "$SCRIPTS/$_f" |
             grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
-        t_eq "$_f never writes to a wireless.wlan section" "" "$_phantom"
-        t_present "$_f still binds the wlan network the vendor uses" "$SCRIPTS/$_f" \
-            "network.\$WLAN_NET"
+        t_eq "$_f never addresses a wireless.wlan section" "" "$_phantom"
+        _sel=$(grep -c 'wireless\.@wifi-iface\[' "$SCRIPTS/$_f")
+        if [ "$_sel" -gt 0 ]; then
+            t_ok "$_f reaches the radio through an indexed section ($_sel)"
+        else
+            t_bad "$_f addresses no wifi-iface section" "0 matches"
+        fi
     done
+    t_present "gh_settings.sh still binds the wlan network the vendor uses" \
+        "$SCRIPTS/gh_settings.sh" 'network.$WLAN_NET=interface'
+    t_present "and keys its resolver on the same binding" "$SCRIPTS/gh_settings.sh" \
+        'if [ "$_net" = "$WLAN_NET" ]'
+    # Both scripts scan the same bounded range. If one of them stops at 4 and the other at
+    # 8, a station configured as the fifth section is written by one and missed by the
+    # reset, and the device then comes back with the previous owner's network.
+    t_eq "the two scripts scan the same number of sections" \
+        "$(shipped_const "$SCRIPTS/gh_settings.sh" WLAN_MAX_SECTIONS)" \
+        "$(shipped_const "$SCRIPTS/gh_factory_reset.sh" WLAN_MAX_SECTIONS)"
+}
+
+case_reset_strips_every_section() {
+    t_start "reset: every wireless section loses its material, not just the first"
+    W=$WORK/reset_wifi
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    log() { printf '%s\n' "$1" >>"$W/log"; }
+    : >"$W/log"
+    # The layout the reset must survive: the owner's access point listed first, the
+    # station second, and a passphrase in both. The stub answers reads from this
+    # description, so the script has to find the sections the way UCI would.
+    printf '%s\n' \
+        'wireless.@wifi-iface[0]=wifi-iface' \
+        'wireless.@wifi-iface[0].ifname=wlan1' \
+        'wireless.@wifi-iface[0].ssid=Owner-Home' \
+        'wireless.@wifi-iface[0].key=Owner-AP-Passphrase-3' \
+        'wireless.@wifi-iface[1]=wifi-iface' \
+        'wireless.@wifi-iface[1].ifname=wlan0' \
+        'wireless.@wifi-iface[1].network=wlan' \
+        'wireless.@wifi-iface[1].mode=sta' \
+        'wireless.@wifi-iface[1].ssid=GHM-Lab' \
+        'wireless.@wifi-iface[1].key=Station-Passphrase-2' >"$UCI_DB"
+    printf 'network-option=Station-Passphrase-2\n' >>"$UCI_DB"
+    touch "$RUN_WPA_CONF"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    for _i in 0 1; do
+        t_present "section $_i is disabled" "$W/uci" "uci set wireless.@wifi-iface[$_i].disabled=1"
+        t_present "and its ssid is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].ssid"
+        t_present "and its key is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].key"
+        t_present "and its psk alias is removed" "$W/uci" "uci delete wireless.@wifi-iface[$_i].psk"
+    done
+    t_not_exists "the supplicant's runtime copy is gone" "$RUN_WPA_CONF"
+    # A reset that echoed the passphrase into its own log or report would trade one secret
+    # for another: those files are readable by the manager and end up in the transcript.
+    # `uci.db` is the description of the device's own configuration — the thing being
+    # cleared, written by this case and never by the script — so it is excluded.
+    _leaks=$(grep -rl 'Owner-AP-Passphrase-3\|Station-Passphrase-2' "$W" 2>/dev/null |
+        sed -e "s#$W/##" -e '/^uci\.db$/d' | sort | tr '\n' ' ')
+    t_eq "no passphrase was written anywhere by the reset" "" "$_leaks"
+    t_present "the log counts what it cleared without naming it" "$W/log" \
+        "wireless: 2 section(s) disabled and stripped"
 }
 
 case_usb_apply_missing_manager() {
@@ -1988,6 +2339,11 @@ run_case case_settings_mqtt_restore
 run_case case_settings_mqtt_writable_keeps_command_off
 run_case case_settings_mqtt_record_cannot_reenable
 run_case case_settings_mqtt_restore_cannot_reenable
+run_case case_wifi_shipped_layout
+run_case case_wifi_ifname_variants
+run_case case_wifi_no_section
+run_case case_wifi_ambiguous
+run_case case_wifi_ap_not_the_station
 run_case case_ap_no_witness
 run_case case_ap_wrong_boot
 run_case case_ap_stale
@@ -2016,6 +2372,8 @@ run_case case_usb_settings_not_applied
 run_case case_executed_guard
 run_case case_layout_collector_config
 run_case case_layout_reset_artifact
+run_case case_layout_wifi_sections
+run_case case_reset_strips_every_section
 
 PASS=$(grep -c '^P$' "$COUNTS")
 FAIL=$(grep -c '^F$' "$COUNTS")

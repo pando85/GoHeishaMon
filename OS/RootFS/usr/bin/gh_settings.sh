@@ -57,6 +57,17 @@ LAN_NET="lan"
 WLAN_IFACE="wlan0"
 WLAN_NET="wlan"
 
+# Which wireless section the station's options live in is not one of those names, and it is
+# not knowable statically: this image has no `wireless.wlan` section, and the option that
+# ties a section to the `wlan0` netdev is `network=wlan` rather than `ifname` (which, when
+# an image writes it at all, names the radio). Every wireless write below therefore goes
+# through $WLAN_SECTION, which resolve_wifi_section fills in by asking the device.
+WLAN_SECTION=""
+# UCI has no "how many sections are there" in the busybox build, so the scan is bounded by
+# a number larger than anything this device ships. A section beyond it is not found, which
+# fails closed: the apply is refused rather than guessed at.
+WLAN_MAX_SECTIONS=8
+
 REPORT_SEQ_FILE="/tmp/gh-op-report.seq"
 
 # Collector keys whose value this script decides, never a record: `Readonly` comes from
@@ -380,7 +391,106 @@ lan_interface() {
 # network
 # --------------------------------------------------------------------------
 
+# Finds the wireless section that owns the station connection and sets $WLAN_SECTION to the
+# selector that addressed it.
+#
+# There is no `wireless.wlan` section on this device. The station is an anonymous
+# wifi-iface, which is what the image's own scripts write and read:
+#
+#   usr/bin/wifi_startup.sh      uci set wireless.@wifi-iface[0].network=wlan
+#                                uci set wireless.@wifi-iface[0].mode=sta
+#   usr/bin/specify_ssid_connect uci set wireless.@wifi-iface[0].ssid=...
+#   usr/bin/wifi_init.sh         uci set wireless.@wifi-iface[0].encryption=psk2
+#   usr/bin/network_init.sh, usr/bin/wps_mode.sh, usr/bin/uci_wps_setting.sh  (the same)
+#
+# UCI treats a section name and its index as two spellings of one section, and `@type[N]`
+# indexes named sections too, so the index form works whichever way a given image was
+# written — but only once something says which index is the station. On this generation of
+# OpenWrt that cannot be `ifname`: the vendor scripts never set it, and where a config does
+# carry it, the value is the radio (`radio0`), not the station netdev (`wlan0`). The
+# `wlan0` the rest of this script uses is a kernel netdev name, seen in
+# `iw dev wlan0 link` and /var/run/wpa_supplicant-wlan0.conf. What binds a section to that
+# netdev is its `network` option, so `network=wlan` is the test, and `ifname=wlan0` only
+# breaks a tie.
+#
+# A section that is not bound to `wlan` belongs to another interface — an access point the
+# owner made, a second radio — and is left alone: writing the manager's network onto it
+# would rename somebody else's Wi-Fi and leave the device's own management connection
+# untouched, which is the failure that reports success.
+#
+#   0  exactly one station section, now in $WLAN_SECTION
+#   1  the configuration has no station section bound to wlan
+#   2  more than one section is bound to wlan — writing any of them would be a guess
+#
+# A section whose mode is set and is not `sta` is never a candidate, even when it is bound
+# to wlan: turning an access point into a station would take down the owner's network.
+#
+# Writing `wireless.wlan.ssid` instead — which is what this script used to do — created a
+# second, orphan section: `uci set` happily adds a named section no radio binds to, the
+# real station kept its old network, and the operator was told their Wi-Fi had changed.
+resolve_wifi_section() {
+    _found=""
+    _exact=""
+    _n=0
+    _i=0
+    while [ "$_i" -lt "$WLAN_MAX_SECTIONS" ]; do
+        _sel="wireless.@wifi-iface[$_i]"
+        if [ "$(uci -q get "$_sel" 2>/dev/null)" = "wifi-iface" ]; then
+            _if=$(uci -q get "$_sel.ifname" 2>/dev/null)
+            _net=$(uci -q get "$_sel.network" 2>/dev/null)
+            _mode=$(uci -q get "$_sel.mode" 2>/dev/null)
+            if [ "$_net" = "$WLAN_NET" ]; then
+                case "$_mode" in
+                    '' | sta)
+                        _n=$((_n + 1))
+                        _found="$_sel"
+                        if [ "$_if" = "$WLAN_IFACE" ]; then
+                            _exact="$_sel"
+                        fi
+                        ;;
+                esac
+            fi
+        fi
+        _i=$((_i + 1))
+    done
+    if [ "$_n" -gt 1 ]; then
+        WLAN_SECTION=""
+        return 2
+    fi
+    if [ "$_n" -eq 0 ]; then
+        WLAN_SECTION=""
+        return 1
+    fi
+    # One section is bound to wlan. Prefer the one that also names the station radio: on a
+    # config where both spellings exist that is the section netifd will answer for.
+    if [ -n "$_exact" ]; then
+        WLAN_SECTION="$_exact"
+    else
+        WLAN_SECTION="$_found"
+    fi
+    return 0
+}
+
 apply_network_uci() {
+    # Wi-Fi first, before anything is staged. The section that owns the station radio has
+    # to be known before this function writes a single option: `uci set` only stages, so a
+    # refusal here means nothing was changed at all, and the manager can roll back to a
+    # configuration it never touched.
+    #
+    #   rc 2 (ambiguous) is always a refusal, and so is an SSID with no section (rc 1):
+    #   writing a network onto a radio that is not the station would leave the operator
+    #   with a device that reported a Wi-Fi change while its real connection stayed as it
+    #   was. A candidate that asks for no Wi-Fi on a device that has none is the one case
+    #   with nothing to do, and it is not a failure.
+    resolve_wifi_section
+    _wifi=$?
+    if [ "$_wifi" -eq 2 ]; then
+        return 2
+    fi
+    if [ "$_wifi" -ne 0 ] && [ -n "$CFG_SSID" ] && [ "$CFG_SSID" != "clear" ]; then
+        return 2
+    fi
+
     # Addressing. dhcp drops the static block entirely: a stale address on a dhcp
     # interface is a broken configuration, not a preserved preference.
     case "$CFG_PROTOCOL" in
@@ -437,18 +547,21 @@ apply_network_uci() {
         if [ -z "$CFG_PSK" ] || [ "$CFG_PSK" = "clear" ]; then
             return 2
         fi
-        uci set "wireless.$WLAN_NET.ssid=$CFG_SSID" || return 1
-        uci set "wireless.$WLAN_NET.key=$CFG_PSK" || return 1
-        uci set "wireless.$WLAN_NET.encryption=psk2" || return 1
-        uci set "wireless.$WLAN_NET.mode=sta" || return 1
-        uci set "wireless.$WLAN_NET.disabled=0" || return 1
+        uci set "$WLAN_SECTION.ssid=$CFG_SSID" || return 1
+        uci set "$WLAN_SECTION.key=$CFG_PSK" || return 1
+        uci set "$WLAN_SECTION.encryption=psk2" || return 1
+        uci set "$WLAN_SECTION.mode=sta" || return 1
+        uci set "$WLAN_SECTION.disabled=0" || return 1
+        # The netifd side is a real name: wifi_startup.sh binds @wifi-iface[0] to a
+        # `wlan` interface and gives it dhcp, and that interface is what carries the
+        # device's default route once the station associates.
         uci set "network.$WLAN_NET=interface" 2>/dev/null
         uci set "network.$WLAN_NET.proto=dhcp" || return 1
-    else
-        uci set "wireless.$WLAN_NET.disabled=1" || return 1
-        uci delete "wireless.$WLAN_NET.key" 2>/dev/null
-        uci delete "wireless.$WLAN_NET.ssid" 2>/dev/null
-        uci delete "wireless.$WLAN_NET.encryption" 2>/dev/null
+    elif [ "$_wifi" -eq 0 ]; then
+        uci set "$WLAN_SECTION.disabled=1" || return 1
+        uci delete "$WLAN_SECTION.key" 2>/dev/null
+        uci delete "$WLAN_SECTION.ssid" 2>/dev/null
+        uci delete "$WLAN_SECTION.encryption" 2>/dev/null
     fi
 
     if [ -n "$CFG_HOSTNAME" ]; then
