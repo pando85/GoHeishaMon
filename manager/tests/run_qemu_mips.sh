@@ -1,0 +1,468 @@
+#!/bin/sh
+# M2: runs the MIPS cross-build under qemu-user.
+#
+# The native suite (tests/run.sh) proves the manager's behaviour on the
+# development machine. This script proves the same things about the binary that
+# actually ships: the mips32r2 musl static build, plus a syscall audit showing it
+# only asks the kernel for things Linux 3.14 provides.
+#
+# It needs two builds, because the client side has to run on the host:
+#
+#   zig build                                        # host: zig-out/bin
+#   zig build -p zig-out-mips \
+#       -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall
+#
+# and a static qemu for the target architecture:
+#
+#   QEMU_MIPS=/path/to/qemu-mips-static tests/run_qemu_mips.sh
+#
+# Missing pieces are reported as skips rather than failures, so the script is
+# usable on the device itself (where there is no qemu, and the same binary is
+# native) as well as on a development host.
+
+set -u
+
+TESTS=$(cd -- "$(dirname -- "$0")" && pwd)
+MGR=$(dirname -- "$TESTS")
+BIN=${MIPS_BIN:-$MGR/zig-out-mips/bin}
+HOST_BIN=${HOST_BIN:-$MGR/zig-out/bin}
+TARGET=$BIN/goheishamon-manager
+PROBE=${HOST_BIN}/tls-probe
+PY=${PYTHON:-python3}
+QEMU=${QEMU_MIPS:-/tmp/opencode/qemu-mips-static}
+ARCH=$(uname -m 2>/dev/null || echo unknown)
+
+WORK=${TEST_TMPDIR:-/tmp}/ghm-m2-mips.$$
+LOG="$WORK/run.log"
+pass=0
+fail=0
+skip=0
+
+ok() { printf 'ok    %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf 'FAIL  %s\n' "$1"; fail=$((fail + 1)); }
+skipped() { printf 'skip  %s\n' "$1"; skip=$((skip + 1)); }
+check() { # check DESC WANT GOT
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want '$2', got '$3')"; fi
+}
+has() { # has DESC FILE PATTERN
+    if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1 (missing '$3')"; fi
+}
+die() { printf 'setup failed: %s\n' "$1"; exit 1; }
+
+cleanup() {
+    for f in "$WORK"/pid.*; do
+        [ -f "$f" ] || continue
+        p=$(sed -n '1p' "$f")
+        [ -n "$p" ] && kill -9 "$p" 2>/dev/null
+    done
+    wait 2>/dev/null
+    if [ "${KEEP:-}" = 1 ]; then
+        printf 'work directory kept: %s\n' "$WORK"
+    else
+        rm -rf "$WORK"
+    fi
+}
+trap 'cleanup; exit 130' INT TERM
+trap 'cleanup' EXIT
+
+DEV=a1b2c3d4e5f60718293a4b5c6d7e8f90
+PW='Firmware-Update-77-Cat'
+
+# --------------------------------------------------------------------------
+# Prerequisites. Running the target binary directly is only valid on a MIPS
+# machine; otherwise qemu is required.
+# --------------------------------------------------------------------------
+
+if [ ! -x "$TARGET" ]; then
+    printf 'skip  no MIPS build at %s\n' "$TARGET"
+    printf '        zig build -p zig-out-mips -Dtarget=mips-linux-musleabi \\\n'
+    printf '            -Dcpu=mips32r2 -Doptimize=ReleaseSmall\n'
+    printf 'mips checks: 0 passed, 0 failed, 1 skipped\n'
+    exit 0
+fi
+
+if [ "$ARCH" = "mips" ] && [ "${#QEMU_OVERRIDE:-}" = 0 ]; then
+    RUN=""
+    ok "running natively on $ARCH"
+elif [ -x "$QEMU" ]; then
+    RUN="$QEMU"
+    ok "running under qemu-user: $QEMU"
+else
+    die "no qemu for mips (set QEMU_MIPS) and this host is $ARCH"
+fi
+
+if [ ! -x "$PROBE" ]; then
+    die "host tls-probe missing at $PROBE (run: zig build)"
+fi
+
+mkdir -p "$WORK" || die "cannot create $WORK"
+ID="$WORK/id"
+ST="$WORK/st"
+mkdir -p "$ID" "$ST" "$WORK/certs"
+
+pick_base() {
+    "$PY" - <<'PYEOF'
+import random
+import socket
+
+for _ in range(400):
+    base = random.randint(20000, 59000)
+    free = True
+    for off in range(3):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", base + off))
+        except OSError:
+            free = False
+        s.close()
+        if not free:
+            break
+    if free:
+        print(base)
+        break
+else:
+    raise SystemExit("no free port found")
+PYEOF
+}
+PORT=$(pick_base) || die "no free port"
+
+# --------------------------------------------------------------------------
+# 1. the binary works: usage, entropy, identity
+# --------------------------------------------------------------------------
+
+printf '%s\n' "$DEV" >"$ID/device-id"
+
+$RUN "$TARGET" >/dev/null 2>&1
+check "usage: non-zero exit without a command" 2 "$?"
+
+$RUN "$TARGET" entropy-probe --identity-dir "$ID" --state-dir "$ST" >"$WORK/entropy.out" 2>&1
+check "entropy: /dev/urandom usable from the target build" 0 "$?"
+if [ -s "$WORK/entropy.out" ]; then
+    printf '      %s\n' "$(sed -n '1p' "$WORK/entropy.out")"
+fi
+
+$RUN "$TARGET" entropy-probe --urandom /dev/null >"$WORK/noent.out" 2>&1
+check "entropy: a dead source fails closed" 3 "$?"
+has "entropy: it says why" "$WORK/noent.out" "urandom"
+
+$RUN "$TARGET" identity --identity-dir "$ID" --state-dir "$ST" >"$WORK/identity.out" 2>&1
+check "identity: key and certificate created" 0 "$?"
+[ -s "$ID/https-key.pem" ] || die "identity wrote no private key"
+[ -s "$ID/https-cert.pem" ] || die "identity wrote no certificate"
+ls_modes=$(ls -l "$ID" | awk '/\.pem$/ {print $1}' | tr '\n' ' ')
+printf '      permissions: %s\n' "$ls_modes"
+case "$ls_modes" in
+    *-rw-------*) ok "identity: files are 0600" ;;
+    *) bad "identity: file permissions too open ($ls_modes)" ;;
+esac
+has "identity: fingerprint reported" "$WORK/identity.out" "sha256"
+
+$RUN "$TARGET" cert-export --identity-dir "$ID" --to "$WORK/certs" >"$WORK/export.out" 2>&1
+check "cert-export: exit 0" 0 "$?"
+CERT="$WORK/certs/goheishamon-device-cert.pem"
+[ -s "$CERT" ] || die "cert-export produced no file"
+if command -v openssl >/dev/null 2>&1; then
+    openssl x509 -in "$CERT" -noout -text >"$WORK/cert.txt" 2>&1
+    check "cert-export: openssl parses the certificate" 0 "$?"
+    has "cert: it is a pathlen-0 anchor" "$WORK/cert.txt" "CA:TRUE, pathlen:0"
+    has "cert: it may sign certificates" "$WORK/cert.txt" "Certificate Sign"
+else
+    skipped "openssl not available: certificate inspection skipped"
+fi
+
+# --------------------------------------------------------------------------
+# 2. KDF calibration on the emulated CPU
+# --------------------------------------------------------------------------
+
+if $RUN "$TARGET" kdf-bench --target-ms 100 >"$WORK/kdf.out" 2>&1; then
+    iters=$(sed -n 's/.*iters=\([0-9]*\).*/\1/p' "$WORK/kdf.out" | head -1)
+    ms=$(sed -n 's/sample_ms=\([0-9]*\).*/\1/p' "$WORK/kdf.out" | head -1)
+    printf '      target build: iters=%s sample_ms=%s\n' "$iters" "$ms"
+    "$HOST_BIN/goheishamon-manager" kdf-bench --target-ms 100 >"$WORK/kdf-host.out" 2>&1
+    printf '      host build:   %s\n' "$(tr '\n' ' ' <"$WORK/kdf-host.out")"
+    if [ -n "$iters" ] && [ "$iters" -gt 0 ]; then
+        ok "kdf-bench: produced a usable iteration count"
+    else
+        bad "kdf-bench: no iteration count ($iters)"
+    fi
+else
+    bad "kdf-bench: failed"
+fi
+
+# --------------------------------------------------------------------------
+# 3. enrolment, then a live server that the host can talk TLS to
+# --------------------------------------------------------------------------
+
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW" --keys 2 >"$WORK/good.bundle" ||
+    die "cannot generate the enrollment bundle"
+$RUN "$TARGET" enroll --identity-dir "$ID" --state-dir "$ST" --bundle "$WORK/good.bundle" \
+    --kdf-iters 5000 >"$WORK/enroll.out" 2>&1
+check "enroll: exit 0" 0 "$?"
+has "enroll: keys imported" "$WORK/enroll.out" "keys=2"
+has "enroll: state written" "$ST/state" "enrolled=1"
+has "enroll: verifier stored" "$ST/state" "kdf=pbkdf2-sha256$"
+hasnt_state=$(grep -c "$PW" "$ST/state" 2>/dev/null)
+check "enroll: the password is not in the state file" 0 "$hasnt_state"
+
+start() { # start TAG ARGS...: background, record the real pid
+    tag=$1
+    shift
+    ( $RUN "$@" ) >>"$LOG" 2>&1 &
+    pid=$!
+    echo "$pid" >"$WORK/pid.$tag"
+}
+
+serve() { # serve TAG PORT EXTRA...
+    tag=$1
+    port=$2
+    shift 2
+    start "$tag" "$TARGET" serve --bind 127.0.0.1 --port "$port" \
+        --identity-dir "$ID" --state-dir "$ST" --log-path "$WORK/manager.log" \
+        --hostname goheishamon.local --kdf-iters 5000 "$@"
+}
+
+wait_ready() { # wait_ready PORT: true once TLS answers
+    i=0
+    while [ "$i" -lt 200 ]; do
+        if "$PROBE" --host 127.0.0.1 --port "$1" --path /api/session --timeout-ms 300 \
+            >/dev/null 2>&1; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    return 1
+}
+
+p() { # p FILE ARGS...: host-side request against $PORT
+    out=$1
+    shift
+    "$PROBE" --host 127.0.0.1 --port "$PORT" "$@" >"$out" 2>&1
+    echo $?
+}
+status_of() { sed -n 's/.*status line: HTTP\/1.1 \([0-9]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
+cookie_of() { sed -n 's/.*ghm_session=\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
+csrf_of() { sed -n 's/.*"csrf":"\([0-9a-f]*\)".*/\1/p' "$1" 2>/dev/null | head -1; }
+
+printf 'password=%s' "$PW" >"$WORK/login.body"
+
+serve s "$PORT"
+wait_ready "$PORT" || die "the MIPS build never became ready under qemu"
+ok "serve: listening on $PORT"
+
+# Pinning the exported certificate must succeed: this is the exact check an
+# administrator performs when trusting the device over TLS.
+rc=$("$PROBE" --host 127.0.0.1 --port "$PORT" --verify --ca "$CERT" \
+    --sni goheishamon.local --path /api/session --timeout-ms 8000 2>&1)
+check "tls: the pinned certificate verifies from the host" 0 "$?"
+printf '      %s\n' "$rc"
+"$PROBE" --host 127.0.0.1 --port "$PORT" --verify --ca "$CERT" \
+    --sni wrong.example --path /api/session --timeout-ms 8000 >"$WORK/t-wrong.out" 2>&1
+check "tls: a wrong hostname is refused" 5 "$?"
+
+"$PROBE" --host 127.0.0.1 --port "$PORT" --max-version 1.2 --min-version 1.2 \
+    --path /api/session --timeout-ms 8000 >/dev/null 2>&1
+check "tls: TLS 1.2 is accepted" 0 "$?"
+"$PROBE" --host 127.0.0.1 --port "$PORT" --min-version 1.3 --max-version 1.3 \
+    --path /api/session --timeout-ms 8000 >"$WORK/tls13.out" 2>&1
+check "tls: TLS 1.3 is refused (the library has no 1.3 server)" 4 "$?"
+
+rc=$(p "$WORK/a0" --path /api/session)
+CK=$(cookie_of "$WORK/a0")
+CSRF=$(csrf_of "$WORK/a0")
+sleep 0.4
+rc=$(p "$WORK/a1" --method POST --path /api/login --header "Cookie: ghm_session=$CK" \
+    --body "$WORK/login.body")
+check "auth: login over the emulated server" 200 "$(status_of "$WORK/a1")"
+CK2=$(cookie_of "$WORK/a1")
+CSRF2=$(csrf_of "$WORK/a1")
+[ -n "$CK2" ] && [ "$CSRF2" != "$CSRF" ] && ok "auth: the session token rotated" ||
+    bad "auth: token rotation did not happen"
+
+rc=$(p "$WORK/s1" --path /api/status --header "Cookie: ghm_session=$CK2")
+check "status: served" 200 "$(status_of "$WORK/s1")"
+has "status: device id from the M1 file" "$WORK/s1" "\"device_id\":\"$DEV\""
+has "status: certificate fingerprint" "$WORK/s1" "cert_sha256"
+has "status: key count" "$WORK/s1" "ssh_key_count"
+
+printf 'password=wrong\n' >"$WORK/pwbad.body"
+# A fresh anonymous session: signing in again on an already-authenticated session
+# is 409 by design, so this has to be a cold session to test the credential path.
+rc=$(p "$WORK/s2" --path /api/session)
+CKW=$(cookie_of "$WORK/s2")
+sleep 0.4
+rc=$(p "$WORK/s3" --method POST --path /api/login --header "Cookie: ghm_session=$CKW" \
+    --body "$WORK/pwbad.body")
+check "auth: a wrong password is 401" 401 "$(status_of "$WORK/s3")"
+rc=$(p "$WORK/s4" --method POST --path /api/login --header "Cookie: ghm_session=$CK2" \
+    --body "$WORK/login.body")
+check "auth: signing in on a signed-in session is 409" 409 "$(status_of "$WORK/s4")"
+
+# Request-size limits, on the shipping binary.
+rc=$(p "$WORK/big1" --path /api/session --fill-head 20000 --timeout-ms 8000)
+check "http: an oversized head is 431" 431 "$(status_of "$WORK/big1")"
+# The body never has to exist: Content-Length alone is over the limit, and the
+# server must refuse before reading it.
+printf 'POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 70000\r\n\r\npassword=x\r\n' \
+    >"$WORK/raw_bigcl"
+rc=$(p "$WORK/big2" --raw "$WORK/raw_bigcl" --timeout-ms 8000)
+check "http: an oversized declared body is 413" 413 "$(status_of "$WORK/big2")"
+
+# Unimplemented milestones stay honest on the target build too.
+rc=$(p "$WORK/n1" --path /api/update --header "Cookie: ghm_session=$CK2")
+check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n1")"
+
+# Replacing the credential from the device console, against the running target
+# build: the old password has to stop working without restarting the server.
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password 'Deck-Chair-Kettle-91' --keys 1 \
+    >"$WORK/rep.bundle" || die "cannot generate the replacement bundle"
+$RUN "$TARGET" enroll --identity-dir "$ID" --state-dir "$ST" --bundle "$WORK/rep.bundle" \
+    --kdf-iters 5000 >"$WORK/rep1.out" 2>&1
+if [ $? = 0 ]; then
+    bad "replace: re-enrolment accepted without the flag"
+else
+    ok "replace: re-enrolment needs the explicit flag"
+fi
+$RUN "$TARGET" enroll --identity-dir "$ID" --state-dir "$ST" --bundle "$WORK/rep.bundle" \
+    --confirm-replace --kdf-iters 5000 >"$WORK/rep2.out" 2>&1
+check "replace: confirmed re-enrolment works on the target build" 0 "$?"
+check "replace: the generation moved forward" 2 "$(sed -n 's/^generation=\([0-9]*\)$/\1/p' "$ST/state")"
+grep -c 'Deck-Chair-Kettle-91\|Firmware-Update-77-Cat' "$ST/state" >"$WORK/rep.grep"
+check "replace: no password in the state file" 0 "$(cat "$WORK/rep.grep")"
+rc=$(p "$WORK/rp1" --path /api/session)
+CKR=$(cookie_of "$WORK/rp1")
+sleep 0.4
+rc=$(p "$WORK/rp2" --method POST --path /api/login --header "Cookie: ghm_session=$CKR" \
+    --body "$WORK/login.body")
+check "replace: the destroyed password is refused by the running server" 401 "$(status_of "$WORK/rp2")"
+printf 'password=Deck-Chair-Kettle-91' >"$WORK/login2.body"
+rc=$(p "$WORK/rp3" --path /api/session)
+CKR2=$(cookie_of "$WORK/rp3")
+sleep 0.4
+rc=$(p "$WORK/rp4" --method POST --path /api/login --header "Cookie: ghm_session=$CKR2" \
+    --body "$WORK/login2.body")
+check "replace: the new password is accepted by the running server" 200 "$(status_of "$WORK/rp4")"
+
+pid=$(sed -n '1p' "$WORK/pid.s")
+kill "$pid" 2>/dev/null
+i=0
+while [ "$i" -lt 40 ]; do
+    kill -0 "$pid" 2>/dev/null || break
+    i=$((i + 1))
+    sleep 0.1
+done
+kill -9 "$pid" 2>/dev/null
+
+# --------------------------------------------------------------------------
+# 4. the privileged helper, driven from the host binary
+# --------------------------------------------------------------------------
+
+SOCK="$WORK/helper.sock"
+start h "$TARGET" helper --socket "$SOCK" --allow-uid "$(id -u)" --dry-run \
+    --max-connections 1
+i=0
+while [ "$i" -lt 100 ] && [ ! -S "$SOCK" ]; do
+    i=$((i + 1))
+    sleep 0.05
+done
+if [ ! -S "$SOCK" ]; then
+    bad "helper: never created its socket"
+else
+    ok "helper: socket created by the target build"
+    "$HOST_BIN/goheishamon-manager" helper-call --socket "$SOCK" --op install-ssh-keys \
+        >"$WORK/helper1.out" 2>&1
+    check "helper: an allowed operation from the host binary" 0 "$?"
+    has "helper: the reply names the operation" "$WORK/helper1.out" "install-ssh-keys ok"
+    has "helper: the dry run logged the fixed command" "$LOG" "dry-run"
+    has "helper: the command is the audited copy" "$LOG" "/bin/cp /etc/gh/manager/authorized_keys"
+    start h2 "$TARGET" helper --socket "$WORK/deny.sock" --allow-uid 65111 --dry-run \
+        --max-connections 1
+    i=0
+    while [ "$i" -lt 100 ] && [ ! -S "$WORK/deny.sock" ]; do
+        i=$((i + 1))
+        sleep 0.05
+    done
+    "$HOST_BIN/goheishamon-manager" helper-call --socket "$WORK/deny.sock" --op start-ssh \
+        >"$WORK/helper2.out" 2>&1
+    check "helper: a peer outside the allowlist is refused" 5 "$?"
+    has "helper: the refusal is named" "$WORK/helper2.out" "uid-not-allowed"
+fi
+for tag in h h2; do
+    [ -f "$WORK/pid.$tag" ] && kill "$(sed -n '1p' "$WORK/pid.$tag")" 2>/dev/null
+done
+
+# --------------------------------------------------------------------------
+# 5. syscall audit: nothing a Linux 3.14 kernel lacks
+# --------------------------------------------------------------------------
+
+if [ -n "$RUN" ]; then
+    PORT2=$((PORT + 2))
+    $RUN -strace "$TARGET" serve --bind 127.0.0.1 --port "$PORT2" \
+        --identity-dir "$ID" --state-dir "$ST" --log-path "$WORK/audit.log" \
+        --hostname goheishamon.local --kdf-iters 5000 --max-connections 2 \
+        >"$WORK/audit.out" 2>"$WORK/strace.log" &
+    strace_pid=$!
+    echo "$strace_pid" >"$WORK/pid.audit"
+    i=0
+    while [ "$i" -lt 200 ]; do
+        "$PROBE" --host 127.0.0.1 --port "$PORT2" --path /api/session --timeout-ms 300 \
+            >/dev/null 2>&1 && break
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ "$i" -ge 200 ]; then
+        bad "audit: the straced server never answered"
+    else
+        # The credential was replaced by the enrolment test above; this is the
+        # current password, and the request also exercises the per-request state
+        # refresh, which is what the audit needs to cover.
+        "$PROBE" --host 127.0.0.1 --port "$PORT2" --method POST --path /api/login \
+            --body "$WORK/login2.body" --timeout-ms 8000 >"$WORK/audit.login" 2>&1
+        check "audit: a login served under -strace" 200 "$(status_of "$WORK/audit.login")"
+        i=0
+        while [ "$i" -lt 100 ]; do
+            kill -0 "$strace_pid" 2>/dev/null || break
+            i=$((i + 1))
+            sleep 0.1
+        done
+        lines=$(wc -l <"$WORK/strace.log" 2>/dev/null || echo 0)
+        printf '      strace lines: %s\n' "$lines"
+        for bad_syscall in getrandom statx openat2 copy_file_range memfd_create renameat2; do
+            if grep -qE "(^|[ =])$bad_syscall" "$WORK/strace.log" 2>/dev/null; then
+                bad "audit: $bad_syscall was called (Linux 3.14 may not have it)"
+            else
+                ok "audit: no $bad_syscall"
+            fi
+        done
+        if grep -q '/dev/urandom' "$WORK/strace.log" 2>/dev/null; then
+            ok "audit: entropy comes from /dev/urandom"
+        else
+            bad "audit: /dev/urandom never opened"
+        fi
+        if grep -qE 'socket|bind|listen' "$WORK/strace.log" 2>/dev/null; then
+            ok "audit: the listener uses plain socket calls"
+        else
+            bad "audit: no socket calls found (did the server run at all?)"
+        fi
+        printf '      strace log: %s\n' "$WORK/strace.log"
+    fi
+else
+    skipped "audit: -strace needs qemu, this run was native"
+fi
+
+# --------------------------------------------------------------------------
+# Evidence for the docs: sizes of the shipping binary
+# --------------------------------------------------------------------------
+
+printf 'binary sizes:\n'
+ls -l "$TARGET" | awk '{ printf "  %-10s %s\n", $5, $NF }'
+if command -v upx >/dev/null 2>&1; then
+    cp "$TARGET" "$WORK/upx-test"
+    upx -q "$WORK/upx-test" >/dev/null 2>&1
+    ls -l "$WORK/upx-test" | awk '{ printf "  %-10s %s (upx)\n", $5, $NF }'
+else
+    printf '  (upx not installed; no compressed measurement)\n'
+fi
+
+printf 'mips checks: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
+[ "$fail" -eq 0 ]

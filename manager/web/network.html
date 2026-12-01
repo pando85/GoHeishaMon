@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoHeishaMon — Network</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body data-page="network">
+<header>
+  <h1>GoHeishaMon</h1>
+  <span class="meta" id="who">checking session…</span>
+  <span class="meta">manager <span id="version">unknown</span></span>
+</header>
+<nav>
+  <a href="/status">Status</a>
+  <a href="/access">Access</a>
+  <a href="/network" aria-current="page">Network</a>
+  <a href="/mqtt">MQTT</a>
+  <a href="/update">Update</a>
+</nav>
+<main>
+  <p class="msg" id="session-note"></p>
+  <section class="card">
+    <h2>Network</h2>
+    <p><span class="stub">Not implemented in M2.</span> Planned for M3.</p>
+    <p>Nothing on this page reads or changes any network setting. The device keeps whatever
+      configuration the base image and the collector already have.</p>
+    <p>Planned once implemented: LAN/Wi-Fi address and link state, mDNS hostname, the manager
+      port, and the Host allowlist that this build derives from the configured hostname.</p>
+    <p>Why it is empty rather than partially wired: half-finished network editing is the one
+      place a management UI can lock an owner out of the device. M3 adds it together with the
+      recovery guarantee that a bad setting can always be undone physically.</p>
+  </section>
+</main>
+<footer>GoHeishaMon manager <span id="version2">M2</span> — no data leaves this device except to you.</footer>
+</body>
+</html>

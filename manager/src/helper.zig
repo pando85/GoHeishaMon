@@ -1,0 +1,406 @@
+//! Local restricted helper: the only privileged piece of the manager.
+//!
+//! The manager itself runs unprivileged. Anything that needs root goes through
+//! this Unix socket, from the same binary, as a separate supervised process
+//! (`goheishamon-manager helper`) — a privilege boundary, not a new service.
+//!
+//! Contract (docs/device-management.md "Privilege separation"):
+//!   - Unix socket, `SO_PEERCRED` peer check; allowed uids must be stated
+//!     explicitly at helper startup, otherwise every request is denied
+//!   - optional peer-executable check (`--require-exe`), best effort
+//!   - a request is one exact allowlisted operation name, <= 64 bytes, no
+//!     arguments, no shell, no composed command lines: argv is a compile-time
+//!     table of absolute paths
+//!   - one operation per connection, then the connection is closed
+//!   - `--dry-run` resolves and reports the argv without executing it, which is
+//!     how the integration test proves the allowlist without touching a host
+//!   - replies are fixed strings; nothing from the request is echoed back
+
+const std = @import("std");
+const app = @import("app.zig");
+const ct = @import("ct.zig");
+const sys = @import("sys.zig");
+
+pub const Op = enum {
+    restart_app,
+    reboot_module,
+    install_keys,
+    start_ssh,
+    stop_ssh,
+
+    pub fn name(self: Op) []const u8 {
+        return switch (self) {
+            .restart_app => "restart-app",
+            .reboot_module => "reboot-module",
+            .install_keys => "install-ssh-keys",
+            .start_ssh => "start-ssh",
+            .stop_ssh => "stop-ssh",
+        };
+    }
+};
+
+pub fn parseOp(text: []const u8) ?Op {
+    for (std.enums.values(Op)) |op| {
+        if (std.mem.eql(u8, text, op.name())) return op;
+    }
+    return null;
+}
+
+/// Absolute program paths. Fixed at compile time from app.zig; the operator may
+/// replace them when starting the helper (test harnesses, non-standard layouts),
+/// never through request data.
+pub const Paths = struct {
+    app_init: [*:0]const u8 = app.default_app_init_script,
+    ssh_init: [*:0]const u8 = app.default_ssh_init_script,
+    reboot: [*:0]const u8 = app.default_reboot_program,
+    copy: [*:0]const u8 = app.default_copy_program,
+    key_source: [*:0]const u8 = app.ssh_key_source_path,
+    key_dest: [*:0]const u8 = app.ssh_key_dest_path,
+};
+
+/// Maximum argv slots: program, two arguments, NUL terminator.
+pub const Argv = [4]?[*:0]const u8;
+
+pub const Exec = struct {
+    argv: Argv,
+    label: []const u8,
+};
+
+/// Build the fixed argv for an operation. Null for anything unknown.
+pub fn plan(paths: Paths, op: Op) ?Exec {
+    return switch (op) {
+        .restart_app => Exec{
+            .argv = .{ paths.app_init, "restart", null, null },
+            .label = "restart-app",
+        },
+        .reboot_module => Exec{
+            .argv = .{ paths.reboot, null, null, null },
+            .label = "reboot-module",
+        },
+        .install_keys => Exec{
+            .argv = .{ paths.copy, paths.key_source, paths.key_dest, null },
+            .label = "install-ssh-keys",
+        },
+        .start_ssh => Exec{
+            .argv = .{ paths.ssh_init, "start", null, null },
+            .label = "start-ssh",
+        },
+        .stop_ssh => Exec{
+            .argv = .{ paths.ssh_init, "stop", null, null },
+            .label = "stop-ssh",
+        },
+    };
+}
+
+pub const Policy = struct {
+    /// Uids allowed to call the helper. Empty means deny everything (default).
+    allow_uids: [4]u32 = [_]u32{0} ** 4,
+    allow_count: usize = 0,
+    require_exe: [*:0]const u8 = "",
+    dry_run: bool = false,
+    paths: Paths = .{},
+    max_runtime_ms: u64 = 20_000,
+
+    pub fn allowsUid(self: *const Policy, uid: u32) bool {
+        if (self.allow_count == 0) return false;
+        for (self.allow_uids[0..self.allow_count]) |u| {
+            if (u == uid) return true;
+        }
+        return false;
+    }
+};
+
+pub const Decision = union(enum) {
+    allow: Exec,
+    deny: DenyReason,
+};
+
+pub const DenyReason = enum {
+    peer_unknown,
+    oversize,
+    uid_not_allowed,
+    exe_mismatch,
+    unknown_op,
+
+    pub fn text(self: DenyReason) []const u8 {
+        return switch (self) {
+            .peer_unknown => "peer-unknown",
+            .oversize => "request-too-large",
+            .uid_not_allowed => "uid-not-allowed",
+            .exe_mismatch => "peer-binary-mismatch",
+            .unknown_op => "operation-not-allowed",
+        };
+    }
+};
+
+/// Pure decision function: order matters. Size and uid are checked before the
+/// operation name, and the executable check before any process is spawned.
+pub fn decide(policy: *const Policy, cred: ?sys.Cred, request: []const u8) Decision {
+    const c = cred orelse return .{ .deny = .peer_unknown };
+    if (request.len == 0 or request.len > 64) return .{ .deny = .oversize };
+    if (!policy.allowsUid(c.uid)) return .{ .deny = .uid_not_allowed };
+    if (std.mem.span(policy.require_exe).len > 0 and !peerExeMatches(c.pid, policy.require_exe)) {
+        return .{ .deny = .exe_mismatch };
+    }
+    const op = parseOp(request) orelse return .{ .deny = .unknown_op };
+    const exec = plan(policy.paths, op) orelse return .{ .deny = .unknown_op };
+    return .{ .allow = exec };
+}
+
+fn peerExeMatches(pid: i32, want: [*:0]const u8) bool {
+    if (pid <= 0) return false;
+    var path_buf: [64]u8 = undefined;
+    const p = std.fmt.bufPrint(&path_buf, "/proc/{d}/exe", .{pid}) catch return false;
+    var target: [512]u8 = undefined;
+    const pz = sys.pathZ(p);
+    if (!pz.ok) return false;
+    const got = sys.readlinkInto(pz.constPtr(), target[0..]) orelse return false;
+    return std.mem.eql(u8, got, std.mem.sliceTo(want, 0));
+}
+
+// ---------------------------------------------------------------------------
+// helper process side
+// ---------------------------------------------------------------------------
+
+pub const ServeError = error{BindFailed};
+
+/// Serve requests. `stop_after` bounds the number of handled connections, which
+/// is what the integration test uses; production passes null and runs forever.
+pub fn serve(socket_path: []const u8, policy: Policy, stop_after: ?usize) ServeError!usize {
+    const fd = sys.listenUnix(socket_path, 4) catch return error.BindFailed;
+    defer sys.closeFd(fd);
+    sys.logMsg("helper", "listening");
+    var handled: usize = 0;
+    while (stop_after == null or handled < stop_after.?) {
+        const client = sys.accept(fd, 1000) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            error.Io => return error.BindFailed,
+        };
+        handle(client, policy);
+        handled += 1;
+    }
+    return handled;
+}
+
+fn handle(client: sys.Fd, policy: Policy) void {
+    defer sys.closeFd(client);
+    const cred = sys.peerCred(client) orelse {
+        // Peer credentials are unavailable: refuse rather than assume root.
+        sys.logMsg("helper", "peer-unknown");
+        reply(client, .denied, "peer-unknown");
+        return;
+    };
+    var buf: [65]u8 = undefined;
+    const got = readLine(client, &buf) catch {
+        sys.logMsg("helper", "request-too-large");
+        reply(client, .denied, "request-too-large");
+        return;
+    };
+    switch (decide(&policy, cred, got)) {
+        .deny => |why| {
+            sys.logMsg("helper", why.text());
+            reply(client, .denied, why.text());
+        },
+        .allow => |exec| {
+            if (policy.dry_run) {
+                // Nothing is spawned; the operator sees exactly what would run.
+                sys.logMsg("helper", "dry-run allowed");
+                sys.logExec(@ptrCast(&exec.argv));
+                reply(client, .ok, "dry-run");
+                return;
+            }
+            sys.logMsg("helper", exec.label);
+            const argv: [*:null]const ?[*:0]const u8 = @ptrCast(&exec.argv);
+            sys.logExec(argv);
+            const status = sys.runFixed(argv, policy.max_runtime_ms);
+            if (status == null) {
+                reply(client, .failed, "timeout");
+                return;
+            }
+            if (sys.exitOk(status.?)) reply(client, .ok, "done") else reply(client, .failed, "exit-nonzero");
+        },
+    }
+}
+
+const ReplyKind = enum { ok, denied, failed };
+
+fn reply(client: sys.Fd, kind: ReplyKind, reason: []const u8) void {
+    var buf: [64]u8 = undefined;
+    const prefix = switch (kind) {
+        .ok => "ok",
+        .denied => "denied",
+        .failed => "failed",
+    };
+    const line = std.fmt.bufPrint(&buf, "{s} {s}\n", .{ prefix, reason }) catch return;
+    sys.writeAll(client, line) catch {};
+}
+
+/// One line, at most dst.len-1 bytes, with a deadline. A longer line is an
+/// error: the request is refused, never truncated and interpreted.
+fn readLine(fd: sys.Fd, dst: []u8) ![]const u8 {
+    const deadline = sys.monotonicMs() + 5_000;
+    var n: usize = 0;
+    while (true) {
+        var one: [1]u8 = undefined;
+        const got = sys.recvSome(fd, &one, deadline) catch return error.Io;
+        if (got == 0) return error.Io;
+        if (one[0] == '\n') break;
+        if (n >= dst.len) return error.Io;
+        dst[n] = one[0];
+        n += 1;
+    }
+    return dst[0..n];
+}
+
+// ---------------------------------------------------------------------------
+// manager side (unprivileged client)
+// ---------------------------------------------------------------------------
+
+pub const CallResult = union(enum) {
+    ok,
+    denied: []const u8,
+    failed: []const u8,
+
+    pub fn code(self: CallResult) []const u8 {
+        return switch (self) {
+            .ok => "ok",
+            .denied => |r| r,
+            .failed => |r| r,
+        };
+    }
+};
+
+const UnixAddr = extern struct {
+    family: u16,
+    path: [108]u8,
+};
+
+/// The wire form of a request: the operation name plus a newline. The helper will
+/// not interpret an unterminated line, so a client that leaves the terminator out
+/// gets no reply. Kept separate from call() so the framing has a unit test: the
+/// round trip itself is covered by tests/run.sh, which needs a real socket.
+pub fn framedRequest(dst: []u8, op: Op) ?[]const u8 {
+    const name = op.name();
+    if (name.len + 1 > dst.len) return null;
+    @memcpy(dst[0..name.len], name);
+    dst[name.len] = '\n';
+    return dst[0 .. name.len + 1];
+}
+
+pub fn call(socket_path: []const u8, op: Op) CallResult {
+    const cc = @cImport({
+        @cInclude("sys/socket.h");
+        @cInclude("sys/un.h");
+    });
+    var framed_buf: [64]u8 = undefined;
+    const fd = cc.socket(cc.AF_UNIX, cc.SOCK_STREAM, 0);
+    if (fd < 0) return .{ .failed = "socket-unavailable" };
+    defer sys.closeFd(fd);
+
+    if (socket_path.len == 0 or socket_path.len >= 108) return .{ .failed = "path-invalid" };
+    var addr: UnixAddr = .{ .family = @intCast(cc.AF_UNIX), .path = [_]u8{0} ** 108 };
+    @memcpy(addr.path[0..socket_path.len], socket_path);
+    if (cc.connect(fd, @ptrCast(&addr), @sizeOf(UnixAddr)) != 0) return .{ .failed = "helper-unreachable" };
+
+    // The framing is one line: the helper will not interpret a line it cannot see
+    // terminated, so the client must send the newline and then half-close.
+    const req = framedRequest(&framed_buf, op) orelse return .{ .failed = "name-too-long" };
+    sys.writeAll(fd, req) catch return .{ .failed = "write-failed" };
+    _ = cc.shutdown(fd, 1); // SHUT_WR: the helper reads until end of line
+
+    var reply_buf: [64]u8 = undefined;
+    const got = readLine(fd, &reply_buf) catch return .{ .failed = "no-reply" };
+    if (std.mem.startsWith(u8, got, "ok")) return .ok;
+    if (std.mem.startsWith(u8, got, "denied ")) {
+        // Only the helper's own fixed reason strings are accepted; anything else
+        // is reported as a bare "denied" so a compromised helper cannot inject
+        // text into a browser response.
+        const reason = got["denied ".len..];
+        for (std.enums.values(DenyReason)) |why| {
+            if (std.mem.eql(u8, reason, why.text())) return .{ .denied = why.text() };
+        }
+        return .{ .denied = "denied" };
+    }
+    if (std.mem.startsWith(u8, got, "failed ")) {
+        const reason = got["failed ".len..];
+        if (std.mem.eql(u8, reason, "timeout")) return .{ .failed = "helper-timeout" };
+        if (std.mem.eql(u8, reason, "exit-nonzero")) return .{ .failed = "helper-exit-nonzero" };
+        return .{ .failed = "helper-error" };
+    }
+    return .{ .failed = "helper-error" };
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "request framing is one terminated line" {
+    // Every operation name fits the helper's own limit and arrives newline
+    // terminated: an unterminated line is refused, never guessed at.
+    for (std.enums.values(Op)) |op| {
+        var buf: [64]u8 = undefined;
+        const req = framedRequest(&buf, op) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u8, '\n'), req[req.len - 1]);
+        try std.testing.expect(req.len <= 64);
+        try std.testing.expectEqualStrings(op.name(), std.mem.trim(u8, req, "\n"));
+        try std.testing.expectEqual(op, parseOp(std.mem.trim(u8, req, "\n")).?);
+        // A buffer that cannot hold the terminator must fail, not truncate.
+        var small: [8]u8 = undefined;
+        if (op.name().len + 1 > small.len) {
+            try std.testing.expectEqual(@as(?[]const u8, null), framedRequest(&small, op));
+        }
+    }
+}
+
+test "op parsing is exact" {
+    try std.testing.expectEqual(@as(?Op, .restart_app), parseOp("restart-app"));
+    try std.testing.expectEqual(@as(?Op, .reboot_module), parseOp("reboot-module"));
+    try std.testing.expectEqual(@as(?Op, .install_keys), parseOp("install-ssh-keys"));
+    try std.testing.expectEqual(@as(?Op, null), parseOp("restart-app; rm -rf /"));
+    try std.testing.expectEqual(@as(?Op, null), parseOp("RESTART-APP"));
+    try std.testing.expectEqual(@as(?Op, null), parseOp("restart app"));
+    try std.testing.expectEqual(@as(?Op, null), parseOp(""));
+    try std.testing.expectEqual(@as(?Op, null), parseOp("reboot"));
+}
+
+test "plan uses fixed absolute argv only" {
+    const p = plan(.{}, .restart_app).?;
+    try std.testing.expectEqualStrings(app.default_app_init_script, std.mem.sliceTo(p.argv[0].?, 0));
+    try std.testing.expectEqualStrings("restart", std.mem.sliceTo(p.argv[1].?, 0));
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), p.argv[2]);
+
+    const k = plan(.{}, .install_keys).?;
+    try std.testing.expectEqualStrings(app.default_copy_program, std.mem.sliceTo(k.argv[0].?, 0));
+    try std.testing.expectEqualStrings(app.ssh_key_source_path, std.mem.sliceTo(k.argv[1].?, 0));
+    try std.testing.expectEqualStrings(app.ssh_key_dest_path, std.mem.sliceTo(k.argv[2].?, 0));
+
+    // Operation data can never change the program that is executed.
+    const custom = plan(.{ .ssh_init = "/tmp/zzz-test-init" }, .start_ssh).?;
+    try std.testing.expectEqualStrings("/tmp/zzz-test-init", std.mem.sliceTo(custom.argv[0].?, 0));
+}
+
+test "policy denies by default and in a fixed order" {
+    const policy = Policy{};
+    try std.testing.expect(!policy.allowsUid(0));
+    try std.testing.expect(!policy.allowsUid(1000));
+
+    var p2 = Policy{};
+    p2.allow_uids[0] = 600;
+    p2.allow_count = 1;
+    try std.testing.expect(p2.allowsUid(600));
+    try std.testing.expect(!p2.allowsUid(601));
+
+    const cred = sys.Cred{ .pid = 1, .uid = 600, .gid = 600 };
+    try std.testing.expect(decide(&p2, cred, "restart-app") == .allow);
+    try std.testing.expect(decide(&p2, cred, "restart-app rm -rf /") == .deny);
+    try std.testing.expectEqualStrings("operation-not-allowed", decide(&p2, cred, "restart-app rm -rf /").deny.text());
+    try std.testing.expectEqualStrings("uid-not-allowed", decide(&p2, sys.Cred{ .pid = 1, .uid = 0, .gid = 0 }, "restart-app").deny.text());
+    try std.testing.expectEqualStrings("peer-unknown", decide(&p2, null, "restart-app").deny.text());
+
+    var huge: [200]u8 = undefined;
+    @memset(&huge, 'a');
+    try std.testing.expectEqualStrings("request-too-large", decide(&p2, cred, &huge).deny.text());
+    // Size is checked before uid, so an oversized probe from any peer is refused
+    // without consulting the allowlist.
+    try std.testing.expectEqualStrings("request-too-large", decide(&p2, sys.Cred{ .pid = 1, .uid = 0, .gid = 0 }, &huge).deny.text());
+}

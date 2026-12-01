@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoHeishaMon — Status</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script>
+</head>
+<body data-page="status">
+<header>
+  <h1>GoHeishaMon</h1>
+  <span class="meta" id="who">checking session…</span>
+  <span class="meta">manager <span id="version">unknown</span></span>
+</header>
+<nav>
+  <a href="/status" aria-current="page">Status</a>
+  <a href="/access">Access</a>
+  <a href="/network">Network</a>
+  <a href="/mqtt">MQTT</a>
+  <a href="/update">Update</a>
+</nav>
+<main>
+  <p class="msg" id="session-note"></p>
+
+  <section class="card" id="login">
+    <h2>Sign in</h2>
+    <form id="login-form" autocomplete="off">
+      <label>Administrator password
+        <input name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+    <p class="msg" id="login-note"></p>
+  </section>
+
+  <div id="panel" hidden>
+    <section class="card">
+      <h2>Device</h2>
+      <dl>
+        <dt>Device ID</dt><dd id="device-id">unknown</dd>
+        <dt>Manager</dt><dd id="manager-version">unknown</dd>
+        <dt>Base image</dt><dd id="base-version">unknown</dd>
+        <dt>Enrolled</dt><dd id="enrolled">unknown</dd>
+        <dt>Cert SHA-256</dt><dd id="cert-sha256">unknown</dd>
+        <dt>Entropy pool</dt><dd id="entropy">unknown</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Health</h2>
+      <dl>
+        <dt>Collector</dt><dd id="daemon">unknown</dd>
+        <dt>Uptime</dt><dd id="uptime">unknown</dd>
+        <dt>Memory</dt><dd id="mem">unknown</dd>
+        <dt>Flash</dt><dd id="flash">unknown</dd>
+      </dl>
+      <div class="row">
+        <button type="button" id="refresh">Refresh</button>
+        <form id="logout-form"><button type="submit">Sign out</button></form>
+      </div>
+      <p class="msg" id="status-note"></p>
+    </section>
+
+    <section class="card">
+      <h2>Recent log (redacted)</h2>
+      <ul id="log"><li>loading…</li></ul>
+    </section>
+
+    <section class="card">
+      <h2>Controls</h2>
+      <div class="row">
+        <form id="restart-app-form"><button type="submit">Restart collector</button></form>
+        <form id="reboot-form"><button type="submit">Reboot module</button></form>
+      </div>
+      <p class="msg" id="ops-note">These run through the privileged helper; the manager itself has no root.</p>
+    </section>
+  </div>
+</main>
+<footer>Anything the device cannot read is reported as <em>unknown</em>, never guessed. Values shown here are the device's own; log lines are filtered for secrets before they leave the process.</footer>
+</body>
+</html>

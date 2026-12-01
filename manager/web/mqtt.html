@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoHeishaMon — MQTT</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script>
+</head>
+<body data-page="mqtt">
+<header>
+  <h1>GoHeishaMon</h1>
+  <span class="meta" id="who">checking session…</span>
+  <span class="meta">manager <span id="version">unknown</span></span>
+</header>
+<nav>
+  <a href="/status">Status</a>
+  <a href="/access">Access</a>
+  <a href="/network">Network</a>
+  <a href="/mqtt" aria-current="page">MQTT</a>
+  <a href="/update">Update</a>
+</nav>
+<main>
+  <p class="msg" id="session-note"></p>
+  <section class="card">
+    <h2>MQTT</h2>
+    <p><span class="stub">Not implemented in M2.</span> Planned for M3.</p>
+    <p>Nothing here shows or changes broker settings: no host, port, credentials, client id,
+      topic prefix, TLS mode or publish interval. The collector runs with its existing config.</p>
+    <p>Planned once implemented: broker target and connection state, last error, message counters,
+      and an explicit switch for the legacy <code>OSCommand</code> topic.</p>
+    <p>Why it is empty rather than partially wired: the management plan removes MQTT as a control
+      channel. Until the replacement settings store exists, showing a read-only view of a broker
+      password would be the only new risk this page could add.</p>
+  </section>
+</main>
+<footer>GoHeishaMon manager — the device does not accept configuration over MQTT.</footer>
+</body>
+</html>
