@@ -1,0 +1,28 @@
+{
+  "name": "empty_defaults",
+  "config": {
+    "Readonly": false,
+    "LogLevel": "",
+    "Device": "",
+    "ReadInterval": 0,
+    "MqttServer": "",
+    "MqttPort": "",
+    "MqttLogin": "",
+    "Aquarea2mqttCompatible": false,
+    "Mqtt_topic_base": "",
+    "Mqtt_set_base": "",
+    "Aquarea2mqttPumpID": "",
+    "MqttPass": "",
+    "MqttClientID": "",
+    "MqttKeepalive": 0,
+    "MqttUseTLS": false,
+    "MqttTLSInsecure": false,
+    "MqttCaCertFile": "",
+    "MqttClientCertFile": "",
+    "MqttClientKeyFile": "",
+    "ForceRefreshTime": 0,
+    "EnableCommand": false,
+    "SleepAfterCommand": 0,
+    "HAAutoDiscover": false
+  }
+}

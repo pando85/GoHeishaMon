@@ -1,0 +1,62 @@
+[
+  {
+    "name": "empty",
+    "hex_input": "",
+    "checksum": "00"
+  },
+  {
+    "name": "single_zero",
+    "hex_input": "00",
+    "checksum": "00"
+  },
+  {
+    "name": "single_one",
+    "hex_input": "01",
+    "checksum": "ff"
+  },
+  {
+    "name": "single_ff",
+    "hex_input": "ff",
+    "checksum": "01"
+  },
+  {
+    "name": "header_only",
+    "hex_input": "f16c0110",
+    "checksum": "92"
+  },
+  {
+    "name": "header_with_data",
+    "hex_input": "f16c011001",
+    "checksum": "91"
+  },
+  {
+    "name": "all_zeros_10",
+    "hex_input": "00000000000000000000",
+    "checksum": "00"
+  },
+  {
+    "name": "all_ff_10",
+    "hex_input": "ffffffffffffffffffff",
+    "checksum": "0a"
+  },
+  {
+    "name": "command_heatpump_off",
+    "hex_input": "f16c011001",
+    "checksum": "91"
+  },
+  {
+    "name": "command_heatpump_on",
+    "hex_input": "f16c011002",
+    "checksum": "90"
+  },
+  {
+    "name": "command_mode_heat",
+    "hex_input": "f16c0110000012",
+    "checksum": "80"
+  },
+  {
+    "name": "command_mode_cool",
+    "hex_input": "f16c0110000013",
+    "checksum": "7f"
+  }
+]

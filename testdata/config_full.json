@@ -1,0 +1,28 @@
+{
+  "name": "full_sample",
+  "config": {
+    "Readonly": true,
+    "LogLevel": "info",
+    "Device": "/dev/ttyUSB0",
+    "ReadInterval": 1,
+    "MqttServer": "127.0.0.1",
+    "MqttPort": "1883",
+    "MqttLogin": "",
+    "Aquarea2mqttCompatible": false,
+    "Mqtt_topic_base": "panasonic_heat_pump/main",
+    "Mqtt_set_base": "panasonic_heat_pump/commands",
+    "Aquarea2mqttPumpID": "",
+    "MqttPass": "",
+    "MqttClientID": "GoHeishaMon-pub",
+    "MqttKeepalive": 60,
+    "MqttUseTLS": false,
+    "MqttTLSInsecure": false,
+    "MqttCaCertFile": "",
+    "MqttClientCertFile": "",
+    "MqttClientKeyFile": "",
+    "ForceRefreshTime": 300,
+    "EnableCommand": true,
+    "SleepAfterCommand": 1,
+    "HAAutoDiscover": true
+  }
+}

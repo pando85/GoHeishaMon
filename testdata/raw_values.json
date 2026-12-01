@@ -1,0 +1,14 @@
+[
+  {
+    "hex_input": "f16c011000",
+    "hex_output": "f16c011000"
+  },
+  {
+    "hex_input": "DEADBEEF",
+    "hex_output": "deadbeef"
+  },
+  {
+    "hex_input": "00",
+    "hex_output": "00"
+  }
+]
