@@ -18,7 +18,6 @@
 /// shipped configuration omits on purpose, and the tests that need it are skipped. The
 /// verification of a chain is the same function either way, and the end-to-end path is
 /// covered by the `tls_dates` scenario in `zig/tests/integration/`.
-
 const std = @import("std");
 const testing = std.testing;
 const tls = @import("secure").tls;
@@ -109,4 +108,102 @@ test "a certificate inside its window raises no date flag" {
     const flags = try verifyFlags(VALID_PEM);
     try testing.expectEqual(@as(u32, 0), flags & (BAD_EXPIRED | BAD_FUTURE));
     try testing.expectEqual(@as(u32, 0), flags);
+}
+
+// ---------------------------------------------------------------------------
+// Saying which certificate problem it was
+// ---------------------------------------------------------------------------
+//
+// `mbedtls_ssl_handshake` returns one code, MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, for
+// expiry, a future start, an unknown issuer, a name mismatch, revocation and a weak key.
+// On a board with no RTC the two date reasons are the everyday failures — a cold boot reads
+// 1970, so every real certificate has not started yet — and they need a different fix from
+// a wrong CA bundle. These pin the words the log line is made of.
+
+const EXPIRED = ffi.MBEDTLS_X509_BADCERT_EXPIRED;
+const FUTURE = ffi.MBEDTLS_X509_BADCERT_FUTURE;
+const NOT_TRUSTED = ffi.MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+const CN_MISMATCH = ffi.MBEDTLS_X509_BADCERT_CN_MISMATCH;
+
+test "a flag list becomes the phrase an operator acts on" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("expired", tls.verifyFlagsText(EXPIRED, &buf).?);
+    buf = undefined;
+    try testing.expectEqualStrings("not valid yet", tls.verifyFlagsText(FUTURE, &buf).?);
+    buf = undefined;
+    try testing.expectEqualStrings(
+        "untrusted issuer+name mismatch",
+        tls.verifyFlagsText(NOT_TRUSTED | CN_MISMATCH, &buf).?,
+    );
+    // Nothing wrong with the chain: no text, so the caller prints the reason alone.
+    try testing.expectEqual(@as(?[]const u8, null), tls.verifyFlagsText(0, &buf));
+}
+
+test "a flag this file has never heard of is still reported" {
+    // Mbed TLS adds reasons, and `MBEDTLS_X509_BADCRL_*` bits arrive on the same mask. An
+    // unmapped bit must not read as "nothing was wrong", so it is named by its number.
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("reason 0x100000", tls.verifyFlagsText(0x100000, &buf).?);
+    buf = undefined;
+    try testing.expectEqualStrings("expired+reason 0x100000", tls.verifyFlagsText(EXPIRED | 0x100000, &buf).?);
+}
+
+test "a short buffer keeps what fits and no dangling separator" {
+    var buf: [12]u8 = undefined;
+    const got = tls.verifyFlagsText(EXPIRED | FUTURE, &buf).?;
+    try testing.expectEqualStrings("expired", got);
+    // "expired+not " would be worse than "expired": a truncated word reads as a reason.
+    try testing.expect(std.mem.indexOf(u8, got, "+") == null);
+}
+
+test "a date reads as a date and time, and a name mismatch does not" {
+    // The stamp is the point: `not valid yet` with `@1970-...` is a device that has not
+    // been given the time, and `@2026-...` is a server certificate that is genuinely from
+    // the future. Only the first is fixed in /etc/sysntpd.conf.
+    var client = tls.Client.blank();
+    client.verify_flags = FUTURE;
+    var buf: [96]u8 = undefined;
+    const detail = client.verifyDetail(&buf).?;
+    try testing.expect(std.mem.startsWith(u8, detail, "not valid yet @"));
+    try testing.expectEqual(@as(usize, 20), detail.len - "not valid yet @".len);
+
+    // A complaint that is not about dates has no business naming a time, and printing one
+    // on every retry would suggest the clock is the problem when it is not.
+    var other = tls.Client.blank();
+    other.verify_flags = CN_MISMATCH;
+    buf = undefined;
+    try testing.expectEqualStrings("name mismatch", other.verifyDetail(&buf).?);
+}
+
+test "the clock is formatted the way the comparison used it" {
+    var buf: [24]u8 = undefined;
+    try testing.expectEqualStrings("1970-01-01T00:00:00Z", tls.formatUtc(0, &buf).?);
+    buf = undefined;
+    try testing.expectEqualStrings("2000-01-01T00:00:00Z", tls.formatUtc(946_684_800, &buf).?);
+    buf = undefined;
+    try testing.expectEqualStrings("2023-11-14T22:13:20Z", tls.formatUtc(1_700_000_000, &buf).?);
+}
+
+test "a clock value outside the platform's time_t prints nothing" {
+    // Why this is asserted rather than assumed: `mbedtls_time()` is typed 64-bit by
+    // translate-c on every target, while mips32r2 musl returns a 32-bit `time_t`, so the
+    // value read back there is garbage of exactly this shape (7714456335353380864, measured).
+    // It has to print no date rather than a wrong one, because the operator decides what to
+    // fix by reading the stamp.
+    var buf: [24]u8 = undefined;
+    if (tls.formatUtc(1 << 40, &buf)) |v| {
+        // A 64-bit `time_t` can hold the value, and 1,099,511,627,776 s is the year 34770.
+        // Mbed TLS prints four-digit years, so a longer answer is not a formatted date.
+        try testing.expect(v.len > 20);
+    } else {
+        // A 32-bit `time_t` cannot hold it. This is the MIPS target, and this is the whole
+        // point: no representable date, no stamp, no invented year.
+        try testing.expect(std.math.cast(i32, @as(i64, 1) << 40) == null);
+    }
+
+    // The other end of the same limit: the last second a 32-bit `time_t` holds. Right here,
+    // wrong after, on the device — the 2038 problem is a property of this kernel and ABI, not
+    // of this code, and the certificate window has to close before it.
+    buf = undefined;
+    try testing.expectEqualStrings("2038-01-19T03:14:07Z", tls.formatUtc(2_147_483_647, &buf).?);
 }

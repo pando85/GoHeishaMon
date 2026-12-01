@@ -32,7 +32,6 @@
 /// `mbedtls_ssl_handshake` and returns immediately on `WANT_*`. The handshake
 /// deadline is enforced by wall-clock comparison, not by Mbed TLS's own timeout
 /// (which would require a blocking recv_timeout callback).
-
 const std = @import("std");
 const net = @import("net");
 const tr = net.transport;
@@ -76,15 +75,15 @@ comptime {
     if (@hasDecl(c, "MBEDTLS_SSL_PROTO_TLS1_3")) {
         @compileError(
             "MBEDTLS_SSL_PROTO_TLS1_3 is enabled; the minimal config must disable it. " ++
-            "Check that -DMBEDTLS_CONFIG_FILE names lib-config/ghm_mbedtls_config.h, " ++
-            "and that no file of that name sits in the Mbed TLS include directory.",
+                "Check that -DMBEDTLS_CONFIG_FILE names lib-config/ghm_mbedtls_config.h, " ++
+                "and that no file of that name sits in the Mbed TLS include directory.",
         );
     }
     // Platform entropy must be off: entropy comes only from protocol.entropy.Gate.
     if (!@hasDecl(c, "MBEDTLS_NO_PLATFORM_ENTROPY")) {
         @compileError(
             "MBEDTLS_NO_PLATFORM_ENTROPY is not defined; the minimal config must set it. " ++
-            "Without it, Mbed TLS calls getrandom/urandom, bypassing the entropy gate.",
+                "Without it, Mbed TLS calls getrandom/urandom, bypassing the entropy gate.",
         );
     }
     // PSA Crypto must be off: the minimal config uses classic crypto only.
@@ -113,11 +112,10 @@ comptime {
     if (!@hasDecl(c, "MBEDTLS_HAVE_TIME_DATE")) {
         @compileError(
             "MBEDTLS_HAVE_TIME_DATE is not defined; Mbed TLS would accept expired and " ++
-            "not-yet-valid certificates. See lib-config/ghm_mbedtls_config.h.",
+                "not-yet-valid certificates. See lib-config/ghm_mbedtls_config.h.",
         );
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Credential loading
@@ -401,6 +399,9 @@ pub const Client = struct {
     last_hs_rc: c_int = 0,
     /// NUL-terminated copy of `opts.server_name` for mbedtls_ssl_set_hostname.
     hostname_buf: [256]u8 = [_]u8{0} ** 256,
+    /// Why Mbed TLS distrusted the peer's chain, as the `MBEDTLS_X509_BAD*` flags of the
+    /// last handshake. Observed, never acted on: the verdict stays the library's.
+    verify_flags: u32 = 0,
 
     /// A client that has not been started: the pointer members have to exist for the
     /// struct to be constructible, and `start` is the only thing that may run next.
@@ -511,6 +512,14 @@ pub const Client = struct {
             return;
         }
 
+        // Watch, do not judge. The callback records the flags the library computed and
+        // refuses nothing, which leaves the verdict exactly as it would be without it.
+        // It is here because a rejected chain reports one code,
+        // `MBEDTLS_ERR_X509_CERT_VERIFY_FAILED`, for six different things an operator would
+        // investigate one at a time. Per-connection, so it survives `start` on a reused
+        // Client and needs no config-level state.
+        c.mbedtls_ssl_set_verify(&self.ssl, verifyObserve, self);
+
         // SNI hostname + certificate name check.
         const sni_rc = c.mbedtls_ssl_set_hostname(
             &self.ssl,
@@ -613,7 +622,42 @@ pub const Client = struct {
     /// Null when no handshake has failed or the buffer is too small.
     pub fn lastError(self: *const Client, buf: []u8) ?[]const u8 {
         if (self.last_hs_rc == 0) return null;
-        return std.fmt.bufPrint(buf, "-0x{x:0>4}", .{@abs(self.last_hs_rc)}) catch null;
+        const code = std.fmt.bufPrint(buf, "-0x{x:0>4}", .{@abs(self.last_hs_rc)}) catch
+            return null;
+        if (buf.len - code.len < 3) return code;
+        buf[code.len] = ' ';
+        // The detail gets whatever is left; a truncated reason is still a reason.
+        const detail = self.verifyDetail(buf[code.len + 1 ..]) orelse return code;
+        return buf[0 .. code.len + 1 + detail.len];
+    }
+
+    /// What the last handshake found wrong with the chain, and when the complaint is about
+    /// dates, the wall clock it was compared against. The board has no RTC, so a cold boot
+    /// reads 1970 and every real certificate is "not valid yet"; without the stamp that looks
+    /// like a broken CA bundle, and the two need different fixes.
+    ///
+    /// Reporting only. Nothing here relaxes or withholds verification, and a clock at 1970 is
+    /// used as if it were true, which is why the handshake fails: see the time section of
+    /// `docs/p3-service.md` for why the daemon cannot do better than say so.
+    pub fn verifyDetail(self: *const Client, buf: []u8) ?[]const u8 {
+        const flags = self.verify_flags;
+        const text = verifyFlagsText(flags, buf) orelse return null;
+        const about_dates = flags & (c.MBEDTLS_X509_BADCERT_EXPIRED |
+            c.MBEDTLS_X509_BADCERT_FUTURE) != 0;
+        if (!about_dates) return text;
+        var stamp: [24]u8 = undefined;
+        // `clock_gettime` rather than `mbedtls_time()`: translate-c types the latter's
+        // return as 64 bits on every target, while mips32r2 musl returns a 32-bit `time_t`,
+        // so the upper half comes back as register garbage. Measured on the MIPS build of
+        // this file: 7714456335353380864 where `clock_gettime(CLOCK_REALTIME)` says
+        // 1796161834. Same clock the library reads, read without the ABI mismatch.
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &ts) != 0) return text;
+        const now = formatUtc(@intCast(ts.sec), &stamp) orelse return text;
+        // "@" rather than a word: the state line is 96 characters and the reason may be a list.
+        const at = put(buf, text.len, " @") orelse return text;
+        const end = put(buf, at, now) orelse return text;
+        return buf[0..end];
     }
 
     /// Reads decrypted application data. Returns `WouldBlock` when the TLS
@@ -811,6 +855,112 @@ pub fn mapIoError(rc: c_int) Error {
         => Error.Closed,
         else => Error.Failed,
     };
+}
+
+/// `mbedtls_x509_verify_callback`: ORs the per-certificate flags into the client and
+/// returns success. Returning non-zero would itself be a verification failure
+/// (`x509_crt_merge_flags_with_cb` aborts with it), so this stays an observer.
+fn verifyObserve(
+    ptr: ?*anyopaque,
+    crt: ?*c.mbedtls_x509_crt,
+    depth: c_int,
+    flags: ?*u32,
+) callconv(.c) c_int {
+    _ = crt;
+    _ = depth;
+    const self: *Client = @ptrCast(@alignCast(ptr orelse return 0));
+    if (flags) |f| self.verify_flags |= f.*;
+    return 0;
+}
+
+/// One phrase per flag, ordered by what an operator can act on. Terse because the whole
+/// broker state is capped at `daemon.BROKER_STATE_LEN` characters, and "certificate
+/// validation failed" alone sends the reader to the CA file when the likeliest answer on
+/// this hardware is the clock.
+const FlagText = struct { bit: u32, text: []const u8 };
+const FLAG_TEXTS = [_]FlagText{
+    .{ .bit = c.MBEDTLS_X509_BADCERT_EXPIRED, .text = "expired" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_FUTURE, .text = "not valid yet" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_NOT_TRUSTED, .text = "untrusted issuer" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_CN_MISMATCH, .text = "name mismatch" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_REVOKED, .text = "revoked" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_MISSING, .text = "no certificate" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_SKIP_VERIFY, .text = "verification skipped" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_BAD_KEY, .text = "weak key" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_BAD_MD, .text = "weak digest" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_BAD_PK, .text = "unsupported key type" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_KEY_USAGE, .text = "key usage" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_EXT_KEY_USAGE, .text = "extended key usage" },
+    .{ .bit = c.MBEDTLS_X509_BADCERT_NS_CERT_TYPE, .text = "nsCertType" },
+};
+
+comptime {
+    // A macro that stopped being visible would quietly delete a reason from the log, which
+    // is the whole failure mode this is here to prevent.
+    for (FLAG_TEXTS) |f| {
+        if (f.bit == 0) @compileError("an MBEDTLS_X509_BADCERT_* flag is missing from the c import");
+    }
+}
+
+/// Appends `text` at `at`. Null when it would not fit, leaving the buffer untouched.
+fn put(buf: []u8, at: usize, text: []const u8) ?usize {
+    if (text.len > buf.len - at) return null;
+    @memcpy(buf[at..][0..text.len], text);
+    return at + text.len;
+}
+
+/// The flags as `"expired+not valid yet"`, as much as fits. Null when there is nothing to
+/// say, so a caller can print the reason alone.
+pub fn verifyFlagsText(flags: u32, buf: []u8) ?[]const u8 {
+    if (flags == 0) return null;
+    var out: usize = 0;
+    var seen: u32 = 0;
+    for (FLAG_TEXTS) |f| {
+        if (flags & f.bit == 0) continue;
+        seen |= f.bit;
+        const sep: []const u8 = if (out == 0) "" else "+";
+        const at = put(buf, out, sep) orelse break;
+        const next = put(buf, at, f.text) orelse break;
+        out = next;
+    }
+    if (flags & ~seen != 0) {
+        // A flag this list has never heard of: say the number rather than nothing.
+        var hex: [24]u8 = undefined;
+        const rest = flags & ~seen;
+        if (std.fmt.bufPrint(&hex, "reason 0x{x}", .{rest})) |text| {
+            const at = put(buf, out, if (out == 0) "" else "+") orelse return finish(buf, out);
+            out = put(buf, at, text) orelse out;
+        } else |_| {}
+    }
+    return finish(buf, out);
+}
+
+fn finish(buf: []u8, len: usize) ?[]const u8 {
+    if (len == 0) return null;
+    return buf[0..len];
+}
+
+/// Formats a Unix timestamp as the UTC the certificate comparison would see. Mbed TLS's own
+/// calendar conversion is used so the printed time and the compared time cannot disagree.
+///
+/// Null when the value is outside what this platform's `time_t` can carry, which is also when
+/// the library's comparison stops meaning anything: mips32r2 musl has a 32-bit `time_t`, so
+/// a date past 2038 is not representable here at all.
+pub fn formatUtc(seconds: i64, buf: []u8) ?[]const u8 {
+    const tt: c.mbedtls_time_t = std.math.cast(c.mbedtls_time_t, seconds) orelse return null;
+    var t: c.mbedtls_x509_time = undefined;
+    if (c.mbedtls_x509_time_gmtime(tt, &t) != 0) return null;
+    // Cast to unsigned: `{d:0>4}` on a signed integer puts the sign first and yields
+    // "+1970-+1-+1T+0:+0:+0Z", which is not a timestamp anyone can read. The fields are
+    // `int` because Mbed TLS stores them that way, not because they go negative.
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        @as(u32, @intCast(t.year)),
+        @as(u32, @intCast(t.mon)),
+        @as(u32, @intCast(t.day)),
+        @as(u32, @intCast(t.hour)),
+        @as(u32, @intCast(t.min)),
+        @as(u32, @intCast(t.sec)),
+    }) catch null;
 }
 
 /// Maps a handshake failure code to the `Reason` enum. The mapping is lossy on
