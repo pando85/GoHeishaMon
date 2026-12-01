@@ -120,6 +120,33 @@ class Scenario:
         detail = self.sim.error if self.sim else "no simulator"
         return self.check("the pump simulator stayed healthy", not detail, str(detail))
 
+    def diag(self):
+        """What the harness can see about a port the daemon is not reading.
+
+        The serial assertions fail on a machine nobody is sitting at, so the line has to
+        carry the diagnosis rather than just the verdict: the device path, whether it is
+        still openable at all from the process that created it, whether the simulator's
+        thread is alive, and what the daemon last said about that port.
+        """
+        bits = []
+        if self.sim is not None:
+            path = self.sim.path
+            bits.append("pty=%s" % path)
+            if path:
+                bits.append("node=%s" % ("present" if os.path.exists(path) else "gone"))
+                try:
+                    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+                    os.close(fd)
+                    bits.append("reopens=here")
+                except OSError as exc:
+                    bits.append("reopens=no:%s" % exc)
+            bits.append("queries=%d frames=%d" % (self.sim.queries, self.sim.frames_sent))
+            if self.sim.error:
+                bits.append("sim_error=%s" % self.sim.error)
+        if self.daemon is not None:
+            bits.append("daemon: " + tail(self.daemon.log()))
+        return " | ".join(bits)
+
     def close(self):
         for thing in (self.daemon, self.sub, self.broker, self.sim):
             if thing is None:
@@ -371,7 +398,7 @@ def scenario_serial_faults(report, binary, runner):
         s.check(
             "resynchronises past junk bytes",
             resync,
-            "" if resync else "daemon: " + tail(d.log()),
+            "" if resync else self.diag(),
         )
         s.check("availability comes back", s.sub.wait_for(BASE + "/Status", lambda p: p == "online", 20) is not None)
 
@@ -379,7 +406,7 @@ def scenario_serial_faults(report, binary, runner):
         s.sim.garble(3)
         good_before = s.sim.frames_sent
         keeps = s.wait(lambda: s.sim.frames_sent > good_before + 3, 20)
-        s.check("keeps running through bad checksums", keeps, "" if keeps else "daemon: " + tail(d.log()))
+        s.check("keeps running through bad checksums", keeps, "" if keeps else s.diag())
         s.check("and keeps polling", d.alive())
 
         # Half a frame must not be mistaken for telemetry.
