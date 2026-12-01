@@ -5,6 +5,10 @@ logger "Start watchdog"
 echo 300 > /proc/sys/kernel/panic
 echo 0 > /proc/sys/kernel/panic_on_oops
 
+# Generate device identity on first boot (fails closed if entropy unavailable)
+/usr/bin/device_identity.sh
+
+# M1 button handler — gesture-based recovery with supervisor restart
 (/usr/bin/check_buttons.sh > /dev/null 2>&1) &
 
 logger -t rc.local "Execute nextboot.sh"
