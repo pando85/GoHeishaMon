@@ -643,6 +643,19 @@ pub fn accept(fd: Fd, timeout_ms: u64) AcceptError!Fd {
     }
 }
 
+/// The local address an accepted connection arrived at. This is what makes
+/// "confirm only from the new access path" checkable: it comes from the kernel, so
+/// a client cannot claim a different address than the one it connected to.
+pub fn localIpv4(fd: Fd) ?[4]u8 {
+    var addr = SockAddrIn{ .family = 0, .port = [2]u8{ 0, 0 }, .addr = [4]u8{ 0, 0, 0, 0 }, .zero = [_]u8{0} ** 8 };
+    var len: c.socklen_t = @sizeOf(SockAddrIn);
+    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return null;
+    if (addr.family != c.AF_INET) return null;
+    // sin_addr is already network byte order, and [4]u8 in that order is exactly
+    // what parseIpv4/formatIpv4 use elsewhere here.
+    return addr.addr;
+}
+
 pub fn peerCred(fd: Fd) ?Cred {
     var cred = Cred{ .pid = 0, .uid = 0, .gid = 0 };
     var len: c.socklen_t = @sizeOf(Cred);

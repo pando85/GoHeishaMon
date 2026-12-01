@@ -599,20 +599,33 @@ check "cert: the download works" 200 "$(status_of "$WORK/a8")"
 has "cert: PEM body" "$WORK/a8" "BEGIN CERTIFICATE"
 hasnt "cert: no private key in the download" "$WORK/a8" "PRIVATE KEY"
 
-# Milestone placeholders must say so instead of returning an empty success.
+# M3 turned the settings placeholders into real endpoints. What they return is a
+# view of stored configuration with every secret replaced by the mask, so "no
+# secret in a response" is asserted here rather than assumed.
 rc=$(p "$WORK/n1" --path /api/network --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/network is 501" 501 "$(status_of "$WORK/n1")"
-has "placeholder: /api/network names M3" "$WORK/n1" "not-implemented-in-M2:M3"
+check "network view: 200 once authenticated" 200 "$(status_of "$WORK/n1")"
+has "network view: names the protocol" "$WORK/n1" '"protocol":'
+has "network view: names the ssid field" "$WORK/n1" '"ssid":'
+has "network view: says whether a passphrase is stored" "$WORK/n1" '"psk_present":'
+hasnt "network view: no test passphrase anywhere" "$WORK/n1" "Password-"
 rc=$(p "$WORK/n2" --path /api/mqtt --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/mqtt is 501" 501 "$(status_of "$WORK/n2")"
+check "mqtt view: 200 once authenticated" 200 "$(status_of "$WORK/n2")"
+has "mqtt view: never a broker password" "$WORK/n2" '"password":"'
+has "mqtt view: says what is configured" "$WORK/n2" '"configured":'
+rc=$(p "$WORK/n0" --path /api/network)
+check "network view: unauthenticated is 401" 401 "$(status_of "$WORK/n0")"
+rc=$(p "$WORK/n4" --path /api/recovery --header "Cookie: ghm_session=$CK2")
+check "recovery view: 200 once authenticated" 200 "$(status_of "$WORK/n4")"
+hasnt "recovery view: no recovery credential in the response" "$WORK/n4" "recovery-credential="
+# Milestone placeholders must say so instead of returning an empty success.
 rc=$(p "$WORK/n3" --path /api/update --header "Cookie: ghm_session=$CK2")
 check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n3")"
 has "placeholder: /api/update names M4" "$WORK/n3" "not-implemented-in-M2:M4"
 for page in network mqtt update; do
     rc=$(p "$WORK/p-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p-$page")"
-    has "page: /$page admits it is not implemented" "$WORK/p-$page" "Not implemented"
 done
+has "page: /update admits it is not implemented" "$WORK/p-update" "Not implemented"
 for page in "" status access; do
     rc=$(p "$WORK/p2-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p2-$page")"

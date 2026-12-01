@@ -651,19 +651,19 @@ pub fn validateCertPem(text: []const u8, want_ca: bool) Error!usize {
     if (rc != 0) return error.PemInvalid;
 
     var count: usize = 0;
-    var last: ?*const c.mbedtls_x509_crt = &ctx;
-    while (last) |node| {
+    var node: ?*const c.mbedtls_x509_crt = &ctx;
+    var leaf: *const c.mbedtls_x509_crt = &ctx;
+    while (node) |cur| {
+        leaf = cur;
         count += 1;
         if (count > max_certs_in_bundle) return error.PemInvalid;
-        if (node.next == null or node.next == &ctx) break;
-        last = node.next;
-    } else |unused| {
-        _ = unused;
+        const nxt = cur.next;
+        if (nxt == null or nxt == &ctx) break;
+        node = nxt;
     }
     if (count == 0) return error.PemInvalid;
 
     if (want_ca) {
-        const leaf = last.?;
         // Self-issued: the issuer and subject DER are byte-identical.
         const iss = leaf.issuer_raw;
         const sub = leaf.subject_raw;

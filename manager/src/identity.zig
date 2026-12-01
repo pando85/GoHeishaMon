@@ -338,6 +338,27 @@ pub fn free(m: *Material) void {
     }
 }
 
+/// Remove the certificate, keeping the key. A committed transaction can move the
+/// hostname, and the certificate carries it as CN and SAN: rather than generate a
+/// new identity (which would invalidate every trust-on-first-use pin the operator
+/// has), the same key signs a certificate with the current names. The next
+/// `ensure` call sees a missing certificate and takes exactly this reuse-key path.
+pub fn retire(dir: []const u8) Error!void {
+    var pbuf: [512]u8 = undefined;
+    const cp = try certPath(dir, &pbuf);
+    sys.remove(cp);
+}
+
+/// Replace a material pair in place. An SSL config that was given
+/// `conf_own_cert(&cert, &key)` stores those addresses, so a re-issue has to change
+/// the contents of the same two structs: validating the new pair before freeing the
+/// old one means a failed reload leaves the running identity intact.
+pub fn reload(m: *Material, dir: []const u8) Error!void {
+    const fresh = try load(dir);
+    free(m);
+    m.* = fresh;
+}
+
 /// Export the certificate (public material only) to a directory — the USB trust
 /// channel. Never reads or writes the key file.
 pub fn exportCert(identity_dir: []const u8, dest_dir: []const u8) Error!void {

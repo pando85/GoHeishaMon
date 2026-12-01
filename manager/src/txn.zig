@@ -242,6 +242,18 @@ pub const ConfirmDecision = enum {
     wrong_id,
     /// the window already elapsed
     expired,
+
+    /// Wire name for the API. Hyphenated, like every other value in a response.
+    pub fn name(self: ConfirmDecision) []const u8 {
+        return switch (self) {
+            .ok => "confirmed",
+            .no_transaction => "no-open-transaction",
+            .stale_session => "stale-session",
+            .wrong_path => "wrong-access-path",
+            .wrong_id => "unknown-transaction-id",
+            .expired => "window-elapsed",
+        };
+    }
 };
 
 /// The confirmation gate (rule 3). Order matters and is deliberate: an old
@@ -307,8 +319,13 @@ pub fn format(rec: *Record, dst: []u8) Error![]const u8 {
     try w.line("applied_ms={d}", .{rec.applied_ms});
     try w.line("deadline_ms={d}", .{rec.deadline_ms});
     try w.line("boot={s}", .{rec.boot_buf[0..rec.boot_len]});
-    try w.line("candidate={s}", .{rec.candidate[0..rec.cand_len]});
-    if (rec.cand_len == 0) try w.line("candidate=none", .{});
+    // Exactly one line per key: emitting an empty value and a sentinel would give a
+    // reader two interpretations of the same field.
+    if (rec.cand_len == 0) {
+        try w.line("candidate=none", .{});
+    } else {
+        try w.line("candidate={s}", .{rec.candidate[0..rec.cand_len]});
+    }
     if (rec.previous_known_good) {
         try w.line("previous={s}", .{rec.previous[0..rec.prev_len]});
     } else {
@@ -331,8 +348,16 @@ pub fn format(rec: *Record, dst: []u8) Error![]const u8 {
 pub fn parse(store: []u8, text: []const u8) Error!Record {
     if (text.len > store.len) return error.TooLarge;
     if (text.len > app.max_txn_file_bytes) return error.TooLarge;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    // The record's string fields point into `store`, so the text has to live there.
+    // The ordinary case is load(), which read the file into this very buffer:
+    // copying a slice onto itself is an aliasing violation (and a panic in debug),
+    // so it only happens when the caller handed in text from somewhere else.
+    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
+        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
+    const owned = if (inside) text else blk: {
+        @memcpy(store[0..text.len], text);
+        break :blk store[0..text.len];
+    };
 
     var r = Record{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
@@ -517,8 +542,8 @@ pub fn digestHex(dst: []u8, bytes: []const u8) ?[]const u8 {
 
 fn sample(now: u64) Record {
     var r = Record{};
-    @memcpy(r.id[0..8], "aabbccdd");
-    r.id_len = 8;
+    @memcpy(r.id[0..32], "aabbccddeeff00112233445566778899");
+    r.id_len = 32;
     r.kind = .network;
     r.created_ms = now;
     openWindow(&r, now, "boot-1", app.txn_window_ms);
@@ -544,7 +569,7 @@ test "record round-trips and keeps unknown lines" {
     const got = try parse(&store, b2);
     try std.testing.expect(got.kind == .network);
     try std.testing.expect(got.phase == .applied);
-    try std.testing.expectEqualStrings("aabbccdd", got.idText());
+    try std.testing.expectEqualStrings("aabbccddeeff00112233445566778899", got.idText());
     try std.testing.expectEqual(@as(u64, 10_000), got.created_ms);
     try std.testing.expectEqual(@as(u64, 10_000 + app.txn_window_ms), got.deadline_ms);
     try std.testing.expectEqualStrings("boot-1", got.bootText());
@@ -570,11 +595,18 @@ test "window closes on the monotonic deadline and on a reboot" {
         .restore => |x| try std.testing.expectEqual(Outcome.timeout, x.reason),
         else => return error.TestUnexpectedResult,
     }
+    // No previous configuration was recorded: the restore goes back to the
+    // physically gated setup, and reconciliation must know that.
     switch (reconcile(&r, 5, "boot-2")) {
         .restore => |x| {
             try std.testing.expectEqual(Outcome.reboot, x.reason);
-            try std.testing.expect(x.known_good);
+            try std.testing.expect(!x.known_good);
         },
+        else => return error.TestUnexpectedResult,
+    }
+    r.previous_known_good = true;
+    switch (reconcile(&r, 5, "boot-2")) {
+        .restore => |x| try std.testing.expect(x.known_good),
         else => return error.TestUnexpectedResult,
     }
     // A staged record was never applied: nothing to restore, just discard.
@@ -607,7 +639,7 @@ test "confirmation needs a newer session and the pinned path" {
     // Boundary: equal is not newer.
     try std.testing.expectEqual(ConfirmDecision.stale_session, confirmAllowed(&r, 150_000, "boot-1", 100_000, r.idText(), null));
     // Wrong id is refused before any path check, and after a window close.
-    try std.testing.expectEqual(ConfirmDecision.wrong_id, confirmAllowed(&r, 150_000, "boot-1", 101_000, "deadbeef", null));
+    try std.testing.expectEqual(ConfirmDecision.wrong_id, confirmAllowed(&r, 150_000, "boot-1", 101_000, "deadbeefdeadbeefdeadbeefdeadbeef", null));
     try std.testing.expectEqual(ConfirmDecision.expired, confirmAllowed(&r, 100_000 + app.txn_window_ms, "boot-1", 101_000, r.idText(), null));
     try std.testing.expectEqual(ConfirmDecision.expired, confirmAllowed(&r, 150_000, "boot-2", 101_000, r.idText(), null));
 
@@ -615,8 +647,8 @@ test "confirmation needs a newer session and the pinned path" {
     pinned.access_ip = [_]u8{ 192, 168, 4, 7 };
     pinned.access_pinned = true;
     try std.testing.expectEqual(ConfirmDecision.wrong_path, confirmAllowed(&pinned, 150_000, "boot-1", 101_000, pinned.idText(), null));
-    try std.testing.expectEqual(ConfirmDecision.wrong_path, confirmAllowed(&pinned, 150_000, "boot-1", 101_000, pinned.idText(), .{[_]u8{ 127, 0, 0, 1 }}));
-    try std.testing.expectEqual(ConfirmDecision.ok, confirmAllowed(&pinned, 150_000, "boot-1", 101_000, pinned.idText(), .{[_]u8{ 192, 168, 4, 7 }}));
+    try std.testing.expectEqual(ConfirmDecision.wrong_path, confirmAllowed(&pinned, 150_000, "boot-1", 101_000, pinned.idText(), [4]u8{ 127, 0, 0, 1 }));
+    try std.testing.expectEqual(ConfirmDecision.ok, confirmAllowed(&pinned, 150_000, "boot-1", 101_000, pinned.idText(), [4]u8{ 192, 168, 4, 7 }));
 
     var closed = r;
     closed.phase = .committed;
@@ -628,11 +660,13 @@ test "transaction records refuse corruption" {
     try std.testing.expectError(Error.Corrupt, parse(&store, ""));
     try std.testing.expectError(Error.Corrupt, parse(&store, "kind=network\n"));
     try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=2\n"));
-    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=bogus\nid=aabbccdd\n"));
+    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=bogus\nid=aabbccddeeff00112233445566778899\n"));
     try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=tooshort\n"));
-    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccdd\nphase=applied\napplied_ms=5\ndeadline_ms=5\n"));
-    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccdd\naccess_ip=10.0.0.256\n"));
-    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccdd\nhostname=a\rb\n"));
+    // The length is exact, not a range: 31 characters is not a transaction id.
+    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=" ++ ("a" ** 31) ++ "\n"));
+    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccddeeff00112233445566778899\nphase=applied\napplied_ms=5\ndeadline_ms=5\n"));
+    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccddeeff00112233445566778899\naccess_ip=10.0.0.256\n"));
+    try std.testing.expectError(Error.Corrupt, parse(&store, "ghm-txn v=1\nkind=network\nid=aabbccddeeff00112233445566778899\nhostname=a\rb\n"));
     // A record must name a kind matching its file; load() enforces that.
     var r = sample(1_000);
     r.kind = .mqtt;

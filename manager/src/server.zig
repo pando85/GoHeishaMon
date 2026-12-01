@@ -96,11 +96,74 @@ pub const Server = struct {
 
     pub fn run(self: *Server) void {
         while (self.running) {
-            self.serveOne(app.connect_wait_ms) catch |e| switch (e) {
+            self.serveOne(self.nextWait()) catch |e| switch (e) {
                 error.WouldBlock => {},
                 else => sys.logMsg("server", "connection error"),
             };
         }
+    }
+
+    /// How long to wait for the next connection. An idle device waits the full
+    /// connect_wait_ms; a device in a confirmation window wakes up every tick,
+    /// because the window's deadline is a fact about time and not about traffic:
+    /// nobody is going to knock, the whole point is that the operator's new path
+    /// does not answer.
+    fn nextWait(self: *Server) u64 {
+        var e = self.rt.engine();
+        if (e.pending(sys.monotonicMs()) != null) return app.txn_tick_ms;
+        return app.connect_wait_ms;
+    }
+
+    /// Time-driven work, done between connections: restore anything whose window
+    /// elapsed, and pick up TLS material a committed change made stale.
+    fn tick(self: *Server) void {
+        if (self.rt.tls_dirty) self.reloadTls();
+        const now = sys.monotonicMs();
+        var e = self.rt.engine();
+        if (e.pending(now) != null and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
+            _ = self.rt.reconcile(now);
+        }
+    }
+
+    /// Re-issue and adopt the certificate for the current hostname. The key is
+    /// reused, so an operator who pinned the old one still has a way to verify the
+    /// new one through the same chain of trust (docs/m3-config-recovery.md §4.3).
+    fn reloadTls(self: *Server) void {
+        self.rt.tls_dirty = false;
+        if (!self.rt.enrolled()) return;
+        // Retire first: identity.ensure() is verify-or-create, and a certificate
+        // that merely has the old hostname in it is perfectly valid, so without
+        // this step it would be reported as "present" and never change.
+        identity.retire(self.rt.cfg.identity_dir) catch {
+            sys.logMsg("tls", "certificate retire failed");
+            return;
+        };
+        const opts = identity.Options{
+            .identity_dir = self.rt.cfg.identity_dir,
+            .device_id = self.rt.device_id,
+            .hostname = self.rt.cfg.hostname,
+        };
+        const st = identity.ensure(opts) catch |e| {
+            sys.logMsg("tls", @errorName(e));
+            return;
+        };
+        if (st != .created) {
+            // The file came back without being written (a concurrent enrol, or the
+            // retire did not take). Leave the running material alone.
+            sys.logMsg("tls", "certificate unchanged");
+            return;
+        }
+        // In place: the SSL config holds pointers into these two structs, so a
+        // reload has to change their contents rather than swap objects out.
+        identity.reload(&self.material, self.rt.cfg.identity_dir) catch |e| {
+            sys.logMsg("tls", @errorName(e));
+            return;
+        };
+        // A re-issue changes the certificate, so it changes the fingerprint an
+        // operator may have pinned. That is unavoidable and it is in the docs: the
+        // new value is on the status page and in every recovery export, and the
+        // private key - the part that would break trust completely - does not move.
+        sys.logMsg("tls", "certificate re-issued for the current hostname");
     }
 
     /// Accept and fully handle one connection. Exposed separately so tests can
@@ -108,10 +171,19 @@ pub const Server = struct {
     pub fn serveOne(self: *Server, wait_ms: u64) !void {
         const fd = sys.accept(self.listen_fd, wait_ms) catch return error.WouldBlock;
         defer sys.closeFd(fd);
-        self.serveConn(fd);
+        // The window can have elapsed while this connection was being set up, and
+        // the answer to "is a restore due?" must not depend on when a client shows
+        // up. Reconciling here (rather than only in run()) also covers the test
+        // harness and any caller that drives serveOne directly.
+        self.tick();
+        // Where this connection arrived at, from the kernel. This is the only way
+        // the confirmation gate can learn anything about the operator's path: the
+        // request's own Host header is attacker-chosen.
+        const local_ip = sys.localIpv4(fd);
+        self.serveConn(fd, local_ip);
     }
 
-    pub fn serveConn(self: *Server, fd: sys.Fd) void {
+    pub fn serveConn(self: *Server, fd: sys.Fd, local_ip: ?[4]u8) void {
         const t0 = sys.monotonicMs();
         self.deadline_ms = t0 +% app.request_deadline_ms;
         var ssl = c.mbedtls_ssl_context{};
@@ -204,7 +276,7 @@ pub const Server = struct {
         // One bounded state read per request, so a credential replaced on the
         // device console is live immediately instead of after a restart.
         self.rt.refresh();
-        const response = api.handle(&self.scratch, self.rt, self.head[0..head_len], self.body[0..body_len], sys.monotonicMs());
+        const response = api.handle(&self.scratch, self.rt, self.head[0..head_len], self.body[0..body_len], sys.monotonicMs(), local_ip);
         self.send(&ssl, response);
         _ = c.mbedtls_ssl_close_notify(&ssl);
     }

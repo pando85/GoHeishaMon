@@ -398,7 +398,11 @@ test "the recovery export names the device and the credential" {
     try std.testing.expect(std.mem.indexOf(u8, text, "ghm-recovery v=1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "intent=re-enrol") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "recovery-credential=ABCD2345") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "GHM-RECOVERY-gh-01") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "recovery-ssid=GHM-RECOVERY-gh-01") != null);
+    // The credential line is the value itself: a prefixed form would put a known
+    // string in front of the secret the operator has to type onto a phone.
+    try std.testing.expect(std.mem.indexOf(u8, text, "recovery-credential=GHM-RECOVERY-") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "recovery-label=gh-01") != null);
 
     // A buffer that cannot hold the whole file produces an error, not a truncated
     // credential the operator would later find unusable.
@@ -606,6 +610,12 @@ pub fn renderRecoveryExport(dst: []u8, e: Export) ![]const u8 {
     w += fp.len;
     const ap = std.fmt.bufPrint(dst[w..], "recovery-ssid=GHM-RECOVERY-{s}\n", .{if (e.hostname.len > 0) e.hostname else "device"}) catch return error.NoSpace;
     w += ap.len;
+    const label = std.fmt.bufPrint(dst[w..], "recovery-label={s}\n", .{if (e.hostname.len > 0) e.hostname else "device"}) catch return error.NoSpace;
+    w += label.len;
+    // The passphrase is the credential itself, not "GHM-RECOVERY-<credential>":
+    // docs/recovery-access.md forbids credentials in the SSID, and deriving the
+    // passphrase from a public string would leak 40 characters of it to anyone who
+    // can scan for networks.
     const cred = std.fmt.bufPrint(dst[w..], "recovery-credential={s}\n", .{e.credential}) catch return error.NoSpace;
     w += cred.len;
     const note = std.fmt.bufPrint(dst[w..], "recovery-ap=Hold WPS for 5 seconds to open it for 10 minutes; it never starts on its own.\n", .{}) catch return error.NoSpace;

@@ -14,6 +14,9 @@ const entropy = @import("entropy.zig");
 const sessions = @import("sessions.zig");
 const state = @import("state.zig");
 const helper = @import("helper.zig");
+const config = @import("config.zig");
+const txn = @import("txn.zig");
+const recovery = @import("recovery.zig");
 
 pub const Runtime = struct {
     pub const Config = struct {
@@ -49,9 +52,32 @@ pub const Runtime = struct {
     /// it must not alias state_buf, which cfg.hostname may point into.
     refresh_buf: [app.max_state_file_bytes]u8 = [_]u8{0} ** app.max_state_file_bytes,
 
+    // M3: configuration transactions and the recovery inputs.
+    rec: recovery.Scratch = .{},
+    /// This boot's identifier, read once. Everything monotonic in a transaction
+    /// record is stamped with it, which is what makes "the box rebooted during a
+    /// confirmation window" decidable after the reboot.
+    boot_buf: [app.max_boot_id_bytes]u8 = [_]u8{0} ** app.max_boot_id_bytes,
+    boot_len: usize = 0,
+    /// The last reconciliation pass, so the server loop ticks about
+    /// app.txn_tick_ms instead of once per accepted connection.
+    last_tick_ms: u64 = 0,
+    /// Set when a committed change made the certificate's names wrong (the
+    /// hostname moved), so the loop re-issues between connections.
+    tls_dirty: bool = false,
+    /// Confirmation window override for the test harness only: 120 s is too long
+    /// to exercise in a black-box suite. Never settable by a request.
+    window_ms: u64 = app.txn_window_ms,
+    /// The hostname as configured at startup, so a transaction that is restored can
+    /// put the access policy back exactly as it was.
+    base_hostname: []const u8 = app.default_hostname,
+    pending_host_buf: [64]u8 = [_]u8{0} ** 64,
+    pending_host_len: usize = 0,
+
     pub fn init(cfg: Config) Runtime {
         return .{
             .cfg = cfg,
+            .base_hostname = cfg.hostname,
             .st = .{},
             .store = sessions.Store.init(),
         };
@@ -226,6 +252,21 @@ pub const Runtime = struct {
         return .invalid;
     }
 
+    /// Second confirmation for the destructive operations (factory reset, recovery
+    /// credential rotation). The session already proves the password once; this
+    /// proves the person in front of the browser still knows it, so a stolen
+    /// cookie alone cannot wipe or re-key a device.
+    ///
+    /// Deliberately outside the login throttle: this path is reachable only from
+    /// an authenticated session, and the throttle exists to slow down anonymous
+    /// guessing. A refusal is logged either way.
+    pub fn verifyPassword(self: *Runtime, password: []const u8) bool {
+        const v = self.st.verifier orelse return false;
+        const ok = kdf.verify(password, v);
+        sys.logMsg("auth", if (ok) "second confirmation ok" else "second confirmation failed");
+        return ok;
+    }
+
     pub fn logout(self: *Runtime, index: ?usize) void {
         if (index) |i| self.store.drop(i);
     }
@@ -295,17 +336,31 @@ pub const Runtime = struct {
         }
     };
 
-    /// Import a physically supplied bundle. Refuses on an already enrolled
-    /// device: re-enrolment requires the destructive reset path (M3), so a
-    /// stolen stick cannot silently replace credentials of a live device.
-    pub fn enrollBundle(self: *Runtime, text: []const u8, iters: u32, replace: bool) EnrollResult {
-        // Re-enrolment is a local, deliberate operation: the device is either
-        // unenrolled, or the operator is on the console (recovery shell or SSH
-        // with a key) and has typed --confirm-replace. Nothing remote can reach
-        // this path, and there is no way to overwrite credentials by accident.
-        if (self.enrolled() and !replace) return .{ .failed = "already-enrolled" };
+    /// Import a physically supplied bundle.
+    ///
+    /// `replace` is the console path: someone already on the device (recovery shell,
+    /// or SSH with a key) typed `--confirm-replace`. `physical` is the M3 path: the
+    /// bundle itself declares `intent=re-enrol` with an explicit destructive
+    /// confirmation *and* the button handler left a witness proving someone held the
+    /// recovery key for this boot.
+    ///
+    /// Without one of the two, a bundle found on a stick cannot replace a live
+    /// owner's credentials: bundle.import() refuses a v1 file outright on an enrolled
+    /// device, and a v2 re-enrolment without a witness stops here.
+    pub fn enrollBundle(self: *Runtime, text: []const u8, iters: u32, replace: bool, physical: bool) EnrollResult {
+        if (self.enrolled() and !replace and !physical) return .{ .failed = "already-enrolled" };
+        // The bundle's own declaration has to agree with the gate that let it
+        // through: intent=re-enrol is only honoured when a witness backs it, and a
+        // plain enrol on a device that already has an owner is a replacement whether
+        // the file says so or not.
+        const was_enrolled = self.enrolled();
         var store: [app.max_bundle_file_bytes]u8 = undefined;
-        const res = bundle.import(&store, text, self.device_id, iters) catch |e| {
+        // A v1 bundle is readable where there is no owner to displace, or on the
+        // console path where the operator typed --confirm-replace: the flag carries
+        // the acknowledgement the old schema could not express. The physical re-
+        // enrolment path (witness plus stick, no console) requires v2, because that
+        // is the one case where nobody is able to say what the file meant.
+        const res = bundle.import(&store, text, self.device_id, iters, !self.enrolled() or replace) catch |e| {
             return .{ .failed = bundle.reasonOf(e) };
         };
         self.device_id = res.device_id;
@@ -344,7 +399,23 @@ pub const Runtime = struct {
         self.persist() catch return .{ .failed = "storage-error" };
         if (!replace) self.saveKeys(keys) catch return .{ .failed = "keys-error" };
         self.store.dropAll();
-        sys.logMsg("enroll", if (replace) "credentials replaced" else "bundle imported");
+
+        // A re-enrolment destroys the previous owner's material, not just their
+        // password: the network and MQTT secrets they configured, the rollback
+        // copies that still contain those secrets, any uploaded certificate
+        // material, and the recovery AP credential. The stock application and the
+        // base partition are untouched (docs/m3-config-recovery.md §5.5).
+        if (res.replaces_owner or was_enrolled) self.clearOwnerMaterial();
+
+        // Optional provisioning from the same stick, validated here and applied by
+        // the root script. Only possible when there is nothing to lose, which is
+        // exactly the two cases that reach this point.
+        if (res.network_ssid.len > 0 or res.mqtt_host.len > 0) {
+            const p = self.provisionFromBundle(res);
+            sys.logMsg("enroll", p.network);
+            sys.logMsg("enroll", p.mqtt);
+        }
+        sys.logMsg("enroll", if (was_enrolled) "credentials replaced" else "bundle imported");
         return .{ .ok = res };
     }
 
@@ -465,6 +536,300 @@ pub const Runtime = struct {
 
     pub fn callHelper(self: *Runtime, op: helper.Op) helper.CallResult {
         return helper.call(self.cfg.helper_socket, op);
+    }
+
+    /// The one function the config engine needs to reach the device. Bound to the
+    /// runtime instance so handlers cannot pass a different actor.
+    fn helperActor(ctx: *anyopaque, op: helper.Op) helper.CallResult {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.callHelper(op);
+    }
+
+    pub fn actor(self: *Runtime) config.Actor {
+        return .{ .ptr = self, .call = helperActor };
+    }
+
+    /// This boot's identifier (empty on a host where /proc has no boot_id, which
+    /// makes reconciliation fall back to monotonic ordering — txn.reconcile).
+    pub fn boot(self: *Runtime) []const u8 {
+        if (self.boot_len == 0) {
+            if (recovery.readBootId(&self.boot_buf)) |b| {
+                self.boot_len = b.len;
+            } else {
+                return "";
+            }
+        }
+        return self.boot_buf[0..self.boot_len];
+    }
+
+    pub fn engine(self: *Runtime) config.Engine {
+        return .{
+            .dir = self.cfg.state_dir,
+            .sc = &self.rec.cfg,
+            .boot = self.boot(),
+            .window_ms = self.window_ms,
+        };
+    }
+
+    pub fn recoveryView(self: *Runtime, now: u64) recovery.View {
+        return recovery.view(self.cfg.state_dir, &self.rec, now);
+    }
+
+    /// The hostname the transaction window should accept while a change is live.
+    /// RAM only: a restored transaction has to be able to take it back, and a
+    /// crash must leave the committed name as the authority.
+    pub fn pendingHostname(self: *Runtime) []const u8 {
+        return self.pending_host_buf[0..self.pending_host_len];
+    }
+
+    pub fn adoptPendingHostname(self: *Runtime, host: []const u8) void {
+        if (host.len == 0 or host.len > self.pending_host_buf.len) return;
+        @memcpy(self.pending_host_buf[0..host.len], host);
+        self.pending_host_len = host.len;
+        self.cfg.hostname = self.pending_host_buf[0..host.len];
+    }
+
+    /// A confirmed hostname change becomes the stored value, and the RAM-only
+    /// override is dropped: from here a restore has nothing to undo, and the new
+    /// name is what the next boot will use. The certificate has to follow the
+    /// name (it carries it as CN and SAN), so the TLS material is marked dirty and
+    /// the server loop re-issues it between connections.
+    pub fn commitHostname(self: *Runtime, host: []const u8) void {
+        if (host.len == 0 or host.len > self.hostname_buf.len) return;
+        if (std.mem.eql(u8, self.st.hostname, host) and self.pending_host_len == 0) return;
+        @memcpy(self.hostname_buf[0..host.len], host);
+        self.hostname_len = host.len;
+        self.st.hostname = self.hostname_buf[0..self.hostname_len];
+        self.cfg.hostname = self.st.hostname;
+        self.base_hostname = self.st.hostname;
+        self.pending_host_len = 0;
+        self.persist() catch sys.logMsg("config", "hostname persisted in RAM only");
+        self.tls_dirty = true;
+        sys.logMsg("config", "hostname committed");
+    }
+
+    /// Is a physically gated operation permitted? The answer comes from the
+    /// witness the button handler left, never from a request.
+    pub fn physicalOk(self: *Runtime, now: u64, gesture: []const u8) bool {
+        return recovery.physicalOk(self.cfg.state_dir, &self.rec, now, gesture);
+    }
+
+    pub fn releasePendingHostname(self: *Runtime) void {
+        self.pending_host_len = 0;
+        self.cfg.hostname = if (self.st.hostname.len > 0) self.st.hostname else self.base_hostname;
+    }
+
+    // -----------------------------------------------------------------------
+    // M3: reconciliation, factory reset, credential
+    // -----------------------------------------------------------------------
+
+    /// One reconciliation pass: repair anything the last boot or the last tick
+    /// left unconfirmed. Returns the number of kinds that were acted on.
+    pub fn reconcile(self: *Runtime, now: u64) usize {
+        self.last_tick_ms = now;
+        var acted: usize = 0;
+        var e = self.engine();
+        const res = e.reconcile(self.actor(), now);
+        for (res) |maybe| {
+            const r = maybe orelse continue;
+            acted += 1;
+            sys.logMsg("config", r.reason);
+            if (r.kind == .network) {
+                self.releasePendingHostname();
+                if (r.did_restore) self.tls_dirty = true;
+            }
+        }
+        return acted;
+    }
+
+    pub const ResetResult = union(enum) {
+        ok,
+        refused: []const u8,
+        failed: []const u8,
+
+        pub fn code(self: ResetResult) []const u8 {
+            return switch (self) {
+                .ok => "ok",
+                .refused => |r| r,
+                .failed => |r| r,
+            };
+        }
+
+        pub fn httpCode(self: ResetResult) u16 {
+            return switch (self) {
+                .ok => 200,
+                .refused => 403,
+                .failed => 503,
+            };
+        }
+    };
+
+    /// Secure factory reset: destroy the owner's credentials, sessions, network
+    /// and MQTT secrets and the recovery credential, and let the root script wipe
+    /// what it owns. The verified base application and the stock partition are not
+    /// touched: the reset returns the device to "needs enrollment", never to
+    /// "unmanaged vendor firmware".
+    ///
+    /// Credentials go first. If anything fails after that, the device is locked
+    /// rather than half-authorized, and the only way back in is the physically
+    /// gated enrollment path.
+    pub fn factoryReset(self: *Runtime, physical: bool) ResetResult {
+        if (!self.enrolled() and !physical) return .{ .refused = "not-enrolled" };
+        const res = self.callHelper(.factory_reset);
+        if (res != .ok) {
+            // The helper may be absent on a development host; the manager still
+            // has to be able to destroy its own secrets.
+            sys.logMsg("reset", res.code());
+        }
+        self.st.verifier = null;
+        self.st.has_password = false;
+        self.st.enrolled = false;
+        self.st.generation +%= 1;
+        self.st.locked = false;
+        self.st.failed_attempts = 0;
+        self.store.dropAll();
+        self.throttle = .{};
+
+        var e = self.engine();
+        const names = [_][]const u8{
+            app.known_network_file_name,
+            app.known_mqtt_file_name,
+            app.candidate_network_file_name,
+            app.candidate_mqtt_file_name,
+            app.rollback_network_file_name,
+            app.rollback_mqtt_file_name,
+            app.recovery_credential_file_name,
+            app.upload_ca_file_name,
+            app.upload_cert_file_name,
+            app.upload_key_file_name,
+            app.authkeys_file_name,
+        };
+        for (names) |n| e.removeFile(n);
+        // Transaction records go too: after a reset there is nothing to restore
+        // to, and a stale record would make the next owner inherit a rollback
+        // point from the previous one. Removed rather than rewritten with a
+        // "reverted" sentinel: absence is unambiguous, and this is JFFS2.
+        for ([_]txn.Kind{ .network, .mqtt }) |k| e.removeFile(k.fileName());
+
+        self.persist() catch {
+            // The in-RAM state is already unenrolled and every session is gone;
+            // the next boot would read the old file, so this is a hard failure.
+            return .{ .failed = "storage-error" };
+        };
+        self.releasePendingHostname();
+        self.tls_dirty = true;
+        sys.logMsg("reset", if (physical) "factory reset (physical)" else "factory reset (authenticated)");
+        return .ok;
+    }
+
+    /// Create or rotate the recovery AP credential. The plaintext never leaves
+    /// this process: the caller sees only whether it was written, and the operator
+    /// reads it from the file the physical export writes.
+    pub const CredentialResult = struct {
+        ok: bool,
+        reason: []const u8,
+        fingerprint: []const u8 = "",
+    };
+
+    pub fn rotateCredential(self: *Runtime) CredentialResult {
+        var e = self.engine();
+        e.removeFile(app.recovery_credential_file_name);
+        _ = config.generateCredential(self.cfg.state_dir, &self.rec.cfg) catch {
+            return .{ .ok = false, .reason = "entropy-unavailable" };
+        };
+        var fp: [16]u8 = undefined;
+        const text = config.credentialFingerprint(self.cfg.state_dir, &self.rec.cfg, &fp) orelse
+            return .{ .ok = false, .reason = "storage-error" };
+        sys.logMsg("recovery", "credential rotated");
+        return .{ .ok = true, .reason = "rotated", .fingerprint = text };
+    }
+
+    /// Remove everything a previous owner left that could still be read or used:
+    /// candidate/known/rollback settings (they hold passphrases and broker
+    /// credentials), uploaded certificate material, and the recovery credential.
+    fn clearOwnerMaterial(self: *Runtime) void {
+        var e = self.engine();
+        const names = [_][]const u8{
+            app.known_network_file_name,
+            app.known_mqtt_file_name,
+            app.candidate_network_file_name,
+            app.candidate_mqtt_file_name,
+            app.rollback_network_file_name,
+            app.rollback_mqtt_file_name,
+            app.upload_ca_file_name,
+            app.upload_cert_file_name,
+            app.upload_key_file_name,
+            app.recovery_credential_file_name,
+        };
+        for (names) |n| e.removeFile(n);
+        // An open transaction belongs to the owner whose material is being
+        // destroyed; nothing in the next owner's state should be interpretable
+        // against it. Removed, not rewritten: this is flash, and "no record" is
+        // exactly the truth.
+        for ([_]txn.Kind{ .network, .mqtt }) |k| e.removeFile(k.fileName());
+        self.releasePendingHostname();
+        sys.logMsg("enroll", "previous owner material cleared");
+    }
+
+    /// Persist what the bundle provisioned and let the root script apply it.
+    ///
+    /// This is deliberately not a transaction: the cases that reach here have no
+    /// working configuration to fall back to (a first enrolment, or a re-enrolment
+    /// that has just cleared everything), and a confirmation window nobody can
+    /// confirm through would roll the device back to nothing. A failure here leaves
+    /// the device on the physically gated setup, which is the required behaviour:
+    /// provisioning never produces an open network (settings.Network.validate).
+    pub const ProvisionReason = struct { network: []const u8, mqtt: []const u8 };
+
+    pub fn provisionFromBundle(self: *Runtime, res: bundle.Result) ProvisionReason {
+        var out = ProvisionReason{ .network = "none", .mqtt = "none" };
+        if (res.network_ssid.len > 0) {
+            const n = config.networkFromBundle(res.network_ssid, res.network_psk, res.hostname) catch {
+                out.network = "bundle-network-invalid";
+                return out;
+            };
+            out.network = config.stageKnownNetwork(self.cfg.state_dir, &self.rec.cfg, &n);
+            if (std.mem.eql(u8, out.network, "staged") and res.hostname.len > 0) {
+                self.adoptPendingHostname(res.hostname);
+            }
+        }
+        if (res.mqtt_host.len > 0) {
+            const m = config.mqttFromBundle(res.mqtt_host, res.mqtt_port, res.mqtt_topic) catch {
+                out.mqtt = "bundle-mqtt-invalid";
+                return out;
+            };
+            out.mqtt = config.stageKnownMqtt(self.cfg.state_dir, &self.rec.cfg, &m);
+        }
+        return out;
+    }
+
+    /// Ask the device to put the staged provisioning live. Split out from
+    /// provisionFromBundle so a host without the helper (a development machine, the
+    /// unit tests) still validates and persists, and only the application step is
+    /// reported as unavailable.
+    pub fn applyProvisioning(self: *Runtime, staged: ProvisionReason) ProvisionReason {
+        var out = staged;
+        if (std.mem.eql(u8, out.network, "staged")) {
+            out.network = switch (self.callHelper(.apply_network)) {
+                .ok => "applied",
+                else => |r| r.code(),
+            };
+        }
+        if (std.mem.eql(u8, out.mqtt, "staged")) {
+            out.mqtt = switch (self.callHelper(.apply_mqtt)) {
+                .ok => "applied",
+                else => |r| r.code(),
+            };
+        }
+        return out;
+    }
+
+    pub fn credential(self: *Runtime) CredentialResult {
+        var fp: [16]u8 = undefined;
+        if (config.credentialFingerprint(self.cfg.state_dir, &self.rec.cfg, &fp)) |text| {
+            return .{ .ok = true, .reason = "present", .fingerprint = text };
+        }
+        return .{ .ok = false, .reason = "absent" };
     }
 };
 

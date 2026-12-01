@@ -81,23 +81,27 @@ pub const Engine = struct {
     // files
     // -----------------------------------------------------------------------
 
-    fn file(self: *Engine, dst: []u8, name: []const u8) ?[]const u8 {
+    /// Path of one file in the state directory. Names come from compile-time
+    /// constants only; joinInto refuses anything containing a separator.
+    pub fn path(self: *Engine, dst: []u8, name: []const u8) ?[]const u8 {
         return sys.joinInto(dst, self.dir, name) catch null;
     }
 
-    fn readKnown(self: *Engine) struct {
+    /// Named, not inline: two inline struct literals at different sites are
+    /// different types in Zig, and this one has to be the return type and the
+    /// variable type of the same function.
+    const Known = struct {
         net: ?settings.Network,
         mqtt: ?settings.Mqtt,
-    } {
-        var out = struct {
-            net: ?settings.Network,
-            mqtt: ?settings.Mqtt,
-        }{ .net = null, .mqtt = null };
-        if (self.file(&self.sc.path, app.known_network_file_name)) |p| {
+    };
+
+    fn readKnown(self: *Engine) Known {
+        var out = Known{ .net = null, .mqtt = null };
+        if (self.path(&self.sc.path, app.known_network_file_name)) |p| {
             const text = sys.readSmallFile(p, &self.sc.known_net) catch null;
             if (text) |t| out.net = settings.parseNetwork(&self.sc.known_net, t) catch null;
         }
-        if (self.file(&self.sc.path2, app.known_mqtt_file_name)) |p| {
+        if (self.path(&self.sc.path2, app.known_mqtt_file_name)) |p| {
             const text = sys.readSmallFile(p, &self.sc.known_mqtt) catch null;
             if (text) |t| out.mqtt = settings.parseMqtt(&self.sc.known_mqtt, t) catch null;
         }
@@ -121,11 +125,11 @@ pub const Engine = struct {
     }
 
     pub fn removeFile(self: *Engine, name: []const u8) void {
-        if (self.file(&self.sc.path, name)) |p| sys.remove(p);
+        if (self.path(&self.sc.path, name)) |p| sys.remove(p);
     }
 
     pub fn hasFile(self: *Engine, name: []const u8) bool {
-        const p = self.file(&self.sc.path, name) orelse return false;
+        const p = self.path(&self.sc.path, name) orelse return false;
         var buf: [2]u8 = undefined;
         _ = sys.readSmallFile(p, &buf) catch |e| return e == error.TooLarge;
         return true;
@@ -236,11 +240,11 @@ pub const Engine = struct {
         //    the record says so: reconciliation then reverts to the physically
         //    gated setup instead of inventing a network.
         if (self.hasFile(known_name)) {
-            const from = self.file(&self.sc.path, known_name) orelse {
+            const from = self.path(&self.sc.path, known_name) orelse {
                 s.reason = "storage-error";
                 return s;
             };
-            const to = self.file(&self.sc.path2, roll_name) orelse {
+            const to = self.path(&self.sc.path2, roll_name) orelse {
                 s.reason = "storage-error";
                 return s;
             };
@@ -252,7 +256,7 @@ pub const Engine = struct {
         }
 
         // 2. the candidate itself, durable before it is ever applied.
-        const cp = self.file(&self.sc.path, cand_name) orelse {
+        const cp = self.path(&self.sc.path, cand_name) orelse {
             s.reason = "storage-error";
             return s;
         };
@@ -273,7 +277,7 @@ pub const Engine = struct {
             return s;
         }
         if (s.had_previous) {
-            if (self.file(&self.sc.path, roll_name)) |rp| {
+            if (self.path(&self.sc.path, roll_name)) |rp| {
                 var buf: [app.max_settings_file_bytes]u8 = undefined;
                 if (sys.readSmallFile(rp, &buf)) |rt| {
                     if (txn.digestHex(&rec.previous, rt)) |t| {
@@ -372,8 +376,8 @@ pub const Engine = struct {
     fn promote(self: *Engine, kind: txn.Kind) Error!void {
         const cand_name = if (kind == .network) app.candidate_network_file_name else app.candidate_mqtt_file_name;
         const known_name = if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name;
-        const from = self.file(&self.sc.path, cand_name) orelse return error.Storage;
-        const to = self.file(&self.sc.path2, known_name) orelse return error.Storage;
+        const from = self.path(&self.sc.path, cand_name) orelse return error.Storage;
+        const to = self.path(&self.sc.path2, known_name) orelse return error.Storage;
         self.copyFile(from, to) catch return error.Io;
         self.removeFile(cand_name);
     }
@@ -464,8 +468,8 @@ pub const Engine = struct {
         // The rollback copy is now the truth: make it the known-good.
         const roll_name = if (kind == .network) app.rollback_network_file_name else app.rollback_mqtt_file_name;
         const known_name = if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name;
-        if (self.file(&self.sc.path, roll_name)) |from| {
-            if (self.file(&self.sc.path2, known_name)) |to| {
+        if (self.path(&self.sc.path, roll_name)) |from| {
+            if (self.path(&self.sc.path2, known_name)) |to| {
                 self.copyFile(from, to) catch {
                     out.reason = "known-good-update-failed";
                 };
@@ -699,7 +703,7 @@ pub fn storePem(dir: []const u8, sc: *Scratch, kind: PemKind, body: []const u8) 
     if (kind == .client_key) {
         settings.validateKeyPem(body) catch return "key-invalid";
     } else {
-        settings.validateCertPem(body, kind == .ca) catch return "certificate-invalid";
+        _ = settings.validateCertPem(body, kind == .ca) catch return "certificate-invalid";
     }
     const p = sys.joinInto(&sc.path, dir, pemFileName(kind)) catch return "storage-error";
     sys.writePrivateFileAtomic(dir, p, body) catch return "storage-error";
@@ -708,11 +712,12 @@ pub fn storePem(dir: []const u8, sc: *Scratch, kind: PemKind, body: []const u8) 
 }
 
 pub fn dropPem(dir: []const u8, sc: *Scratch, kind: PemKind) void {
-    if (sys.joinInto(&sc.path, dir, pemFileName(kind))) |p| sys.remove(p);
+    const p = sys.joinInto(&sc.path, dir, pemFileName(kind)) catch return;
+    sys.remove(p);
 }
 
 pub fn pemStored(dir: []const u8, sc: *Scratch, kind: PemKind) bool {
-    const p = sys.joinInto(&sc.path, dir, pemFileName(kind)) orelse return false;
+    const p = sys.joinInto(&sc.path, dir, pemFileName(kind)) catch return false;
     var probe: [2]u8 = undefined;
     return sys.regularFile(p, &probe);
 }
@@ -828,7 +833,7 @@ pub fn readEffective(sc: *Scratch) ?settings.Effective {
 /// Alphabet for the generated recovery credential: 32 symbols, so 40 characters
 /// carry 200 bits of entropy, and every character is typeable from any keyboard
 /// and safe inside a WPA2 passphrase, a shell variable and a USB text file.
-const cred_alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const cred_alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 pub fn credentialTextLen(comptime bits: u64) usize {
     // ceil(bits / log2(32)) = ceil(bits / 5)
@@ -850,7 +855,7 @@ pub fn ensureCredential(dir: []const u8, sc: *Scratch) Credential {
     if (sys.joinInto(&sc.path, dir, app.recovery_credential_file_name)) |p| {
         var probe: [2]u8 = undefined;
         if (sys.regularFile(p, &probe)) return .{ .generated = false, .reason = "present" };
-    }
+    } else |_| {}
     return generateCredential(dir, sc) catch .{ .generated = false, .reason = "entropy-unavailable" };
 }
 
@@ -872,10 +877,25 @@ pub fn generateCredential(dir: []const u8, sc: *Scratch) Error!Credential {
     return .{ .generated = true, .chars = text.len };
 }
 
+/// Read the recovery credential, for the physical export only. The caller wipes
+/// the buffer as soon as it is written out; there is no API endpoint that reaches
+/// this function, which is the whole point of keeping the credential on the device
+/// instead of in a response.
+pub fn readCredential(dir: []const u8, sc: *Scratch, dst: []u8) ?[]const u8 {
+    const p = sys.joinInto(&sc.path, dir, app.recovery_credential_file_name) catch return null;
+    const text = sys.readSmallFile(p, dst) catch return null;
+    const t = std.mem.trim(u8, text, " \r\n");
+    if (t.len == 0) return null;
+    // Move it to the front of the buffer and hand back an exact slice: the file
+    // ends with a newline the generator never intended to be part of the value.
+    if (t.ptr != dst.ptr) @memmove(dst[0..t.len], t);
+    return dst[0..t.len];
+}
+
 /// SHA-256 fingerprint, first 12 hex characters: enough to tell two credentials
 /// apart on a label, useless for recovering one.
 pub fn credentialFingerprint(dir: []const u8, sc: *Scratch, dst: []u8) ?[]const u8 {
-    const p = sys.joinInto(&sc.path, dir, app.recovery_credential_file_name) orelse return null;
+    const p = sys.joinInto(&sc.path, dir, app.recovery_credential_file_name) catch return null;
     var buf: [256]u8 = undefined;
     const text = sys.readSmallFile(p, &buf) catch return null;
     var hex: [64]u8 = undefined;
@@ -884,6 +904,72 @@ pub fn credentialFingerprint(dir: []const u8, sc: *Scratch, dst: []u8) ?[]const 
     @memcpy(dst[0..12], full[0..12]);
     ct.zeroBytes(&buf);
     return dst[0..12];
+}
+
+// ---------------------------------------------------------------------------
+// bundle provisioning: the physically supplied initial configuration
+// ---------------------------------------------------------------------------
+
+/// A network candidate from the bundle's fields. There is no base to merge onto:
+/// this is the configuration the device gets on the way up, so an SSID with no
+/// passphrase is refused here exactly as it is in the web path.
+pub fn networkFromBundle(ssid: []const u8, psk: []const u8, hostname: []const u8) settings.Error!settings.Network {
+    var n = settings.Network{};
+    n.protocol = .dhcp;
+    n.protocol_set = true;
+    if (ssid.len > n.ssid.len or psk.len > n.psk.len or hostname.len > n.hostname.len) return error.TooLarge;
+    @memcpy(n.ssid[0..ssid.len], ssid);
+    n.ssid_len = ssid.len;
+    @memcpy(n.psk[0..psk.len], psk);
+    n.psk_len = psk.len;
+    if (hostname.len > 0) {
+        @memcpy(n.hostname[0..hostname.len], hostname);
+        n.hostname_len = hostname.len;
+    }
+    try n.validate();
+    return n;
+}
+
+pub fn mqttFromBundle(host: []const u8, port: u16, topic: []const u8) settings.Error!settings.Mqtt {
+    var m = settings.Mqtt{};
+    if (host.len > m.host.len or topic.len > m.topic_base.len) return error.TooLarge;
+    @memcpy(m.host[0..host.len], host);
+    m.host_len = host.len;
+    m.port = if (port == 0) 1883 else port;
+    m.port_set = true;
+    if (topic.len > 0) {
+        @memcpy(m.topic_base[0..topic.len], topic);
+        m.topic_len = topic.len;
+    }
+    // A bundle that names a TLS port is asking for TLS; anything else stays plain
+    // and the readonly default holds (the manager never enables writes from USB).
+    m.tls = m.port == 8883;
+    m.tls_set = true;
+    m.readonly = true;
+    m.readonly_set = true;
+    try m.validate();
+    return m;
+}
+
+/// Write the known-good file for a provisioned setting set. Returns a fixed
+/// reason string ("staged" on success) because the CLI has to report what it did
+/// without ever printing the secret it just wrote.
+pub fn stageKnownNetwork(dir: []const u8, sc: *Scratch, n: *const settings.Network) []const u8 {
+    var dst: [app.max_settings_file_bytes]u8 = undefined;
+    const text = settings.renderNetwork(&dst, n) catch return "settings-invalid";
+    var e = Engine{ .dir = dir, .sc = sc };
+    const p = e.path(&sc.path, app.known_network_file_name) orelse return "storage-error";
+    sys.writePrivateFileAtomic(dir, p, text) catch return "storage-error";
+    return "staged";
+}
+
+pub fn stageKnownMqtt(dir: []const u8, sc: *Scratch, m: *const settings.Mqtt) []const u8 {
+    var dst: [app.max_settings_file_bytes]u8 = undefined;
+    const text = settings.renderMqtt(&dst, m) catch return "settings-invalid";
+    var e = Engine{ .dir = dir, .sc = sc };
+    const p = e.path(&sc.path2, app.known_mqtt_file_name) orelse return "storage-error";
+    sys.writePrivateFileAtomic(dir, p, text) catch return "storage-error";
+    return "staged";
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,15 +1102,15 @@ test "merging keeps the stored passphrase across a mask, an empty field and no f
     const base = networkBase();
 
     var a = [_]http.QueryField{field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", app.secret_mask)};
-    const ra = try mergeNetwork(&base, &a);
+    const ra = try mergeNetwork(base, &a);
     try std.testing.expectEqualStrings("Stored-Secret-99", ra.pskText());
 
     var b = [_]http.QueryField{field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", "")};
-    const rb = try mergeNetwork(&base, &b);
+    const rb = try mergeNetwork(base, &b);
     try std.testing.expectEqualStrings("Stored-Secret-99", rb.pskText());
 
     var c = [_]http.QueryField{field("protocol", "dhcp")};
-    const rc = try mergeNetwork(&base, &c);
+    const rc = try mergeNetwork(base, &c);
     try std.testing.expectEqualStrings("HomeNetwork", rc.ssidText());
     try std.testing.expectEqualStrings("Stored-Secret-99", rc.pskText());
 }
@@ -1033,13 +1119,13 @@ test "a new ssid without a passphrase never opens the network" {
     var base = networkBase();
     base.psk_len = 0;
     var f = [_]http.QueryField{ field("protocol", "dhcp"), field("ssid", "NewNetwork"), field("psk", app.secret_mask) };
-    try std.testing.expectError(Error.OpenNetworkRefused, mergeNetwork(&base, &f));
+    try std.testing.expectError(settings.Error.OpenNetworkRefused, mergeNetwork(base, &f));
     // With no stored network at all, an ssid alone is still refused.
     var g = [_]http.QueryField{ field("protocol", "dhcp"), field("ssid", "NewNetwork") };
-    try std.testing.expectError(Error.OpenNetworkRefused, mergeNetwork(null, &g));
+    try std.testing.expectError(settings.Error.OpenNetworkRefused, mergeNetwork(null, &g));
     // A real passphrase is accepted.
     var h = [_]http.QueryField{ field("protocol", "dhcp"), field("ssid", "NewNetwork"), field("psk", "New-Passphrase-123") };
-    const rh = try mergeNetwork(&base, &h);
+    const rh = try mergeNetwork(base, &h);
     try std.testing.expectEqualStrings("New-Passphrase-123", rh.pskText());
 }
 
@@ -1051,7 +1137,7 @@ test "switching to dhcp discards static addressing instead of keeping it stale" 
     base.netmask_len = "255.255.255.0".len;
     @memcpy(base.netmask[0.."255.255.255.0".len], "255.255.255.0");
     var f = [_]http.QueryField{ field("protocol", "dhcp") };
-    const r = try mergeNetwork(&base, &f);
+    const r = try mergeNetwork(base, &f);
     try std.testing.expect(r.protocol == .dhcp);
     try std.testing.expectEqual(@as(usize, 0), r.ip_len);
     try std.testing.expectEqual(@as(usize, 0), r.netmask_len);
@@ -1060,38 +1146,44 @@ test "switching to dhcp discards static addressing instead of keeping it stale" 
 
 test "an invalid candidate is refused before any file exists" {
     var f = [_]http.QueryField{ field("protocol", "static"), field("ip", "192.168.7.9"), field("netmask", "255.0.255.0") };
-    try std.testing.expectError(Error.AddressInvalid, mergeNetwork(null, &f));
+    try std.testing.expectError(settings.Error.AddressInvalid, mergeNetwork(null, &f));
     var g = [_]http.QueryField{ field("protocol", "static"), field("ip", "192.168.7.9"), field("netmask", "255.255.255.0"), field("gateway", "10.0.0.1") };
-    try std.testing.expectError(Error.PrefixMismatch, mergeNetwork(null, &g));
-    var h = [_]http.QueryField{ field("protocol", "static"), field("ip", "192.168.1.1"), field("netmask", "255.255.255.0") };
-    try std.testing.expectError(Error.AddressInvalid, mergeNetwork(null, &h)); // no psk at all: open refused
+    try std.testing.expectError(settings.Error.PrefixMismatch, mergeNetwork(null, &g));
+    // A broadcast address is not a host address.
+    var h = [_]http.QueryField{ field("protocol", "static"), field("ip", "255.255.255.255"), field("netmask", "255.255.255.0") };
+    try std.testing.expectError(settings.Error.AddressInvalid, mergeNetwork(null, &h));
+    // Wired-only administration is legal: no SSID at all is not "an open network".
+    // The rule is about a wifi interface with no passphrase; an ethernet address on
+    // its own cannot be opened by accident.
+    var k = [_]http.QueryField{ field("protocol", "static"), field("ip", "192.168.1.11"), field("netmask", "255.255.255.0") };
+    const rk = try mergeNetwork(null, &k);
+    try std.testing.expect(!rk.hasSsid());
 }
 
 test "mqtt merge protects the broker password" {
     var base = settings.Mqtt{};
     base.host_len = "192.168.1.9".len;
     @memcpy(base.host[0.."192.168.1.9".len], "192.168.1.9");
-    base.topic_base_len = "heat/1".len;
+    base.topic_len = "heat/1".len;
     @memcpy(base.topic_base[0.."heat/1".len], "heat/1");
-    base.topic_len = 6;
     base.password_len = "broker-pw".len;
     @memcpy(base.password[0.."broker-pw".len], "broker-pw");
 
     var f = [_]http.QueryField{ field("host", "10.1.1.2"), field("password", app.secret_mask) };
-    const r = try mergeMqtt(&base, &f);
+    const r = try mergeMqtt(base, &f);
     try std.testing.expectEqualStrings("10.1.1.2", r.hostText());
     try std.testing.expectEqualStrings("broker-pw", r.passwordText());
 
     // A typed replacement wins, and clearing needs the explicit word.
     var g = [_]http.QueryField{ field("host", "10.1.1.2"), field("password", "brand-new-secret") };
-    const rg = try mergeMqtt(&base, &g);
+    const rg = try mergeMqtt(base, &g);
     try std.testing.expectEqualStrings("brand-new-secret", rg.passwordText());
 
     // An oversized port or a wildcard topic is refused, not truncated.
     var h = [_]http.QueryField{ field("port", "70000") };
-    try std.testing.expectError(Error.MqttPortInvalid, mergeMqtt(&base, &h));
+    try std.testing.expectError(settings.Error.MqttPortInvalid, mergeMqtt(base, &h));
     var i = [_]http.QueryField{ field("topic_base", "a/#") };
-    try std.testing.expectError(Error.MqttTopicInvalid, mergeMqtt(&base, &i));
+    try std.testing.expectError(settings.Error.MqttTopicInvalid, mergeMqtt(base, &i));
 }
 
 test "certificate material actions are explicit" {
@@ -1100,13 +1192,13 @@ test "certificate material actions are explicit" {
     @memcpy(base.host[0.."192.168.1.9".len], "192.168.1.9");
 
     var f = [_]http.QueryField{ field("ca_pem", app.secret_mask), field("cert_pem", ""), field("key_pem", "clear") };
-    const r = try mergeMqtt(&base, &f);
+    const r = try mergeMqtt(base, &f);
     try std.testing.expect(r.ca == .keep);
     try std.testing.expect(r.client_cert == .keep);
     try std.testing.expect(r.client_key == .clear);
 
     var g = [_]http.QueryField{ field("ca_pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n") };
-    const rg = try mergeMqtt(&base, &g);
+    const rg = try mergeMqtt(base, &g);
     try std.testing.expect(rg.ca == .uploaded);
 }
 
@@ -1127,11 +1219,11 @@ test "op reports are allowlisted in both directions" {
 }
 
 test "credential generation is fail-closed and the alphabet is typeable" {
+    // The alphabet is Crockford base32: 32 symbols, and the four glyphs that get
+    // confused when a human reads them back (I, L, O, U) are not among them.
     for (cred_alphabet) |ch| {
-        try std.testing.expect(ch >= '2');
-        // No confusing pairs (0/O, 1/I/L) and nothing that needs shifting.
-        try std.testing.expect(ch != '0' and ch != 'O' and ch != 'I' and ch != 'L');
-        try std.testing.expect(ch >= 'A' or ch >= '2');
+        try std.testing.expect(ch != 'I' and ch != 'L' and ch != 'O' and ch != 'U');
+        try std.testing.expect(std.ascii.isAlphanumeric(ch));
     }
     try std.testing.expectEqual(@as(usize, 40), credentialTextLen(200));
     try std.testing.expect(cred_alphabet.len == 32);

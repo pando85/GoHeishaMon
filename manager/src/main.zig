@@ -27,14 +27,20 @@ const runtime = @import("runtime.zig");
 const server = @import("server.zig");
 const status = @import("status.zig");
 const helper = @import("helper.zig");
+const config = @import("config.zig");
+const recovery = @import("recovery.zig");
+const bundle = @import("bundle.zig");
 
 const usage =
     \\usage: goheishamon-manager <command> [options]
     \\
     \\Commands:
     \\  serve         serve the management UI
-    \\  enroll        import a USB enrollment bundle (--bundle PATH)
-    \\              on an enrolled device this refuses unless --confirm-replace
+    \\  enroll        import a USB enrollment bundle (--bundle PATH); on an
+    \\              enrolled device this refuses unless --confirm-replace
+    \\  re-enroll     physical re-enrollment: --bundle PATH --witness PATH
+    \\              (--export DIR writes the recovery handout back to the stick)
+    \\  factory-reset wipe the owner's credentials and secrets (--confirm ERASE)
     \\  identity      print device id and certificate fingerprint
     \\  cert-export   write the public certificate to a directory (--to DIR)
     \\  helper        run the privileged operation broker
@@ -51,9 +57,15 @@ const usage =
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
     \\serve:        --bind ADDR --port N --log-path FILE [--max-connections N]
+    \\              [--txn-window MS] (--txn-window is a test override only: no
+    \\              request or API parameter can set the confirmation window)
     \\enroll:       --bundle PATH [--confirm-replace] [--kdf-iters N]
+    \\re-enroll:    --bundle PATH --witness PATH [--export DIR] [--kdf-iters N]
+    \\factory-reset: --confirm ERASE
     \\helper:       --socket PATH --allow-uid UID [--allow-uid UID ...]
     \\              [--require-exe PATH] [--dry-run] [--max-connections N]
+    \\              [--settings-script PATH] [--ap-script PATH]
+    \\              [--reset-script PATH]
     \\helper-call:  --op NAME [--socket PATH]
     \\kdf-bench:    --target-ms N
     \\
@@ -85,6 +97,22 @@ const Args = struct {
     /// console (SSH with a key, or the recovery shell) may replace the existing
     /// credential and key list. There is no remote equivalent.
     confirm_replace: bool = false,
+    /// M3: path of the button witness (default /tmp/gh-recovery-witness). Passed
+    /// explicitly by the button handler; `re-enroll` refuses without it.
+    witness: []const u8 = "",
+    /// `--confirm ERASE`: the destructive acknowledgement for factory-reset. There
+    /// is no default: an unquoted word the operator had to read.
+    confirm_word: []const u8 = "",
+    /// Confirmation window override, for the black-box suite only (120 s is longer
+    /// than a test should wait). 0 means the documented default.
+    txn_window: u64 = 0,
+    /// Root scripts the helper is allowed to run (packaged defaults).
+    settings_script: [:0]const u8 = "",
+    ap_script: [:0]const u8 = "",
+    reset_script: [:0]const u8 = "",
+    /// `re-enroll --export DIR`: where to write the recovery handout (the new AP
+    /// credential and the fingerprint), on the same stick the bundle came from.
+    export_dir: []const u8 = "",
 };
 
 fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
@@ -136,6 +164,20 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.dry_run = true;
         } else if (eq(arg, "--confirm-replace")) {
             a.confirm_replace = true;
+        } else if (eq(arg, "--witness")) {
+            a.witness = val(it) catch return error.Usage;
+        } else if (eq(arg, "--confirm")) {
+            a.confirm_word = val(it) catch return error.Usage;
+        } else if (eq(arg, "--txn-window")) {
+            a.txn_window = ct.parseU64Strict(val(it) catch return error.Usage, app.txn_window_ms) orelse return error.Usage;
+        } else if (eq(arg, "--export")) {
+            a.export_dir = val(it) catch return error.Usage;
+        } else if (eq(arg, "--settings-script")) {
+            a.settings_script = it.next() orelse return error.Usage;
+        } else if (eq(arg, "--ap-script")) {
+            a.ap_script = it.next() orelse return error.Usage;
+        } else if (eq(arg, "--reset-script")) {
+            a.reset_script = it.next() orelse return error.Usage;
         } else if (eq(arg, "--help") or eq(arg, "-h")) {
             return error.Usage;
         } else {
@@ -228,6 +270,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (eq(command, "identity")) return cmdIdentity(a);
     if (eq(command, "cert-export")) return cmdCertExport(a);
     if (eq(command, "serve")) return cmdServe(a);
+    if (eq(command, "re-enroll")) return cmdReEnroll(a);
+    if (eq(command, "factory-reset")) return cmdFactoryReset(a);
 
     printLine(usage);
     return app.Exit.usage;
@@ -304,6 +348,9 @@ fn cmdHelper(a: Args) u8 {
     policy.allow_count = a.allow_count;
     policy.dry_run = a.dry_run;
     policy.require_exe = a.require_exe.ptr;
+    if (a.settings_script.len > 0) policy.paths.settings = a.settings_script;
+    if (a.ap_script.len > 0) policy.paths.ap = a.ap_script;
+    if (a.reset_script.len > 0) policy.paths.reset = a.reset_script;
     // The helper is started by the init system with explicit uids. Refusing to
     // start without any is the fail-closed default.
     if (a.allow_count == 0) {
@@ -349,10 +396,24 @@ fn prepare(a: Args) ?*runtime.Runtime {
         break :blk "";
     };
 
+    runtime_store = runtime.Runtime.init(.{
+        .state_dir = a.state_dir,
+        .identity_dir = a.identity_dir,
+        .hostname = a.hostname,
+        .helper_socket = a.socket,
+        .kdf_iters = a.kdf_iters,
+        .log_path = a.log_path,
+    });
+    runtime_store.device_id = std.mem.trim(u8, raw_id, " \r\n");
+    runtime_store.loadState();
+
+    // The identity is created for the hostname that is actually committed in state,
+    // not for the command line default: after a confirmed hostname change the two
+    // disagree, and the certificate has to follow the stored one.
     identity_opts = .{
         .identity_dir = a.identity_dir,
         .device_id = raw_id,
-        .hostname = a.hostname,
+        .hostname = runtime_store.cfg.hostname,
     };
     _ = identity.ensure(identity_opts) catch |e| switch (e) {
         // Deferred, not fatal: retried on the next start, and an existing
@@ -370,21 +431,38 @@ fn prepare(a: Args) ?*runtime.Runtime {
         },
     };
 
-    runtime_store = runtime.Runtime.init(.{
-        .state_dir = a.state_dir,
-        .identity_dir = a.identity_dir,
-        .hostname = a.hostname,
-        .helper_socket = a.socket,
-        .kdf_iters = a.kdf_iters,
-        .log_path = a.log_path,
-    });
-    runtime_store.device_id = std.mem.trim(u8, raw_id, " \r\n");
-    runtime_store.loadState();
     return &runtime_store;
 }
 
 fn cmdServe(a: Args) u8 {
     const rt = prepare(a) orelse return app.Exit.identity;
+    if (a.txn_window > 0) rt.window_ms = a.txn_window;
+
+    // Boot-time reconciliation, before anything is served: a candidate that was
+    // applied and never confirmed (including one whose apply was interrupted by a
+    // watchdog reset) is restored here, so the device never comes up in a state
+    // nobody voted for. It also puts the access policy back to the committed name.
+    if (rt.enrolled()) {
+        const acted = rt.reconcile(sys.monotonicMs());
+        if (acted > 0) printLine("serve: unconfirmed configuration restored\n");
+        if (rt.tls_dirty) {
+            // The restore moved the hostname back: re-issue before binding, so the
+            // first connection already presents the right certificate.
+            rt.tls_dirty = false;
+            identity.retire(a.identity_dir) catch {};
+            _ = identity.ensure(.{
+                .identity_dir = a.identity_dir,
+                .device_id = rt.device_id,
+                .hostname = rt.cfg.hostname,
+            }) catch |e| sys.logMsg("tls", @errorName(e));
+        }
+    }
+    // The recovery AP credential exists from the moment a device is enrolled: the
+    // gesture needs it, and generating it at the gesture would mean the first
+    // recovery attempt depends on entropy being available at that instant.
+    const cred = config.ensureCredential(a.state_dir, &rt.rec.cfg);
+    sys.logMsg("recovery", cred.reason);
+
     const srv = server.Server.start(rt, a.bind, a.port) catch {
         printLine("serve: cannot bind or load identity\n");
         return app.Exit.bind;
@@ -419,7 +497,11 @@ fn cmdEnroll(a: Args) u8 {
         printLine("enroll: cannot read bundle\n");
         return app.Exit.bundle;
     };
-    switch (rt.enrollBundle(text, a.kdf_iters, a.confirm_replace)) {
+    // A bundle may replace a live owner only when the button was held for this
+    // boot (intent=re-enrol) or when the operator typed --confirm-replace on the
+    // console. Neither is reachable over the network.
+    const physical = a.witness.len > 0 and recovery.witnessOk(a.witness, sys.monotonicMs(), "wps-5s");
+    switch (rt.enrollBundle(text, a.kdf_iters, a.confirm_replace, physical)) {
         .ok => |res| {
             // Plaintext is wiped by the importer; report only non-secret counts.
             ct.zeroBytes(&buf);
@@ -437,6 +519,136 @@ fn cmdEnroll(a: Args) u8 {
                 printLine("enroll: the device has credentials; --confirm-replace overwrites them\n");
             }
             return app.Exit.bundle;
+        },
+    }
+}
+
+/// Physical re-enrolment: the all-credentials-lost path.
+///
+/// Two things have to be true at the same instant, and neither of them can be
+/// produced over the network:
+///
+///   1. someone held the WPS key for 5 seconds on this device, in this boot
+///      (the button handler's witness file on tmpfs), and
+///   2. someone plugged in a USB stick carrying a bundle that says
+///      `intent=re-enrol` with `confirm_wipe=yes` and this device's id.
+///
+/// That is the whole authentication for the operation: physical presence plus a
+/// deliberately destroyed acknowledgement. There is no password or key involved,
+/// because this command exists for the case where the operator no longer has one.
+/// `--confirm-replace` does not stand in for the witness here.
+fn cmdReEnroll(a: Args) u8 {
+    if (a.bundle.len == 0) {
+        printLine("re-enroll: --bundle PATH is required\n");
+        return app.Exit.usage;
+    }
+    if (a.witness.len == 0) {
+        printLine("re-enroll: --witness PATH is required (hold WPS for 5 seconds)\n");
+        return app.Exit.usage;
+    }
+    const rt = prepare(a) orelse return app.Exit.identity;
+    if (!recovery.witnessOk(a.witness, sys.monotonicMs(), "wps-5s")) {
+        printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds)\n");
+        return app.Exit.recovery;
+    }
+    var buf: [app.max_bundle_file_bytes]u8 = undefined;
+    const text = sys.readSmallFile(a.bundle, &buf) catch {
+        printLine("re-enroll: cannot read bundle\n");
+        return app.Exit.bundle;
+    };
+    switch (rt.enrollBundle(text, a.kdf_iters, false, true)) {
+        .ok => |res| {
+            ct.zeroBytes(&buf);
+            // Fresh recovery credential for the new owner: the old one is gone with
+            // the rest of the previous owner's material, and a re-enrolment that
+            // reused it would let whoever held the old stick back in.
+            const cred = rt.rotateCredential();
+            if (!cred.ok) {
+                printLine("re-enroll: credentials replaced, recovery credential unavailable\n");
+                return app.Exit.recovery;
+            }
+            const dir = if (a.export_dir.len > 0) a.export_dir else dirname(a.bundle);
+            if (!writeRecoveryHandout(rt, dir, res.hostname)) {
+                // The device is already re-enrolled; the operator has to be told the
+                // handout did not make it onto the stick, because it is the only copy.
+                printLine("re-enroll: ok, but the recovery handout could not be written\n");
+                return app.Exit.recovery;
+            }
+            const line = std.fmt.bufPrint(&out_buf, "re-enroll: ok keys={d} hostname={s} credential={s}\n", .{
+                res.ssh_key_count, res.hostname, cred.fingerprint,
+            }) catch return app.Exit.bundle;
+            printLine(line);
+            printLine("re-enroll: recovery handout written (the credential itself is in that file, never here)\n");
+            return app.Exit.ok;
+        },
+        .failed => |reason| {
+            ct.zeroBytes(&buf);
+            const line = std.fmt.bufPrint(&out_buf, "re-enroll: refused ({s})\n", .{reason}) catch return app.Exit.bundle;
+            printLine(line);
+            return app.Exit.bundle;
+        },
+    }
+}
+
+/// The recovery handout: SSID, the WPA2 credential and the certificate fingerprint,
+/// written 0600 to the media the operator is holding. This is the only place the
+/// credential ever appears outside the state file, and the only way it can be read is
+/// by being physically present on the device when the re-enrolment succeeded.
+fn writeRecoveryHandout(rt: *runtime.Runtime, dir: []const u8, hostname: []const u8) bool {
+    if (dir.len == 0) return false;
+    var sc: config.Scratch = .{};
+    var cred_buf: [128]u8 = undefined;
+    const cred = config.readCredential(rt.cfg.state_dir, &sc, &cred_buf) orelse return false;
+    var fp: [16]u8 = undefined;
+    const fpt = config.credentialFingerprint(rt.cfg.state_dir, &sc, &fp) orelse return false;
+    var out: [1024]u8 = undefined;
+    const text = bundle.renderRecoveryExport(&out, .{
+        .device_id = rt.device_id,
+        .credential = cred,
+        .fingerprint = fpt,
+        .intent = .re_enrol,
+        .hostname = hostname,
+    }) catch return false;
+    ct.zeroBytes(&cred_buf);
+    var pbuf: [512]u8 = undefined;
+    const path = sys.joinInto(&pbuf, dir, "goheishamon-recovery.txt") catch return false;
+    sys.writePrivateFile(path, text) catch return false;
+    return true;
+}
+
+/// Directory of a path, without a stat call: the bundle lives on the mount the
+/// operator just plugged in, and the handout belongs next to it.
+fn dirname(p: []const u8) []const u8 {
+    const i = std.mem.lastIndexOfScalar(u8, p, '/') orelse return ".";
+    if (i == 0) return "/";
+    return p[0..i];
+}
+
+/// Secure factory reset from the console. The confirmation word is mandatory and
+/// exact: this destroys the owner's password, SSH keys, sessions, network
+/// passphrase, broker credentials, uploaded certificate material and the recovery
+/// credential. It does not touch the verified application or the stock partition.
+fn cmdFactoryReset(a: Args) u8 {
+    if (!std.mem.eql(u8, a.confirm_word, "ERASE")) {
+        printLine("factory-reset: this destroys the owner's credentials and configuration\n");
+        printLine("factory-reset: re-run with --confirm ERASE\n");
+        return app.Exit.usage;
+    }
+    const rt = prepare(a) orelse return app.Exit.identity;
+    switch (rt.factoryReset(true)) {
+        .ok => {
+            printLine("factory-reset: ok, the device is waiting for enrolment\n");
+            return app.Exit.ok;
+        },
+        .refused => |r| {
+            const line = std.fmt.bufPrint(&out_buf, "factory-reset: refused ({s})\n", .{r}) catch return app.Exit.config;
+            printLine(line);
+            return app.Exit.config;
+        },
+        .failed => |r| {
+            const line = std.fmt.bufPrint(&out_buf, "factory-reset: failed ({s})\n", .{r}) catch return app.Exit.config;
+            printLine(line);
+            return app.Exit.config;
         },
     }
 }
