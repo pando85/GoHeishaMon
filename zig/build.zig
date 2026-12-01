@@ -82,37 +82,55 @@ pub fn build(b: *std.Build) void {
     // MQTT and TLS come from two C libraries that are not in this tree: coreMQTT
     // for the packet codec, Mbed TLS for the transport. Without their paths the
     // service layer is not part of the build at all.
+    const mbedtls_src = b.option(
+        std.Build.LazyPath,
+        "mbedtls-src",
+        "Path to an Mbed TLS 3.6 source tree (needed for the TLS transport)",
+    );
     const coremqtt_src = b.option(
         std.Build.LazyPath,
         "coremqtt-src",
         "Path to a coreMQTT 2.1 source tree (needed for the MQTT session)",
     );
-    if (coremqtt_src) |cm| {
-        addNetModules(b, target, optimize, cm, test_step);
+    if ((mbedtls_src == null) != (coremqtt_src == null)) {
+        std.debug.panic("the MQTT and TLS modules need both -Dmbedtls-src and -Dcoremqtt-src", .{});
+    }
+    if (mbedtls_src) |mb| {
+        _ = addSecureModules(
+            b,
+            target,
+            optimize,
+            net_module,
+            protocol_module,
+            mb,
+            coremqtt_src.?,
+            test_step,
+        );
+
     }
 }
 
-/// Builds the `mqtt` module against coreMQTT, and its tests.
+/// Builds the `secure` module — the MQTT session, the TLS client and the broker
+/// transport that ties them to the resolver — against the two C libraries, plus
+/// the tests for all three.
 ///
-/// The module's root is `net/mqtt.zig` itself: coreMQTT is only a packet codec,
-/// so the MQTT session must build and run without a TLS stack in the link.
-fn addNetModules(
+/// One module, not one per file: `mqtt.zig` needs coreMQTT, `tls.zig` needs Mbed
+/// TLS, and `broker.zig` needs both, so splitting them would only duplicate the
+/// link flags without making anything testable that is not already.
+fn addSecureModules(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    net_module: *std.Build.Module,
+    protocol_module: *std.Build.Module,
+    mbedtls_src: std.Build.LazyPath,
     coremqtt_src: std.Build.LazyPath,
     test_step: *std.Build.Step,
-) void {
+) *std.Build.Module {
     // `-DNDEBUG` is not optional: both libraries leave `assert()` calls in the
     // hot paths, and an abort on a device meant to run for months unsupervised
     // is a worse failure than whatever the assertion guards.
     const c_flags = [_][]const u8{ "-Os", "-DNDEBUG", "-w" };
-
-    const net_module = b.createModule(.{
-        .root_source_file = b.path("net/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
 
     // --- coreMQTT: the 3.1.1 packet codec ------------------------------------
     const cm_mod = b.createModule(.{
@@ -130,6 +148,9 @@ fn addNetModules(
         },
         .flags = &c_flags,
     });
+    // `-I`, not `-isystem`: zig puts `-isystem` after the system directories, and
+    // a distro that ships its own coreMQTT or Mbed TLS headers would win the
+    // lookup. (This host has an mbed TLS 4.x tree in /usr/include.)
     cm_mod.addIncludePath(coremqtt_src.path(b, "source/include"));
     cm_mod.addIncludePath(coremqtt_src.path(b, "source/interface"));
     cm_mod.addIncludePath(b.path("lib-config"));
@@ -139,19 +160,46 @@ fn addNetModules(
         .root_module = cm_mod,
     });
 
-    const mqtt_module = b.createModule(.{
-        .root_source_file = b.path("net/mqtt.zig"),
+    // --- Mbed TLS: the client transport --------------------------------------
+    const mb_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    mqtt_module.addImport("net", net_module);
-    // `-I`, not `-isystem`: zig puts `-isystem` after the system directories, and
-    // a distro that ships its own coreMQTT headers would win the lookup.
-    mqtt_module.addIncludePath(coremqtt_src.path(b, "source/include"));
-    mqtt_module.addIncludePath(coremqtt_src.path(b, "source/interface"));
-    mqtt_module.addIncludePath(b.path("lib-config"));
-    mqtt_module.linkLibrary(coremqtt_lib);
+    mb_mod.addCSourceFiles(.{
+        .root = mbedtls_src,
+        .files = mbedtlsSources(b, mbedtls_src),
+        .flags = &c_flags,
+    });
+    mb_mod.addIncludePath(mbedtls_src.path(b, "include"));
+    mb_mod.addIncludePath(b.path("lib-config"));
+    // The name has to be one the library's own tree does not contain: a quoted
+    // `#include "mbedtls_config.h"` from `build_info.h` is resolved relative to
+    // `include/mbedtls/` first, which is exactly where the default config lives,
+    // and the build would silently get TLS 1.3, PSA and platform entropy.
+    mb_mod.addCMacro("MBEDTLS_CONFIG_FILE", "\"ghm_mbedtls_config.h\"");
+    const mbedtls_lib = b.addLibrary(.{
+        .name = "mbedtls",
+        .linkage = .static,
+        .root_module = mb_mod,
+    });
+
+    // --- the module itself ---------------------------------------------------
+    const secure_module = b.createModule(.{
+        .root_source_file = b.path("net/secure.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    secure_module.addImport("net", net_module);
+    secure_module.addImport("protocol", protocol_module);
+    secure_module.addIncludePath(coremqtt_src.path(b, "source/include"));
+    secure_module.addIncludePath(coremqtt_src.path(b, "source/interface"));
+    secure_module.addIncludePath(mbedtls_src.path(b, "include"));
+    secure_module.addIncludePath(b.path("lib-config"));
+    secure_module.addCMacro("MBEDTLS_CONFIG_FILE", "\"ghm_mbedtls_config.h\"");
+    secure_module.linkLibrary(coremqtt_lib);
+    secure_module.linkLibrary(mbedtls_lib);
 
     // --- tests ---------------------------------------------------------------
     const net_test_module = b.createModule(.{
@@ -161,14 +209,47 @@ fn addNetModules(
         .link_libc = true,
     });
     net_test_module.addImport("net", net_module);
-    net_test_module.addImport("mqtt", mqtt_module);
+    net_test_module.addImport("secure", secure_module);
+    net_test_module.addImport("protocol", protocol_module);
     net_test_module.addIncludePath(coremqtt_src.path(b, "source/include"));
     net_test_module.addIncludePath(coremqtt_src.path(b, "source/interface"));
+    net_test_module.addIncludePath(mbedtls_src.path(b, "include"));
     net_test_module.addIncludePath(b.path("lib-config"));
+    net_test_module.addCMacro("MBEDTLS_CONFIG_FILE", "\"ghm_mbedtls_config.h\"");
 
     const net_tests = b.addTest(.{ .root_module = net_test_module });
     const run_net_tests = b.addRunArtifact(net_tests);
     run_net_tests.setCwd(.{ .cwd_relative = ".." });
     run_net_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_net_tests.step);
+
+    return secure_module;
+}
+
+
+/// Every `.c` file in the Mbed TLS `library` directory. The list is read at
+/// configure time so a point release that adds or renames a file does not break
+/// the build; the archive keeps the binary the same size either way, because an
+/// unreferenced member is never pulled into the link.
+fn mbedtlsSources(b: *std.Build, src: std.Build.LazyPath) []const []const u8 {
+    const io = b.graph.io;
+    const root = src.getPath2(b, null);
+    const lib_dir = std.Io.Dir.openDirAbsolute(
+        io,
+        b.pathJoin(&.{ root, "library" }),
+        .{ .iterate = true },
+    ) catch |err| std.debug.panic("cannot read {s}/library: {s}", .{ root, @errorName(err) });
+    defer lib_dir.close(io);
+
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = lib_dir.iterate();
+    while (it.next(io) catch |err| std.debug.panic("reading {s}/library: {s}", .{
+        root, @errorName(err),
+    })) |entry| {
+        if (entry.kind == .directory) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".c")) continue;
+        list.append(b.allocator, b.fmt("library/{s}", .{entry.name})) catch @panic("OOM");
+    }
+    if (list.items.len == 0) std.debug.panic("no C sources under {s}/library", .{root});
+    return list.items;
 }

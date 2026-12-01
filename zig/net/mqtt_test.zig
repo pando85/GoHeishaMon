@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const mqtt = @import("mqtt");
+const mqtt = @import("secure").mqtt;
 const socket = @import("net").socket;
 const transport = @import("net").transport;
 
