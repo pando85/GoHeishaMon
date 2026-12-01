@@ -1371,6 +1371,148 @@ case_layout_wifi_sections() {
     done
 }
 
+case_usb_apply_missing_manager() {
+    t_start "usb: with no manager there is no import, and the script says so"
+    usb_apply_setup "$WORK/usb_nomanager"
+    MANAGER_BIN=$W/bin/not-installed
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 0
+    }
+    bundle_write "$W/bundle" 'ghm-bundle v=2' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    check_bundle "$W/bundle" >/dev/null 2>&1
+    apply_bundle "$W/bundle"
+    t_eq "the import step fails loudly" 1 "$?"
+    t_present "the log says nothing was imported" "$W/log" "nothing was imported"
+    t_absent "and it is not worded as a choice that worked" "$W/log" "SKIP"
+    t_absent "no export was prepared for an import that cannot run" "$W/uci" "prepare_export_dir"
+    t_not_exists "no physical witness is left for an import that cannot run" "$W/witness"
+}
+
+# --------------------------------------------------------------------------
+# usb_recovery.sh: power sequencing, the bound, and what a run may claim
+# --------------------------------------------------------------------------
+
+# Stubs for driving main() as a whole. Nothing here reaches /dev, /sys or the mount
+# table: the lock is a directory in the scratch tree, the GPIO writes and the mount are
+# transcript lines, and the exit status comes from the subshell main() ran in — which is
+# also what makes the cleanup trap observable.
+usb_run_setup() {
+    W=$1
+    shift
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/usb_recovery.sh"
+    USB_MOUNT=$W/usb
+    USB_LOCK=$W/lock
+    USB_DEV=$W/no-such-device
+    IDENTITY_DIR=$W/identity
+    MANAGER_BIN=$W/bin/no-manager
+    ENROLL_OUT=$W/enroll.out
+    WITNESS_FILE=$W/witness
+    WITNESS_SEQ_FILE=$W/seq
+    mkdir -p "$W/usb" "$W/identity" "$W/bin"
+    printf '%s\n' "$DEV_ID" >"$W/identity/device-id"
+    stub_core
+    log_msg() { printf 'log %s\n' "$1" >>"$TX"; }
+    usb_power_on() { printf 'usb_power_on\n' >>"$TX"; }
+    usb_power_off() { printf 'usb_power_off\n' >>"$TX"; }
+    usb_umount() { printf 'usb_umount\n' >>"$TX"; }
+    sleep() { printf 'sleep %s\n' "$1" >>"$TX"; }
+    : >"$TX"
+}
+
+# Position of the first line matching a pattern in the transcript (0 when absent).
+tx_line() { grep -n "$1" "$TX" 2>/dev/null | head -n 1 | cut -d: -f1; }
+
+case_usb_power_order() {
+    t_start "usb: the port is powered before the stick is probed, within a bound"
+    usb_run_setup "$WORK/usb_absent"
+    # No device ever appears: the probe must wait, bounded, and then give up.
+    ( main )
+    _rc=$?
+    _p=$(tx_line '^usb_power_on$')
+    _s=$(tx_line '^sleep ')
+    t_eq "an absent stick is still exit 2" 2 "$_rc"
+    t_present "the run says it powered the port" "$TX" "usb_power_on"
+    _n=$(grep -c '^sleep ' "$TX")
+    t_eq "the probe is bounded by USB_PROBE_TRIES" "$(( (USB_PROBE_TRIES - 1) * USB_PROBE_DELAY ))" "$((_n * USB_PROBE_DELAY))"
+    if [ -n "$_p" ] && [ -n "$_s" ] && [ "$_p" -lt "$_s" ]; then
+        t_ok "the port is powered before the first probe"
+    else
+        t_bad "the probe ran before the port was powered" "power=$_p first-sleep=$_s"
+    fi
+    t_absent "an absent stick is never mounted" "$TX" "usb_mount"
+    t_present "the log says which case it was" "$TX" "no device on the powered port"
+}
+
+case_usb_cleanup() {
+    t_start "usb: every way out puts the port and the lock back"
+    usb_run_setup "$WORK/usb_mountfail"
+    # A stick that is there: the probe is told so, and the mount then fails, which is the
+    # earliest path that leaves the port powered and the lock held.
+    check_usb_present() { printf 'check_usb_present\n' >>"$TX"; return 0; }
+    usb_mount() { printf 'usb_mount\n' >>"$TX"; return 1; }
+    ( main )
+    _rc=$?
+    t_eq "a mount failure is exit 4" 4 "$_rc"
+    _p=$(tx_line '^usb_power_on$')
+    _c=$(tx_line '^check_usb_present$')
+    if [ -n "$_p" ] && [ -n "$_c" ] && [ "$_p" -lt "$_c" ]; then
+        t_ok "power comes before the probe on this path too"
+    else
+        t_bad "the probe ran before the port was powered" "power=$_p probe=$_c"
+    fi
+    t_present "the trap turned the port back off" "$TX" "usb_power_off"
+    t_not_exists "and the lock directory is gone" "$W/lock"
+}
+
+case_usb_import_cannot_happen() {
+    t_start "usb: an import that cannot happen is a failed run, not a green LED"
+    usb_run_setup "$WORK/usb_nomgr"
+    # The manager is not installed — which is the state of this image today. The stick and
+    # its bundle are otherwise perfect, so the only thing missing is the importer.
+    check_usb_present() { return 0; }
+    usb_mount() {
+        printf 'usb_mount\n' >>"$TX"
+        bundle_write "$USB_MOUNT/ghm-bundle.txt" 'ghm-bundle v=2' 'hostname=ghm-test' \
+            "device=$DEV_ID" "admin_password=$DEV_PW"
+        return 0
+    }
+    ( main )
+    _rc=$?
+    t_eq "the run fails" 6 "$_rc"
+    t_present "the log names the missing manager" "$TX" "not installed"
+    t_present "and says nothing was imported" "$TX" "was not imported"
+    t_absent "the run never claims success" "$TX" "completed successfully"
+    t_not_exists "no witness was written for an import that did not run" "$W/witness"
+    t_present "cleanup still happened" "$TX" "usb_power_off"
+}
+
+case_usb_settings_not_applied() {
+    t_start "usb: a settings.txt stick says out loud that nothing was applied"
+    usb_run_setup "$WORK/usb_settings"
+    check_usb_present() { return 0; }
+    usb_mount() {
+        printf 'usb_mount\n' >>"$TX"
+        printf 'SSID=GHM-Lab\nKEY=A-Secret-Passphrase-1\n' >"$USB_MOUNT/settings.txt"
+        return 0
+    }
+    ( main )
+    _rc=$?
+    t_eq "a read-only, import-less run is still a completed read" 0 "$_rc"
+    t_present "the log says the file was not applied" "$TX" "settings.txt NOT APPLIED"
+    t_present "and the summary says nothing changed" "$TX" "having changed nothing"
+    t_absent "it never claims the recovery succeeded" "$TX" "completed successfully"
+    # The stick's passphrase must not have made it out of the mount point at all —
+    # which is exactly what an "import" that was never implemented used to promise.
+    _hits=$(grep -rl 'A-Secret-Passphrase-1' "$W" 2>/dev/null | sed -e "s#$W/##" | sort |
+        tr '\n' ' ')
+    t_eq "it survives only on the stick" "usb/settings.txt " "$_hits"
+}
+
 # --------------------------------------------------------------------------
 # check_buttons.sh: the physical-presence witness
 # --------------------------------------------------------------------------
@@ -1866,6 +2008,11 @@ run_case case_reset_missing_files
 run_case case_buttons_witness
 run_case case_usb_bundle
 run_case case_usb_apply
+run_case case_usb_apply_missing_manager
+run_case case_usb_power_order
+run_case case_usb_cleanup
+run_case case_usb_import_cannot_happen
+run_case case_usb_settings_not_applied
 run_case case_executed_guard
 run_case case_layout_collector_config
 run_case case_layout_reset_artifact

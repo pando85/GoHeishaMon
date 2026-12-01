@@ -11,18 +11,21 @@
 #   - Serialize mount ownership (lock)
 #   - Check every mount/unmount error
 #   - Explicit unmount on all paths
-#   - Keep GPIO 11 power sequencing
-#   - Idempotent and quiet when no USB present (exit fast, no log spam)
-#     so the existing Go 5-minute polling loop stops flooding.
+#   - Keep GPIO 11 power sequencing, and power the port *before* looking for the stick:
+#     the supply is off until this script turns it on, so an unpowered port and an absent
+#     stick are indistinguishable to a probe that runs first.
+#   - Idempotent and quiet when no USB present (one bounded probe after powering the
+#     port, then a fast exit) so the existing Go polling loop stops flooding.
 #
 # Exit codes:
 #   0 = success (valid USB content found and processed)
 #   1 = generic error
-#   2 = no USB device present (fast exit, no log spam)
+#   2 = no USB device on the powered port, after the bounded probe
 #   3 = lock held by another process
 #   4 = mount failure
 #   5 = validation failure (bad files)
-#   6 = a bundle was found but it does not belong to this device
+#   6 = a bundle was found and not imported: it belongs to another device, or the manager
+#       that would import it is not installed (see apply_bundle)
 
 # --- Configuration ----------------------------------------------------------
 
@@ -30,6 +33,14 @@ USB_DEV="/dev/sda1"
 USB_MOUNT="/mnt/usb"
 USB_LOCK="/var/lock/usb_recovery.lock"
 GPIO_USB_POWER=11
+
+# How long to wait for a stick to enumerate after the port is powered: USB_PROBE_TRIES
+# looks at the device, with USB_PROBE_DELAY seconds between the looks, so the wait is
+# bounded at (TRIES-1)*DELAY seconds. That replaces the fixed `sleep 3` this file used to
+# do inside usb_power_on, and it is generous on purpose: the bound has to cover real
+# enumeration, and the failure it is allowed to end in is a refusal, not a hang.
+USB_PROBE_TRIES=8
+USB_PROBE_DELAY=1
 
 # Expected files and their maximum sizes (bytes)
 # settings.txt: network configuration (TOML or key=value)
@@ -48,6 +59,10 @@ UPTIME_PROC=/proc/uptime
 # Where the manager's transcript is collected before it is logged line by line; see
 # run_manager. It is on tmpfs, created 0600, and removed again.
 ENROLL_OUT=/tmp/gh-usb-enroll.out
+# Whether this stick carried a settings.txt. The file is validated, never imported, by
+# this build; the flag is what stops the run from reporting a successful recovery for a
+# stick that changed nothing. See process_settings.
+SETTINGS_SEEN=0
 
 # --- Helpers ----------------------------------------------------------------
 
@@ -55,11 +70,24 @@ log_msg() {
     logger -t usb_recovery "$1"
 }
 
-# Fast exit if no USB device — no log spam for the polling loop
+# Is a stick actually there? Bounded, and never called before the port is powered.
+#
+# GPIO 11 drives the USB supply (active-low: usb_power_on writes 0), so on a device that
+# has not touched the port since boot there is no /dev/sda1 to find, and a probe that runs
+# first reports "no USB device" for a stick that is sitting in the socket — which is what
+# this file used to do. The bound is what keeps an absent stick quiet instead of endless:
+# (USB_PROBE_TRIES - 1) waits of USB_PROBE_DELAY seconds, and the cleanup trap in main()
+# turns the port back off whichever way this answers.
 check_usb_present() {
-    if [ ! -b "$USB_DEV" ]; then
-        exit 2
-    fi
+    _try=0
+    while [ "$_try" -lt "$USB_PROBE_TRIES" ]; do
+        if [ -b "$USB_DEV" ]; then
+            return 0
+        fi
+        _try=$((_try + 1))
+        [ "$_try" -lt "$USB_PROBE_TRIES" ] && sleep "$USB_PROBE_DELAY"
+    done
+    return 1
 }
 
 # Acquire exclusive lock (serialized mount ownership)
@@ -95,13 +123,15 @@ release_lock() {
     rm -rf "$USB_LOCK" 2>/dev/null
 }
 
-# Power on USB port via GPIO 11
+# Power on USB port via GPIO 11.
+#
+# No wait here: the only wait in this file is the bounded probe in check_usb_present, which
+# is what turns "the stick has not enumerated yet" into a bounded retry instead of a fixed
+# pause followed by a guess. The line is active-low, which is why "on" is 0.
 usb_power_on() {
     echo "$GPIO_USB_POWER" > /sys/class/gpio/export 2>/dev/null
     echo out > /sys/class/gpio/gpio${GPIO_USB_POWER}/direction 2>/dev/null
     echo 0 > /sys/class/gpio/gpio${GPIO_USB_POWER}/value 2>/dev/null
-    # Wait for device enumeration
-    sleep 3
 }
 
 # Power off USB port
@@ -442,8 +472,14 @@ apply_bundle() {
     # _intent was decided by check_bundle on this same file, after the device binding
     # and the destructive confirmation were checked.
     if [ ! -x "$MANAGER_BIN" ]; then
-        log_msg "SKIP: $MANAGER_BIN is not installed; bundle validated only"
-        return 0
+        # This is the import step, and there is nothing here that can import. Reporting
+        # success would leave the operator holding a stick whose bundle was never applied,
+        # with a green LED and a device that still has the password they lost. Nothing was
+        # staged, exported or destroyed: the refusal comes before the first side effect.
+        # The manager is not yet packaged for this image, which is a release blocker
+        # recorded in docs/m3-config-recovery.md, not a state to report as work done.
+        log_msg "REJECT: $MANAGER_BIN is not installed, so nothing was imported (the bundle was validated only)"
+        return 1
     fi
     if [ "$_intent" = "re-enrol" ] && ! prepare_export_dir; then
         log_msg "REJECT: the stick is not writable, so the new recovery credential could not be handed over"
@@ -469,10 +505,15 @@ process_settings() {
     if [ ! -f "${USB_MOUNT}/settings.txt" ]; then
         return 0
     fi
+    SETTINGS_SEEN=1
 
-    log_msg "settings.txt found — M1 validates only, import deferred to M3"
-    # Future M3: validate TOML schema, atomic copy to /etc/config/goheishamon.toml
-    # with last-known-good preservation
+    # Saying "validated only" in the log and then exiting 0 under a line that reads
+    # "completed successfully" is how a recovery procedure quietly stops working: the
+    # operator writes a settings.txt, holds the buttons, sees green, and the file is
+    # still sitting on the stick unread. Nothing in this file copies anything to
+    # /etc/config/goheishamon.toml, so this is reported as what it is. Import is a cutover
+    # blocker tracked in docs/m3-config-recovery.md, not a step that happened.
+    log_msg "settings.txt NOT APPLIED: this build validates the file only, and imports no configuration from USB"
     return 0
 }
 
@@ -482,16 +523,26 @@ process_settings() {
 # manager/src/bundle.zig, and manager/tests/test_scripts.sh reads this file with `.` to
 # check that contract without mounting anything or powering the USB port on a host.
 main() {
-    # Fast exit if no USB device (for the polling loop)
-    check_usb_present
-
+    # Power and probe in that order. The port is off until this script turns it on, so a
+    # device check that runs first cannot tell an absent stick from an unpowered one — and
+    # the old order reported "no USB device" (exit 2) for a stick that was in the socket,
+    # which the button handler then showed as a failure with no reason.
     acquire_lock
+    # Installed before anything is powered or mounted: every way out of this function,
+    # including the early exits below, has to put the port and the lock back.
     # shellcheck disable=SC2064  # Expand variables now, not when trap fires
     trap "usb_umount; usb_power_off; release_lock" EXIT
 
-    log_msg "USB device detected, starting recovery"
-
     usb_power_on
+
+    if ! check_usb_present; then
+        # Quiet, bounded, and an exit code the button handler can show as a failure: the
+        # device was never there, so there is nothing to mount and nothing to log-spam.
+        log_msg "USB recovery found no device on the powered port, giving up after $(( (USB_PROBE_TRIES - 1) * USB_PROBE_DELAY ))s"
+        exit 2
+    fi
+
+    log_msg "USB device detected, starting recovery"
 
     if ! usb_mount; then
         log_msg "USB recovery failed: mount error"
@@ -513,6 +564,14 @@ main() {
             exit 6
         fi
         log_msg "Bundle imported from $(basename "$BUNDLE_FILE")"
+    fi
+
+    if [ "$SETTINGS_SEEN" -eq 1 ] && [ -z "$BUNDLE_FILE" ]; then
+        # Nothing on this stick was capable of reaching the device: the only importable
+        # artifact was the one this build does not import. Green means "the stick was read",
+        # and that is what is said.
+        log_msg "USB recovery finished having changed nothing: settings.txt is not imported by this build"
+        exit 0
     fi
 
     log_msg "USB recovery completed successfully"
