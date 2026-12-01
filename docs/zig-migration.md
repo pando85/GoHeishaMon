@@ -16,7 +16,9 @@ Priorities, in order:
 4. **Resource efficiency:** reduce flash/RAM consumption where measured; preserve UPX as an option.
 5. Additional Panasonic functionality, only after the above requirements are satisfied.
 
-Non-goals for 2.0: a new web dashboard, local automation engine, REST API, expanded protocol coverage, mandatory automatic updates, a custom Zig fork, or mandatory kernel replacement. Do not remove UPX merely because the implementation changes language. Do not expand privileges or exposed services for convenience.
+Non-goals for 2.0: a new heat-pump dashboard, local automation engine, general-purpose REST API, expanded protocol coverage, mandatory automatic updates, a custom Zig fork, or mandatory kernel replacement. Do not remove UPX merely because the implementation changes language. Do not expand privileges or exposed services for convenience.
+
+The narrowly scoped embedded administration interface, signed GitHub OTA updates and physical access recovery are specified in [Standalone device management](device-management.md). They are part of installation and lifecycle management, not an additional telemetry dashboard.
 
 ## Baseline and constraints
 
