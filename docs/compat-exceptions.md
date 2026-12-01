@@ -116,6 +116,16 @@ Each entry has:
 | Rationale | Removing the mutex removes the race, and the ambiguity rule is a safety property, not an optimisation: replaying a partially written command can put the heat pump into a state nobody requested. Recorded because the code shape differs even though the observable behaviour matches. |
 | Test | `loop_test.test.an ambiguous write consumes the command and it is never replayed`, `loop_test.test.a command stays queued while the port is down and costs no pause`, `loop_test.test.queued commands expire on the loop clock` |
 
+### CE-011: TLS waits for a verified entropy source instead of starting regardless
+
+| Field | Value |
+| --- | --- |
+| Category | Security |
+| Go behavior | `MakeMQTTConn` dials TLS as soon as the broker is configured. Go's `crypto/rand` reads `/dev/urandom` on Linux and never fails on an old kernel, so the handshake proceeds even when the pool has been up for seconds with no RTC and no hardware RNG. Nothing in the log says whether the session key came from a healthy pool. |
+| Zig behavior | `entropy.Gate` is closed until a full 32-byte `/dev/urandom` read succeeds *and* `/proc/sys/kernel/random/entropy_avail` is at least `POOL_BITS_MIN` (128). The TLS layer draws randomness from that gate only, so while it is shut, TLS connections are refused and the daemon keeps running the serial poll; `Gate.service` retries on a 1 s → 30 s backoff. A missing `/proc` estimate also keeps the gate shut (`allow_unknown_pool = false`). |
+| Rationale | The CZ-TAW1B has no RTC, no hwrng, and runs kernel 3.14, which predates `getrandom(2)` (`spike/REPORT.md` §1.2). Zig's own secure default falls back to seeding from PID plus `CLOCK_REALTIME` on that kernel and reports success, which is why this module never asks `std.Random` for randomness. Waiting to publish telemetry over a weak session key is better than establishing one: plaintext is a configuration choice, a predictable key is a silent failure. Cold boot after a power cut is therefore the case where MQTT starts late, and the seed file exists precisely to shorten it. |
+| Test | `entropy.test.a cold pool keeps the gate closed`, `entropy.test.an unreadable pool estimate closes the gate unless allowed`, `entropy.test.a closed gate retries on a bounded backoff, not every call`, `entropy.test.a stale gate is refreshed, and a failed refresh closes it`, `entropy.test.the generator is closed until a full seed arrives` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture

@@ -24,4 +24,5 @@ comptime {
     _ = @import("config.zig");
     _ = @import("telemetry.zig");
     _ = @import("loop.zig");
+    _ = @import("entropy.zig");
 }
