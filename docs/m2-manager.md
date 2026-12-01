@@ -1,0 +1,573 @@
+# M2 — minimal embedded manager
+
+Implementation: `manager/` (Zig 0.16, no Node or framework build chain).
+Design source: [device-management.md](device-management.md) milestones M1/M2,
+[recovery-access.md](recovery-access.md). Prior evidence reused:
+[m1-recovery-foundation.md](m1-recovery-foundation.md),
+[../spike/REPORT.md](../spike/REPORT.md), [zig-migration.md](zig-migration.md).
+
+What M2 delivers: an HTTPS manager on the module that a trusted operator can
+enrol against a known device identity, sign into with a per-device password or
+key-only, see device status and redacted logs, manage the SSH key list, and ask
+a narrow privileged helper for five fixed operations. It also delivers the UI
+skeleton for the remaining pages, which answer `501` rather than pretending.
+
+What M2 deliberately does not deliver: network/MQTT configuration (M3), updates
+and bundle upload over the LAN (M4), persistence of anything beyond the one
+state file, or any non-HTTPS listener.
+
+## 1. Build
+
+```sh
+manager/scripts/build_mbedtls.sh native            # host lib for tests
+manager/scripts/build_mbedtls.sh mips              # target lib (musl, mips32r2)
+cd manager && zig build                            # host:   zig-out/bin
+cd manager && zig build -p zig-out-mips \
+    -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall
+```
+
+* Zig `0.16.0` (`/usr/bin/zig`), Mbed TLS `3.6.2` pinned by source digest
+  `8b54fb9…ccdca` inside `scripts/build_mbedtls.sh`, which also fails if the
+  expected symbols are missing from the produced archives.
+* `build.zig` selects the Mbed TLS tree by target architecture and passes the
+  header directory with `addIncludePath`. This matters: a host
+  `/usr/include/mbedtls` exists on the build machine and silently wins if the
+  include path is appended instead of asserted first.
+* The target build is a static musl ELF (`ELF 32-bit MSB executable, MIPS,
+  MIPS32 rel2, statically linked`), so nothing on the module has to be
+  installed alongside it.
+* MIPS needs `-DMBEDTLS_FATAL_WARNINGS=Off`: clang flags a false positive in
+  `library/x509crt.c:2626` when cross-compiling 3.6.2. The warning is not
+  enabled for the host build, so the flag is scoped to the target only.
+
+### TLS configuration delta
+
+`manager/config/mbedtls_manager_config.h` starts from
+`spike/lib-config/mbedtls_minimal_config.h` — the configuration already proven
+for `mips-linux-musleabi`/`mips32r2`/static musl in `spike/REPORT.md` §2 — and
+adds the smallest set of symbols the manager needs. The header documents every
+addition and every deliberate absence, and `scripts/build_mbedtls.sh` fails if
+the resulting archives do not contain the expected symbols.
+
+| Setting | Why |
+| --- | --- |
+| `MBEDTLS_NO_PLATFORM_ENTROPY` | Kernel 3.14 has no `getrandom`; entropy comes from a callback (M1 spike finding) |
+| `mbedtls_entropy_add_source(ghm_entropy_source, …, STRONG)` reading `/dev/urandom`, then `mbedtls_ctr_drbg_seed` | one audited source, gated on pool bits, fails closed (`src/entropy.zig`) |
+| `MBEDTLS_SSL_SRV_C`, TLS 1.2 only, AES-128/256-GCM + ECDSA only | no CBC padding oracle, no 3DES, no TLS 1.0/1.1 (the library cannot express them) |
+| `MBEDTLS_SSL_IN/OUT_CONTENT_LEN = 4096` | 8 KiB of record buffers per session instead of 34 KiB; fits the module's RAM budget |
+| dropped `MBEDTLS_NET_C` | sockets are made by `server.zig` directly, so no `getaddrinfo`/DNS on the request path |
+| no `MBEDTLS_FS_IO`, `MBEDTLS_DEBUG_C`, `MBEDTLS_THREADING_C`, `MBEDTLS_TIMING_C` | no file I/O inside crypto, no debug output of key material, single-threaded by design |
+| added `MBEDTLS_PKCS5_C`, `MBEDTLS_PK_WRITE_C`, `MBEDTLS_X509_CREATE_C`, `MBEDTLS_X509_CRT_WRITE_C`, `MBEDTLS_PEM_WRITE_C`, `MBEDTLS_PKCS1_V21`, `MBEDTLS_ERROR_C` | PBKDF2 for the password verifier, self-signed certificate creation, readable handshake failures |
+
+`src/mbedtls.zig` is the only `@cImport` of the Mbed TLS headers in the program;
+every module imports it as `.c`. Separate `@cImport` blocks produce distinct Zig
+types for the same C struct, which the linker will not reconcile. In 3.6 there
+is no `x509write_crt.h`: the certificate-writing declarations live in
+`x509_crt.h`.
+
+### Size budget
+
+Measured today (`ReleaseSmall` for the target, default Debug for the host):
+
+| Artifact | bytes |
+| --- | --- |
+| `goheishamon-manager`, mips32r2 musl static | 961 044 |
+| same, `upx -q` | **207 764** |
+| `tls-probe`, mips32r2 | 405 812 |
+| same, `upx -q` | 155 680 |
+| `goheishamon-manager`, host x86-64 Debug | 15 392 696 |
+
+The UPX-compressed MIPS binary was executed under qemu and behaves identically
+(`usage` exit code, `entropy-probe: ok`), so ~208 KiB is the realistic
+installation footprint, plus ~700 lines of static HTML/CSS/JS embedded in the
+same binary. The spike's rootfs budget is 6 464 KiB (target squashfs ~4 MiB),
+so the manager is a few percent of it even uncompressed; the real partition
+sizes are read at runtime from `/proc/mtd` and `statfs("/")` and reported by
+the status page, and only on hardware can we say what is actually free — see
+§11.
+
+## 2. Files the manager owns
+
+| Path (default) | Mode | Written by |
+| --- | --- | --- |
+| `/etc/gh/identity/device-id` | 0600 (dir 0700) | M1 `device_identity.sh`; read-only here |
+| `/etc/gh/identity/https-key.pem` | 0600 | `identity` (created once, never regenerated) |
+| `/etc/gh/identity/https-cert.pem` | 0600 | `identity` |
+| `/etc/gh/manager/state` | 0600 | enrolment, password change, lockout counters |
+| `/etc/gh/manager/authorized_keys` | 0600 | `POST /api/keys/add`, `/remove` |
+| `/etc/dropbear/authorized_keys` | 0600 | helper `install-ssh-keys` only |
+| `/run/goheishamon-helper.sock` | 0600 | helper |
+
+Directories are created with `mkdirPrivate` (0700) and files with 0600; both
+test suites list the identity directory and assert that no `.pem` in it is
+group- or world-readable.
+
+Nothing secret is ever written to the log or returned in a response body: the
+state file stores only `kdf=pbkdf2-sha256$v=1$i=<iters>$<salt>$<hash>`, and both suites
+grep the state file and the whole transcript for the test password
+(`enroll: the password is not in the state file`).
+
+## 3. Identity and TLS posture
+
+Per-device ECDSA P-256 self-signed certificate, minted once:
+
+* `subject == issuer == CN=<hostname>, SAN:DNS=<hostname>, SAN:DNS=goheishamon.local`
+* `basicConstraints = critical, CA:TRUE, pathlen:0` and
+  `keyUsage = digitalSignature | keyCertSign`. The CA bit is required so that a
+  standard verifier can chain the presented leaf to the exported pin — the
+  device certificate *is* the trust anchor and the leaf. `pathlen:0` says it may
+  never issue a further CA. `0x20` is `keyEncipherment`, not `keyCertSign`;
+  using `0x04` is what makes `openssl verify -CAfile` accept the pin.
+* Validity is anchored in the past (`notBefore` 2020-09-13, `notAfter` +3650
+  days) and encoded with `GeneralizedTime` digits only, because the module has
+  no RTC: a `notBefore` of "now" at mint time would be in the future for any
+  client whose clock is wrong, which is every client after every power cut.
+* `identity.fingerprint` is the full SHA-256 of the DER; `cert-export` writes
+  `goheishamon-device-cert.pem` (certificate only — the private key is never
+  copied by any code path, and the export subcommand does not open it).
+
+Verified behaviour, both in `tests/run.sh` and against the MIPS build in
+`tests/run_qemu_mips.sh`:
+
+* `tls-probe --verify --ca <exported cert> --sni goheishamon.local` → exit 0.
+* the same with `--sni wrong.example` → exit 5 (hostname mismatch).
+* TLS 1.2 → handshake succeeds; TLS 1.3-only client → probe exit 4
+  (no shared version). 3.6.2 has no TLS 1.3 server support compiled in, and it
+  cannot express TLS 1.0/1.1 at all, so those are absent by construction rather
+  than disabled by configuration.
+
+This last point is the fix for a real bug found while writing the test: the
+trust anchor had been parsed inside the option-parsing block with a `defer`
+scoped to that block, so `conf.ca_chain` dangled for the whole handshake and
+*every* certificate verified as `not-trusted` (flags `0x8`). The assertion
+looked like it passed on the way in; it was vacuous. The anchor now outlives
+the handshake and the negative case (wrong hostname) is asserted alongside the
+positive one.
+
+## 4. Enrolment bundle format
+
+USB enrolment (the only enrolment path in M2) reads a text file, `--bundle
+PATH`, with a fixed 32 KiB limit and 64-line limit:
+
+```
+ghm-bundle v=1
+device=<32 hex chars>          optional; refused if it does not match the local id
+hostname=<label>               optional
+admin_password=<secret>        at least one of admin_password / ssh_key required
+ssh_key=<algo> <base64> [comment]   repeatable, <= 16 keys, <= 1024 chars each
+```
+
+Rules enforced by `src/bundle.zig` (fixture generator:
+`manager/tests/mkbundle.py`, an independent implementation so the tests do not
+share a parser bug with the product):
+
+* the header line must be exactly `ghm-bundle v=1`; `v=2` is refused with a
+  schema error rather than parsed optimistically, and a missing header is
+  refused (`parse(&store, "admin_password=…")` → `BadSchema`).
+* a value containing a CR is refused outright (`BadLine`) — the manager never
+  silently strips a character that could be part of the secret. Because the
+  integration suite treats a CRLF bundle as accepted-by-policy, it asserts the
+  weaker invariant instead: the stored verifier must not contain a CR.
+* unknown keys are ignored, not an error, so a newer bundle can still enrol an
+  older manager; oversized values, too many keys, too many lines, a `device=`
+  value that is not exactly 32 hex characters, and an unsupported key algorithm
+  are all errors.
+* `admin_password` shorter than 12 or longer than 128 bytes is refused, as is
+  any password on the denylist (`changeme`, `password`, `goheishamon`, `admin`,
+  `administrator`). **There is no default password anywhere in the product**: an
+  unenrolled manager has no credential at all and answers only
+  `GET /api/session` with `enrolled: false`.
+
+Enrolment parses and serialises the whole state before touching the filesystem,
+then writes atomically (`state` then the key file for a first enrolment; keys
+first when replacing, so a power cut in the middle cannot leave the device with
+no credential at all), then clears the session table. It is the only thing that
+can create a password verifier.
+
+### Replacing a credential locally
+
+An enrolled device refuses a second bundle: `enroll: refused (already-enrolled)`,
+plus a line naming the way to proceed. Recovery for someone who still has an SSH
+key (or the console) is explicit:
+
+```
+goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace
+goheishamon-manager helper-call --op install-ssh-keys
+```
+
+`--confirm-replace` only ever exists on the command line — there is no API
+endpoint, so a browser session can never overwrite a credential it did not
+already know. It replaces the key file rather than merging into it, bumps
+`generation`, and drops every session. A running `serve` picks the change up on
+its next request (§5), so the destroyed password stops working without a
+restart; the suites assert exactly that (old password `401`, new password `200`,
+old cookie `401`, `generation` 1 → 2, neither password present in the state
+file). Making physical USB re-enrolment (recovery gesture, LED confirmation) the
+remote flow remains M3 work.
+
+## 5. State file format
+
+`src/state.zig`, not JSON — the format is a flat `key=value` list, 8 KiB max:
+
+```
+ghm-state v=1
+enrolled=1
+hostname=goheishamon
+kdf=pbkdf2-sha256$v=1$i=20000$<32-hex-salt>$<64-hex-hash>
+auth=password          (or: auth=keys, when no password was enrolled)
+generation=3
+failed=0
+locked=0
+writes=12
+```
+
+`generation` is the session-invalidation counter: every password change bumps
+it, and a session whose captured generation differs is dead. `writes` exists so
+a reader can tell a rewritten file from a corrupt one. Any unrecognised line is
+kept verbatim and rewritten on the next save (`unknown[]`), so a future manager
+can add a field without a migration and an older manager will not destroy it —
+asserted by `state.zig`'s own tests. A file without the header line is corrupt
+and is never overwritten in place; the manager refuses to start instead.
+
+`serve` re-reads this file at the start of every request (`Runtime.refresh`: one
+`openat` of the state file per request, bounded at 8 KiB). Only
+the credential-bearing fields are adopted — `enrolled`, `kdf`, `auth`,
+`generation`, `writes` — while the live counters the server owns (failed
+attempts, lockout, the session table) stay in RAM, because a second process
+cannot know what this one has seen. A vanished file makes a running server
+unenrolled again rather than keep authenticating against a verifier that no
+longer exists. Without the refresh, replacing a credential over SSH would leave
+the web interface accepting the password the operator just destroyed, which is
+the failure this exists to prevent; two writers to one small file is an accepted
+trade, and a concurrent `save` means last-writer-wins (`writes` makes that
+visible in the file, and the CLI and the server are never expected to write in
+the same second).
+
+## 6. HTTP surface
+
+One connection at a time (`--max-connections`, default 1, listen backlog 4),
+HTTP/1.1 with `Connection: close`, no keep-alive, no chunked request bodies,
+`Content-Length` required for methods with a body.
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | `/`, `/status`, `/access`, `/network`, `/mqtt`, `/update` | optional | five static pages; the last three are honest placeholders |
+| GET | `/api/session` | no | `enrolled`, `authenticated`, `password_login`, `csrf`, `csrf_header` |
+| POST | `/api/login` | no | 200 rotates the cookie and CSRF token, 401 wrong password, 403 `password-login-disabled`, 409 already signed in, 429 locked |
+| POST | `/api/logout` | session + CSRF | gated like any mutation |
+| GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail |
+| GET | `/api/cert` | session | PEM of the certificate (public only) |
+| GET/POST | `/api/keys`, `/api/keys/add`, `/api/keys/remove` | session + CSRF on writes | list, add, remove in `/etc/gh/manager/authorized_keys` |
+| POST | `/api/password` | session + CSRF | `current_password`, `new_password`, `confirm_password` |
+| POST | `/api/keys/apply`, `/api/ssh/start`, `/api/ssh/stop`, `/api/restart-app`, `/api/reboot` | session + CSRF | helper operations |
+| any | `/api/network`, `/api/mqtt`, `/api/config`, `/api/update` | — | `501` with `not-implemented-in-M2:M3` / `:M4` / `not-implemented-before-M4` |
+| any | anything else | — | `404 no-such-endpoint` / `no-such-page` |
+
+Every response carries:
+
+```
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self';
+  img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none';
+  base-uri 'none'; object-src 'none'; frame-src 'none'
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Cache-Control: no-store
+Connection: close
+```
+
+No external asset, no inline script, no CDN: `web/assets.zig` embeds the seven
+files at build time, so the device needs no network access to serve its own UI.
+
+`HSTS` is **not** sent, on purpose. The device is reachable at a `.local` name
+and at raw addresses on a link-local network; a `max-age` sticky directive from
+a self-signed certificate on `192.168.1.x` can lock a browser out of a future
+legitimate plaintext endpoint (captive portal, factory recovery) with no way for
+the owner to undo it. The manager does not serve plaintext at all, so it does
+not need to protect a downgrade it does not offer. If M5 decides to add it,
+`src/api.zig` is the single place to change.
+
+### Request limits
+
+| Bound | Value |
+| --- | --- |
+| request line + headers | 16 KiB → `431` |
+| body | 64 KiB → `413`, refused on `Content-Length` before reading |
+| header lines / header value | 48 / 4 KiB |
+| cookies | 8, header ≤ 4 KiB |
+| form fields / name / value | 16 / 64 / 4 KiB |
+| request target | 2 KiB |
+| head read rounds / body rounds | 64 / 256 |
+| total service time for one request | 30 s hard deadline (`CLOCK_MONOTONIC`) |
+| files parsed | state 8 KiB, identity 4 KiB, bundle 32 KiB, log tail scan 64 KiB |
+
+A request that exceeds a parse bound is answered with a code that matches the
+reason: `431` for an oversized head, `413` for a declared body over the limit,
+`400 malformed-request` for everything the parser rejects (bad target length,
+`Transfer-Encoding: chunked` — deliberately unsupported, non-digit lengths).
+Once the head/body round caps or the 30 s deadline are hit the connection is
+closed without a reply rather than kept open: a bound that requires the client
+to cooperate is not a bound. The deadline clamps the handshake, read and write
+timeouts together (`Server.deadline_ms`), so a client that trickles one byte
+per second cannot hold a slot for longer than 30 s no matter which phase it
+stalls in.
+
+`Content-Length` parsing distinguishes four cases deliberately: absent (`.absent`
+— allowed on GET, `400` on POST), non-digit or empty (`.invalid` → `400`, e.g.
+`-1`), more digits than the limit (`.too_large` → `413`), otherwise the value.
+A leading zero is `invalid` rather than `ok`, because `parseU64Strict` rejects it
+elsewhere and the two parsers must agree on the same header. The bound is
+compared against `max_body_bytes`, not `maxInt(u64)`: `usize` is 32 bits on the
+target, and an expression that cannot represent the comparison silently
+mis-accepted values on the MIPS build until it was caught at compile time.
+
+### Host, Origin, CSRF
+
+A request that carries a session cookie must pass three gates before any state
+changes (`src/api.zig`, `src/hostcheck.zig`):
+
+1. **Host** must be the configured hostname, one of `goheishamon.local` /
+   `gh.local`, or a literal IPv4 the socket is bound to. Anything else → `421`.
+   This is what makes DNS rebinding useless even before the Origin check.
+2. **Origin**, when present, must match the Host *including the port*.
+   `https://goheishamon.local` against `Host: goheishamon.local:18667` is a
+   mismatch — this is what caught the integration suite's own tests when they
+   used the wrong port, and it is the correct behaviour, not a bug.
+3. **CSRF token** must equal the one bound to the session and arrive in
+   `X-GHM-CSRF`. Missing or wrong → `403 csrf-missing` / `csrf-wrong`.
+
+`POST /api/login` is the one mutation with no CSRF token requirement, and that
+is deliberate: at login time there is no session and therefore nothing to
+protect — the attacker's request would gain them nothing they do not already
+have to type, and the same-origin Host check plus the lockout counter is what
+matters there. The token is issued *with* the new session. Documented in
+`src/api.zig` so nobody "fixes" it later.
+
+Sessions live only in RAM (`src/sessions.zig`): 8 slots, 30 min idle, 12 h
+absolute, timed with `CLOCK_MONOTONIC` because the board has no RTC and a wall
+clock that resets to 1970 must never be able to extend a session. The store
+keeps SHA-256 of the token text, never the token itself: a state dump cannot be
+turned into a cookie. Token and CSRF rotate together on login; a full table
+evicts only anonymous slots, so an attacker cannot log out the operator by
+opening sessions.
+
+## 7. Password verification and calibration
+
+PBKDF2-HMAC-SHA256 (Mbed TLS `MBEDTLS_PKCS5_C`), 16-byte salt from the audited
+entropy source, 32-byte output, compared with a constant-time function
+(`src/ct.zig`). A request never reaches the KDF unless a password can exist at
+all: an unenrolled device and a key-only enrolment are refused before any
+hashing (`not-enrolled`, `password-login-disabled`), so the expensive path
+cannot be provoked on a device that has no password to check, and the throttle
+runs before evaluation so a locked device costs nothing to poke. On top of that,
+`login_min_interval_ms` (250 ms) spaces consecutive evaluations, which is what
+keeps one client from burning the CPU the serial loop needs. `src/kdf.zig` refuses to use
+`std.Random`; every byte comes from the `/dev/urandom`-backed CTR_DRBG, and
+`entropy.init` fails closed (exit 3) when the pool is unusable.
+
+Calibration with `kdf-bench --target-ms N`, on the MIPS `ReleaseSmall` binary
+under qemu-user TCG (host: AMD, 16 threads — the numbers below are the emulated
+ones that matter for the module):
+
+| target | iters (qemu mips32r2) | iters (host x86-64) |
+| --- | --- | --- |
+| 100 ms | 16 000 | — |
+| 250 ms | 41 000 | 250 000 |
+| 500 ms | 71 000 / 90 000 (two runs) | 500 000 |
+| 1000 ms | 166 000 | — |
+
+`app.kdf_default_iters = 20000`, i.e. the ~120 ms point of the emulated curve.
+It is a deliberate floor, not a target: qemu TCG is roughly 10× slower than the
+module's single core for this workload, so a count calibrated under emulation
+overestimates what the device can afford per login. The real number has to be
+measured on hardware at first boot (`kdf-bench --target-ms 250`, written into
+the state file by `enroll`), which is a hardware-gated item (§11). `--kdf-iters`
+exists for the tests, which use 2000 so that 215 assertions about lockout and
+throttling finish in reasonable time; that is a test seam, and the shipped
+default ignores it.
+
+## 8. The privileged helper
+
+The manager process is unprivileged. Privileged work goes through the same
+binary running as a second subcommand, reached over a unix socket:
+
+```
+goheishamon-manager helper --socket PATH --allow-uid UID [--allow-uid UID …] [--dry-run]
+goheishamon-manager helper-call --socket PATH --op NAME
+```
+
+* `SO_PEERCRED` on the accepted socket gives the peer's uid; the allowlist must
+  be non-empty or the helper refuses to start. Unknown uid → exit 5 with
+  `uid-not-allowed`, which `tests/run.sh` asserts with a deliberate foreign uid.
+* The argv for each operation is a compile-time constant table (`src/helper.zig`);
+  no request data ever reaches a program path, an argument, or a shell. Five
+  operations: `restart-app`, `reboot-module`, `install-ssh-keys`, `start-ssh`,
+  `stop-ssh`.
+* `install-ssh-keys` is one copy between two constant paths —
+  `/etc/gh/manager/authorized_keys` → `/etc/dropbear/authorized_keys`. Under
+  `--dry-run` the planned command is logged (`helper: exec /bin/cp …`) and
+  nothing is executed, which is what lets the suite assert the exact argv.
+* Framing: one newline-terminated line (`helper.framedRequest`), then
+  `shutdown(SHUT_WR)`. Oversized request → `413`-equivalent refusal, unknown op
+  → exit 2, denial → exit 5. No TLS, no secrets on the socket: the socket's
+  filesystem permissions and the peer-uid check are the whole boundary, and the
+  manager's own process is the only permitted peer in the intended deployment.
+* There is no `sudo`/setuid helper and nothing that takes a password: the
+  manager cannot become root, only ask for one of five things.
+
+## 9. Status page and log redaction
+
+`GET /api/status` returns `device_id` (read from M1's `/etc/gh/identity/device-id`,
+never recomputed), `manager_version`, `base_version` (`/etc/gh/base-version`),
+`uptime_sec`, `entropy_bits`, `mem_total_kb` / `mem_available_kb`,
+`overlay_free_bytes` / `overlay_total_bytes` (`statfs` on the overlay mount),
+`flash_total_bytes`, `daemon_running` / `daemon_pid` (a bounded `/proc/*/comm`
+scan for `taw2mqtt`), `sshd_running` / `sshd_listening`, `ssh_key_count`,
+`ssh_key_file_present`, `log` (tail) and `log_lines_dropped`.
+
+Missing data is reported as `unknown` / `unavailable` rather than as zero — the
+difference between "no daemon running" and "we could not look" is the whole
+point of a status page. The log tail reads at most 64 KiB backwards, keeps 200
+lines of at most 512 bytes, caps the response at 32 KiB, and counts what it
+dropped so the UI can say so.
+
+Every line passes `src/redact.zig` before it leaves the process:
+
+* `key=value` / `key: value` for any of 20 secret key names (`password`,
+  `passwd`, `pass`, `psk`, `secret`, `token`, `apikey`, `api_key`,
+  `authorization`, `cookie`, `session`, `private_key`, `client_key`,
+  `clientkey`, `certificate_key`, `user`, `username`, `mqtt_password`) →
+  `key=[redacted]`. The key match is word-bounded, so `serial=` inside a longer
+  token cannot hide a secret behind a prefix.
+* standalone blobs that are ≥80% hex, or ≥24 chars ending in `=` (base64
+  padding), or ≥32 chars that are ≥60% digits → `[redacted]`. That catches a
+  salt or digest printed by a third-party daemon with no key name at all, while
+  leaving ordinary words and MAC addresses alone.
+* the redactor is applied to the manager's *own* log writes as well, so a
+  future accidental `logMsg("password=…")` cannot leak.
+
+Both suites assert the negative: after a login with the wrong password, a
+password change, and a full status read, the transcript and the server log
+contain neither the enrolled password nor the new one nor the session cookie
+value.
+
+The syscall audit in §11 is what found a real inconsistency here: the status page
+was reading the compile-time default `/etc/gh/manager/authorized_keys` for
+`ssh_key_file_present` while the key list itself came from `--state-dir`, so with
+any other state directory the field described a different file from the count
+next to it. `apiStatus` now derives the path from the runtime configuration
+(`rt.keysPath`), and the re-run trace shows zero opens of the default path and
+two of the configured one.
+
+## 10. Test evidence
+
+| Suite | Result | What it proves |
+| --- | --- | --- |
+| `zig build test --summary all` | **70 pass / 0 fail** (28 ms, 8 MiB) | parsers, redaction, constant-time compare, cert profile, session eviction, state round-trip, bundle rules, host/origin matching, helper argv |
+| `manager/tests/run.sh` | **232 checks: 232 passed, 0 failed, 0 skipped** | live TLS client against a real server: enrolment, login, wrong password ×5 → lockout that survives a restart, key-only enrolment refuses every password, CSRF rejection, oversized head 431 / oversized body 413, missing and malformed `Content-Length`, Host/DNS-rebinding refusal, cookie attributes, password change invalidates all sessions, redaction, log tail, helper allow/deny, `501` placeholders, credential replacement against a running server |
+| `manager/tests/run_qemu_mips.sh` | **56 checks: 56 passed, 0 failed, 0 skipped** | the shipping MIPS binary under qemu-user: entropy probe ok and fails closed with `--urandom /dev/null`, identity files 0600, `cert-export` parses in openssl with `CA:TRUE, pathlen:0` + `Certificate Sign`, `kdf-bench` usable, enrolment, re-enrolment guard and TLS pin verify + wrong-hostname refusal, TLS 1.2 accepted / 1.3 refused, session rotation, oversized limits, `501`s, helper allow/deny, syscall audit |
+| `shellcheck -s sh -S warning` | clean | both suites and `build_mbedtls.sh`; the remaining `info`/`style` notes are intentional (exit codes are checked through `$?` immediately after the command, and `ls` is used on generated filenames) |
+
+Negative entropy path: `manager --urandom /dev/null entropy-probe` exits **3**
+with a named reason; the same seam is used by the unit tests
+(`setUrandomPath`) so the fail-closed behaviour is asserted, not assumed.
+
+Two harness lessons are recorded in the scripts because they changed results:
+
+* background instances must be started as `( exec "$@" ) &`, otherwise `$!` is a
+  shell, not the manager, and `kill` leaves the server listening — which then
+  answers the *next* test's port and produced a run full of `handshake failed
+  (-0x6800)` noise. Instances are stopped from `$WORK/pid.<tag>` files;
+  `pkill -f` matches the suite's own command line and kills the suite.
+* `serve` accepts one connection at a time, so tests are sequential and leave
+  ≥0.4 s between logins (`login_min_interval_ms = 250`).
+
+## 11. Syscall audit for Linux 3.14
+
+`qemu-mips-static -strace` on the running server (identity + login + status
+requests, 6 385 recorded lines, and the automated run repeats the same shape):
+
+```
+read close openat clock_gettime64 munmap mmap2 poll recvfrom sendto
+getdents64 write rt_sigaction open fsync accept prlimit64 fcntl64
+statfs64 socket sigaltstack set_tid_address set_thread_area setsockopt
+sched_getaffinity rt_sigprocmask
+```
+
+Absent, as required: `getrandom` (0 hits), `statx` (0), `openat2` (0),
+`copy_file_range` (0), `memfd_create` (0), `renameat2` (0), `rseq` (0),
+`futex`/`futex_time64` (0 — the program is genuinely single-threaded).
+`/dev/urandom` is opened exactly once per process, and the only sockets are
+plain `socket`/`bind`/`listen`/`accept`. Everything else in the list is older
+than 3.14 (`prlimit64` is 2.6.36, `openat` 2.6.16, `statfs64` 2.6.x).
+
+`run_qemu_mips.sh` asserts the absence of each post-3.14 name and the presence
+of the `/dev/urandom` open, so this is a checked property, not a one-off note.
+
+**One caveat that only hardware can close.** Zig 0.16's musl for
+`mips-linux-musleabi` is a 64-bit-`time_t` build (`_Static_assert(sizeof(time_t)==8)`
+compiles for this target). Its `clock_gettime` therefore tries the
+`*_time64` syscall *first* — the trace's 84 `clock_gettime64` lines are that
+path, and qemu answers it. On 3.14 the call returns `-ENOSYS`, and
+`musl/src/time/clock_gettime.c` falls back to the legacy 32-bit
+`SYS_clock_gettime`, so the manager still works; but the fallback itself is
+never exercised under qemu (the trace shows no legacy call at all, which is
+exactly what a working time64 path looks like). The same reasoning applies to
+any future `poll`/`ppoll`/`futex` time64 use; today none of those paths is
+reached. This needs confirming on the real kernel or on system QEMU with a
+3.14 kernel — the plan already lists that pair (§ "Test matrix",
+device-management.md line 154).
+
+## 12. Hardware-gated items
+
+These are stated as unverified rather than assumed, because they cannot be
+checked on a development host:
+
+1. **Entropy at cold boot.** `/dev/urandom` on 3.14 never blocks; the pool-bit
+   gate (`--min-entropy 256`, read from
+   `/proc/sys/kernel/random/entropy_avail`) can legitimately refuse to start the
+   manager seconds after power-on. On the module there is no RTC and no hwrng,
+   so first-boot enrolment needs a deliberate wait. `entropy-probe`'s exit 3 is
+   the hook an init script should use.
+2. **KDF cost on the real CPU** (§7) and the resulting `kdf-iters` written to
+   the state file.
+3. **mDNS and browser trust.** `goheishamon.local` is only resolvable if a
+   responder runs on the LAN; nothing here verifies that. Certificate trust
+   always requires the owner to import the exported pin — the UI says so instead
+   of implying a CA.
+4. **dropbear key-only enablement.** The helper can install the key file and
+   start/stop the service; whether the device's dropbear actually honours
+   `PasswordAuthentication off` and reads `/etc/dropbear/authorized_keys` is a
+   configuration the manager does not own (M1/init scripts) and has not been
+   tested on hardware.
+5. **procd / privilege model.** The intended supervisor, uid allowlist value,
+   socket path, and restart semantics are all defaults that must be set by the
+   init script; `--allow-uid` refusing to start empty is the only guarantee.
+6. **Real flash and RAM numbers, `/proc/mtd`, and the actual log path**
+   (`/tmp/log/messages` is a guess derived from the existing layout; the device
+   is where that gets checked).
+7. **Watchdog behaviour during long KDF evaluations** — 20 000 iterations is
+   ~0.1 s under emulation but must be measured against the boot watchdog.
+8. **The 3.14 `*_time64` → legacy fallback** (§11).
+
+## 13. Known limitations, by design
+
+* `serve` handles one connection at a time. It is simple, bounded and hard to
+  starve the serial loop, which is the M2 requirement; a second browser tab
+  waits rather than being refused. A poll-with-accept loop is an M3 change.
+* No TLS session tickets, no renegotiation, no client certificates. Management
+  authentication is at the HTTP layer.
+* No HTTP body for `GET`, no compression, no keep-alive: the UI is 7 files and
+  the payloads are small; the simplification buys a request path with no
+  allocation at all (fixed static buffers, worst case ≈ 112 KiB per connection).
+* Password change returns `reauth_required` and clears the cookie rather than
+  keeping the operator signed in.
+* `overlay`/`flash` numbers are best-effort; if they cannot be read the page
+  says `unavailable`.
+* The manager cannot wipe itself back to an unenrolled state; that is the
+  factory-reset work in M3. What it does support is a local, explicitly confirmed
+  replacement of the credential and key list (§4), which is the case an owner
+  with an SSH key actually needs.
+* Re-enrolment changes only `/etc/gh/manager/authorized_keys`. Making dropbear
+  use it is the helper's `install-ssh-keys` operation, and enabling key-only SSH
+  (password authentication off) belongs to the base image, not the manager (§12.4).
