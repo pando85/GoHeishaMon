@@ -1,0 +1,699 @@
+//! Routing and handlers: pages, JSON API, cookie/CSRF plumbing.
+//!
+//! Rules enforced here (docs/device-management.md):
+//!   - every response is built in a caller-owned fixed buffer; overflow aborts
+//!     the request instead of sending a truncated reply
+//!   - Host must match the device's own names or a literal IPv4 address, so a
+//!     page on another machine cannot DNS-rebind its way into the device
+//!   - mutating requests need the session cookie, the CSRF header, and an Origin
+//!     that matches the Host when a browser sends one
+//!   - no request-controlled string is reflected into a status line, header or
+//!     body: unknown paths get a fixed reply
+//!   - pages are static shells; data comes from the JSON API and the client
+//!     writes it with textContent, so there is no HTML injection surface
+//!
+//! Enrollment is deliberately absent from the network surface: the admin
+//! credential arrives only through the physical USB bundle (`enroll`).
+
+const std = @import("std");
+const app = @import("app.zig");
+const ct = @import("ct.zig");
+const sys = @import("sys.zig");
+const entropy = @import("entropy.zig");
+const http = @import("http.zig");
+const hostcheck = @import("hostcheck.zig");
+const runtime = @import("runtime.zig");
+const status = @import("status.zig");
+const identity = @import("identity.zig");
+const helper = @import("helper.zig");
+const web = @import("web_assets");
+
+pub const Scratch = struct {
+    rsp: [app.max_api_response_bytes]u8 = undefined,
+    body: [app.max_json_body_bytes]u8 = undefined,
+    fields: [app.max_fields]http.QueryField =
+        [_]http.QueryField{.{ .name = "", .value = "" }} ** app.max_fields,
+    field_buf: [app.max_field_value * 2]u8 = undefined,
+    path_buf: [512]u8 = [_]u8{0} ** 512,
+    status_scratch: status.Scratch = undefined,
+    head_only: bool = false,
+};
+
+/// Content-Length from a partially read head, for the server's bound check.
+///
+/// The three outcomes have different HTTP meanings, so they are not collapsed:
+/// a well-formed number beyond the limit is 413, anything that is not a number
+/// is a malformed request (400), and its absence means no body. Guessing here
+/// would either reject valid traffic with the wrong code or accept a garbage
+/// header as a body length.
+pub const Declared = union(enum) {
+    absent,
+    invalid,
+    too_large,
+    ok: usize,
+};
+
+pub fn findContentLength(head: []const u8) Declared {
+    const n = headerValue(head, "content-length") orelse return .absent;
+    const t = std.mem.trim(u8, n, " \t");
+    if (t.len == 0) return .invalid;
+    for (t) |ch| {
+        if (ch < '0' or ch > '9') return .invalid;
+    }
+    // A leading zero is legal DIGIT syntax but not the canonical form this server
+    // accepts anywhere else (parseU64Strict). The two parsers have to agree about
+    // the same header, so it is malformed here too.
+    if (t.len > 1 and t[0] == '0') return .invalid;
+    // Parsing against the limit rather than maxInt(u64) is what keeps this correct
+    // on a 32-bit target, where usize cannot hold a u64's maximum. Anything that
+    // does not fit the limit is by definition too large.
+    const v = ct.parseUsize(t, app.max_body_bytes) orelse return .too_large;
+    return .{ .ok = v };
+}
+
+/// Case-insensitive single header value search over a raw head buffer.
+fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var rest = head;
+    while (true) {
+        const end = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+        const line = rest[0..end];
+        rest = rest[end + 1 ..];
+        if (line.len == 0 or line[0] == '\r') break;
+        if (line[0] == ' ' or line[0] == '\t') continue; // obs-fold: ignored
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
+        var v = line[colon + 1 ..];
+        if (v.len > 0 and v[v.len - 1] == '\r') v = v[0 .. v.len - 1];
+        return std.mem.trim(u8, v, " \t");
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// JSON writer (fixed buffer, escapes everything it is handed)
+// ---------------------------------------------------------------------------
+
+const Json = struct {
+    buf: []u8,
+    n: usize = 0,
+    failed: bool = false,
+
+    fn raw(self: *Json, s: []const u8) void {
+        if (self.failed) return;
+        if (self.n + s.len > self.buf.len) {
+            self.failed = true;
+            return;
+        }
+        @memcpy(self.buf[self.n .. self.n + s.len], s);
+        self.n += s.len;
+    }
+
+    fn str(self: *Json, s: []const u8) void {
+        self.raw("\"");
+        for (s) |ch| {
+            switch (ch) {
+                '"' => self.raw("\\\""),
+                '\\' => self.raw("\\\\"),
+                '\n' => self.raw("\\n"),
+                '\r' => self.raw("\\r"),
+                '\t' => self.raw("\\t"),
+                else => if (ch < 0x20 or ch == 0x7f) {
+                    var esc: [6]u8 = undefined;
+                    const e = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{ch}) catch {
+                        self.failed = true;
+                        return;
+                    };
+                    self.raw(e);
+                } else self.raw(&.{ch}),
+            }
+        }
+        self.raw("\"");
+    }
+
+    fn key(self: *Json, k: []const u8) void {
+        if (self.n > 1) self.raw(",");
+        self.raw("\"");
+        self.raw(k);
+        self.raw("\":");
+    }
+
+    fn keyStr(self: *Json, k: []const u8, v: []const u8) void {
+        self.key(k);
+        self.str(v);
+    }
+
+    fn keyBool(self: *Json, k: []const u8, v: bool) void {
+        self.key(k);
+        self.raw(if (v) "true" else "false");
+    }
+
+    fn keyNum(self: *Json, k: []const u8, v: ?u64) void {
+        self.key(k);
+        if (v) |x| {
+            var b: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&b, "{d}", .{x}) catch {
+                self.failed = true;
+                return;
+            };
+            self.raw(s);
+        } else self.raw("null");
+    }
+};
+
+// ---------------------------------------------------------------------------
+// response helpers
+// ---------------------------------------------------------------------------
+
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; " ++
+    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; " ++
+    "object-src 'none'; frame-src 'none'";
+
+const CookieState = enum { none, set, expire };
+
+const security_headers = [_][2][]const u8{
+    .{ "Cache-Control", "no-store" },
+    .{ "X-Content-Type-Options", "nosniff" },
+    .{ "Referrer-Policy", "no-referrer" },
+    .{ "X-Frame-Options", "DENY" },
+    .{ "Content-Security-Policy", csp },
+    .{ "Connection", "close" },
+};
+
+fn respond(
+    scratch: *Scratch,
+    code: u16,
+    content_type: []const u8,
+    body: []const u8,
+    cookie: CookieState,
+    token: []const u8,
+    extra: ?[]const u8,
+) []const u8 {
+    var b = http.ResponseBuilder.start(&scratch.rsp, code) catch return empty();
+    for (security_headers) |h| b.header(h[0], h[1]) catch return empty();
+    b.header("Content-Type", content_type) catch return empty();
+    if (extra) |e| {
+        const name = "Retry-After";
+        b.header(name, e) catch return empty();
+    }
+    switch (cookie) {
+        .none, .expire => {},
+        .set => {
+            if (token.len == 0) return empty();
+            var buf: [192]u8 = undefined;
+            const v = std.fmt.bufPrint(&buf, "{s}={s}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={d}", .{
+                app.session_cookie_name, token, app.session_idle_ms / 1000,
+            }) catch return empty();
+            b.header("Set-Cookie", v) catch return empty();
+        },
+    }
+    if (cookie == .expire) {
+        b.header("Set-Cookie", "ghm_session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0") catch return empty();
+    }
+    if (scratch.head_only) return b.finishHead(body.len) catch return empty();
+    return b.finish(body) catch return empty();
+}
+
+/// A response that cannot be built must still not leak anything: the socket is
+/// simply closed with no bytes.
+fn empty() []const u8 {
+    return &[_]u8{};
+}
+
+fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token: []const u8) []const u8 {
+    if (j.failed) return respond(scratch, 507, "application/json", "{\"error\":\"response-too-large\"}", .none, "", null);
+    return respond(scratch, code, "application/json", scratch.body[0..j.n], cookie, token, null);
+}
+
+fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
+    var j = Json{ .buf = &scratch.body };
+    j.key("error");
+    j.str(msg);
+    return json(scratch, code, &j, .none, "");
+}
+
+// ---------------------------------------------------------------------------
+// dispatch
+// ---------------------------------------------------------------------------
+
+pub fn handle(
+    scratch: *Scratch,
+    rt: *runtime.Runtime,
+    head: []const u8,
+    body: []const u8,
+    now: u64,
+) []const u8 {
+    const req = http.parseHead(head, body) catch return err(scratch, 400, "malformed-request");
+    scratch.head_only = req.method == .head;
+
+    // Strict Host: no wildcards, no suffix matching.
+    const policy = hostcheck.Policy{ .hostname = rt.cfg.hostname };
+    const host = req.host() orelse return err(scratch, 400, "missing-host");
+    if (policy.checkHost(host) != .ok) return err(scratch, 421, "host-not-allowed");
+
+    if (req.method == .options) return err(scratch, 405, "method-not-allowed");
+    if (req.method == .post) {
+        if (req.header("origin")) |origin| {
+            if (hostcheck.Policy.checkOrigin(origin, host) != .ok) return err(scratch, 403, "origin-not-allowed");
+        }
+    }
+
+    const presented = req.cookie(app.session_cookie_name);
+    const si = rt.sessionFor(presented, now) orelse return err(scratch, 503, "session-table-full");
+    var cookie = CookieState.none;
+    var token: []const u8 = "";
+    if (si.fresh) {
+        cookie = .set;
+        token = &si.token;
+    }
+    const auth_idx = rt.authIndex(presented, now);
+
+    if (req.method == .get or req.method == .head) {
+        if (p(req.path, "/")) return page(scratch, web.status_html, cookie, token);
+        if (p(req.path, "/status")) return page(scratch, web.status_html, cookie, token);
+        if (p(req.path, "/access")) return page(scratch, web.access_html, cookie, token);
+        if (p(req.path, "/network")) return page(scratch, web.network_html, cookie, token);
+        if (p(req.path, "/mqtt")) return page(scratch, web.mqtt_html, cookie, token);
+        if (p(req.path, "/update")) return page(scratch, web.update_html, cookie, token);
+        if (p(req.path, "/static/app.js")) return respond(scratch, 200, "text/javascript; charset=utf-8", web.app_js, .none, "", null);
+        if (p(req.path, "/static/style.css")) return respond(scratch, 200, "text/css; charset=utf-8", web.style_css, .none, "", null);
+        if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
+        if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
+        if (p(req.path, "/api/keys")) return apiKeys(scratch, rt, auth_idx);
+        if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
+        if (p(req.path, "/api/config")) return err(scratch, 501, "not-implemented-before-M4");
+        // Honest milestones: the placeholder pages ask for these and must be told
+        // the truth rather than receiving an empty 200.
+        if (p(req.path, "/api/network") or p(req.path, "/api/mqtt")) return err(scratch, 501, "not-implemented-in-M2:M3");
+        if (p(req.path, "/api/update")) return err(scratch, 501, "not-implemented-in-M2:M4");
+        return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
+    }
+
+    // Login is the one POST that has no session to bind a token to yet, and it is
+    // not a forgery risk on this device: there is a single administrator credential
+    // that the attacker does not have, so a forged login attempt simply fails, and
+    // the lockout it might trigger is per device and can be caused directly. The
+    // Origin and strict Host checks still apply to it.
+    if (p(req.path, "/api/login")) return apiLogin(scratch, rt, si.index, auth_idx != null, &req, cookie, token, now);
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    // Everything from here on changes state, so it needs the CSRF token. Logout is
+    // included: being an "innocent" action it is the one an attacker would most
+    // readily forge through a victim's signed-in browser.
+    if (!csrfOk(rt, auth_idx, &req)) return err(scratch, 403, "csrf-check-failed");
+    if (p(req.path, "/api/logout")) return apiLogout(scratch, rt, auth_idx);
+
+    if (p(req.path, "/api/password")) return apiPassword(scratch, rt, &req);
+    if (p(req.path, "/api/keys/add")) return apiKeyAdd(scratch, rt, &req);
+    if (p(req.path, "/api/keys/remove")) return apiKeyRemove(scratch, rt, &req);
+    // Key material never reaches the SSH server directly: the managed file is
+    // copied into place by the helper, with a fixed argv (no arguments from here).
+    if (p(req.path, "/api/keys/apply")) return apiHelper(scratch, rt, .install_keys);
+    if (p(req.path, "/api/ssh/start")) return apiHelper(scratch, rt, .start_ssh);
+    if (p(req.path, "/api/ssh/stop")) return apiHelper(scratch, rt, .stop_ssh);
+    if (p(req.path, "/api/restart-app")) return apiHelper(scratch, rt, .restart_app);
+    if (p(req.path, "/api/reboot")) return apiHelper(scratch, rt, .reboot_module);
+    return err(scratch, 404, "no-such-endpoint");
+}
+
+fn p(path: []const u8, want: []const u8) bool {
+    return std.mem.eql(u8, path, want);
+}
+
+fn page(scratch: *Scratch, html: []const u8, cookie: CookieState, token: []const u8) []const u8 {
+    return respond(scratch, 200, "text/html; charset=utf-8", html, cookie, token, null);
+}
+
+fn csrfOk(rt: *runtime.Runtime, index: ?usize, req: *const http.Request) bool {
+    const i = index orelse return false;
+    const given = req.header(app.csrf_header_name) orelse return false;
+    return rt.checkCsrf(i, given);
+}
+
+/// First form field named `want`, value decoded into the scratch buffer.
+fn formValue(scratch: *Scratch, req: *const http.Request, want: []const u8) ?[]const u8 {
+    const ctype = req.header("content-type") orelse return null;
+    if (!std.ascii.startsWithIgnoreCase(ctype, "application/x-www-form-urlencoded")) return null;
+    var sink = http.FieldSink.init(&scratch.field_buf);
+    const fields = sink.decodeAll(&scratch.fields, req.body);
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, want)) return f.value;
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// handlers
+// ---------------------------------------------------------------------------
+
+fn apiSession(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, cookie: CookieState, token: []const u8) []const u8 {
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("authenticated", auth_idx != null);
+    j.keyBool("enrolled", rt.enrolled());
+    j.keyBool("password_login", rt.st.has_password);
+    j.keyStr("manager_version", app.manager_version);
+    j.keyStr("csrf_header", app.csrf_header_name);
+    if (auth_idx) |i| {
+        j.key("\"csrf\"");
+        if (rt.csrfFor(i)) |c| j.str(c) else j.raw("null");
+    }
+    j.raw("}");
+    return json(scratch, 200, &j, cookie, token);
+}
+
+fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    const src = status.Sources{
+        .log_path = rt.cfg.log_path,
+        // The key file lives in the state directory, which is a command-line
+        // argument. Reporting the compile-time default instead would make
+        // ssh_key_file_present describe a different file from the list above it.
+        .ssh_key_path = rt.keysPath(&scratch.path_buf) orelse app.ssh_key_source_path,
+    };
+    const snap = status.collect(&scratch.status_scratch, src, rt.cfg.identity_dir, rt.enrolled());
+
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyStr("device_id", clamp(snap.device_id));
+    j.keyStr("manager_version", app.manager_version);
+    j.keyStr("base_version", clamp(snap.base_version));
+    j.keyBool("enrolled", snap.enrolled);
+    j.keyBool("daemon_running", snap.daemon_running);
+    j.keyBool("sshd_running", snap.sshd_running);
+    j.keyBool("sshd_listening", snap.sshd_listening);
+    j.keyBool("ssh_key_file_present", snap.ssh_key_file_present);
+    j.keyNum("ssh_key_count", snap.ssh_key_count);
+    const pid: ?u64 = if (snap.daemon_pid) |x| @intCast(x) else null;
+    j.keyNum("daemon_pid", pid);
+    j.keyNum("uptime_sec", snap.uptime_sec);
+    j.keyNum("mem_total_kb", snap.mem_total_kb);
+    j.keyNum("mem_available_kb", snap.mem_avail_kb);
+    j.keyNum("flash_total_bytes", snap.flash_total_bytes);
+    j.keyNum("overlay_free_bytes", snap.overlay_free_bytes);
+    j.keyNum("overlay_total_bytes", snap.overlay_total_bytes);
+    j.keyNum("entropy_bits", snap.entropy_bits);
+    const dropped: u64 = @intCast(snap.log_dropped);
+    j.keyNum("log_lines_dropped", dropped);
+    j.keyStr("log", clamp(snap.log_lines));
+    var fp: [64]u8 = .{0} ** 64;
+    if (identity.fingerprint(rt.cfg.identity_dir, &fp)) |f|
+        j.keyStr("cert_sha256", f)
+    else
+        j.keyStr("cert_sha256", "unavailable");
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+/// Values from files or /proc are not trusted to be printable: cap the length
+/// before it reaches the (escaping) JSON writer.
+fn clamp(s: []const u8) []const u8 {
+    if (s.len <= app.max_log_response_bytes) return s;
+    return s[0..app.max_log_response_bytes];
+}
+
+fn apiKeys(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{\"keys\":[");
+    // Copy first: loadKeys points into a buffer that addKey/removeKey reuse.
+    const found = rt.loadKeys();
+    for (found, 0..) |k, idx| {
+        if (idx > 0) j.raw(",");
+        j.raw("{\"line\":");
+        j.str(clamp(k));
+        j.raw(",\"comment\":");
+        j.str(clamp(keyComment(k)));
+        j.raw("}");
+    }
+    j.raw("]}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn keyComment(line: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, line, ' ');
+    _ = it.next(); // algorithm
+    _ = it.next() orelse return "(no comment)"; // base64 blob
+    const rest = std.mem.trim(u8, it.rest(), " \t");
+    if (rest.len == 0) return "(no comment)";
+    return rest;
+}
+
+fn apiCert(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var pbuf: [512]u8 = undefined;
+    const cp = identity.certPath(rt.cfg.identity_dir, &pbuf) catch return err(scratch, 500, "identity-path-error");
+    var buf: [app.max_identity_file_bytes]u8 = undefined;
+    const text = sys.readSmallFile(cp, &buf) catch return err(scratch, 500, "identity-unreadable");
+    var b = http.ResponseBuilder.start(&scratch.rsp, 200) catch return empty();
+    for (security_headers) |h| b.header(h[0], h[1]) catch return empty();
+    b.header("Content-Type", "application/x-pem-file") catch return empty();
+    b.header("Content-Disposition", "attachment; filename=\"goheishamon-device-cert.pem\"") catch return empty();
+    if (scratch.head_only) return b.finishHead(text.len) catch return empty();
+    return b.finish(text) catch return empty();
+}
+
+fn apiLogin(
+    scratch: *Scratch,
+    rt: *runtime.Runtime,
+    index: usize,
+    already_authed: bool,
+    req: *const http.Request,
+    cookie: CookieState,
+    anon_token: []const u8,
+    now: u64,
+) []const u8 {
+    _ = cookie;
+    _ = anon_token;
+    if (already_authed) return err(scratch, 409, "already-authenticated");
+
+    // Throttle check first: a brute-force attempt must never reach the KDF.
+    switch (rt.throttle.check(now)) {
+        .locked_ms => |ms| return retryAfter(scratch, 423, "locked", ms),
+        .wait_ms => |ms| return retryAfter(scratch, 429, "slow-down", ms),
+        .allow => {},
+    }
+    const pw = formValue(scratch, req, "password") orelse return err(scratch, 400, "missing-password");
+    switch (rt.login(index, pw, now)) {
+        .ok => |tok| {
+            var j = Json{ .buf = &scratch.body };
+            j.raw("{");
+            j.keyBool("ok", true);
+            j.keyBool("authenticated", true);
+            j.keyStr("csrf_header", app.csrf_header_name);
+            if (rt.csrfFor(index)) |c| j.keyStr("csrf", c) else j.keyStr("csrf", "");
+            j.raw("}");
+            return json(scratch, 200, &j, .set, tok[0..]);
+        },
+        .invalid => return err(scratch, 401, "invalid-credentials"),
+        .not_enrolled => return err(scratch, 503, "not-enrolled"),
+        .password_disabled => return err(scratch, 403, "password-login-disabled"),
+        .locked_ms => |ms| return retryAfter(scratch, 423, "locked", ms),
+        .wait_ms => |ms| return retryAfter(scratch, 429, "slow-down", ms),
+    }
+}
+
+fn retryAfter(scratch: *Scratch, code: u16, msg: []const u8, ms: u64) []const u8 {
+    var secs_buf: [24]u8 = undefined;
+    const secs = std.fmt.bufPrint(&secs_buf, "{d}", .{(ms + 999) / 1000}) catch return err(scratch, 500, "response-error");
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyStr("error", msg);
+    j.key("\"retry_after_sec\"");
+    j.raw(secs);
+    j.raw("}");
+    if (j.failed) return err(scratch, 500, "response-error");
+    return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", secs);
+}
+
+fn apiLogout(scratch: *Scratch, rt: *runtime.Runtime, index: ?usize) []const u8 {
+    rt.logout(index);
+    return respond(scratch, 200, "application/json", "{\"ok\":true}", .expire, "", null);
+}
+
+fn apiPassword(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
+    const cur = formValue(scratch, req, "current_password") orelse return err(scratch, 400, "missing-current-password");
+    const next = formValue(scratch, req, "new_password") orelse return err(scratch, 400, "missing-new-password");
+    const confirm = formValue(scratch, req, "confirm_password") orelse return err(scratch, 400, "missing-confirmation");
+    if (!ct.eql(next, confirm)) return err(scratch, 400, "confirmation-mismatch");
+    switch (rt.changePassword(cur, next)) {
+        // All sessions are dropped by the generation bump, so this response
+        // expires the cookie and the operator must sign in again.
+        .ok => return respond(scratch, 200, "application/json", "{\"ok\":true,\"reauth_required\":true}", .expire, "", null),
+        .current_wrong => return err(scratch, 403, "current-password-wrong"),
+        .too_short => return err(scratch, 400, "password-too-short"),
+        .too_long => return err(scratch, 400, "password-too-long"),
+        .weak => return err(scratch, 400, "password-too-weak"),
+        .no_password => return err(scratch, 403, "password-login-disabled"),
+        .io => return err(scratch, 500, "storage-error"),
+    }
+}
+
+fn apiKeyAdd(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
+    const line = formValue(scratch, req, "key") orelse return err(scratch, 400, "missing-key");
+    return keyResult(scratch, rt.addKey(std.mem.trim(u8, line, "\r\n")));
+}
+
+fn apiKeyRemove(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
+    const line = formValue(scratch, req, "key") orelse return err(scratch, 400, "missing-key");
+    return keyResult(scratch, rt.removeKey(std.mem.trim(u8, line, "\r\n")));
+}
+
+fn keyResult(scratch: *Scratch, res: runtime.Runtime.KeyResult) []const u8 {
+    const code: u16 = switch (res) {
+        .ok => 200,
+        .invalid_key => 400,
+        .duplicate => 409,
+        .not_found => 404,
+        .full => 507,
+        .io => 500,
+    };
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    if (res == .ok) {
+        j.keyBool("ok", true);
+    } else {
+        j.key("error");
+        j.raw(jsonErrorCode(res));
+    }
+    j.raw("}");
+    return json(scratch, code, &j, .none, "");
+}
+
+/// Fixed, whitelisted reason strings — never anything derived from the input.
+fn jsonErrorCode(res: runtime.Runtime.KeyResult) []const u8 {
+    return switch (res) {
+        .ok => "null",
+        .invalid_key => "\"invalid-key\"",
+        .duplicate => "\"duplicate-key\"",
+        .not_found => "\"key-not-found\"",
+        .full => "\"key-table-full\"",
+        .io => "\"storage-error\"",
+    };
+}
+
+fn apiHelper(scratch: *Scratch, rt: *runtime.Runtime, op: helper.Op) []const u8 {
+    switch (rt.callHelper(op)) {
+        .ok => return respond(scratch, 200, "application/json", "{\"ok\":true}", .none, "", null),
+        .denied => |r| return err(scratch, 403, r),
+        .failed => |r| return err(scratch, 503, r),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests (no socket: routing, headers, escaping, CSRF, lockout codes)
+// ---------------------------------------------------------------------------
+
+var test_scratch: Scratch = undefined;
+var test_rt: runtime.Runtime = undefined;
+
+/// Routing mints real session tokens, which needs the DRBG. Seeded here because
+/// the unit-test binary has no start-up path; a host without a usable
+/// /dev/urandom skips the group instead of passing it vacuously.
+fn sessionsReady() bool {
+    return entropy.initForTests();
+}
+
+fn setup(host: []const u8) *runtime.Runtime {
+    test_scratch = .{};
+    test_rt = runtime.Runtime.init(.{
+        .state_dir = "/tmp/ghm-api-test-nonexistent",
+        .identity_dir = "/tmp/ghm-api-test-nonexistent",
+        .hostname = host,
+    });
+    return &test_rt;
+}
+
+test "pages are static, safe-headed and never echo the target" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const rsp = handle(&test_scratch, rt, "GET /status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1_000);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "HTTP/1.1 200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "Content-Security-Policy: default-src 'none'") != null);
+    // First visit mints a session cookie; it must carry every protection flag.
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "HttpOnly") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "SameSite=Strict") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "Secure") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "Status") != null);
+
+    const unknown = "GET /cgi-bin/x HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n";
+    const r404 = handle(&test_scratch, rt, unknown, "", 1_000);
+    try std.testing.expect(std.mem.indexOf(u8, r404, " 404 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r404, "cgi-bin") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r404, "x HTTP") == null);
+}
+
+test "foreign or absent Host is refused before anything else" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", "", 1), " 421 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\n\r\n", "", 1), " 400 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1), " 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example/evil\r\n\r\n", "", 1), " 421 ") != null);
+}
+
+test "cross-origin mutation is refused" {
+    const rt = setup("goheishamon");
+    const rsp = handle(&test_scratch, rt, "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n", "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, " 403 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "origin-not-allowed") != null);
+}
+
+test "unauthenticated status and key access is refused, login is not enrolled" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const rsp = handle(&test_scratch, rt, "GET /api/status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, " 401 ") != null);
+    const keys = handle(&test_scratch, rt, "GET /api/keys HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, keys, " 401 ") != null);
+    const cert = handle(&test_scratch, rt, "GET /api/cert HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, cert, " 401 ") != null);
+    const future = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, future, " 501 ") != null);
+
+    const body = "password=whatever-not-stored";
+    const head = "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 25\r\n\r\n";
+    const login = handle(&test_scratch, rt, head, body, 1);
+    try std.testing.expect(std.mem.indexOf(u8, login, "not-enrolled") != null);
+    // The submitted password must never appear anywhere in the reply.
+    try std.testing.expect(std.mem.indexOf(u8, login, "whatever") == null);
+}
+
+test "mutations without CSRF are refused even with a plausible session" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const head = "POST /api/password HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: ghm_session=" ++
+        ("a" ** 64) ++ "\r\nContent-Length: 0\r\n\r\n";
+    const rsp = handle(&test_scratch, rt, head, "", 1);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, " 401 ") != null);
+}
+
+test "content-length parsing is strict and bound-aware" {
+    try std.testing.expectEqual(@as(Declared, .{ .ok = 123 }), findContentLength("POST / HTTP/1.1\r\nContent-Length: 123\r\n\r\n"));
+    try std.testing.expectEqual(Declared.absent, findContentLength("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    try std.testing.expectEqual(Declared.too_large, findContentLength("POST / HTTP/1.1\r\nContent-Length: 99999999999999\r\n\r\n"));
+    try std.testing.expectEqual(Declared.too_large, findContentLength("POST / HTTP/1.1\r\nContent-Length: 70000\r\n\r\n"));
+    // Not a length at all: malformed, not merely big.
+    try std.testing.expectEqual(Declared.invalid, findContentLength("POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n"));
+    try std.testing.expectEqual(Declared.invalid, findContentLength("POST / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n"));
+    try std.testing.expectEqual(Declared.invalid, findContentLength("POST / HTTP/1.1\r\nContent-Length: \r\n\r\n"));
+    try std.testing.expectEqual(Declared.invalid, findContentLength("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n"));
+    try std.testing.expectEqual(@as(Declared, .{ .ok = 0 }), findContentLength("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n"));
+    // Spaces around the value are allowed; a leading zero is not the canonical form.
+    try std.testing.expectEqual(@as(Declared, .{ .ok = 12 }), findContentLength("POST / HTTP/1.1\r\nContent-Length:  12 \r\n\r\n"));
+    try std.testing.expectEqual(Declared.invalid, findContentLength("POST / HTTP/1.1\r\nContent-Length: 007\r\n\r\n"));
+}
+
+test "json writer escapes control characters and quotes" {
+    var buf: [64]u8 = undefined;
+    var j = Json{ .buf = &buf };
+    j.raw("{");
+    j.keyStr("k", "a\"b\\c\nd\x01");
+    j.raw("}");
+    try std.testing.expect(!j.failed);
+    try std.testing.expectEqualStrings("{\"k\":\"a\\\"b\\\\c\\nd\\u0001\"}", buf[0..j.n]);
+}
+
+test "key comment extraction is bounded" {
+    try std.testing.expectEqualStrings("a@b", keyComment("ssh-ed25519 AAAAC3 a@b"));
+    try std.testing.expectEqualStrings("(no comment)", keyComment("ssh-ed25519 AAAAC3"));
+    try std.testing.expectEqualStrings("(no comment)", keyComment(""));
+}

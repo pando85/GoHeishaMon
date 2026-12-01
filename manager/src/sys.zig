@@ -1,0 +1,753 @@
+//! Thin POSIX shim for the manager.
+//!
+//! This is the whole OS surface of the manager (plus what Mbed TLS itself
+//! calls), which keeps the Linux 3.14 syscall audit in docs/m2-manager.md
+//! honest. Everything is libc-backed (`link_libc = true`, static musl on the
+//! target): musl resolves the legacy MIPS socket/time syscalls for us, which is
+//! what the migration plan asks for instead of newer Zig OS abstractions.
+//! Deliberately unused: getrandom, statx, openat2, memfd_create, copy_file_range,
+//! close_range, io_uring.
+
+const std = @import("std");
+const c = @cImport({
+    @cInclude("sys/socket.h");
+    @cInclude("netinet/in.h");
+    @cInclude("sys/un.h");
+    @cInclude("poll.h");
+    @cInclude("fcntl.h");
+    @cInclude("sys/stat.h");
+    @cInclude("sys/vfs.h");
+    @cInclude("time.h");
+    @cInclude("errno.h");
+    @cInclude("unistd.h");
+    @cInclude("sys/wait.h");
+    @cInclude("signal.h");
+    @cInclude("stdio.h");
+});
+
+pub const Fd = c_int;
+pub const invalid_fd: Fd = -1;
+
+pub const Cred = extern struct {
+    pid: c_int,
+    uid: c_uint,
+    gid: c_uint,
+};
+
+const SockAddrIn = extern struct {
+    family: c.sa_family_t,
+    port: [2]u8, // network byte order, explicit
+    addr: [4]u8, // network byte order, explicit
+    zero: [8]u8,
+};
+
+const SockAddrUn = extern struct {
+    family: c.sa_family_t,
+    path: [108]u8,
+};
+
+pub fn errnoNow() c_int {
+    return std.c._errno().*;
+}
+
+// ---------------------------------------------------------------------------
+// time
+// ---------------------------------------------------------------------------
+
+/// Milliseconds on CLOCK_MONOTONIC. The target has no RTC, so only monotonic
+/// time may be used for deadlines and expiry.
+///
+/// std.c/std.posix are used instead of the Mbed TLS @cImport for these: the
+/// cimport leaves kernel structs opaque on some ABIs (MIPS), and the point is a
+/// correct timespec layout, not fewer imports.
+pub fn monotonicMs() u64 {
+    var ts = std.mem.zeroes(std.c.timespec);
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    const sec: u64 = @intCast(if (ts.sec < 0) 0 else ts.sec);
+    const nsec: u64 = @intCast(if (ts.nsec < 0) 0 else ts.nsec);
+    return sec *% 1000 + nsec / 1_000_000;
+}
+
+pub fn sleepMs(ms: u64) void {
+    var ts = std.mem.zeroes(std.c.timespec);
+    ts.sec = @intCast(@min(ms / 1000, std.math.maxInt(i64)));
+    ts.nsec = @intCast((ms % 1000) * 1_000_000);
+    while (std.c.nanosleep(&ts, &ts) != 0 and errnoNow() == c.EINTR) {}
+}
+
+// ---------------------------------------------------------------------------
+// directories
+// ---------------------------------------------------------------------------
+
+const c_dir = @cImport({
+    @cInclude("dirent.h");
+});
+
+/// Prefix of musl's `struct dirent`: ino_t, off_t, unsigned short d_reclen,
+/// unsigned char d_type, then d_name. On both shipped ABIs (x86_64 and
+/// mips-musl) that header is 19 bytes. It is derived here instead of hardcoded
+/// so a wrong assumption becomes a compile-time or runtime failure rather than
+/// silent garbage names: `name_offset` is checked against every record.
+const dirent_name_offset = @offsetOf(std.os.linux.dirent64, "name");
+
+extern "c" fn opendir(path: [*:0]const u8) ?*anyopaque;
+extern "c" fn readdir(dp: *anyopaque) ?[*]u8;
+extern "c" fn closedir(dp: *anyopaque) c_int;
+
+/// Directory listing through libc readdir().
+///
+/// This is the one place the manager uses the libc directory API, and it is
+/// deliberate: hand-parsing getdents output means hardcoding a per-ABI dirent
+/// layout, and the raw syscall wrapper is not usable on 32-bit MIPS. readdir
+/// returns one record at a time and libc owns the buffer.
+pub const Dir = struct {
+    dp: *anyopaque,
+
+    pub fn open(path: []const u8) ?Dir {
+        const pz = pathZ(path);
+        if (!pz.ok) return null;
+        const dp = opendir(pz.constPtr()) orelse return null;
+        return .{ .dp = dp };
+    }
+
+    /// Next entry name, valid until the next call or close. "." and ".." are
+    /// returned; callers filter. A record whose declared length cannot hold a
+    /// name ends the scan rather than being misread.
+    pub fn next(self: *Dir) ?[]const u8 {
+        const ent = readdir(self.dp) orelse return null;
+        const off = @offsetOf(std.os.linux.dirent64, "reclen");
+        const reclen = std.mem.readInt(u16, @ptrCast(ent + off), @import("builtin").target.cpu.arch.endian());
+        if (reclen <= dirent_name_offset) return null;
+        return std.mem.sliceTo(ent + dirent_name_offset, 0);
+    }
+
+    pub fn close(self: *Dir) void {
+        _ = closedir(self.dp);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// files
+// ---------------------------------------------------------------------------
+
+pub const ReadFileError = error{ NotFound, TooLarge, Io };
+
+/// Read at most dst.len bytes from a regular file, refusing to truncate. Used for
+/// small proc files and for the managed key file, where a partial read would be a
+/// wrong answer rather than a slow one.
+pub fn readBounded(fd: Fd, dst: []u8) ReadFileError!usize {
+    var total: usize = 0;
+    while (true) {
+        if (total >= dst.len) return error.TooLarge;
+        const r = std.posix.read(fd, dst[total..]) catch return error.Io;
+        if (r == 0) break;
+        total += r;
+    }
+    return total;
+}
+
+/// Read at most dst.len bytes; refuse larger files instead of truncating silently.
+pub fn readSmallFile(path: []const u8, dst: []u8) ReadFileError![]const u8 {
+    const fd = openRead(path) catch return error.NotFound;
+    defer _ = std.os.linux.close(fd);
+    const total = try readBounded(fd, dst);
+    return dst[0..total];
+}
+
+pub fn openRead(path: []const u8) !Fd {
+    return std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+}
+
+/// Number of lines in a regular file, or null when it is absent, oversize or
+/// unreadable. Bounded by `dst`, which is the manager's own key file limit.
+pub fn countLines(path: []const u8, dst: []u8) ?usize {
+    const text = readSmallFile(path, dst) catch return null;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0 or t[0] == '#') continue;
+        n += 1;
+    }
+    return n;
+}
+
+/// True when `path` yields data on the first read: the witness test for the
+/// managed key file. Directories fail the read (EISDIR) and a zero-length file
+/// proves nothing, so both answer false.
+pub fn regularFile(path: []const u8, dst: []u8) bool {
+    const fd = openRead(path) catch return false;
+    defer _ = std.os.linux.close(fd);
+    const n = std.posix.read(fd, dst) catch return false;
+    return n > 0;
+}
+
+/// Create/replace with mode 0644 — only for deliberately public output (the
+/// exported device certificate), never for keys, state or logs.
+pub fn openWritePublic(path: []const u8) !Fd {
+    return std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+}
+
+/// Create (or replace) a file with mode 0600 and write the whole buffer.
+/// Used for state, keys and certificates: never group/world readable.
+pub fn writePrivateFile(path: []const u8, bytes: []const u8) !void {
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    errdefer _ = std.os.linux.close(fd);
+    try writeAll(fd, bytes);
+    if (std.os.linux.fsync(fd) != 0) return error.Io;
+    _ = std.os.linux.close(fd);
+    // Re-assert the mode: an existing file keeps its old mode on O_TRUNC.
+    if (c.chmod(pathZ(path).constPtr(), 0o600) != 0) return error.Io;
+    syncDirFor(path);
+}
+
+/// Atomic replacement: write a sibling with 0600, fsync, rename, fsync dir.
+pub fn writePrivateFileAtomic(dir: []const u8, path: []const u8, bytes: []const u8) !void {
+    var tmp: [512]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp, "{s}/.{s}.new", .{ dir, baseName(path) }) catch return error.NameTooLong;
+    const tmp_z = pathZ(tmp_path);
+    if (!tmp_z.ok) return error.NameTooLong;
+    try writePrivateFile(tmp_path, bytes);
+    if (c.rename(tmp_z.constPtr(), pathZ(path).constPtr()) != 0) {
+        _ = c.unlink(tmp_z.constPtr());
+        return error.Io;
+    }
+    syncDirFor(path);
+}
+
+pub fn syncDirFor(path: []const u8) void {
+    const dir = dirName(path) catch return;
+    if (std.posix.openat(std.posix.AT.FDCWD, dir, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+        _ = std.os.linux.fsync(fd);
+        _ = std.os.linux.close(fd);
+    } else |_| {}
+}
+
+pub fn mkdirPrivate(path: []const u8) !void {
+    if (c.mkdir(pathZ(path).constPtr(), 0o700) == 0) return;
+    if (errnoNow() == c.EEXIST) return;
+    return error.Io;
+}
+
+pub fn chmodPrivate(path: []const u8) !void {
+    if (c.chmod(pathZ(path).constPtr(), 0o600) != 0) return error.Io;
+}
+
+/// Fixed-argv diagnostics. Every element comes from compile-time constants, so
+/// echoing the command leaks nothing the operator did not configure, and the
+/// operator can see what a dry run would do instead of trusting a label.
+pub fn logExec(argv: [*:null]const ?[*:0]const u8) void {
+    var buf: [256]u8 = undefined;
+    const prefix = "helper: exec";
+    @memcpy(buf[0..prefix.len], prefix);
+    var n: usize = prefix.len;
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const arg = argv[i] orelse break;
+        const text = std.mem.sliceTo(arg, 0);
+        if (n + text.len + 2 > buf.len) break;
+        buf[n] = ' ';
+        n += 1;
+        @memcpy(buf[n .. n + text.len], text);
+        n += text.len;
+    }
+    buf[n] = '\n';
+    writeAll(stderr, buf[0 .. n + 1]) catch {};
+}
+
+pub fn baseName(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| return path[i + 1 ..];
+    return path;
+}
+
+pub const JoinError = error{BadPath};
+
+/// Join a directory and a single file name. Refuses separators in the name so a
+/// parsed value can never become a path.
+pub fn joinInto(dst: []u8, dir: []const u8, name: []const u8) JoinError![]const u8 {
+    if (dir.len == 0 or name.len == 0) return error.BadPath;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return error.BadPath;
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return error.BadPath;
+    if (std.mem.endsWith(u8, dir, "/")) {
+        return std.fmt.bufPrint(dst, "{s}{s}", .{ dir, name }) catch error.BadPath;
+    }
+    return std.fmt.bufPrint(dst, "{s}/{s}", .{ dir, name }) catch error.BadPath;
+}
+
+pub fn remove(path: []const u8) void {
+    const pz = pathZ(path);
+    if (!pz.ok) return;
+    _ = std.os.linux.unlink(pz.constPtr());
+}
+
+pub fn dirName(path: []const u8) ![]const u8 {
+    const i = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.NameTooLong;
+    if (i == 0) return "/";
+    return path[0..i];
+}
+
+/// Stack-allocated NUL-terminated copy of a path, bounded like everything else.
+pub const PathZ = struct {
+    buf: [512]u8 = [_]u8{0} ** 512,
+    len: usize = 0,
+    ok: bool = false,
+
+    pub fn constPtr(self: *const PathZ) [*:0]const u8 {
+        return @as([*:0]const u8, @ptrCast(&self.buf));
+    }
+};
+
+pub fn pathZ(text: []const u8) PathZ {
+    var p: PathZ = .{};
+    if (text.len == 0 or text.len >= p.buf.len) return p;
+    @memcpy(p.buf[0..text.len], text);
+    p.buf[text.len] = 0;
+    p.len = text.len;
+    p.ok = true;
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// descriptors
+// ---------------------------------------------------------------------------
+
+pub fn writeAll(fd: Fd, bytes: []const u8) !void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.os.linux.write(fd, bytes[off..].ptr, bytes.len - off);
+        const r: isize = @bitCast(n);
+        if (r < 0) {
+            if (-r == c.EINTR) continue;
+            return error.Io;
+        }
+        if (r == 0) return error.Io;
+        off += @intCast(r);
+    }
+}
+
+/// Filesystem space via statvfs.
+///
+/// The struct is declared here rather than taken from the C import because Zig
+/// leaves musl's stat types opaque on MIPS, which is exactly the target this has
+/// to work on. The declaration follows musl (`unsigned long` words, `fsblkcnt_t`
+/// counters, 64-bit counters where a word is 32 bits) and was checked against
+/// `df` on x86_64 and under qemu-mips: f_bsize, f_blocks and f_bavail come out
+/// identical on both. Only those three fields are read.
+const Statvfs = extern struct {
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: BlkCnt,
+    f_bfree: BlkCnt,
+    f_bavail: BlkCnt,
+    f_files: BlkCnt,
+    f_ffree: BlkCnt,
+    f_favail: BlkCnt,
+    f_fsid: c_ulong,
+    f_flag: c_ulong,
+    f_namemax: c_ulong,
+    f_reserved: [6]c_int,
+};
+
+/// musl widens the block counters to 64-bit on ABIs whose word is 32-bit.
+const BlkCnt = if (@bitSizeOf(usize) == 64) c_ulong else u64;
+
+extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
+
+pub const Space = struct { free: u64, total: u64 };
+
+/// Free space on the filesystem holding `path`. On the device this is the
+/// writable overlay, which is what runs out first.
+pub fn statfsSpace(path: []const u8) ?Space {
+    const pz = pathZ(path);
+    if (!pz.ok) return null;
+    var st: Statvfs = undefined;
+    if (statvfs(pz.constPtr(), &st) != 0) return null;
+    const bsize: u64 = @intCast(if (st.f_bsize == 0) 1 else st.f_bsize);
+    const free: u64 = @intCast(st.f_bavail);
+    const total: u64 = @intCast(st.f_blocks);
+    return .{ .free = free *% bsize, .total = total *% bsize };
+}
+
+pub const PollResult = struct {
+    readable: bool = false,
+    writable: bool = false,
+    error_: bool = false,
+    hangup: bool = false,
+    timeout: bool = false,
+};
+
+/// readlink into `buf`; null on any error (the helper's peer-executable check
+/// must fail closed rather than guess).
+pub fn readlinkInto(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const n = c.readlink(path, buf.ptr, buf.len);
+    if (n < 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+pub fn poll(fd: Fd, want_read: bool, want_write: bool, timeout_ms: u64) PollResult {
+    var events: c_short = 0;
+    if (want_read) events |= c.POLLIN;
+    if (want_write) events |= c.POLLOUT;
+    var pfd = c.struct_pollfd{
+        .fd = fd,
+        .events = events,
+        .revents = 0,
+    };
+    const r = c.poll(&pfd, 1, @intCast(@min(timeout_ms, 2_000_000_000)));
+    if (r < 0) return .{ .error_ = true };
+    if (r == 0) return .{ .timeout = true };
+    return .{
+        .readable = pfd.revents & c.POLLIN != 0,
+        .writable = pfd.revents & c.POLLOUT != 0,
+        .error_ = pfd.revents & c.POLLERR != 0,
+        .hangup = pfd.revents & c.POLLHUP != 0,
+    };
+}
+
+pub const IoError = error{ WouldBlock, Closed, Io };
+
+pub fn recvSome(fd: Fd, buf: []u8, deadline_ms: u64) IoError!usize {
+    while (true) {
+        const now = monotonicMs();
+        if (now >= deadline_ms) return error.Io;
+        const wait = deadline_ms - now;
+        const pr = poll(fd, true, false, @min(wait, 1000));
+        if (pr.timeout) continue;
+        if (pr.error_) return error.Io;
+        const n = c.recv(fd, buf.ptr, buf.len, c.MSG_DONTWAIT);
+        if (n < 0) {
+            const e = errnoNow();
+            if (e == c.EAGAIN or e == c.EWOULDBLOCK or e == c.EINTR) continue;
+            return error.Io;
+        }
+        if (n == 0) return error.Closed;
+        return @intCast(n);
+    }
+}
+
+pub fn sendAll(fd: Fd, bytes: []const u8, deadline_ms: u64) IoError!void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const now = monotonicMs();
+        if (now >= deadline_ms) return error.Io;
+        const pr = poll(fd, false, true, @min(deadline_ms - now, 1000));
+        if (pr.timeout) continue;
+        if (pr.error_) return error.Io;
+        const n = c.send(fd, bytes[off..].ptr, bytes.len - off, c.MSG_NOSIGNAL);
+        if (n < 0) {
+            const e = errnoNow();
+            if (e == c.EAGAIN or e == c.EWOULDBLOCK or e == c.EINTR) continue;
+            return error.Io;
+        }
+        off += @intCast(n);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sockets
+// ---------------------------------------------------------------------------
+
+pub const BindError = error{ BadAddress, Io, NameTooLong };
+
+/// Parse a dotted-quad into 4 network-order octets. No DNS: the manager never
+/// resolves names (getaddrinfo would add a network-facing parser).
+pub fn parseIpv4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = .{ 0, 0, 0, 0 };
+    var i: usize = 0;
+    var part: usize = 0;
+    var val: u16 = 0;
+    var digits: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch >= '0' and ch <= '9') {
+            val = val * 10 + (ch - '0');
+            digits += 1;
+            if (val > 255 or digits > 3) return null;
+        } else if (ch == '.') {
+            if (digits == 0 or part == 3) return null;
+            out[part] = @intCast(val);
+            part += 1;
+            val = 0;
+            digits = 0;
+        } else return null;
+    }
+    if (part != 3 or digits == 0) return null;
+    out[3] = @intCast(val);
+    return out;
+}
+
+pub fn formatIpv4(dst: []u8, octets: [4]u8) ?[]const u8 {
+    var tmp: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] }) catch return null;
+    if (dst.len < s.len) return null;
+    @memcpy(dst[0..s.len], s);
+    return dst[0..s.len];
+}
+
+/// True when the Host header value is a literal IPv4 address (with or without a
+/// port). Used by the Host policy: literal addresses are allowed because DNS
+/// rebinding needs a name.
+pub fn isIpv4Literal(host: []const u8) bool {
+    const h = stripPort(host) orelse return false;
+    return parseIpv4(h) != null;
+}
+
+pub fn stripPort(host: []const u8) ?[]const u8 {
+    // Only IPv4 literals and names here: no IPv6 bracket parsing in M2 (the
+    // manager binds AF_INET only), so the first ':' delimits the port.
+    if (host.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, host, ':')) |i| return host[0..i];
+    return host;
+}
+
+/// AF_INET listener. Port 0 lets the kernel choose (used by tests); the bound
+/// port is returned.
+pub fn listenTcp(address: []const u8, port: u16, backlog: u32) struct { fd: Fd, port: u16 } {
+    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (fd < 0) return .{ .fd = invalid_fd, .port = 0 };
+    var one: c_int = 1;
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
+
+    var addr = SockAddrIn{
+        .family = @intCast(c.AF_INET),
+        .port = .{ 0, 0 },
+        .addr = .{ 0, 0, 0, 0 },
+        .zero = .{0} ** 8,
+    };
+    std.mem.writeInt(u16, &addr.port, port, .big);
+    if (address.len == 0 or std.mem.eql(u8, address, "0.0.0.0")) {
+        addr.addr = .{ 0, 0, 0, 0 }; // INADDR_ANY
+    } else if (parseIpv4(address)) |v| {
+        addr.addr = v;
+    } else {
+        _ = std.os.linux.close(fd);
+        return .{ .fd = invalid_fd, .port = 0 };
+    }
+
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(SockAddrIn)) != 0) {
+        _ = std.os.linux.close(fd);
+        return .{ .fd = invalid_fd, .port = 0 };
+    }
+    if (c.listen(fd, @intCast(backlog)) != 0) {
+        _ = std.os.linux.close(fd);
+        return .{ .fd = invalid_fd, .port = 0 };
+    }
+    var bound: SockAddrIn = undefined;
+    var len: c.socklen_t = @sizeOf(SockAddrIn);
+    if (c.getsockname(fd, @ptrCast(&bound), &len) == 0) {
+        return .{ .fd = fd, .port = std.mem.readInt(u16, &bound.port, .big) };
+    }
+    return .{ .fd = fd, .port = port };
+}
+
+/// Connect an AF_INET stream socket, honouring `timeout_ms` for the handshake.
+/// Only used by the test client (tls-probe): the manager itself never connects
+/// out, which keeps its attack surface to the listener.
+pub fn connectTcp(address: []const u8, port: u16, timeout_ms: u64) ?Fd {
+    const octets = parseIpv4(address) orelse return null; // no DNS by design
+    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (fd < 0) return null;
+    var addr = SockAddrIn{
+        .family = @intCast(c.AF_INET),
+        .port = .{ 0, 0 },
+        .addr = octets,
+        .zero = .{0} ** 8,
+    };
+    std.mem.writeInt(u16, &addr.port, port, .big);
+
+    // Non-blocking connect, then poll for writability and read SO_ERROR. No
+    // blocking wait that a dead listener could turn into a hang.
+    var flags: c_int = c.fcntl(fd, c.F_GETFL, @as(c_int, 0));
+    _ = c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK);
+    const r = c.connect(fd, @ptrCast(&addr), @sizeOf(SockAddrIn));
+    if (r != 0) {
+        const e = errnoNow();
+        if (e != c.EINPROGRESS and e != c.EWOULDBLOCK) {
+            closeFd(fd);
+            return null;
+        }
+        const pr = poll(fd, false, true, timeout_ms);
+        if (!pr.writable) {
+            closeFd(fd);
+            return null;
+        }
+        var err: c_int = 0;
+        var len: c.socklen_t = @sizeOf(c_int);
+        if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, &err, &len) != 0 or err != 0) {
+            closeFd(fd);
+            return null;
+        }
+    }
+    flags = c.fcntl(fd, c.F_GETFL, @as(c_int, 0));
+    _ = c.fcntl(fd, c.F_SETFL, flags & ~c.O_NONBLOCK);
+    return fd;
+}
+
+pub fn listenUnix(path: []const u8, backlog: u32) BindError!Fd {
+    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
+    if (fd < 0) return error.Io;
+    const pz = pathZ(path);
+    if (!pz.ok) {
+        _ = std.os.linux.close(fd);
+        return error.NameTooLong;
+    }
+    var addr: SockAddrUn = .{ .family = @intCast(c.AF_UNIX), .path = [_]u8{0} ** 108 };
+    @memcpy(addr.path[0..path.len], path);
+
+    // A stale socket from a crashed helper would otherwise block startup. Only
+    // ever unlinking the operator-configured path, never a parsed value.
+    _ = c.unlink(pz.constPtr());
+
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(SockAddrUn)) != 0) {
+        _ = std.os.linux.close(fd);
+        return error.Io;
+    }
+    if (c.chmod(pz.constPtr(), 0o660) != 0) {
+        _ = std.os.linux.close(fd);
+        return error.Io;
+    }
+    if (c.listen(fd, @intCast(backlog)) != 0) {
+        _ = std.os.linux.close(fd);
+        return error.Io;
+    }
+    return fd;
+}
+
+pub const AcceptError = error{ WouldBlock, Io };
+
+pub fn accept(fd: Fd, timeout_ms: u64) AcceptError!Fd {
+    const deadline = monotonicMs() +% timeout_ms;
+    while (true) {
+        const now = monotonicMs();
+        if (now >= deadline) return error.WouldBlock;
+        const pr = poll(fd, true, false, @min(deadline - now, 1000));
+        if (pr.timeout) continue;
+        if (pr.error_) return error.Io;
+        const client = c.accept(fd, null, null);
+        if (client < 0) {
+            const e = errnoNow();
+            if (e == c.EAGAIN or e == c.EWOULDBLOCK or e == c.EINTR) continue;
+            return error.Io;
+        }
+        return client;
+    }
+}
+
+pub fn peerCred(fd: Fd) ?Cred {
+    var cred = Cred{ .pid = 0, .uid = 0, .gid = 0 };
+    var len: c.socklen_t = @sizeOf(Cred);
+    if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_PEERCRED, &cred, &len) != 0) return null;
+    if (len < @sizeOf(Cred)) return null;
+    return cred;
+}
+
+pub fn closeFd(fd: Fd) void {
+    _ = std.os.linux.close(fd);
+}
+
+pub fn pidSelf() c_int {
+    return std.c.getpid();
+}
+
+pub fn uidSelf() u32 {
+    return std.c.getuid();
+}
+
+// ---------------------------------------------------------------------------
+// process helpers (privileged helper only; argv always compile-time fixed)
+// ---------------------------------------------------------------------------
+
+/// fork + execve with a fixed, NUL-terminated argv. No shell, no string
+/// construction, empty environment. Returns the wait status, or null when the
+/// child had to be killed after `timeout_ms`.
+pub fn runFixed(argv: [*:null]const ?[*:0]const u8, timeout_ms: u64) ?u32 {
+    const path = argv[0] orelse return null;
+    var envp = [_:null]?[*:0]const u8{null};
+    const pid_raw = std.os.linux.fork();
+    const pid: i32 = @bitCast(@as(u32, @truncate(pid_raw)));
+    if (pid <= 0) return null;
+    if (pid == 0) {
+        // Child: no buffered I/O, no cleanup. execve failing exits 127, which the
+        // parent reports as a generic error without echoing the path.
+        _ = std.os.linux.execve(path, argv, &envp);
+        std.os.linux.exit_group(127);
+    }
+    const deadline = monotonicMs() +% timeout_ms;
+    while (monotonicMs() < deadline) {
+        var status: u32 = 0;
+        const w = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
+        const wr: i32 = @bitCast(@as(u32, @truncate(w)));
+        if (wr == pid) return status;
+        if (wr < 0) return null;
+        sleepMs(20);
+    }
+    _ = std.os.linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    _ = std.os.linux.waitpid(pid, &status, 0);
+    return null;
+}
+
+/// True when a wait status means "exited normally with code 0".
+pub fn exitOk(status: u32) bool {
+    const raw: u16 = @truncate(status);
+    // WIFEXITED: low 7 bits of the flags byte are zero; WEXITSTATUS: high byte.
+    if ((raw & 0x7f) != 0) return false;
+    return (raw >> 8) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// logging: fixed prefixes plus numbers/hex the manager produced itself.
+// Never log request-controlled strings, credentials or tokens.
+// ---------------------------------------------------------------------------
+
+const stderr: Fd = 2;
+
+pub fn logMsg(tag: []const u8, msg: []const u8) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s}: {s}\n", .{ tag, msg }) catch return;
+    writeAll(stderr, line) catch {};
+}
+
+pub fn logNum(tag: []const u8, msg: []const u8, value: i64) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s}: {s}={d}\n", .{ tag, msg, value }) catch return;
+    writeAll(stderr, line) catch {};
+}
+
+pub fn logCode(tag: []const u8, msg: []const u8, code: i32) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s}: {s} (-0x{x:0>4})\n", .{ tag, msg, @as(u32, @bitCast(-code)) }) catch return;
+    writeAll(stderr, line) catch {};
+}
+
+pub fn logHex(tag: []const u8, msg: []const u8, bytes: []const u8) void {
+    var buf: [256]u8 = undefined;
+    var hex: [48]u8 = undefined;
+    const shown = if (bytes.len > 24) bytes[0..24] else bytes;
+    const h = @import("ct.zig").hexEncode(&hex, shown) catch return;
+    const line = std.fmt.bufPrint(&buf, "{s}: {s} {s}\n", .{ tag, msg, h }) catch return;
+    writeAll(stderr, line) catch {};
+}
+
+test "ipv4 parse and format" {
+    const v = parseIpv4("192.168.4.1").?;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("192.168.4.1", formatIpv4(&buf, v).?);
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4("192.168.4"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4("256.0.0.1"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4("1.2.3.4.5"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4("1.2.3.a"));
+    try std.testing.expect(isIpv4Literal("192.168.4.1:8443"));
+    try std.testing.expect(!isIpv4Literal("attacker.example"));
+    try std.testing.expectEqualStrings("evil.example", stripPort("evil.example:8443").?);
+}

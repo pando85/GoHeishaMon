@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoHeishaMon — Access</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script>
+</head>
+<body data-page="access">
+<header>
+  <h1>GoHeishaMon</h1>
+  <span class="meta" id="who">checking session…</span>
+  <span class="meta">manager <span id="version">unknown</span></span>
+</header>
+<nav>
+  <a href="/status">Status</a>
+  <a href="/access" aria-current="page">Access</a>
+  <a href="/network">Network</a>
+  <a href="/mqtt">MQTT</a>
+  <a href="/update">Update</a>
+</nav>
+<main>
+  <p class="msg" id="session-note"></p>
+
+  <section class="card" id="login">
+    <h2>Sign in</h2>
+    <form id="login-form" autocomplete="off">
+      <label>Administrator password
+        <input name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+    <p class="msg" id="login-note"></p>
+  </section>
+
+  <div id="panel" hidden>
+    <section class="card">
+      <h2>Administrator password</h2>
+      <form id="password-form" autocomplete="off">
+        <label>Current password
+          <input name="current_password" type="password" autocomplete="current-password" maxlength="128" required>
+        </label>
+        <label>New password
+          <input name="new_password" type="password" autocomplete="new-password" maxlength="128" required>
+        </label>
+        <label>Repeat new password
+          <input name="confirm_password" type="password" autocomplete="new-password" maxlength="128" required>
+        </label>
+        <button type="submit">Change password</button>
+      </form>
+      <p class="msg" id="password-note">At least 12 characters, not your device ID. Changing it signs every session out.</p>
+    </section>
+
+    <section class="card">
+      <h2>SSH keys (key-only recovery access)</h2>
+      <ul id="keys"><li>loading…</li></ul>
+      <form id="add-key-form">
+        <label>Public key line
+          <textarea name="key" spellcheck="false" placeholder="ssh-ed25519 AAAAC3Nza… owner@laptop"></textarea>
+        </label>
+        <button type="submit">Add key</button>
+      </form>
+      <p class="msg" id="keys-note">Only whole public-key lines are accepted. Keys are stored 0600 on the device; installing them for the SSH server runs through the privileged helper.</p>
+      <div class="row">
+        <form id="apply-keys-form"><button type="submit">Install key file</button></form>
+        <form id="ssh-start-form"><button type="submit">Start SSH</button></form>
+        <form id="ssh-stop-form"><button type="submit">Stop SSH</button></form>
+      </div>
+      <p class="msg">These three actions take no arguments: the helper runs one fixed command per action (copy the managed key file, then start or stop the SSH server). SSH stays key-only — password authentication is not enabled by any action on this page.</p>
+    </section>
+
+    <section class="card">
+      <h2>HTTPS certificate</h2>
+      <p class="msg">The device certificate is self-signed and bound to this device ID. Export it, check its SHA-256 fingerprint against the value on the Status page, then import it as a trusted certificate on your laptop.</p>
+      <div class="row"><button type="button" id="export-cert">Download certificate</button></div>
+      <p class="msg">Enrollment over HTTPS is not part of M2, so there is no ACME or CA to update. A compromised key means physical re-enrollment.</p>
+    </section>
+
+    <section class="card">
+      <h2>Recovery</h2>
+      <p class="stub">Lost access? There is no network reset path, by design.</p>
+      <ol class="steps">
+        <li>Use SSH with an authorized key: <code>ssh -i /path/to/id_ed25519 root@goheishamon.local</code>. Password authentication is disabled; only listed keys get in.</li>
+        <li>Lost the web password but have a key: sign in over SSH and run <code>goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace</code> with a fresh bundle. The flag is required because the operation overwrites the existing credential and clears every session; there is no remote equivalent. Then apply the new key list with <code>goheishamon-manager helper-call --op install-ssh-keys</code>.</li>
+        <li>Lost both: create a USB enrollment bundle on a workstation (text file, one <code>admin_password=</code> and/or <code>ssh_key=</code> line per secret) and insert it while holding the physical recovery gesture. Physical possession is the trust boundary.</li>
+        <li>Bricked application or full overlay: the immutable recovery side boots independently (M1) and the USB recovery runbook applies. The manager binary is not needed for that path.</li>
+      </ol>
+      <p class="msg">The exact on-device commands depend on your base image; the device prints them on its serial console during enrollment.</p>
+    </section>
+  </div>
+</main>
+<footer>Nothing on this page is stored by the browser. The session cookie is HttpOnly, SameSite=Strict and Secure; the CSRF token is delivered only through the authenticated API.</footer>
+</body>
+</html>

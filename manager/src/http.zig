@@ -1,0 +1,492 @@
+//! Bounded HTTP/1.1 request parsing and response writing.
+//!
+//! Everything is parsed in place inside fixed caller-provided buffers: no heap,
+//! no allocations, hard caps on every count and length (docs/device-management.md
+//! "Bound request bodies, headers, upload sizes, concurrent connections and
+//! idle/read timeouts"). Deliberately unsupported and rejected: chunked transfer
+//! encoding, bare-LF line endings, obs-fold continuations, absolute-form targets,
+//! HTTP/1.0, trailers, more than one Content-Length.
+
+const std = @import("std");
+const app = @import("app.zig");
+const ct = @import("ct.zig");
+
+pub const Method = enum { get, post, head, options };
+
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const Error = error{
+    BadRequest,
+    TooLarge,
+    UnsupportedMethod,
+    UnsupportedVersion,
+    UnsupportedEncoding,
+    TargetTooLong,
+    DuplicateHeader,
+};
+
+pub const Request = struct {
+    method: Method = .get,
+    target: []const u8 = "",
+    /// Path part of the target, percent-decoding NOT applied (the manager has no
+    /// dynamic paths, so any percent escape is a mismatch).
+    path: []const u8 = "",
+    query: []const u8 = "",
+    headers: [app.max_headers]Header = [_]Header{.{ .name = "", .value = "" }} ** app.max_headers,
+    header_count: usize = 0,
+    body: []const u8 = "",
+    content_length: usize = 0,
+
+    pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
+        for (self.headers[0..self.header_count]) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+
+    /// Exactly one occurrence of `name`, else null (duplicates are rejected by
+    /// parse for the few headers that must be unique).
+    pub fn cookie(self: *const Request, name: []const u8) ?[]const u8 {
+        const raw = self.header("cookie") orelse return null;
+        return findCookie(raw, name);
+    }
+
+    pub fn host(self: *const Request) ?[]const u8 {
+        return self.header("host");
+    }
+};
+
+pub fn findCookie(raw: []const u8, name: []const u8) ?[]const u8 {
+    var rest = raw;
+    while (rest.len > 0) {
+        const semi = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+        var pair = rest[0..semi];
+        pair = std.mem.trim(u8, pair, " \t");
+        if (std.mem.startsWith(u8, pair, name)) {
+            const after = pair[name.len..];
+            if (after.len > 0 and after[0] == '=') {
+                const v = std.mem.trim(u8, after[1..], " \t");
+                if (v.len > 0) return v;
+            }
+        }
+        if (semi >= rest.len) break;
+        rest = rest[semi + 1 ..];
+    }
+    return null;
+}
+
+fn methodOf(text: []const u8) ?Method {
+    if (std.mem.eql(u8, text, "GET")) return .get;
+    if (std.mem.eql(u8, text, "POST")) return .post;
+    if (std.mem.eql(u8, text, "HEAD")) return .head;
+    if (std.mem.eql(u8, text, "OPTIONS")) return .options;
+    return null;
+}
+
+fn isTokenChar(ch: u8) bool {
+    return switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.', '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '^' | '`' | '|' | '~' => true,
+        else => false,
+    };
+}
+
+/// RFC 3986 unreserved plus the sub-delimiters and structural characters a
+/// same-origin redirect target may legitimately contain. Written as an explicit
+/// set instead of a switch prong list: a duplicated character in a switch is a
+/// compile error, and this form is easier to audit.
+fn isSafeTargetByte(ch: u8) bool {
+    if (ch >= 'a' and ch <= 'z') return true;
+    if (ch >= 'A' and ch <= 'Z') return true;
+    if (ch >= '0' and ch <= '9') return true;
+    const extra = "-_.~%/?=&:@+,;!$()*'";
+    return std.mem.indexOfScalar(u8, extra, ch) != null;
+}
+
+/// Parse the request head from buf[0..n]. buf must contain the full head
+/// (including the terminating blank line) and the body afterwards.
+pub fn parseHead(buf: []const u8, body: []const u8) Error!Request {
+    var req = Request{ .body = body };
+
+    const sep = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return Error.BadRequest;
+    const head = buf[0 .. sep + 2]; // keep the final CRLF so splitting is uniform
+    if (head.len > app.max_head_bytes) return Error.TooLarge;
+
+    var it = std.mem.splitScalar(u8, head, '\n');
+    const line0 = std.mem.trim(u8, it.first(), "\r");
+    if (line0.len == 0) return Error.BadRequest;
+
+    // request line
+    const sp1 = std.mem.indexOfScalar(u8, line0, ' ') orelse return Error.BadRequest;
+    const mtxt = line0[0..sp1];
+    const rest1 = line0[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, rest1, ' ') orelse return Error.BadRequest;
+    const target = rest1[0..sp2];
+    const version = rest1[sp2 + 1 ..];
+
+    req.method = methodOf(mtxt) orelse return Error.UnsupportedMethod;
+    if (!std.mem.eql(u8, version, "HTTP/1.1")) return Error.UnsupportedVersion;
+    if (target.len == 0 or target.len > app.max_target_bytes) return Error.TargetTooLong;
+    if (target[0] != '/') return Error.BadRequest; // no absolute-form, no '*-form'
+    for (target) |ch| {
+        if (!isSafeTargetByte(ch)) return Error.BadRequest;
+    }
+    if (std.mem.indexOf(u8, target, "//") != null) return Error.BadRequest;
+    if (std.mem.indexOf(u8, target, "/./") != null or std.mem.indexOf(u8, target, "/../") != null) return Error.BadRequest;
+    if (std.mem.indexOfScalar(u8, target, '%') != null) return Error.BadRequest; // no encoded paths in M2
+    req.target = target;
+    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+        req.path = target[0..q];
+        req.query = target[q + 1 ..];
+    } else {
+        req.path = target;
+    }
+
+    // headers
+    var first = true;
+    while (it.next()) |raw| {
+        if (first) {
+            // The first element after the request line is the rest of the head;
+            // the sentinel blank line ends the loop.
+            first = false;
+        }
+        const line = std.mem.trim(u8, raw, "\r");
+        if (line.len == 0) break;
+        if (req.header_count >= app.max_headers) return Error.TooLarge;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return Error.BadRequest;
+        const name = line[0..colon];
+        if (name.len == 0 or name.len > 64) return Error.BadRequest;
+        for (name) |ch| {
+            if (!isTokenChar(ch)) return Error.BadRequest;
+        }
+        var value = line[colon + 1 ..];
+        if (value.len > app.max_header_value) return Error.TooLarge;
+        value = std.mem.trim(u8, value, " \t");
+        for (value) |ch| {
+            if (ch < 0x20 and ch != '\t') return Error.BadRequest;
+            if (ch == 0x7f) return Error.BadRequest;
+        }
+        // Reject duplicates of the headers with security meaning.
+        if (std.ascii.eqlIgnoreCase(name, "content-length") or
+            std.ascii.eqlIgnoreCase(name, "host") or
+            std.ascii.eqlIgnoreCase(name, "origin") or
+            std.ascii.eqlIgnoreCase(name, "cookie") or
+            std.ascii.eqlIgnoreCase(name, "x-csrf-token") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+            std.ascii.eqlIgnoreCase(name, "authorization"))
+        {
+            for (req.headers[0..req.header_count]) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing.name, name)) return Error.DuplicateHeader;
+            }
+        }
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return Error.UnsupportedEncoding;
+        req.headers[req.header_count] = .{ .name = name, .value = value };
+        req.header_count += 1;
+    }
+
+    if (req.header("host") == null) return Error.BadRequest;
+
+    if (req.header("content-length")) |cl_txt| {
+        const v = ct.parseU64Strict(cl_txt, app.max_body_bytes) orelse return Error.BadRequest;
+        req.content_length = @intCast(v);
+    }
+    return req;
+}
+
+/// True when the buffer holds a complete head, with bounds enforced.
+pub fn headComplete(buf: []const u8) bool {
+    if (buf.len > app.max_head_bytes) return false;
+    return std.mem.indexOf(u8, buf, "\r\n\r\n") != null;
+}
+
+pub const QueryField = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Form / query decoding.
+///
+/// There is deliberately no `parseForm(dst, src)` variant: decoded names and
+/// values need storage that outlives the call, and per-field stack buffers are
+/// how a parser ends up returning slices of a dead frame. `FieldSink` decodes
+/// everything into one caller-owned buffer (api.zig passes a per-connection
+/// static array), so the returned slices stay valid for the request.
+pub const FieldSink = struct {
+    buf: []u8,
+    used: usize = 0,
+
+    pub fn init(buf: []u8) FieldSink {
+        return .{ .buf = buf };
+    }
+
+    /// Decode all pairs into one buffer and return slices; keeps parseForm
+    /// allocation-free for request bodies.
+    pub fn decodeAll(self: *FieldSink, dst: []QueryField, src: []const u8) []const QueryField {
+        var out: []QueryField = dst[0..0];
+        var rest = src;
+        while (rest.len > 0) {
+            const amp = std.mem.indexOfScalar(u8, rest, '&') orelse rest.len;
+            const pair = rest[0..amp];
+            if (pair.len > 0) {
+                if (out.len >= dst.len) break;
+                const eq = std.mem.indexOfScalar(u8, pair, '=');
+                const raw_name = if (eq) |e| pair[0..e] else pair;
+                const raw_val = if (eq) |e| pair[e + 1 ..] else "";
+                if (raw_name.len > app.max_field_name or raw_val.len > app.max_field_value) return out;
+                const name = self.take(raw_name) orelse return out;
+                const value = self.take(raw_val) orelse return out;
+                out.len += 1;
+                out[out.len - 1] = .{ .name = name, .value = value };
+            }
+            if (amp >= rest.len) break;
+            rest = rest[amp + 1 ..];
+        }
+        return out;
+    }
+
+    fn take(self: *FieldSink, raw: []const u8) ?[]const u8 {
+        if (raw.len > self.buf.len - self.used) return null;
+        const dst = self.buf[self.used .. self.used + raw.len];
+        const dec = urlDecode(dst, raw) orelse return null;
+        self.used += dec.len;
+        return dec;
+    }
+};
+
+/// In-place percent/plus decode. Returns null on malformed escapes or overflow.
+pub fn urlDecode(dst: []u8, src: []const u8) ?[]const u8 {
+    var di: usize = 0;
+    var si: usize = 0;
+    while (si < src.len) : (si += 1) {
+        if (di >= dst.len) return null;
+        const ch = src[si];
+        if (ch == '%') {
+            if (si + 2 >= src.len) return null;
+            const hi = fromHex(src[si + 1]) orelse return null;
+            const lo = fromHex(src[si + 2]) orelse return null;
+            dst[di] = hi * 16 + lo;
+            di += 1;
+            si += 2;
+        } else if (ch == '+') {
+            dst[di] = ' ';
+            di += 1;
+        } else {
+            dst[di] = ch;
+            di += 1;
+        }
+    }
+    return dst[0..di];
+}
+
+fn fromHex(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// responses
+// ---------------------------------------------------------------------------
+
+pub fn reasonFor(status: u16) []const u8 {
+    return switch (status) {
+        200 => "OK",
+        204 => "No Content",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        else => "Unknown",
+    };
+}
+
+pub const ResponseError = error{ResponseTooLarge};
+
+/// Minimal fixed-buffer HTTP response builder.
+/// Fixed-buffer HTTP response builder. The caller supplies the buffer (a
+/// per-connection static array); nothing is allocated and any overflow is an
+/// error rather than a truncated reply.
+pub const ResponseBuilder = struct {
+    buf: []u8,
+    used: usize = 0,
+    status: u16,
+    headers_done: bool = false,
+
+    pub fn start(buf: []u8, status: u16) ResponseError!ResponseBuilder {
+        var self = ResponseBuilder{ .buf = buf, .status = status };
+        const line = std.fmt.bufPrint(self.buf, "HTTP/1.1 {d} {s}\r\n", .{ status, reasonFor(status) }) catch
+            return error.ResponseTooLarge;
+        self.used = line.len;
+        return self;
+    }
+
+    pub fn header(self: *ResponseBuilder, name: []const u8, value: []const u8) ResponseError!void {
+        if (self.headers_done) return error.ResponseTooLarge;
+        if (name.len == 0) return error.ResponseTooLarge;
+        for (value) |ch| {
+            // Header injection guard: no CR/LF/NUL/control bytes can reach a
+            // response header, whatever the source of the value.
+            if (ch < 0x20 or ch == 0x7f) return error.ResponseTooLarge;
+        }
+        const room = self.buf[self.used..];
+        const line = std.fmt.bufPrint(room, "{s}: {s}\r\n", .{ name, value }) catch
+            return error.ResponseTooLarge;
+        self.used += line.len;
+    }
+
+    pub fn headerInt(self: *ResponseBuilder, name: []const u8, value: u64) ResponseError!void {
+        var tmp: [24]u8 = undefined;
+        const s = std.fmt.bufPrint(&tmp, "{d}", .{value}) catch return error.ResponseTooLarge;
+        try self.header(name, s);
+    }
+
+    /// Close the head with an explicit body length (use with `sendBody` later,
+    /// for HEAD requests).
+    pub fn finishHead(self: *ResponseBuilder, body_len: usize) ResponseError![]const u8 {
+        if (self.headers_done) return error.ResponseTooLarge;
+        const room = self.buf[self.used..];
+        const line = std.fmt.bufPrint(room, "Content-Length: {d}\r\n\r\n", .{body_len}) catch
+            return error.ResponseTooLarge;
+        self.used += line.len;
+        self.headers_done = true;
+        return self.buf[0..self.used];
+    }
+
+    /// Append the body after the head and return the full response.
+    pub fn finish(self: *ResponseBuilder, body: []const u8) ResponseError![]const u8 {
+        _ = try self.finishHead(body.len);
+        if (self.used + body.len > self.buf.len) return error.ResponseTooLarge;
+        @memcpy(self.buf[self.used .. self.used + body.len], body);
+        self.used += body.len;
+        return self.buf[0..self.used];
+    }
+};
+
+test "parse a minimal request" {
+    const raw = "GET /status HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: ghm_session=deadbeef\r\n\r\n";
+    const req = try parseHead(raw, "");
+    try std.testing.expectEqual(Method.get, req.method);
+    try std.testing.expectEqualStrings("/status", req.path);
+    try std.testing.expectEqualStrings("goheishamon.local", req.host().?);
+    try std.testing.expectEqualStrings("deadbeef", req.cookie("ghm_session").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), req.cookie("other"));
+}
+
+test "reject unsupported or malformed requests" {
+    try std.testing.expectError(Error.UnsupportedVersion, parseHead("GET / HTTP/1.0\r\nHost: a\r\n\r\n", ""));
+    try std.testing.expectError(Error.UnsupportedMethod, parseHead("TRACE / HTTP/1.1\r\nHost: a\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET http://evil/ HTTP/1.1\r\nHost: a\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET / HTTP/1.1\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET / HTTP/1.1\nHost: a\n\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET / HTTP/1.1\r\nHost: a\r\n", ""));
+    try std.testing.expectError(Error.UnsupportedEncoding, parseHead("POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET /a/../b HTTP/1.1\r\nHost: a\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET /a%2fb HTTP/1.1\r\nHost: a\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("GET / HTTP/1.1\r\nHost: a\r\nX: b\x00c\r\n\r\n", ""));
+
+    var big: [8192]u8 = undefined;
+    const head = "GET / HTTP/1.1\r\nHost: a\r\n";
+    @memcpy(big[0..head.len], head);
+    var i: usize = head.len;
+    var n: usize = 0;
+    while (n < app.max_headers + 1) : (n += 1) {
+        const l = std.fmt.bufPrint(big[i..], "X-A{d}: 1\r\n", .{n}) catch break;
+        i += l.len;
+    }
+    const tail = "\r\n";
+    @memcpy(big[i .. i + tail.len], tail);
+    try std.testing.expectError(Error.TooLarge, parseHead(big[0 .. i + tail.len], ""));
+}
+
+test "duplicate security-relevant headers rejected" {
+    try std.testing.expectError(Error.DuplicateHeader, parseHead("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", ""));
+    try std.testing.expectError(Error.DuplicateHeader, parseHead(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+        "",
+    ));
+}
+
+test "content length bounds" {
+    const raw = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
+    const req = try parseHead(raw, "abcd");
+    try std.testing.expectEqual(@as(usize, 4), req.content_length);
+    try std.testing.expectError(Error.BadRequest, parseHead("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 999999999\r\n\r\n", ""));
+    try std.testing.expectError(Error.BadRequest, parseHead("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 007\r\n\r\n", ""));
+}
+
+test "form parsing decodes and bounds" {
+    var fields: [app.max_fields]QueryField = undefined;
+    var buf: [1024]u8 = undefined;
+    var sink = FieldSink.init(&buf);
+    const got = sink.decodeAll(&fields, "a=1&b=hello%20world&c=&plus=1+2");
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    try std.testing.expectEqualStrings("a", got[0].name);
+    try std.testing.expectEqualStrings("hello world", got[1].value);
+    try std.testing.expectEqualStrings("", got[2].value);
+    try std.testing.expectEqualStrings("1 2", got[3].value);
+
+    var many: [4]QueryField = undefined;
+    var buf2: [1024]u8 = undefined;
+    var sink2 = FieldSink.init(&buf2);
+    const got2 = sink2.decodeAll(&many, "a=1&b=2&c=3&d=4&e=5&f=6");
+    try std.testing.expect(got2.len <= many.len);
+
+    var sink_buf: [64]u8 = undefined;
+    var sink_big = FieldSink.init(&sink_buf);
+    var out: [4]QueryField = undefined;
+    const r = sink_big.decodeAll(&out, "x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&y=1");
+    try std.testing.expectEqual(@as(usize, 0), r.len);
+
+    var sink2_buf: [128]u8 = undefined;
+    var sink_ok = FieldSink.init(&sink2_buf);
+    const r2 = sink_ok.decodeAll(&out, "x=ab%20cd&y=1");
+    try std.testing.expectEqual(@as(usize, 2), r2.len);
+    try std.testing.expectEqualStrings("ab cd", r2[0].value);
+}
+
+test "urlDecode strictness" {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a b", urlDecode(&buf, "a%20b").?);
+    try std.testing.expectEqualStrings("a b", urlDecode(&buf, "a+b").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDecode(&buf, "a%2"));
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDecode(&buf, "a%zz"));
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDecode(buf[0..2], "abcdef"));
+}
+
+test "cookie parsing" {
+    try std.testing.expectEqualStrings("v", findCookie("a=1; b=v; c=3", "b").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), findCookie("ab=1", "b"));
+    try std.testing.expectEqual(@as(?[]const u8, null), findCookie("b=", "b"));
+}
+
+test "response builder refuses injection and overflow" {
+    var buf: [256]u8 = undefined;
+    var r = try ResponseBuilder.start(&buf, 401);
+    try r.header("X-Reason", "invalid-credentials");
+    const msg = try r.finish("{}\n");
+    try std.testing.expect(std.mem.startsWith(u8, msg, "HTTP/1.1 401 Unauthorized\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "Content-Length: 3\r\n\r\n{}\n") != null);
+
+    var buf2: [64]u8 = undefined;
+    var r2 = try ResponseBuilder.start(&buf2, 200);
+    try std.testing.expectError(error.ResponseTooLarge, r2.header("X", "evil\r\nInjected: yes"));
+
+    var r3 = try ResponseBuilder.start(&buf2, 200);
+    try std.testing.expectError(error.ResponseTooLarge, r3.finish("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+}

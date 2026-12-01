@@ -1,0 +1,119 @@
+/*
+ * Mbed TLS 3.6.2 configuration for the GoHeishaMon embedded manager (M2).
+ *
+ * This is spike/lib-config/mbedtls_minimal_config.h (proven for
+ * mips-linux-musleabi / mips32r2 / static musl in spike/REPORT.md section 2)
+ * plus the smallest set of additions the manager needs. Every added symbol is
+ * justified below; nothing else was enabled.
+ *
+ * Delta vs the proven spike minimal config:
+ *
+ *   MBEDTLS_SSL_SRV_C        manager terminates HTTPS (server role). The spike
+ *                            config only enabled MBEDTLS_SSL_CLI_C.
+ *   MBEDTLS_PKCS5_C          PBKDF2-HMAC-SHA256 password KDF (mbedtls_pkcs5_pbkdf2_hmac)
+ *                            for the admin credential verifier.
+ *   MBEDTLS_PK_WRITE_C       export a generated key / build the certificate to be
+ *                            signed. Required by MBEDTLS_X509_CRT_WRITE_C.
+ *   MBEDTLS_X509_CRT_WRITE_C generate the per-device self-signed certificate.
+ *   MBEDTLS_PEM_WRITE_C      write the exported *public* certificate as PEM for the
+ *                            USB trust-export channel.
+ *   MBEDTLS_PKCS1_V21        PSS/OAEP, needed if an admin provisions an RSA
+ *                            certificate instead of the generated ECDSA one.
+ *   MBEDTLS_ERROR_C          mbedtls_strerror() for numeric-only diagnostics.
+ *                            No MBEDTLS_DEBUG_C (it prints plaintext key material).
+ *
+ * Still intentionally absent (kept out of the binary):
+ *   MBEDTLS_FS_IO        files are read by Zig and parsed from memory buffers
+ *   MBEDTLS_DEBUG_C      leaks secrets into logs
+ *   MBEDTLS_SSL_PROTO_TLS1_3 / TLS1_1 / SSL3  TLS 1.2 only (LTS default)
+ *   MBEDTLS_SSL_PROTO_DTLS, MBEDTLS_NET_C*   sockets are Zig syscalls, no libc DNS
+ *   MBEDTLS_TIMING_C, MBEDTLS_THREADING_C    single-threaded, poll() timeouts
+ *   MBEDTLS_CIPHER_PADDING_*, MD5, SHA1, SHA512, DES, 3DES, ARC4, CAMELLIA,
+ *  ARIA, CHACHAPOLY(see note), DH, PSA, X.509 CRL/CSR, PKCS#12
+ *
+ * * MBEDTLS_NET_C was in the spike config; it is dropped here because the manager
+ * owns its sockets (bind/accept/poll in Zig, SO_PEERCRED for the helper) and
+ * mbedtls_net would add getaddrinfo-based DNS resolution it does not need.
+ *
+ * Note on ChaCha20-Poly1305: MBEDTLS_POLY1305_C / CHACHAPOLY_C are not enabled.
+ * The server therefore offers only AES-GCM suites. MIPS 24Kc has no AES or
+ * crypto extensions either way; this is a size decision, revisitable with
+ * measurements.
+ */
+
+#ifndef MBEDTLS_CONFIG_H
+#define MBEDTLS_CONFIG_H
+
+/* ---- System ---------------------------------------------------------- */
+#define MBEDTLS_HAVE_TIME
+#define MBEDTLS_PLATFORM_C
+#define MBEDTLS_PLATFORM_MEMORY
+#define MBEDTLS_MEMORY_BUFFER_ALLOC_C /* fixed arena, sized from Zig */
+
+/* ---- Entropy (custom source required, see src/entropy.zig) ----------- */
+#define MBEDTLS_ENTROPY_C
+#define MBEDTLS_ENTROPY_FORCE_SHA256
+#define MBEDTLS_NO_PLATFORM_ENTROPY /* no getrandom on Linux 3.14 */
+#define MBEDTLS_CTR_DRBG_C
+
+/* ---- Symmetric / hashes --------------------------------------------- */
+#define MBEDTLS_AES_C
+#define MBEDTLS_GCM_C
+#define MBEDTLS_SHA256_C
+#define MBEDTLS_SHA224_C
+#define MBEDTLS_MD_C
+#define MBEDTLS_CIPHER_C
+
+/* ---- Public key / PK ------------------------------------------------ */
+#define MBEDTLS_BIGNUM_C
+#define MBEDTLS_OID_C
+#define MBEDTLS_ECP_C
+#define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+#define MBEDTLS_ECDH_C
+#define MBEDTLS_ECDSA_C
+#define MBEDTLS_RSA_C
+#define MBEDTLS_PKCS1_V15
+#define MBEDTLS_PKCS1_V21 /* added */
+#define MBEDTLS_PK_C
+#define MBEDTLS_PK_PARSE_C
+#define MBEDTLS_PK_WRITE_C /* added */
+
+/* ---- ASN.1 / PEM --------------------------------------------------- */
+#define MBEDTLS_ASN1_PARSE_C
+#define MBEDTLS_ASN1_WRITE_C
+#define MBEDTLS_BASE64_C
+#define MBEDTLS_PEM_PARSE_C
+#define MBEDTLS_PEM_WRITE_C /* added */
+
+/* ---- Key derivation (added) ---------------------------------------- */
+#define MBEDTLS_PKCS5_C /* PBKDF2-HMAC-SHA256 */
+
+/* ---- X.509 --------------------------------------------------------- */
+#define MBEDTLS_X509_USE_C
+#define MBEDTLS_X509_CRT_PARSE_C
+#define MBEDTLS_X509_CREATE_C /* added: prerequisite of the certificate writer */
+#define MBEDTLS_X509_CRT_WRITE_C /* added: self-signed device certificate */
+
+/* ---- TLS ----------------------------------------------------------- */
+#define MBEDTLS_SSL_TLS_C
+#define MBEDTLS_SSL_CLI_C
+#define MBEDTLS_SSL_SRV_C /* added: manager is an HTTPS server */
+#define MBEDTLS_SSL_PROTO_TLS1_2
+#define MBEDTLS_SSL_ALPN
+#define MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
+/* 3.6 replaced MBEDTLS_SSL_MAX_CONTENT_LEN with separate in/out limits. 4096
+ * keeps each record buffer at 4 KiB (plus overhead) instead of 16 KiB: the
+ * manager writes whole responses in one record and its bodies are far smaller,
+ * and the gain is ~24 KiB of static buffers per TLS context. */
+#define MBEDTLS_SSL_IN_CONTENT_LEN 4096
+#define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
+
+/* ---- Diagnostics (added, numeric-safe) ---------------------------- */
+#define MBEDTLS_ERROR_C
+
+/* ---- Key exchange methods ----------------------------------------- */
+#define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
+#define MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
+#define MBEDTLS_KEY_EXCHANGE_RSA_ENABLED
+
+#endif /* MBEDTLS_CONFIG_H */

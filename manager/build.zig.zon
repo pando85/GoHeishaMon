@@ -1,0 +1,15 @@
+.{
+    .name = .goheishamon_manager,
+    .version = "0.0.0-m2",
+    .fingerprint = 0xbde5d43ed85b5a47,
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "config",
+        "src",
+        "web",
+        "scripts",
+        "tests",
+    },
+}
