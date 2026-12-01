@@ -46,6 +46,23 @@
 
 /* ---- System ---------------------------------------------------------- */
 #define MBEDTLS_HAVE_TIME
+/* MBEDTLS_HAVE_TIME alone is not enough for certificate validation, and the
+ * difference is silent: library/x509_crt.c sets MBEDTLS_X509_BADCERT_EXPIRED and
+ * MBEDTLS_X509_BADCERT_FUTURE only inside `#if defined(MBEDTLS_HAVE_TIME_DATE)`
+ * (x509_crt.c:2565-2573 in 3.6.2), and mbedtls_x509_time_gmtime() -- the clock read behind
+ * those comparisons -- is compiled out of x509.c without it either. With HAVE_TIME alone, a
+ * server certificate that expired a year ago verifies cleanly and the handshake reports
+ * success. docs/device-management.md asks for "HTTPS with valid chain/hostname and time" on
+ * the GitHub update path, so date checking is not an extra here: it is one of the three
+ * things "verified" is supposed to mean.
+ *
+ * Defining it makes the check real, and makes the check depend on the system clock: a device
+ * whose clock is behind will now refuse a valid certificate. That is the right direction to
+ * fail in, and src/update.zig still closes the whole GitHub path until an operator asserts the
+ * clock (docs/m4-ota.md §5). What this does not do is make the clock trustworthy -- a bootstrap
+ * the device has reason to believe is a release gate, not a config option.
+ */
+#define MBEDTLS_HAVE_TIME_DATE
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_MEMORY_BUFFER_ALLOC_C /* fixed arena, sized from Zig */

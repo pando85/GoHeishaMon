@@ -69,6 +69,11 @@ fetch_source() {
 
 # Symbols the manager links; a tree built from a different config will not have
 # them, and the failure would otherwise surface at link time with less context.
+# mbedtls_x509_time_gmtime is the exception: the manager never calls it, it is
+# here as a config assertion. It exists only when MBEDTLS_HAVE_TIME_DATE is
+# defined, and without it Mbed TLS skips certificate expiry entirely and reports
+# an expired chain as verified. A header edit that drops the define must fail
+# here, not silently shrink the security of every HTTPS fetch.
 require_symbols() {
     dir=$1
     for pair in "mbedcrypto:mbedtls_pkcs5_pbkdf2_hmac_ext" \
@@ -76,6 +81,7 @@ require_symbols() {
         "mbedcrypto:mbedtls_ecp_gen_key" \
         "mbedx509:mbedtls_x509write_crt_pem" \
         "mbedx509:mbedtls_x509write_crt_set_subject_alternative_name" \
+        "mbedx509:mbedtls_x509_time_gmtime" \
         "mbedtls:mbedtls_ssl_handshake"; do
         lib=${pair%%:*}
         sym=${pair#*:}
