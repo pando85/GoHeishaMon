@@ -423,7 +423,7 @@ test "garbage without a sync byte is dropped, keeping the buffer bounded" {
     try std.testing.expectEqual(@as(u64, 4), f.link.stats.discarded_bytes);
 }
 
-test "bad checksum consumes the frame and resynchronises" {
+test "bad checksum consumes the sync byte and resynchronises" {
     var f: Fixture = undefined;
     f.init();
     try std.testing.expect(f.open());
@@ -435,7 +435,7 @@ test "bad checksum consumes the frame and resynchronises" {
     try std.testing.expect(f.link.poll() == null);
     try std.testing.expectEqual(@as(u64, 1), f.link.stats.checksum_errors);
 
-    // The parser drops the entire bad frame and keeps scanning, so a following
+    // The parser drops one byte per attempt and keeps scanning, so a following
     // good frame is still found.
     f.port().feed(&good);
     var pkt: ?serial.Packet = null;
