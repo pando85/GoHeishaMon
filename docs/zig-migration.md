@@ -156,5 +156,7 @@ A 50% reduction in idle RSS and raw executable size and a <=5 MiB SquashFS are e
 - Decide exact overlay rollback strategy after capacity and durability measurements.
 - Determine how to retain or migrate any existing insecure configuration without silently weakening the new defaults.
 - Establish hardware testing access and supported platform policy.
+- Set the cold-boot time policy for TLS: which service corrects `CLOCK_REALTIME`, how long it takes with and without a reachable server, and what an isolated network does instead. The Zig daemon now compares certificate dates and prints the clock it used, but it does not establish that time is trustworthy, and a board that has not been given the time refuses every TLS broker (see `p3-service.md`, "Time and certificate dates"). This is unresolved and blocks the "TLS cold boot" gate.
+- Validate the entropy floor on the target kernel: `POOL_BITS_MIN` (128) is a reasoned value, not a measured one, and `docs/m1-recovery-foundation.md` still lists the cold-boot measurement as open. Decide the same for the optional seed file, which P3 documents but does not wire — `Gate.persist` has no runtime caller.
 
 No hardware experiment, new binary, CVE remediation, or firmware change is delivered by this document. Keep these questions open until evidence exists.

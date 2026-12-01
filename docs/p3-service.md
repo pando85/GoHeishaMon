@@ -55,10 +55,16 @@ GOMIPS=softfloat go build -ldflags "-s -w" -a ./src`).
 
 | Build | Raw | UPX |
 | --- | --- | --- |
-| Zig, native `ReleaseSmall` (x86-64) | 565,192 | 158,752 |
-| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,956 | 203,760 |
+| Zig, native `ReleaseSmall` (x86-64) | 572,888 | 161,776 |
+| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 823,444 | 207,268 |
 | Go, current main, `make build-mips` | 8,061,119 | 1,981,184 |
 | Go, release 1.2.0 published artifact | 6,947,031 | 1,687,460 |
+
+Certificate date validation and the reason text cost 9,488 bytes raw and 3,508 packed on
+MIPS over the build before them: `gmtime_r`, the calendar conversion, and the words that
+make `-0x2700` mean something to whoever is reading `logread` at 20:00 because the heat pump
+stopped reporting. That is 1.7% of the binary for the difference between a TLS client that
+accepts an expired chain and one that does not.
 
 The last row is quoted from `docs/zig-migration.md`, which notes that published
 artifact sizes are historical and not a build of current main; the third row is
@@ -109,7 +115,88 @@ normal case on this network) and backs off from 1 s to 30 s.
 Stages reported to the daemon: `resolving`, `connecting`, `waiting for entropy`,
 `handshaking`, plus the failure reason. A TLS failure carries Mbed TLS's raw code as
 well (`tls TLS handshake failed | -0x7100`), because "handshake failed" on its own
-sends whoever reads it looking at the network instead of at the certificate.
+sends whoever reads it looking at the network instead of at the certificate. A refused
+certificate carries the reason beside it, because `-0x2700` is the same code for six
+different faults:
+
+```
+WARN  broker not connected: tls certificate validation failed | -0x2700 name mismatch
+WARN  broker not connected: tls certificate validation failed | -0x2700 expired @2020-06-30T23:59:59Z
+WARN  broker not connected: tls certificate validation failed | -0x2700 not valid yet @1970-01-01T00:00:07Z
+```
+
+## Time and certificate dates
+
+Everything the daemon schedules for itself runs on `CLOCK_MONOTONIC` (`clock.zig`): the poll
+interval, the reopen backoff, the stall timer, command expiry, keepalive, the flush budget
+at shutdown. No decision in the daemon reads the wall clock. The one place wall time enters
+is inside Mbed TLS, which calls `time()` to compare certificate validity periods — and that
+comparison only exists when the build defines `MBEDTLS_HAVE_TIME_DATE`. In 3.6.2
+(`library/x509_crt.c:2565`) the expired and not-yet-valid flags are compiled out entirely
+without it: `now` is never set, and a chain that expired six years ago verifies cleanly,
+chain and signature and hostname all correct. The flag is therefore set in
+`lib-config/ghm_mbedtls_config.h`, asserted at compile time in `net/tls.zig`, and pinned at
+runtime by `net/tls_dates_test.zig` against three certificates whose only difference is when
+they are valid, and by the `tls_dates` integration scenario against a real broker.
+
+Enabling it has a consequence worth stating plainly: **a set clock becomes a prerequisite
+for TLS.** The board has no RTC and runs kernel 3.14, so at cold boot its clock reads 1970
+and *every* certificate a broker could present starts in the future. The daemon then refuses
+the session and keeps polling the pump. That is the same verdict Go's `crypto/x509` reaches
+on the same board — the roadmap's "fail closed on expired certificates" and "if trustworthy
+time is unavailable, do not establish TLS" both point this way — but it is fail-closed *by
+accident of arithmetic*, not by any knowledge of whether the clock is right.
+
+So the daemon does not claim to know. It reports what it saw, and the stamp is the part an
+operator can act on: `not valid yet @1970-01-01T00:00:07Z` is a device that has not been
+given the time, `not valid yet @2026-12-01T21:50:34Z` is a certificate minted in the future.
+Different fixes, and only the second is in the CA file. `verifyObserve` is an
+`mbedtls_ssl_set_verify` callback that *only* records the flags the library computed — it
+returns 0 and touches nothing, so the verdict stays Mbed TLS's — and the clock is printed
+only when the complaint is about dates.
+
+There is deliberately no epoch floor, no "the clock is obviously wrong, skip the date check"
+branch, and no grace window. An implausible timestamp is not evidence that time is
+untrustworthy, and treating it as such would turn a working refusal into a silent
+acceptance. What remains unproven is written up below instead of coded around.
+
+This matches the reference implementation rather than exceeding it. Go reaches the same
+verdict from `crypto/x509/verify.go:465`, where `now.Before(c.NotBefore)` and
+`now.After(c.NotAfter)` both produce `CertificateInvalidError{Reason: Expired}` against
+`time.Now()` — so the Go daemon on the same 1970 board also refuses every TLS broker, and
+the only difference is that its error text names the case and ours previously did not. Go
+likewise does not date-check the client's own keypair when it loads it
+(`crypto/tls/keys.go`), which is why `Credentials.load` parses without comparing: an expired
+client certificate is the broker's decision to refuse, and it arrives as a TLS alert.
+
+### Who sets the clock
+
+Not this daemon, and not anything in this PR. The shipped image is OpenWrt:
+`/etc/config/system` lists four `openwrt.pool.ntp.org` servers, `/etc/init.d/sysntpd`
+(busybox `ntpd -n`, `START=98`) steps the clock once DNS and the WAN work, and
+`/etc/init.d/sysfixtime` runs earlier and lifts the clock to the newest mtime under `/etc`
+when it reads lower than that — years behind, but no longer 1970. In practice:
+
+- With a reachable time source the board becomes TLS-capable shortly after boot, and the log
+  says the moment the refusal stops.
+- On an isolated network with no reachable time source and a TLS broker, the daemon refuses
+  that broker indefinitely. The fix is configuration — a LAN NTP server, or the plaintext
+  path the roadmap preserves for exactly this — not a change to the verification code.
+- `manager/` already meets the same problem from the other side: `docs/m2-manager.md` anchors
+  its device certificate in the past (`notBefore` 2020-09-13) because a window minted at a
+  wrong "now" misbehaves in both directions on a board with no RTC.
+- On mips32r2/musl `time_t` is 32-bit, so the clock cannot represent a date past
+  2038-01-19 and any certificate window that ends after it is unverifiable. That limit is
+  the kernel and ABI's, and it applies to the Go daemon on the same board. `formatUtc`
+  refuses to print a value the platform cannot hold rather than wrapping it into a
+  plausible-looking year.
+
+Two notes for whoever reads `mbedtls_time()` next: translate-c types its return as 64-bit on
+every target, while mips32r2 musl returns 32 bits, so the upper half comes back as register
+garbage — measured on this branch at `7714456335353380864` where `clock_gettime` says
+`1796161834`. `verifyDetail` reads `CLOCK_REALTIME` directly and converts it with the
+library's own `mbedtls_x509_time_gmtime`, which is both correct and the same calendar the
+comparison used.
 
 ## The poll loop
 
@@ -138,20 +225,20 @@ loop step would be 7,200 lines a minute about one fact.
 
 ## Testing
 
-Four suites, 307 tests, run by `zig build test`:
+Four suites, 317 tests, run by `zig build test`:
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
-| `zig/tests/root.zig` | 150 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
+| `zig/tests/root.zig` | 151 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
 | `zig/src/self_test.zig` | 75 | The `test` blocks inside the core modules, which `zig test` only runs if a root references them. |
-| `zig/net/tests.zig` | 61 (4 skipped) | MQTT, TLS and the broker composite, against loopbacks and a TLS server. |
+| `zig/net/tests.zig` | 70 (4 skipped) | MQTT, TLS, certificate dates and the broker composite, against loopbacks and a TLS server. |
 | `zig/src/daemon_test.zig` | 21 | The daemon with injected files, clock, serial and broker: no sockets, no threads. |
 
 The four skips are the server-role TLS tests: `ghm_mbedtls_config.h` does not build
 `MBEDTLS_SSL_SRV_C`, and the client-side handshake is what ships.
 
 The same suites compile for `mips-linux-musleabi`, and the binaries run under
-`qemu-mips-static` (150, 75, 57 + 4 skipped, 21 pass). Two assertions are gated on
+`qemu-mips-static` (151, 75, 66 + 4 skipped, 21 pass). Two assertions are gated on
 the host: the `SO_ERROR` mapping to `conn_refused`, and the PTY tests. qemu-user
 passes the host kernel's errno numbers and the host's termios ioctls through
 untranslated, so those two prove nothing about the device and would be lies if they
@@ -176,13 +263,51 @@ python3 tests/integration/run.py --only tls,mtls
 | `readonly` | Every mutating command refused, telemetry still flowing. |
 | `tls` | The handshake completes, the session is encrypted (asserted from the broker's log, not the daemon's), telemetry flows. |
 | `mtls` | A client certificate is offered and accepted. |
-| `tls_verify` | A certificate with the wrong hostname is refused, the daemon stays alive and retries, and publishes nothing. |
+| `tls_verify` | A certificate with the wrong hostname is refused and the log says `name mismatch`; the broker's own log shows it never accepted a session for that client id, so nothing was published; the daemon stays alive and retries on TLS. |
+| `tls_dates` | A broker whose certificate is expired, and one that is not valid yet: refused, with the fault and the clock it was compared against in the log, no broker session, no downgrade, the pump still polled. Then the control — same CA, window open — connects and publishes, so the negatives have an instrument that can read a positive. |
 | `tls_no_ca` | `MqttUseTLS` without a CA file: the daemon refuses to start (CE-021). |
 | `serial` | Junk, truncated and garbled frames; the link recovers; a silent port loses the link at the stall timer. |
 | `config` | A missing file, a malformed line, an unknown key. |
 
-52 checks pass natively and 51 for MIPS under qemu — the missing one is the poll
-count, skipped with the other PTY assertions for the reason above.
+71 checks pass natively and 68 for MIPS under qemu; the three that do not run there
+are the serial assertions inside the TLS and serial scenarios, skipped with the other PTY
+assertions for the reason above.
+
+## What P3 does not prove
+
+Three requirements are partly met. They are listed here so a green CI is not read as a pass
+on them; each one is a gate for a later stage, not a note in a margin.
+
+1. **Trustworthy time is not established — only reported.** The daemon refuses chains that
+   are out of date according to the system clock, and prints that clock. It cannot tell a
+   correct 1970 from a wrong one, and nothing in the code tries. Passing the roadmap's
+   "TLS cold boot" gate needs measurements from the board, none of which exist in this
+   repository: what `date` reads the moment the init script starts the daemon after a cold
+   power cut, how long `sysntpd` takes to step it with and without WAN, and what an operator
+   on a network with no time source is supposed to do (a LAN server, or plaintext). P4 owns
+   the answer, because the answer is provisioning.
+2. **The entropy thresholds are not validated on 3.14.** The gate is real and fail-closed:
+   it starts closed, needs a full 32 bytes from `/dev/urandom` plus
+   `/proc/sys/kernel/random/entropy_avail` at or above `POOL_BITS_MIN` (128), refuses to open
+   if the estimate cannot be read, reseeds on a timer, and nothing in the project draws
+   security randomness from `std.Random`. What is *not* validated is the number 128: it was
+   chosen from what a 3.14 input pool can plausibly hold after interrupt jitter, not from
+   measurement on this hardware, and `docs/m1-recovery-foundation.md` still lists "128 bits
+   by first rc.local" as an open boot-time measurement. If a real cold boot never reaches
+   128, TLS never starts on that device — a safe failure, but a failure an operator will
+   experience as "the daemon does not publish".
+3. **The seed file is described and not wired.** `entropy.Sources.seed_file` defaults to ""
+   (disabled), no configuration key sets it, and `Gate.persist` has no caller outside its own
+   unit tests. So the cross-reboot state that `entropy.zig`'s header motivates — "the first
+   TLS handshake after a power cut as strong as the last one before it" — does not exist in
+   the shipped daemon. It cannot be wired here honestly: a seed file is durable state that
+   holds key material, and its write path, permissions, rotation and wear belong to the
+   overlay story that is P4. Either it lands there or the mechanism is deleted; leaving it
+   documented-but-absent is the worst of the three options, which is why it is written down
+   twice.
+
+No unvalidated seeding heuristic, no custom crypto, and no platform entropy source was added
+to soften any of the above.
 
 ## Deviations from Go
 
