@@ -134,6 +134,14 @@ pub const Link = struct {
     rx: [RX_CAPACITY]u8 = undefined,
     rx_len: usize = 0,
 
+    /// Bytes removed from the receive buffer, whether as garbage or as a delivered frame.
+    ///
+    /// `extract` answers "is there a packet?", and its `null` covers two different states:
+    /// still working through the buffer, and nothing left to work on. A caller that drains
+    /// the port in one iteration needs that difference — a burst of discarded bytes looks
+    /// exactly like an idle line — and this counter is what says a byte more came out.
+    work: u64 = 0,
+
     last_rx_ms: i64 = 0,
     next_reopen_ms: i64 = 0,
     reopen_delay_ms: i64 = 0,
@@ -286,7 +294,7 @@ pub const Link = struct {
             // No frame start in the buffer: those bytes can never become a
             // frame. Bounded, unlike the Go buffer, which keeps growing.
             self.stats.discarded_bytes += self.rx_len;
-            self.rx_len = 0;
+            self.consume(self.rx_len);
             return null;
         };
         if (start > 0) {
@@ -335,6 +343,7 @@ pub const Link = struct {
         const rest = self.rx_len - n;
         if (rest > 0) std.mem.copyForwards(u8, self.rx[0..rest], self.rx[n..][0..rest]);
         self.rx_len = rest;
+        self.work += n;
     }
 
     /// Sends a command payload followed by its checksum byte, as two writes,

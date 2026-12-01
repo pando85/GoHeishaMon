@@ -50,6 +50,10 @@ const Port = struct {
     /// name that is not the fallback.
     open_error: serial.OpenError = error.OpenFailed,
     fail_read: bool = false,
+    /// Caps each read at this many bytes (0 = no cap). A real tty whose peer wrote a frame
+    /// in pieces hands them over one byte at a time, which is the case that turns one
+    /// corrupt frame into hundreds of separate reads.
+    read_limit: usize = 0,
 
     fn reset(self: *Port) void {
         self.rx_len = 0;
@@ -61,8 +65,9 @@ const Port = struct {
         self.closes = 0;
         self.flushes = 0;
         self.refuse_open = false;
-        self.open_error = .OpenFailed;
+        self.open_error = error.OpenFailed;
         self.fail_read = false;
+        self.read_limit = 0;
     }
 
     fn feed(self: *Port, data: []const u8) void {
@@ -123,7 +128,8 @@ const Port = struct {
         const self: *Port = @ptrCast(@alignCast(ptr));
         if (self.fail_read) return serial.ReadError.Io;
         if (self.rx_pos >= self.rx_len) return serial.ReadError.WouldBlock;
-        const n = @min(buf.len, self.rx_len - self.rx_pos);
+        var n = @min(buf.len, self.rx_len - self.rx_pos);
+        if (self.read_limit != 0) n = @min(n, self.read_limit);
         @memcpy(buf[0..n], self.rx[self.rx_pos..][0..n]);
         self.rx_pos += n;
         return n;
@@ -659,6 +665,71 @@ test "at most MAX_FRAMES_PER_STEP frames are decoded in one iteration" {
     for (0..8) |_| h.port.feed(&f);
     _ = h.lp.step();
     try testing.expectEqual(loop.MAX_FRAMES_PER_STEP, h.lp.stats.data_frames);
+}
+
+test "bytes discarded while resynchronising do not cost the reply behind them" {
+    // This is the state after a link loss: the buffer holds a burst of bytes that are
+    // not a frame, and the pump's next reply follows them. Go's reader is called every
+    // 10 ms, so it clears that backlog in about two seconds regardless of how many frames
+    // it contains. A loop that counts rejects against the frame budget does it one frame
+    // per poll interval instead — and a frame whose payload repeats a byte equal to the
+    // sync marker produces one reject per payload byte, which is 202 of them.
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    _ = h.lp.step();
+
+    // 0x33 has no sync byte in it, so all of it is discarded byte by byte. One byte per
+    // read, which is what a tty whose peer wrote in pieces looks like.
+    const junk = [_]u8{0x33} ** 300;
+    h.port.feed(&junk);
+    h.port.feed(&dataFrame(0x07));
+    h.port.read_limit = 1;
+
+    _ = h.advance(1_000);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.data_frames);
+    // Every junk byte left the buffer and the frame after it was taken whole: 300 + 203.
+    try testing.expectEqual(@as(u64, 503), h.link.work);
+    // Nothing left: the drain ran to the end of the buffer in this one iteration.
+    try testing.expectEqual(@as(usize, 0), h.link.rx_len);
+}
+
+test "a bad checksum does not starve the good frame queued behind it" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    _ = h.lp.step();
+
+    // One corrupt frame, then a good one, arriving a byte at a time. The corrupt frame
+    // costs 202 discards — the sync byte, then every 0x71-looking byte the parser has to
+    // rule out one at a time — before it can reach the good header. This is the state the
+    // integration harness creates with `garble`, and at one byte per poll interval the
+    // pump's next reply would be 202 seconds away.
+    var bad = dataFrame(0x05);
+    bad[bad.len - 1] ^= 0xFF;
+    h.port.feed(&bad);
+    h.port.feed(&dataFrame(0x06));
+    h.port.read_limit = 1;
+
+    _ = h.advance(1_000);
+    try testing.expect(h.link.stats.checksum_errors >= 1);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.data_frames);
+}
+
+test "the drain is bounded even when nothing it finds is a packet" {
+    // `MAX_WORK_PER_STEP` exists for this: a corrupt serial line must not keep the loop
+    // from sleeping, so one iteration clears a bounded amount of the buffer and the rest
+    // waits for the next one.
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    _ = h.lp.step();
+    const junk = [_]u8{0x44} ** 1_400;
+    h.port.feed(&junk);
+    h.port.read_limit = 1;
+
+    _ = h.advance(1_000);
+    try testing.expectEqual(@as(u64, loop.MAX_WORK_PER_STEP), h.link.work);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.data_frames);
+    // The remainder is not lost: the next iteration takes it, and the poll after that is
+    // back to normal work.
+    _ = h.advance(1_000);
+    try testing.expectEqual(@as(u64, 1_400), h.link.work);
+    try testing.expectEqual(@as(usize, 0), h.link.rx_len);
 }
 
 test "optional frames are counted and not decoded" {

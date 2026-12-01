@@ -38,10 +38,15 @@ const queue = @import("queue.zig");
 const serial = @import("serial.zig");
 const telemetry = @import("telemetry.zig");
 
-/// Most frames decoded in one iteration. The heat pump answers once per poll
-/// interval, so this only caps the damage from a burst; the link's bounded
-/// receive buffer caps it further.
+/// Most packets the loop delivers in one iteration. The pump answers once per poll
+/// interval, so this only caps the damage from a burst; the link's bounded receive
+/// buffer caps it further.
 pub const MAX_FRAMES_PER_STEP: usize = 4;
+/// Most iterations of the same drain, whether or not they produced a packet. Rejected
+/// bytes are progress but not packets, and a link that only ever produces rejects still
+/// has to finish in bounded time. One pass over the receive buffer is the natural bound:
+/// it is finite, and after that the buffer is empty either way.
+pub const MAX_WORK_PER_STEP: usize = serial.RX_CAPACITY;
 /// Go logs link statistics every 150 reads (`loggingRatio`).
 pub const STATS_LOG_RATIO: u64 = 150;
 /// Retry interval for an availability message the outbox could not take.
@@ -228,11 +233,29 @@ pub const Loop = struct {
     // Serial: drain frames, publish telemetry
     // -------------------------------------------------------------------------
 
+    /// Decodes what the port has to offer, up to one packet's worth of work.
+    ///
+    /// The two bounds are different things. `MAX_FRAMES_PER_STEP` counts delivered
+    /// packets, because that is what the broker has to take. Bytes discarded while
+    /// resynchronising are not packets and must not compete for that budget: Go's reader
+    /// runs every 10 ms and clears a buffer of garbage within a second, while a loop that
+    /// stopped at the first rejected byte would clear one byte per poll interval — 200
+    /// seconds for one bad frame, long enough that a slow machine looks like a daemon that
+    /// never resynchronises.
     fn serviceSerial(self: *Loop) bool {
         var good_reply = false;
         var served: usize = 0;
-        while (served < MAX_FRAMES_PER_STEP) : (served += 1) {
-            const pkt = self.link.poll() orelse break;
+        var work: usize = 0;
+        while (work < MAX_WORK_PER_STEP) : (work += 1) {
+            const before_work = self.link.work;
+            const before_len = self.link.rx_len;
+            const pkt = self.link.poll() orelse {
+                // Nothing decoded. Keep going if a byte came out of the buffer or went in:
+                // the first is a reject still to clear, the second a frame that is not
+                // complete yet. Neither happening means the line is idle.
+                if (self.link.work == before_work and self.link.rx_len == before_len) break;
+                continue;
+            };
             switch (pkt.kind) {
                 .data => {
                     self.stats.data_frames += 1;
@@ -243,6 +266,8 @@ pub const Loop = struct {
                 .optional => self.stats.optional_frames += 1,
                 .unknown => {},
             }
+            served += 1;
+            if (served >= MAX_FRAMES_PER_STEP) break;
         }
         self.logLinkTransitions();
         return good_reply;
