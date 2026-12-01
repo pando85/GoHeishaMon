@@ -384,11 +384,11 @@ def scenario_tls_dates(report, binary, runner):
     # `says` is what the daemon has to name. "certificate validation failed" is the same
     # six ways (expiry, future start, unknown issuer, name mismatch, revocation, weak key),
     # so the scenario asserts the reason Mbed TLS actually raised, plus the clock it compared
-    # against: on a board with no RTC, `not valid yet @1970-...` is the only thing that
+    # against: on a board with no RTC, `not valid yet as of 1970-...` is the only thing that
     # distinguishes a missing NTP answer from a bogus certificate.
     phases = [
-        ("expired", H.EXPIRED_CERT, H.EXPIRED_KEY, False, "expired @"),
-        ("future", H.FUTURE_CERT, H.FUTURE_KEY, False, "not valid yet @"),
+        ("expired", H.EXPIRED_CERT, H.EXPIRED_KEY, False, "expired as of "),
+        ("future", H.FUTURE_CERT, H.FUTURE_KEY, False, "not valid yet as of "),
         # Control: same CA, same shape of certificate, window currently open.
         ("valid", H.DATES_VALID_CERT, H.DATES_VALID_KEY, True, ""),
     ]

@@ -121,8 +121,8 @@ different faults:
 
 ```
 WARN  broker not connected: tls certificate validation failed | -0x2700 name mismatch
-WARN  broker not connected: tls certificate validation failed | -0x2700 expired @2020-06-30T23:59:59Z
-WARN  broker not connected: tls certificate validation failed | -0x2700 not valid yet @1970-01-01T00:00:07Z
+WARN  broker not connected: tls certificate validation failed | -0x2700 expired as of 2026-12-01T21:40:25Z
+WARN  broker not connected: tls certificate validation failed | -0x2700 not valid yet as of 1970-01-01T00:00:07Z
 ```
 
 ## Time and certificate dates
@@ -148,9 +148,12 @@ time is unavailable, do not establish TLS" both point this way — but it is fai
 accident of arithmetic*, not by any knowledge of whether the clock is right.
 
 So the daemon does not claim to know. It reports what it saw, and the stamp is the part an
-operator can act on: `not valid yet @1970-01-01T00:00:07Z` is a device that has not been
-given the time, `not valid yet @2026-12-01T21:50:34Z` is a certificate minted in the future.
-Different fixes, and only the second is in the CA file. `verifyObserve` is an
+operator can act on. It is the **system clock the comparison used**, never the certificate's
+own date — `expired as of 2026-12-01T21:40:25Z` means "as of now, and now is
+2026-12-01T21:40:25Z", and the window itself comes from `openssl x509 -enddate -in <file>`.
+Read that way the two date faults separate: `not valid yet as of 1970-01-01T00:00:07Z` is a
+device nobody has given the time, `not valid yet as of 2026-12-01T21:50:34Z` is a certificate
+minted in the future. Different fixes, and only the second is in the CA file. `verifyObserve` is an
 `mbedtls_ssl_set_verify` callback that *only* records the flags the library computed — it
 returns 0 and touches nothing, so the verdict stays Mbed TLS's — and the clock is printed
 only when the complaint is about dates.

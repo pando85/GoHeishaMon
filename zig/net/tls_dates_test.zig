@@ -157,15 +157,16 @@ test "a short buffer keeps what fits and no dangling separator" {
 }
 
 test "a date reads as a date and time, and a name mismatch does not" {
-    // The stamp is the point: `not valid yet` with `@1970-...` is a device that has not
-    // been given the time, and `@2026-...` is a server certificate that is genuinely from
-    // the future. Only the first is fixed in /etc/sysntpd.conf.
+    // The stamp is the point: `not valid yet as of 1970-...` is a device that has not been
+    // given the time, and `not valid yet as of 2026-...` is a server certificate that really
+    // is from the future. Only the first is fixed in /etc/config/system.
     var client = tls.Client.blank();
     client.verify_flags = FUTURE;
     var buf: [96]u8 = undefined;
     const detail = client.verifyDetail(&buf).?;
-    try testing.expect(std.mem.startsWith(u8, detail, "not valid yet @"));
-    try testing.expectEqual(@as(usize, 20), detail.len - "not valid yet @".len);
+    try testing.expect(std.mem.startsWith(u8, detail, "not valid yet as of "));
+    // 20 characters of date, and nothing else: the wording is the part a human parses.
+    try testing.expectEqual(@as(usize, 20), detail.len - "not valid yet as of ".len);
 
     // A complaint that is not about dates has no business naming a time, and printing one
     // on every retry would suggest the clock is the problem when it is not.

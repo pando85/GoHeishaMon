@@ -634,7 +634,7 @@ pub const Client = struct {
     }
 
     /// What the last handshake found wrong with the chain, and when the complaint is about
-    /// dates, the wall clock it was compared against. The board has no RTC, so a cold boot
+    /// dates, the wall clock it was compared against, spelled out: `expired as of …`. The board has no RTC, so a cold boot
     /// reads 1970 and every real certificate is "not valid yet"; without the stamp that looks
     /// like a broken CA bundle, and the two need different fixes.
     ///
@@ -656,9 +656,12 @@ pub const Client = struct {
         var ts: std.c.timespec = undefined;
         if (std.c.clock_gettime(.REALTIME, &ts) != 0) return text;
         const now = formatUtc(@intCast(ts.sec), &stamp) orelse return text;
-        // "@" rather than a word: the state line is 96 characters and the reason may be a list.
-        const at = put(buf, text.len, " @") orelse return text;
-        const end = put(buf, at, now) orelse return text;
+        // "as of", not "@": `expired @2026-01-01T00:00:00Z` reads as the day the certificate
+        // expires, which is the opposite of what it is. This is the clock the comparison ran
+        // against; the certificate's own window is in the file, and `openssl x509 -enddate` is
+        // the tool for reading it. Words cost fewer bytes than a wrong diagnosis costs time.
+        const sep = put(buf, text.len, " as of ") orelse return text;
+        const end = put(buf, sep, now) orelse return text;
         return buf[0..end];
     }
 
