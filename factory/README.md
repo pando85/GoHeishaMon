@@ -40,13 +40,14 @@ The build requires:
 - Zig 0.16.0 (pinned)
 - UPX 4.x (pinned major version)
 - mksquashfs >= 4.5 (for SOURCE_DATE_EPOCH support)
-- Mbed TLS 3.6.2 source tree or tarball (digest verified)
-- coreMQTT 2.1.1 source tree or tarball (digest verified)
+- Mbed TLS 3.6.2 release archive (digest verified, no source tree fallback)
+- coreMQTT 2.1.1 release archive (digest verified, no source tree fallback)
 - cmake, make (for Mbed TLS build)
 
-The build never downloads anything. If a source tree is missing but its
-release tarball is present (with verified digest), the build uses it. If
-neither is present, the build fails with instructions.
+The build never downloads anything and never consults a pre-existing source
+tree. The pinned release archives are mandatory; a missing or misdigested
+archive is a refusal. Repository content comes from `git archive HEAD` only,
+so ignored or untracked files cannot leak into the image.
 
 ## Outputs
 
@@ -71,20 +72,24 @@ on the device; this build does not claim to have measured it.
 
 ## Qualification
 
-The qualification suite (`factory/qualify.sh`) runs 7 checks:
+The qualification suite (`factory/qualify.sh`) runs 8 checks:
 
 | Check | What it proves |
 | --- | --- |
 | 010-mips-elf | Both binaries are MIPS32r2/O32/soft-float ELF, not Go, UPX round-trip identical |
-| 020-tree | Canonical paths exist, single service, vendor HTTP disabled, recovery scripts byte-identical, all files root-owned |
+| 020-tree | Canonical paths exist, single service, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned |
 | 030-no-legacy-boot | No HTTP startup, side switch disabled, config pins present, no Go poller markers |
 | 040-credentials | No secrets: root locked, no banned hash, no embedded keys/certs, no MQTT credentials |
 | 050-size | Flash budget: image fits within nominal partitions, overlay unmeasured |
-| 060-qemu | Daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement |
+| 060-qemu | Daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink |
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
+| 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
 
-All 7 checks pass. The reproducibility check builds twice with separate
-scratch directories and compares sha256 of every artifact: identical.
+All 8 checks pass. The reproducibility check builds twice with separate
+scratch directories and compares sha256 of every artifact: identical. The
+input model check exercises the refusal paths (no archive, bad digest,
+adjacent poisoned trees) and verifies the manifest digests match the
+archive-derived digests.
 
 ## What it proves
 
@@ -98,7 +103,12 @@ scratch directories and compares sha256 of every artifact: identical.
 2. **The image is reproducible.** Two independent builds (different scratch
    directories, different output directories, same commit) produce
    byte-identical artifacts. The build is offline: no network fetches,
-   source digests verified, SOURCE_DATE_EPOCH pinned.
+   source digests verified, SOURCE_DATE_EPOCH pinned. The input model is
+   archive-only: the pinned release archives are mandatory, digest-verified
+   at preflight and again at extraction time, and freshly extracted into
+   scratch for every build. A pre-existing source tree next to the archives
+   is never consulted. Repository content comes from `git archive HEAD`
+   only, so ignored or untracked files cannot leak into the image.
 
 3. **The image fits.** The rootfs image is 4,800,512 bytes, within the
    nominal 6,464 KiB partition. The kernel is 1,245,184 bytes, within the
@@ -179,6 +189,52 @@ scratch directories and compares sha256 of every artifact: identical.
    Shipping a baseline alongside the first boot, or documenting "the first
    change cannot be undone, only abandoned", is a release decision.
 
+## Gates
+
+The following are board-validation gates — measurements that can only be
+made on a real CZ-TAW1B. They are not code changes; they are decisions
+about whether the designed behavior matches the hardware's actual behavior.
+
+1. **Startup.** The init scripts drop privileges via start-stop-daemon -c
+   (procd's `user` parameter is a no-op in this image). The board must
+   confirm that initgroups, setgid, and setuid work as designed under the
+   3.14 kernel, and that the helper socket's group ownership (inherited
+   from the helper's egid at bind time) lands correctly.
+
+2. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
+   but the board must confirm that /dev/urandom provides sufficient
+   entropy at cold boot (before the network is up) and that the TLS
+   handshake succeeds without blocking.
+
+3. **Persistent recovery.** The recovery scripts (check_buttons.sh,
+   usb_recovery.sh, gh_factory_reset.sh, gh_settings.sh,
+   gh_recovery_ap.sh, device_identity.sh) are byte-identical to the
+   repository at #28, but the board must confirm that the GPIO/LED
+   gestures work, the USB stick is enumerated within the probe bound
+   (USB_PROBE_TRIES=8 × USB_PROBE_DELAY=1), and the factory reset
+   actually reverts the device to a known-good state.
+
+4. **Credential permissions.** The manager runs as ghmmanager (uid 423),
+   but M1's device_identity.sh writes /etc/gh/identity as root:root
+   0600. The manager cannot read it. The board must confirm whether this
+   is a blocker (the manager needs the identity to function) or whether
+   the identity directory should be owned by ghmmanager.
+
+5. **Recovery AP.** hostapd is not in the image (OS/RootFS/usr/sbin/ has
+   udhcpd and wpa_supplicant, not hostapd). The recovery AP gesture is
+   refused. The board must confirm whether hostapd can be added without
+   exceeding the flash budget, or whether the recovery AP is a
+   dead-end that should be removed from the gesture table.
+
+6. **VBUS.** GPIO 11 is the VBUS enable, and the port is powered at the
+   start of every USB recovery run, but the board must confirm how long
+   a real stick takes to appear after that line goes active, whether the
+   bound (USB_PROBE_TRIES=8 × USB_PROBE_DELAY=1) covers the slowest
+   device anyone will plug in, and what the port does with a stick that
+   draws more than the regulator supplies — including whether VBUS is
+   shared with anything else on the board and whether re-powering a port
+   with a stick in it resets the device instead of bringing it up.
+
 ## Integration blockers
 
 The following are documented in docs/m3-config-recovery.md §14 and are not
@@ -209,21 +265,22 @@ resolved by this PR:
 
 ```
 factory/
-  build.sh                  orchestrator: preflight, build, stage, pack, manifest
+  build.sh                  orchestrator: preflight, export, extract, build, stage, pack, manifest
   qualify.sh                qualification suite driver
   factory.env               single source of truth: identities, budgets, versions, digests
   checks/
     010-mips-elf.sh         binary provenance
-    020-tree.sh             extracted tree invariants
+    020-tree.sh             extracted tree invariants + init-script command resolution
     030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins
     040-credentials.sh      no secrets
     050-size.sh             flash budget
-    060-qemu.sh             qemu-user probes
+    060-qemu.sh             qemu-user probes (via /sbin symlink layout)
     070-repro.sh            reproducibility
+    080-inputs.sh           input model acceptance (archive-only, digest-verified, HEAD-only)
   overlay/
     etc/
       init.d/
-        goheishamon         Zig daemon service (canonical name, privilege drop via SSD)
+        goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
         goheishamon-manager manager + helper (packaged, not enabled)
       config/
         goheishamon.toml    factory defaults (pinned)
@@ -242,7 +299,7 @@ The changes are:
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear
   (would re-enable PasswordAuth on first boot).
-- **Replaced:** init.d/goheishamon (Zig daemon with privilege drop via SSD),
+- **Replaced:** init.d/goheishamon (Zig daemon with privilege drop via SSD at /sbin/start-stop-daemon),
   config/goheishamon.toml (factory defaults, pinned), config/dropbear
   (key-only).
 - **Derived:** passwd, group, shadow (appended service identities, locked root).
@@ -264,8 +321,8 @@ The factory image does not edit:
 
 This PR uses conventional commits:
 - `feat(factory): P4a offline reproducible factory image`
-- `test(factory): qualification suite for P4a image`
-- `docs(factory): P4a README with integration blockers`
+- `fix(factory): review fixes — ship-path SSD, archive-pinned inputs, isolated probe`
+- `docs(factory): P4a README with integration blockers and gates`
 
 No attribution or session links.
 
