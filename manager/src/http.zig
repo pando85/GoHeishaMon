@@ -216,6 +216,11 @@ pub const QueryField = struct {
 pub const FieldSink = struct {
     buf: []u8,
     used: usize = 0,
+    /// Pairs that could not be decoded (over-long name or value, no room left,
+    /// or the field cap reached). A handler that requires a field must treat this
+    /// as a refusal: acting on a silently shortened field list is how an oversized
+    /// upload becomes a change that skipped its confirmation.
+    dropped: usize = 0,
 
     pub fn init(buf: []u8) FieldSink {
         return .{ .buf = buf };
@@ -230,13 +235,25 @@ pub const FieldSink = struct {
             const amp = std.mem.indexOfScalar(u8, rest, '&') orelse rest.len;
             const pair = rest[0..amp];
             if (pair.len > 0) {
-                if (out.len >= dst.len) break;
+                if (out.len >= dst.len) {
+                    self.dropped += 1;
+                    break;
+                }
                 const eq = std.mem.indexOfScalar(u8, pair, '=');
                 const raw_name = if (eq) |e| pair[0..e] else pair;
                 const raw_val = if (eq) |e| pair[e + 1 ..] else "";
-                if (raw_name.len > app.max_field_name or raw_val.len > app.max_field_value) return out;
-                const name = self.take(raw_name) orelse return out;
-                const value = self.take(raw_val) orelse return out;
+                if (raw_name.len > app.max_field_name or raw_val.len > app.max_field_value) {
+                    self.dropped += 1;
+                    return out;
+                }
+                const name = self.take(raw_name) orelse {
+                    self.dropped += 1;
+                    return out;
+                };
+                const value = self.take(raw_val) orelse {
+                    self.dropped += 1;
+                    return out;
+                };
                 out.len += 1;
                 out[out.len - 1] = .{ .name = name, .value = value };
             }

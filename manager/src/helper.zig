@@ -27,6 +27,18 @@ pub const Op = enum {
     install_keys,
     start_ssh,
     stop_ssh,
+    // M3: the configuration and recovery operations. Every one of them is still
+    // exactly "run this fixed script with this fixed argument": the candidate
+    // file, the rollback file and the report path are compile-time constants the
+    // script knows about, never request data.
+    snapshot_network,
+    apply_network,
+    restore_network,
+    apply_mqtt,
+    restore_mqtt,
+    ap_start,
+    ap_stop,
+    factory_reset,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -35,6 +47,24 @@ pub const Op = enum {
             .install_keys => "install-ssh-keys",
             .start_ssh => "start-ssh",
             .stop_ssh => "stop-ssh",
+            .snapshot_network => "snapshot-network",
+            .apply_network => "apply-network",
+            .restore_network => "restore-network",
+            .apply_mqtt => "apply-mqtt",
+            .restore_mqtt => "restore-mqtt",
+            .ap_start => "ap-start",
+            .ap_stop => "ap-stop",
+            .factory_reset => "factory-reset",
+        };
+    }
+
+    /// Operations whose effect can take longer than a status update: they run the
+    /// whole uci/netifd cycle, so they get the longer runtime limit.
+    pub fn isScripted(self: Op) bool {
+        return switch (self) {
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt,
+            .restore_mqtt, .ap_start, .ap_stop, .factory_reset => true,
+            else => false,
         };
     }
 };
@@ -56,9 +86,14 @@ pub const Paths = struct {
     copy: [*:0]const u8 = app.default_copy_program,
     key_source: [*:0]const u8 = app.ssh_key_source_path,
     key_dest: [*:0]const u8 = app.ssh_key_dest_path,
+    settings: [*:0]const u8 = app.default_settings_program,
+    ap: [*:0]const u8 = app.default_ap_program,
+    reset: [*:0]const u8 = app.default_reset_program,
 };
 
-/// Maximum argv slots: program, two arguments, NUL terminator.
+/// Maximum argv slots: program, two arguments, NUL terminator. M3 needs no more
+/// than M2 did, which is the point: a scripted operation is a subcommand, never
+/// a path or a value taken from a request.
 pub const Argv = [4]?[*:0]const u8;
 
 pub const Exec = struct {
@@ -88,6 +123,38 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
         .stop_ssh => Exec{
             .argv = .{ paths.ssh_init, "stop", null, null },
             .label = "stop-ssh",
+        },
+        .snapshot_network => Exec{
+            .argv = .{ paths.settings, "snapshot-network", null, null },
+            .label = "snapshot-network",
+        },
+        .apply_network => Exec{
+            .argv = .{ paths.settings, "apply-network", null, null },
+            .label = "apply-network",
+        },
+        .restore_network => Exec{
+            .argv = .{ paths.settings, "restore-network", null, null },
+            .label = "restore-network",
+        },
+        .apply_mqtt => Exec{
+            .argv = .{ paths.settings, "apply-mqtt", null, null },
+            .label = "apply-mqtt",
+        },
+        .restore_mqtt => Exec{
+            .argv = .{ paths.settings, "restore-mqtt", null, null },
+            .label = "restore-mqtt",
+        },
+        .ap_start => Exec{
+            .argv = .{ paths.ap, "start", null, null },
+            .label = "ap-start",
+        },
+        .ap_stop => Exec{
+            .argv = .{ paths.ap, "stop", null, null },
+            .label = "ap-stop",
+        },
+        .factory_reset => Exec{
+            .argv = .{ paths.reset, "run", null, null },
+            .label = "factory-reset",
         },
     };
 }
