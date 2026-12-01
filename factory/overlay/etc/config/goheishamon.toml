@@ -1,0 +1,44 @@
+# /etc/config/goheishamon.toml — factory defaults (P4a).
+#
+# Hand-written for this image, deliberately not a copy of
+# goheishamon.toml.sample: the sample still ships `EnableCommand = true`
+# (docs/m3-config-recovery.md §14.5 names that, and forbids assembling a
+# factory image from the sample as it stands), and its two `Aquarea2mqtt*`
+# keys are not read by the Zig collector, which logs every unknown key
+# (docs/p3-service.md CE-026). Every key below is one config.zig knows.
+#
+# The three pinned values match what gh_factory_reset.sh pins on a reset
+# (Readonly = true, EnableCommand = false) plus MqttTLSInsecure = false:
+# a first boot has no owner, so the heat pump is not writable over MQTT and
+# the legacy OSCommand channel — the handler that execs its payload as root —
+# is not subscribed to. Note the honest limit: this closes the channel for the
+# daemon that reads this file; the collector-side boundary itself is the
+# cutover item in docs/m3-config-recovery.md §14.3–4.
+#
+# MqttServer stays loopback: nothing on this device runs a broker, so the
+# daemon logs "broker not connected" and keeps polling the pump. The operator
+# sets the real broker over SSH (key-only, see /etc/config/dropbear) or, once
+# the manager's boot wiring is validated, through the manager. No credentials,
+# no CA paths, no client certificates are shipped.
+
+Device = "/dev/ttyUSB0"
+Readonly = true
+EnableCommand = false
+LogLevel = "info"
+ReadInterval = 1
+ForceRefreshTime = 300
+SleepAfterCommand = 1
+MqttServer = "127.0.0.1"
+MqttPort = "1883"
+MqttLogin = ""
+MqttPass = ""
+MqttClientID = "GoHeishaMon-pub"
+MqttKeepalive = 60
+MqttUseTLS = false
+MqttTLSInsecure = false
+MqttCaCertFile = ""
+MqttClientCertFile = ""
+MqttClientKeyFile = ""
+Mqtt_topic_base = "panasonic_heat_pump/main"
+Mqtt_set_base = "panasonic_heat_pump/commands"
+HAAutoDiscover = true

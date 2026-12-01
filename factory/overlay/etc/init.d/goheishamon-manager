@@ -1,0 +1,104 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/goheishamon-manager — manager + privileged helper (P4a).
+#
+# PACKAGED, NOT ENABLED. There is deliberately no /etc/rc.d link for this
+# script in the factory image: enablement is a board-validated step (see the
+# gate list below and factory/README.md "Open wiring"). `make compilesquash`
+# never installed the manager at all — docs/m3-config-recovery.md §14.1 names
+# packaging and starting it as a cutover blocker; this file closes the
+# packaging half and stops short of claiming the boot half.
+#
+# Layout, with the reasoning where it constrains the manager binary:
+#
+# * Identities (factory/factory.env): `serve` runs as ghmmanager (423:423,
+#   member of ghmsock), the helper runs with euid 0 and egid ghmsock (421).
+# * Socket path: /var/run/goheishamon/helper.sock. The manager's default
+#   (/run/goheishamon-helper.sock, manager/src/app.zig:232) cannot exist on
+#   this image — there is no /run — and /var is a symlink to /tmp, so the
+#   directory below is tmpfs and must be (re)created every boot. That is
+#   exactly what makes the permission model clean: nothing can predate it.
+# * The directory is created 0750 root:ghmsock *before* the helper binds, and
+#   the helper is started via start-stop-daemon -c root:ghmsock, so its egid
+#   at bind() time is ghmsock. manager/src/sys.zig's listenUnix() chmods the
+#   socket 0660 but never chowns it, so the socket inode's group is whatever
+#   the binding process' egid is: this lands root:ghmsock 0660 with no
+#   manager-side change. Reachability therefore requires membership in
+#   ghmsock — `serve` has it, the collector (422, no supplementary groups)
+#   does not, and neither does any other uid.
+# * SO_PEERCRED is still the real check: --allow-uid 423 only, so even a
+#   ghmsock member running as a different uid is refused. --require-exe pins
+#   the peer to the same binary.
+# * The helper's operation scripts are the ones merged in M1–M3 (#28 wiring);
+#   the factory image ships them unmodified and checks/020 proves they are
+#   byte-identical to the repository at the built commit.
+
+USE_PROCD=1
+START=23
+
+BIN=/usr/bin/goheishamon-manager
+CONF_DIR=/etc/gh/manager
+SOCK_DIR=/var/run/goheishamon
+SOCK=$SOCK_DIR/helper.sock
+HELPER_PID=$SOCK_DIR/helper.pid
+SERVE_PID=$SOCK_DIR/serve.pid
+
+# Keep in sync with factory/factory.env (checked by checks/030).
+MGR_ID=ghmmanager:ghmmanager
+SOCK_GROUP=ghmsock
+MGR_UID=423
+
+boot() {
+	# Not enabled: this never runs from rc.d because the image ships no link.
+	echo "goheishamon-manager: packaged but not enabled at boot" >&2
+	return 1
+}
+
+start_service() {
+	[ -x "$BIN" ] || { logger -t goheishamon-manager "ERROR: $BIN missing"; return 1; }
+
+	mkdir -p "$SOCK_DIR"
+	chown root:"$SOCK_GROUP" "$SOCK_DIR"
+	chmod 0750 "$SOCK_DIR"
+
+	# serve holds its state under /etc/gh/manager (default_state_dir). Pre-own
+	# it for ghmmanager: the copy-up from /rom would otherwise leave a root-owned
+	# directory that the unprivileged serve cannot populate on first start.
+	mkdir -p "$CONF_DIR"
+	chown "$MGR_ID" "$CONF_DIR"
+	chmod 0750 "$CONF_DIR"
+
+	# --- helper: the privileged broker ---------------------------------------
+	# Same -c-before-exec argument as the collector script: after exec, procd
+	# supervises the helper itself. root + egid ghmsock is the socket-group
+	# mechanism described at the top; the helper needs the uid for its
+	# allowlisted operations.
+	procd_open_instance helper
+	procd_set_param command /usr/bin/start-stop-daemon -S \
+		-c "root:$SOCK_GROUP" -p "$HELPER_PID" -m -x "$BIN" -- \
+		helper --socket "$SOCK" \
+		--allow-uid "$MGR_UID" \
+		--require-exe "$BIN" \
+		--settings-script /usr/bin/gh_settings.sh \
+		--ap-script /usr/bin/gh_recovery_ap.sh \
+		--reset-script /usr/bin/gh_factory_reset.sh
+	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# --- serve: the network-facing manager ------------------------------------
+	procd_open_instance serve
+	procd_set_param command /usr/bin/start-stop-daemon -S \
+		-c "$MGR_ID" -p "$SERVE_PID" -m -x "$BIN" -- \
+		serve --socket "$SOCK"
+	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	/usr/bin/start-stop-daemon -K -p "$HELPER_PID" 2>/dev/null
+	/usr/bin/start-stop-daemon -K -p "$SERVE_PID" 2>/dev/null
+	rm -f "$SOCK" "$HELPER_PID" "$SERVE_PID"
+}

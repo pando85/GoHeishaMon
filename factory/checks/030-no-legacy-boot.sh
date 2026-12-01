@@ -1,0 +1,66 @@
+#!/bin/sh
+# check 030: no Go/vendor HTTP startup, firmware side switch disabled, config pins.
+#
+# The factory image must not enable any HTTP server at boot (uhttpd is the
+# vendor HTTP server; telnet is already absent in the base image but asserted
+# here for completeness). The firmware side switch must be gated off by the
+# FIRMWARE_SIDE_SWITCH_VALIDATED constant. The factory config must pin the
+# three keys that gh_factory_reset.sh pins on a reset.
+set -eu
+cd "$QSCRATCH/rootfs"
+
+# --- no HTTP server enabled at boot ------------------------------------------
+# rc.d links are what OpenWrt runs at boot; S50uhttpd is the vendor HTTP server.
+# The factory build removes it (build.sh stage()); this check asserts it.
+if ls etc/rc.d/S*uhttpd 2>/dev/null | grep -q .; then
+	echo "uhttpd is enabled at boot"
+	exit 1
+fi
+if ls etc/rc.d/S*telnet 2>/dev/null | grep -q .; then
+	echo "telnet is enabled at boot"
+	exit 1
+fi
+
+# --- firmware side switch disabled -------------------------------------------
+# check_buttons.sh gates the all-three-buttons gesture on FIRMWARE_SIDE_SWITCH_VALIDATED=0.
+# The factory image ships the script byte-identical to the repo (check 020),
+# so this constant is present and set to 0.
+if ! grep -q 'FIRMWARE_SIDE_SWITCH_VALIDATED=0' usr/bin/check_buttons.sh; then
+	echo "FIRMWARE_SIDE_SWITCH_VALIDATED is not 0 in check_buttons.sh"
+	exit 1
+fi
+
+# --- config pins: Readonly=true, EnableCommand=false, MqttTLSInsecure=false --
+# The factory toml must pin these three keys (build.sh overlay/etc/config/goheishamon.toml).
+# The collector reads this file; the manager's gh_factory_reset.sh pins the same
+# values on a reset. A drift here would hand the next owner an open root shell
+# (EnableCommand=true) or a writable heat pump (Readonly=false).
+for pin in 'Readonly = true' 'EnableCommand = false' 'MqttTLSInsecure = false'; do
+	if ! grep -q "^$pin" etc/config/goheishamon.toml; then
+		echo "config pin missing: $pin"
+		exit 1
+	fi
+done
+
+# --- dropbear: password auth off ---------------------------------------------
+if ! grep -q "option PasswordAuth 'off'" etc/config/dropbear; then
+	echo "dropbear PasswordAuth is not off"
+	exit 1
+fi
+if ! grep -q "option RootPasswordAuth 'off'" etc/config/dropbear; then
+	echo "dropbear RootPasswordAuth is not off"
+	exit 1
+fi
+
+# --- no Go poller markers in the daemon binary -------------------------------
+# The Go daemon's UpdateConfigLoop (src/taw2mqtt.go:122-159) imports a config
+# from any USB stick and feeds a password to /root/pass.sh. The Zig daemon has
+# no such code; this check asserts the markers are absent from the shipped binary.
+for marker in 'GoHeishaMonConfig.new' 'GoHeishaMonPassword.new' '/root/pass.sh'; do
+	if strings -a "$DAEMON_BIN" | grep -q "$marker"; then
+		echo "daemon binary contains Go poller marker: $marker"
+		exit 1
+	fi
+done
+
+echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers"
