@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 )
 
@@ -108,9 +109,17 @@ func TestCompatDecoderFunctions(t *testing.T) {
 		"getBit5and6":         getBit5and6,
 	}
 
+	// Sort decoder names for deterministic output.
+	decoderNames := make([]string, 0, len(decoders))
+	for name := range decoders {
+		decoderNames = append(decoderNames, name)
+	}
+	sort.Strings(decoderNames)
+
 	var fixtures []DecoderFixture
 
-	for name, fn := range decoders {
+	for _, name := range decoderNames {
+		fn := decoders[name]
 		f := DecoderFixture{
 			Function: name,
 			Outputs:  make(map[string]string),

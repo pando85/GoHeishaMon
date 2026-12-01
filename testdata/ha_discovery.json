@@ -1029,49 +1029,6 @@
   ],
   "switches": [
     {
-      "key": "SetPowerfulMode2",
-      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-60min/config",
-      "payload": {
-        "name": "TEST-SetPowerfulMode-60min",
-        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
-        "value_template": "{%- if value == \"2\" -%} on {%- else -%} off {%- endif -%}",
-        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
-        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-60min",
-        "payload_on": "2",
-        "optimistic": "true",
-        "state_on": "on",
-        "state_off": "off"
-      }
-    },
-    {
-      "key": "SetPowerfulMode3",
-      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-90min/config",
-      "payload": {
-        "name": "TEST-SetPowerfulMode-90min",
-        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
-        "value_template": "{%- if value == \"3\" -%} on {%- else -%} off {%- endif -%}",
-        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
-        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-90min",
-        "payload_on": "3",
-        "optimistic": "true",
-        "state_on": "on",
-        "state_off": "off"
-      }
-    },
-    {
-      "key": "SetHeatpump",
-      "topic": "panasonic_heat_pump/main/switch/TEST-SetHeatpump/config",
-      "payload": {
-        "name": "TEST-SetHeatpump",
-        "state_topic": "panasonic_heat_pump/main/Heatpump_State",
-        "command_topic": "panasonic_heat_pump/commands/SetHeatpump",
-        "unique_id": "Aquarea-testuser-TEST-SetHeatpump",
-        "payload_on": "1",
-        "payload_off": "0",
-        "optimistic": "true"
-      }
-    },
-    {
       "key": "SetForceDHW",
       "topic": "panasonic_heat_pump/main/switch/TEST-SetForceDHW/config",
       "payload": {
@@ -1111,6 +1068,19 @@
       }
     },
     {
+      "key": "SetHeatpump",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetHeatpump/config",
+      "payload": {
+        "name": "TEST-SetHeatpump",
+        "state_topic": "panasonic_heat_pump/main/Heatpump_State",
+        "command_topic": "panasonic_heat_pump/commands/SetHeatpump",
+        "unique_id": "Aquarea-testuser-TEST-SetHeatpump",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
       "key": "SetHolidayMode",
       "topic": "panasonic_heat_pump/main/switch/TEST-SetHolidayMode/config",
       "payload": {
@@ -1133,6 +1103,36 @@
         "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
         "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-30min",
         "payload_on": "1",
+        "optimistic": "true",
+        "state_on": "on",
+        "state_off": "off"
+      }
+    },
+    {
+      "key": "SetPowerfulMode2",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-60min/config",
+      "payload": {
+        "name": "TEST-SetPowerfulMode-60min",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "value_template": "{%- if value == \"2\" -%} on {%- else -%} off {%- endif -%}",
+        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
+        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-60min",
+        "payload_on": "2",
+        "optimistic": "true",
+        "state_on": "on",
+        "state_off": "off"
+      }
+    },
+    {
+      "key": "SetPowerfulMode3",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-90min/config",
+      "payload": {
+        "name": "TEST-SetPowerfulMode-90min",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "value_template": "{%- if value == \"3\" -%} on {%- else -%} off {%- endif -%}",
+        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
+        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-90min",
+        "payload_on": "3",
         "optimistic": "true",
         "state_on": "on",
         "state_off": "off"

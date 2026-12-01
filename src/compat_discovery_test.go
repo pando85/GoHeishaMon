@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -78,8 +79,16 @@ func TestCompatHADiscovery(t *testing.T) {
 		})
 	}
 
+	// Sort switch keys for deterministic output.
+	switchKeys := make([]string, 0, len(SwitchTopics))
+	for key := range SwitchTopics {
+		switchKeys = append(switchKeys, key)
+	}
+	sort.Strings(switchKeys)
+
 	var switches []SwitchDiscoveryEntry
-	for key, vs := range SwitchTopics {
+	for _, key := range switchKeys {
+		vs := SwitchTopics[key]
 		if vs.ValueTemplate == "" {
 			vs.PayloadOff = "0"
 			vs.PayloadOn = "1"
