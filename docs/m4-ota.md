@@ -742,25 +742,30 @@ owner: gh workflow run release.yml -f version=2.0.4 -f counter=909004 -f channel
 
 ### 11.1 Which bytes a CI bundle actually contains
 
-The workflow does not pass `--app-binary`. That is not a defect to fix inside this milestone, it is
-the state of the integration, and it decides what a CI bundle *is*: with the default
-`--component app`, the bundler takes the branch that runs `make build-mips` and stages
-`dist/GoHeishaMon_MIPS` (currently lines 378–384 of this file), so the artifact is the **Go**
-application and `buildinfo` records `app_source=make build-mips`. A Zig-built application can enter
-a bundle only through `--app-binary`, which nothing here passes, because the Zig application's own
-build and its asset name are decided by the next milestone.
+The workflow builds the Zig daemon from `zig/build.zig` with pinned Zig 0.16.0, coreMQTT 2.1.1
+and Mbed TLS 3.6.2 (both digest-checked), and passes the result to the bundle builder via
+`--app-binary zig/zig-out/bin/goheishamon-zig`. The bundle script no longer builds anything for
+`component=app`; a missing `--app-binary` is a configuration error that fails closed with a
+message naming `zig/build.zig` as the source of the application artifact.
+
+The bundle script validates the artifact's ABI by reading the ELF header and `.MIPS.abiflags`
+section: ELF32, big-endian, EM_MIPS, MIPS32r2, O32, soft-float. A UPX-packed artifact (which
+lacks `.MIPS.abiflags`) is detected before the check and skips the section comparison. The
+manifest's `app_source` records the path supplied, not a claim about provenance the ELF header
+cannot make.
 
 Two consequences, written down because they bound everything else in this document:
 
 * Every rule in the release path is exercised against the artifact's real *shape* — the asset name
   the device asks for, the size caps, the packing step, the manifest's `size` and `sha256`, the
-  staging gate — but against Go bytes. Nothing here shows that a Zig-built application installs,
-  boots, or rolls back.
-* A bundle produced by this pipeline today is a **verification prototype, not a 2.0 release
-  candidate**. The device's application is Go, so shipping Go bytes is not wrong in itself; what
-  would be wrong is reading this branch as evidence about the 2.0 artifact. A Zig binary has a
-  different size, a different packing margin, and a different boot path, and none of those are
-  measured here.
+  staging gate — against Zig bytes. Nothing here shows that a Zig-built application installs,
+  boots, or rolls back on a real device; the OTA suite exercises the update path with synthetic
+  artifacts.
+* A bundle produced by this pipeline is a **verification prototype, not a 2.0 release
+  candidate**. The Zig binary has not travelled the bundle path end to end on a runner, and no
+  device has received one. What this branch shows is that the release tooling, the manifest
+  format, the signature scheme, the ABI validation and the reproducibility check all work against
+  the real artifact's shape.
 
 The verification step re-derives every promise from the built files rather than trusting the
 manifest: artifact size, artifact digest, the asset name and target and component and channel
