@@ -25,10 +25,18 @@
 ### 2. USB recovery (`OS/RootFS/usr/bin/usb_recovery.sh`)
 
 **New hardened script replacing `usb_mount.sh` for the button-triggered path:**
-- Mounts read-only with `noexec,nodev,nosuid`
+- Mounts read-only with `noexec,nodev,nosuid`, at a staging point of its own
+  (`/mnt/gh-recovery`). `/mnt/usb` is left to the vendor scripts, which mount there with
+  none of the checks in this file: reading, remounting or unmounting a filesystem this run
+  did not create is not something a root script gets to do by arriving second
 - File validation: names, types, regular file check, bounded sizes
 - Symlink rejection
 - Lock serialization via atomic `mkdir` (POSIX)
+- Mount ownership: the run records whether it made the mount (or adopted a provably-identical
+  leftover from a killed run) and consults `/proc/mounts` for the source and the flag list.
+  A foreign or unhardened mount is refused and left exactly where it is; the cleanup unmounts
+  only an owned mount; only an owned mount is ever remounted read-write, and only to hand a
+  new recovery credential back to the stick it came from
 - GPIO 11 power sequencing: the port is powered **before** the stick is looked for,
   because the supply is off until this script turns it on and an unpowered port is
   indistinguishable from an absent stick. The fixed `sleep 3` that used to hide inside
@@ -37,12 +45,17 @@
 - Explicit unmount on all exit paths via trap
 - An absent stick is one log line and a fast exit (code 2) after that bounded probe —
   critical for the polling loop from the Go daemon
-- Exit codes: 0=success, 2=no device on the powered port, 3=lock held, 4=mount failure,
+- Exit codes: 0=a provisioning bundle was imported, 2=no device on the powered port,
+  3=lock held, 4=mount failure (including a mount point this run does not own),
   5=validation failure, 6=a bundle was found and not imported (it belongs to another
-  device, or the manager that would import it is not installed). A run that cannot import
-  is a failure, not a green LED: `apply_bundle` refuses without `$MANAGER_BIN`, and
-  `process_settings` says `settings.txt NOT APPLIED` because this build imports nothing
-  from USB
+  device, or the manager that would import it is not installed), 7=the stick was read and
+  nothing was applied. Nothing in the file returns 0 for a stick that changed the device in
+  no way. A run that cannot import is a failure, not a green LED: `apply_bundle` refuses
+  without `$MANAGER_BIN`, and `process_settings` says `settings.txt NOT APPLIED` because this
+  build imports nothing from USB
+- `check_buttons.sh` turns those codes into what the operator sees: green blink only for an
+  import that happened, yellow for a stick that was validated only, red for 2/4/5/6 — with the
+  code in the log
 
 ### 3. Device identity (`OS/RootFS/usr/bin/device_identity.sh`)
 

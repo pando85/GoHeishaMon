@@ -371,14 +371,29 @@ refused, nothing changed; witness from another boot, from the future, or from a
 gesture that does not mean presence (`reset-short`) → refused; v1 bundle → refused
 unless the device is unenrolled or the operator is on the console with
 `--confirm-replace`; bundle for a different device → refused *before* destroying
-anything; export directory not writable → refused *before* destroying anything.
+anything; export directory not writable, or not this run's mount, → refused *before* destroying
+anything.
 
 Bundle schema is now `ghm-bundle v=2` (`manager/src/bundle.zig`), adding `intent`
 (`enrol` | `re-enrol`) and `confirm_wipe=yes` as the two things that make a
 destructive bundle unambiguous, plus a mandatory `device=` binding for re-enrolment.
 `usb_recovery.sh`'s own validation was extended to match so the script and the
-manager cannot disagree about what a bundle claims. Exit code 6 means "a bundle was
-found but it belongs to another device".
+manager cannot disagree about what a bundle claims.
+
+The run's exit code answers "did the device change?", not "did the script finish?":
+`0` only for a bundle that was actually imported, `6` for a bundle that was found and not
+imported (written for another device, or no manager installed to import it), `7` for a
+stick that was read and applied to nothing — which is what a `settings.txt`-only stick is
+on this build. The codes are in the file's header table, and a case asserts that table
+against the branch in `check_buttons.sh` that turns them into an LED.
+
+The mount is a staging point of the script's own (`/mnt/gh-recovery`, not the vendor's
+`/mnt/usb`), and the run records whether it made that mount. Content is read only from a
+mount it owns; a leftover from a run that was killed before its trap could fire is adopted
+only when the source and the hardening flags in the kernel's mount table say it is this
+stick; anything else there is refused without being touched and without being unmounted;
+and the read-write remount the handout needs is asked only of an owned mount, then
+re-checked against the table before a credential is written to it.
 
 ---
 
@@ -418,16 +433,16 @@ unverified — same script, different board revision; see the hardware gates tab
 | --- | --- | --- | --- |
 | Reset, short | <5 s, released | yellow blink ×3 | supervisor restart (M1) |
 | WPS, long | ≥5 s | blue while the AP comes up, then restored | recovery access point for 10 minutes (M3) |
-| WPS + Reset | ≥10 s | green blink ×3 on success, red on failure | USB recovery / re-enrolment (M1 discovery, M3 re-enrolment) |
+| WPS + Reset | ≥10 s | green blink ×3 only when a bundle was imported; yellow blink ×3 when the stick was read and nothing was applied; red on failure | USB recovery / re-enrolment (M1 discovery, M3 re-enrolment) |
 | All three | ≥10 s | red blink ×5, nothing else | refused: firmware side switching is gated until validated on the board (`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`) |
 
 | LED state | Meaning |
 | --- | --- |
 | white | manager and app running normally |
 | off | nothing running, or no gesture active |
-| yellow | supervisor restart in progress |
+| yellow | supervisor restart in progress; also a stick that was read and applied to nothing |
 | blue | recovery access point up or coming up |
-| green | USB recovery active |
+| green | USB recovery running, and the colour of the success blink only for an import that happened |
 | red | failure indication |
 | blink ×3 | action completed (200 ms on/off) |
 
@@ -446,7 +461,7 @@ gpio3 = CNCNT link. gpio0 = Reset, gpio1 = WPS, gpio16 = Check (active low).
 | --- | --- | --- |
 | `zig build test` | **120 pass, 0 fail** | unit: txn engine, settings parse/render/validate, recovery allowlists, bundle v2, API routing and views, JSON well-formedness |
 | `manager/tests/run.sh` | **527 checks, 0 failed, 0 skipped** | black-box: real process, real TLS client (§10.1) |
-| `manager/tests/test_scripts.sh` | **527 checks, 0 failed (56 cases)** | the root scripts' contracts, driven on the host |
+| `manager/tests/test_scripts.sh` | **612 checks, 0 failed (63 cases)** | the root scripts' contracts, driven on the host |
 | `tests/gesture_state_machine_test.sh` | **12 pass** | M1's gesture state machine, still green |
 | `manager/tests/run_qemu_mips.sh` | **56 pass** | the shipping MIPS binary under qemu-mips + syscall audit |
 
@@ -515,9 +530,17 @@ Two kinds of assertion matter there beyond the usual "the refusal wrote nothing"
   `OS/RootFS/etc/init.d/goheishamon` (which refuses to build a service instance without
   that file) and is asserted against both shell scripts and `manager/src/app.zig`;
   the wireless section is asserted against the six vendor scripts that write
-  `wireless.@wifi-iface[0]`; `nextboot.sh.disabled` is asserted to install nothing; the
+  `wireless.@wifi-iface[0]`; `nextboot.sh.disabled` is asserted to install nothing and to
+  unmount nothing it does not own; the
   reset is driven against a scratch tree laid out like the device so the wiped artifact is
   the one under `/etc/config`.
+
+* **the mount table is the kernel's.** `usb_recovery.sh`'s mount functions are not stubbed in
+  the whole-run cases — `mount`, `umount` and `/proc/mounts` are modelled (a scratch file with
+  the real column layout, a directory whose contents appear only while the model says something
+  is mounted, and a tripwire that writes `DANGER` if a path outside the case's own tree is ever
+  unmounted). Which mount a run owns is a property of the code under test, so overriding the
+  functions that decide it would assert nothing.
 
 `tests/gesture_state_machine_test.sh` (12 checks) covers the button state machine itself and
 is unchanged.
@@ -604,6 +627,19 @@ and `factory-reset` (needs `--confirm ERASE`). Exit codes: `0` ok, `2` usage,
     described layouts. On the board it has to agree with whatever the vendor's own scripts
     left behind, including a config that carries `ifname=radio0` — the spelling this
     generation of OpenWrt writes when it writes that option at all.
+11. USB port power and enumeration. GPIO 11 is the VBUS enable and the port is powered at the
+    start of every run, but nothing has measured how long a real stick takes to appear after
+    that line goes active, whether the bound (`USB_PROBE_TRIES=8` × `USB_PROBE_DELAY=1`) covers
+    the slowest device anyone will plug in, or what the port does with a stick that draws more
+    than the regulator supplies — including whether VBUS is shared with anything else on the
+    board and whether re-powering a port with a stick in it resets the device instead of
+    bringing it up. A stick that never enumerates is a refusal (exit 2 after the bound, red
+    LED), which is the safe answer but not a proven one.
+12. Importing the baseline configuration. §14 item 2 is not a hardware question, but its test
+    is: whether a stick mounted read-only and remounted read-write on this kernel, on this
+    vfat, actually delivers a handout the operator can read on a laptop afterwards. Everything
+    the code can decide about that path is asserted on the host; nothing here claims the write
+    succeeded on hardware until someone has held the stick.
 
 ## 13. Known limitations, by design
 
@@ -650,7 +686,9 @@ this branch:
    `NOT APPLIED`; `nextboot.sh.disabled` no longer copies it over the collector's
    configuration either. Factory provisioning from a stick is not implemented — it needs
    the manager's transaction so a bad file can be rolled back, which is also why it cannot
-   be a boot script.
+   be a boot script. The run that does nothing is now a non-success on every surface that
+   could hide it: exit 7, a yellow LED instead of a green one in `check_buttons.sh`, and a
+   boot log that says "validated only — nothing was applied" rather than "completed".
 3. **The command channel's remaining door is the collector, not these scripts.**
    `Readonly` is written and preserved by the manager and the reset, but
    `src/taw2mqtt.go` does not enforce it: what gates `HandleOSCommand` is `EnableCommand`.
@@ -658,34 +696,49 @@ this branch:
    the boundary. The boundary is either `EnableCommand=false` on the running daemon or
    removing OSCommand at cutover, and both are owner-approved live changes
    ([recovery-access.md](recovery-access.md) §Removal sequencing step 3).
-4. **The repo's TOML template still enables it.** `goheishamon.toml.sample:22` is
+4. **The collector imports a configuration from any stick, unvalidated, and reboots.**
+   `src/taw2mqtt.go:186` is a loop started unconditionally at `src/taw2mqtt.go:282`, and every
+   five minutes it runs `/usr/bin/usb_mount.sh` (`:122`) and looks for
+   `/mnt/usb/GoHeishaMonConfig.new` (`:126`). If the stick has one, it is copied over
+   `/etc/config/goheishamon.toml` (`:135`) and the device is rebooted (`:143`). Nothing
+   validates that file: no size bound, no schema, no device binding, no signature, no
+   confirmation, and the copy is a root write by the daemon that owns the pinned keys §5
+   protects. A `GoHeishaMonPassword.new` on the same stick is `chmod +x`'d `/root/pass.sh` and
+   fed the file's contents as an argument (`:156`, `:159`) — the shared-default-password
+   restore M1 removed from the button handler, still reachable by inserting a USB stick.
+   So the import this shell layer refuses (`settings.txt NOT APPLIED`, exit 7) already exists
+   in the shipped daemon, on the shared `/mnt/usb` name — which is the concrete reason the
+   recovery reader moved to its own staging point. Removing or gating it is a Go change that
+   needs the owner's approval, so it is recorded here rather than done in a branch about shell
+   wiring.
+5. **The repo's TOML template still enables it.** `goheishamon.toml.sample:22` is
    `EnableCommand=true`, and `testdata/config_full.json:24` is generated from that sample
    ([compat-fixtures.md](compat-fixtures.md), `src/compat_config_test.go`). Changing either
    is a Go-side fixture regeneration, so it is recorded here rather than done in a branch
    about shell wiring. Whoever packages the factory image must not assemble it from this
    sample as it stands.
-5. **A first change has no rollback baseline.** The transaction records
+6. **A first change has no rollback baseline.** The transaction records
    `previous=none` on a device's first network change, so the fallback is
    `reverted-to-physical-setup` and not the configuration the device had. That is by design
    (§3.1) — but a factory image that has never been configured has never had a known-good
    either, so the first change on a new device is protected by the timeout, not by a
    rollback. Shipping a baseline alongside the first boot, or documenting "the first change
    cannot be undone, only abandoned", is a release decision.
-6. **The recovery access point cannot come up on this image.** `hostapd` is not installed
+7. **The recovery access point cannot come up on this image.** `hostapd` is not installed
    (`OS/RootFS/usr/sbin/` has `udhcpd` and `wpa_supplicant`, and the `hostapd-common`
    package contributes only `/lib/netifd/hostapd.sh`), so `gh_recovery_ap.sh` refuses with
    `hostapd-missing` — correctly, and only after it has checked. Adding the binary has to
    be paid for out of the 512 KiB overlay (§12.1) before the gesture means anything, and
    §12's other radio items (interface name, `iptables -m comment`, channel/`ieee80211n`
    acceptance) are still open.
-7. **The listening services the cutover is supposed to replace are still there.**
+8. **The listening services the cutover is supposed to replace are still there.**
    `OS/RootFS/etc/config/uhttpd` listens on `0.0.0.0:80` and `:443`, and
    `OS/RootFS/etc/config/dropbear` still has `PasswordAuth 'on'` and `RootPasswordAuth 'on'`.
    `nextboot.sh` starts dropbear and enables uhttpd. The
    factory reset removes credentials and authorized keys, but the image as packaged today
    would boot with the legacy web listener and password SSH enabled, which is the opposite
    of the removal contract's step 4.
-8. **Side switching is inert** (§12.9), so the physical A/B recovery the base image offered
+9. **Side switching is inert** (§12.9), so the physical A/B recovery the base image offered
    is not currently available from the button handler on purpose. Until it is validated, a
    device that cannot boot its active side needs the vendor's own recovery, which is why
    the vendor instructions stay in the documentation even though the gesture exists.
@@ -695,5 +748,6 @@ fixes §10.2 now tests: `fix: never let the settings layer enable the legacy OSC
 channel`, `fix: target the collector configuration the daemons actually read`,
 `fix: power the USB port before probing it, and fail when nothing can import`,
 `fix: address the wireless station through the section that owns it`,
-`fix: make the unvalidated firmware side switch non-operational`, and
-`fix: stop first-boot provisioning from installing a stick's configuration`.
+`fix: make the unvalidated firmware side switch non-operational`,
+`fix: stop first-boot provisioning from installing a stick's configuration`, and
+`fix: let the USB reader own only the mount it made`.

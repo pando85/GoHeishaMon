@@ -17,7 +17,7 @@ read-only for all testing; any live change needs explicit owner approval.
 | SSH | dropbear :22, `PasswordAuth on`, `RootPasswordAuth on`, root password set | primary; password auth + likely shared default password (see below) is the weak point |
 | OSCommand | MQTT `<set_base>/OSCommand`, gated by `EnableCommand=true` | de-facto backup exec channel; arbitrary root shell for any broker publisher; to be replaced by the manager + helper |
 | Web | uhttpd `0.0.0.0:80`/`:443`, LuCI, 1024-bit self-signed cert | vendor surface; replaced by the embedded manager in the 2.0 image |
-| USB | `usb_mount.sh` (GPIO 11 power, `/dev/sda1`, `settings.txt`), polled every 5 min by the Go config-update loop; WPS button triggers Wi-Fi reprovisioning | network-less provisioning; input unvalidated; source of the log-ring flood |
+| USB | `usb_mount.sh` (GPIO 11 power, `/dev/sda1`, `settings.txt`), polled every 5 min by the Go config-update loop; WPS button triggers Wi-Fi reprovisioning | network-less provisioning; input unvalidated; source of the log-ring flood. The loop is more than an unvalidated read: `UpdateConfig` copies `/mnt/usb/GoHeishaMonConfig.new` over `/etc/config/goheishamon.toml` and reboots (`src/taw2mqtt.go:135`, `:143`), and `UpdatePassword` runs `/root/pass.sh` with the contents of a file from the stick (`:156`, `:159`) |
 | Buttons | `check_buttons.sh` polls GPIO 0/1/16 | physical recovery, see matrix |
 | UART | `console=ttyS0,115200`, u-boot with TFTP flash commands | ultimate recovery |
 
@@ -80,5 +80,14 @@ and opt-in, hardened USB recovery, and physical gestures.
   repo's own `goheishamon.toml.sample` still sets it to `true` (m3-config-recovery.md §14).
 - USB recovery reads a stick and imports nothing: `settings.txt` is validated and reported
   `NOT APPLIED`, and a bundle cannot be imported because the manager binary is not in the
-  image — a run now fails with exit 6 instead of reporting success (m3-config-recovery.md
+  image — a run now fails with exit 6 instead of reporting success, and a stick that was read
+  without anything being applied is exit 7, not a green LED (m3-config-recovery.md
   §14, items 1 and 2).
+- The vendor's own USB path is untouched and still unvalidated: `usb_mount.sh`, `usb_umount.sh`
+  and `usbupd.sh` mount removable media at the shared `/mnt/usb` with none of the size, type,
+  symlink or lock checks the hardened reader has. `usb_recovery.sh` therefore stages at its own
+  point (`/mnt/gh-recovery`) and will not read, remount read-write, or unmount a mount it did
+  not make — which stops the two from interfering, but does not make the vendor path safe.
+  The unvalidated import is still live in the collector that polls it every five minutes
+  (m3-config-recovery.md §14, item 4). Removing or gating that is a Go change with the
+  owner's approval.
