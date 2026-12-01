@@ -45,6 +45,11 @@ start_service() {
 	# limits (host kernel, not 3.14; same-uid case on the host) are written up
 	# in factory/README.md.
 	#
+	# The binary lives at /sbin/start-stop-daemon in this image (a symlink to
+	# ../bin/busybox, dispatched by applet name); there is no /usr/bin copy.
+	# checks/020 resolves every absolute command target in these scripts inside
+	# the extracted image, so a path that does not ship fails the build.
+	#
 	# `-p/-m` give dedup a key of their own: matching requires every given
 	# condition, so a live collector (same exe, same pidfile) blocks a second
 	# start, while unrelated processes do not.
@@ -53,7 +58,7 @@ start_service() {
 	mkdir -p "$RUN_DIR"
 	chmod 0750 "$RUN_DIR"
 
-	procd_set_param command /usr/bin/start-stop-daemon -S \
+	procd_set_param command /sbin/start-stop-daemon -S \
 		-c "$RUN_AS" -p "$PID_FILE" -m -x "$DAO" -- "$CONF"
 	# No GODEBUG=asyncpreemptoff=1: that worked around the Go runtime's SIGURG
 	# preemption on this 3.14 kernel; the Zig daemon has no runtime to preempt.

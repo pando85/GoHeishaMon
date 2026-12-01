@@ -38,8 +38,9 @@ size=$(wc -c < etc/gh/nextboot.sh)
 
 # --- recovery scripts byte-identical to the repo at the built commit ---------
 # The merged #28 rewired these scripts; the factory image must not silently
-# diverge from the repo. A future edit to one of them changes the manifest
-# only through the commit hash, and this check catches the drift.
+# diverge from the repo. Compared against `git show HEAD:` (the committed
+# bytes), not the working tree, so a worktime edit cannot anchor the check to
+# itself. A future edit changes the commit, and this check catches drift.
 for f in \
 	usr/bin/check_buttons.sh \
 	usr/bin/usb_recovery.sh \
@@ -48,13 +49,81 @@ for f in \
 	usr/bin/gh_recovery_ap.sh \
 	usr/bin/device_identity.sh; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
-	repo_hash=$(sha256sum "$REPO/OS/RootFS/$f" | cut -d' ' -f1)
+	repo_hash=$(git -C "$REPO" show "HEAD:OS/RootFS/$f" | sha256sum | cut -d' ' -f1)
 	image_hash=$(sha256sum "$f" | cut -d' ' -f1)
 	[ "$repo_hash" = "$image_hash" ] || {
-		echo "$f: image hash $image_hash != repo hash $repo_hash"
+		echo "$f: image hash $image_hash != HEAD hash $repo_hash"
 		exit 1
 	}
 done
+
+# --- init-script command targets exist and resolve inside the image ----------
+# Every absolute path the staged init scripts execute must exist in the
+# extracted tree, resolve to a real file (symlink chains followed with the
+# image root as root), stay inside the image, and be executable. This is a
+# static assertion on the extracted image — it does not depend on running the
+# BusyBox applet under qemu. (The original scripts here called
+# /usr/bin/start-stop-daemon, which the image does not ship: the file lives
+# at /sbin/start-stop-daemon.)
+resolve_in_image() {
+	# $1 = absolute path inside the image. Emits the resolved image-rooted
+	# path on success; fails on missing, loop, or escape.
+	[ "${1#/}" != "$1" ] || { echo "not an absolute path: $1"; return 1; }
+	p="$QSCRATCH/rootfs$1"
+	n=0
+	while [ -L "$p" ]; do
+		n=$((n + 1))
+		[ "$n" -le 8 ] || { echo "symlink loop at $1"; return 1; }
+		t=$(readlink "$p")
+		case "$t" in
+			/*) p="$QSCRATCH/rootfs$t" ;;
+			*) p=$(dirname "$p")/"$t" ;;
+		esac
+		case "$p" in
+			"$QSCRATCH/rootfs"/*) ;;
+			*) echo "symlink escapes the image: $1 -> $t"; return 1 ;;
+		esac
+	done
+	[ -f "$p" ] || { echo "$1 does not resolve to a regular file"; return 1; }
+	[ -x "$p" ] || { echo "$1 resolves but is not executable"; return 1; }
+	echo "$p"
+}
+
+# Targets, from non-comment text only (comments legitimately name paths that
+# must NOT ship, like the removed goheishamon-zig): the executable token of
+# each `procd_set_param command`, absolute binary assignments (DAO=, BIN=),
+# invoked paths on their own line (stop_service), and every /bin|/sbin|
+# /usr/bin|/usr/sbin token the command arguments consume (--settings-script
+# and friends).
+missing=0
+for init in "$DAEMON_INIT" "$MANAGER_INIT"; do
+	[ -f "$init" ] || { echo "missing $init"; missing=1; continue; }
+	body=$(sed 's/#.*$//' "$init")
+	targets=$(printf '%s\n' "$body" |
+		{
+			awk '/procd_set_param command/ { for (i = 3; i <= NF; i++) if ($i ~ /^\//) { print $i; break } }'
+			grep -oE '/(usr/)?(s?bin)/[A-Za-z0-9._-]+'
+		} |
+		sort -u)
+	for t in $targets; do
+		r=$(resolve_in_image "$t") || { echo "command target unresolvable in $init: $t"; missing=1; continue; }
+		# A busybox applet link must name an applet that exists in the shipped
+		# busybox; a direct binary just has to be there.
+		case "$r" in
+			*bin/busybox)
+				applet=$(basename "$t")
+				strings -a bin/busybox | grep -qxF "$applet" || {
+					echo "$t resolves to busybox but the applet name is absent: $applet"
+					missing=1
+				}
+				;;
+		esac
+	done
+	# The interpreter line must also resolve: "#!/bin/sh /etc/rc.common".
+	head -1 "$init" | grep -q '^#!/bin/sh' || { echo "$init: unexpected interpreter"; missing=1; }
+	[ -e etc/rc.common ] || { echo "$init: /etc/rc.common missing"; missing=1; }
+done
+[ "$missing" -eq 0 ] || exit 1
 
 # --- all files uid=0 gid=0 (mksquashfs -force-uid 0 -force-gid 0) ------------
 # unsquashfs -ll lists metadata; the owner field is "uid/gid" (e.g., "root/root").
@@ -66,4 +135,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths, single service, vendor HTTP disabled, recovery scripts byte-identical, all files root-owned"
+echo "tree contract: canonical paths, single service, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"

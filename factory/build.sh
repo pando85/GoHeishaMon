@@ -3,10 +3,22 @@
 # deploy path). See factory/README.md for what the result proves and what it
 # deliberately does not.
 #
-# Inputs are read from the repository checkout and never written to it: the
-# staging tree, the binaries, the squashfs and the manifest all live under
-# $FACTORY_OUT (default /tmp/opencode/factory-out). Nothing here contacts a
-# device, signs anything, or runs vendor flash commands.
+# Input model (this is the reproducibility contract, enforced, not claimed):
+#
+#   1. Repository content comes from `git archive HEAD` only. No step reads a
+#      working-tree file (build scripts and factory.env excepted, and the
+#      dirty-tree gate below makes those identical to HEAD anyway). Ignored
+#      or untracked files inside OS/RootFS therefore cannot leak into the
+#      image, and the build is byte-scoped to a commit.
+#   2. C-library inputs are the *pinned release archives*, verified by
+#      digest and freshly extracted into the scratch tree for every build.
+#      Pre-existing source trees next to the archives are never consulted,
+#      and a missing or misdigested archive is a refusal — this build has no
+#      download path and no tree fallback.
+#   3. Everything is written under $FACTORY_OUT and $FACTORY_SCRATCH, which
+#      qualification recreates from scratch; scratch-only operation holds.
+#
+# Nothing here contacts a device, signs anything, or runs vendor flash commands.
 #
 # Usage:
 #   factory/build.sh                 # build into $FACTORY_OUT
@@ -15,11 +27,16 @@
 # Environment:
 #   FACTORY_OUT        output directory   (default /tmp/opencode/factory-out)
 #   FACTORY_SCRATCH    build scratch      (default /tmp/opencode/factory-scratch)
-#   MBEDTLS_DIR        work dir holding mbedtls-<ver>/ (default /tmp/opencode)
-#   COREMQTT_SRC       coreMQTT-<ver> source tree     (default $MBEDTLS_DIR/coremqtt-2.1.1)
+#   FACTORY_WORK       directory holding the pinned release archives
+#                      (default /tmp/opencode)
+#   FACTORY_STEPS      comma list of steps to run (default all). Used by
+#                      checks/080 to exercise preflight/export/extract alone;
+#                      a partial run produces no image.
+#   SOURCE_DATE_EPOCH  override the squashfs timestamp pin (default: HEAD
+#                      commit time)
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
-#                          /etc/dropbear/authorized_keys (owner keys only: the
-#                          image ships no shared default credential)
+#                      /etc/dropbear/authorized_keys (owner keys only: the
+#                      image ships no shared default credential)
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -28,17 +45,21 @@ REPO=$(cd "$SCRIPT_DIR/.." && pwd)
 
 OUT=${FACTORY_OUT:-/tmp/opencode/factory-out}
 SCRATCH=${FACTORY_SCRATCH:-/tmp/opencode/factory-scratch}
-WORK=${MBEDTLS_DIR:-/tmp/opencode}
-MBEDTLS_SRC=$WORK/mbedtls-$MBEDTLS_VERSION
-COREMQTT=${COREMQTT_SRC:-$WORK/coremqtt-$COREMQTT_VERSION}
+WORK=${FACTORY_WORK:-/tmp/opencode}
+STEPS=${FACTORY_STEPS:-all}
 
+SRC=$SCRATCH/src      # committed repository tree, exported via git archive
+DEPS=$SCRATCH/deps    # freshly extracted, digest-verified library sources
 ART=$OUT/artifacts
 RUN() { printf '==> %s\n' "$*"; }
 die() { printf 'factory build: %s\n' "$1" >&2; exit 1; }
-
-# The kernel artifact is the one already in the repository; it is copied to the
-# output, never reflashed here.
-KERNEL_SRC=$REPO/OS/Kernel/openwrt-ar71xx-generic-cus531-16M-kernel.bin
+want() {
+	[ "$STEPS" = all ] && return 0
+	case ",$STEPS," in
+		*",$1,"*) return 0 ;;
+	esac
+	return 1
+}
 
 # --- 1. preflight -----------------------------------------------------------
 # Everything that could be discovered later and would invalidate the build is
@@ -51,6 +72,8 @@ preflight() {
 	command -v unsquashfs >/dev/null || die "unsquashfs is required (qualification unpacks without root)"
 	command -v readelf >/dev/null || die "readelf is required"
 	command -v sha256sum >/dev/null || die "sha256sum is required"
+	command -v git >/dev/null || die "git is required (the input model is git archive HEAD)"
+	command -v tar >/dev/null || die "tar is required (archive export and dependency extraction)"
 	# the manager links a cmake-built Mbed TLS tree (manager/scripts/build_mbedtls.sh)
 	command -v cmake >/dev/null || die "cmake is required to build the manager's Mbed TLS tree"
 	command -v make >/dev/null || die "make is required to build the manager's Mbed TLS tree"
@@ -67,72 +90,169 @@ preflight() {
 	{ [ "$maj" -gt "$want_maj" ] || { [ "$maj" -eq "$want_maj" ] && [ "$min" -ge "$want_min" ]; }; } ||
 		die "mksquashfs >= $FACTORY_MKSQUASHFS_MIN required for SOURCE_DATE_EPOCH support; got $maj.$min"
 
-	[ -f "$REPO/zig/build.zig" ] || die "$REPO/zig/build.zig is missing"
-	[ -f "$REPO/manager/build.zig" ] || die "$REPO/manager/build.zig is missing"
-	[ -d "$REPO/OS/RootFS" ] || die "$REPO/OS/RootFS is missing"
-	[ -f "$KERNEL_SRC" ] || die "kernel artifact $KERNEL_SRC is missing"
-	[ -d "$MBEDTLS_SRC" ] || [ -f "$WORK/mbedtls-$MBEDTLS_VERSION.tar.bz2" ] ||
-		die "Mbed TLS $MBEDTLS_VERSION: neither $MBEDTLS_SRC nor its release tarball is present. This build never downloads; place one of them under $WORK (release digest $MBEDTLS_SHA256)."
-	[ -d "$COREMQTT" ] || [ -f "$WORK/coremqtt-$COREMQTT_VERSION.tar.gz" ] ||
-		die "coreMQTT $COREMQTT_VERSION: neither $COREMQTT nor its release tarball is present. This build never downloads; place one of them under $WORK (release digest $COREMQTT_SHA256)."
+	# --- pinned release archives: mandatory, digest-verified, never fetched ---
+	# The archive is the provenance anchor: manager/scripts/build_mbedtls.sh
+	# verifies the same Mbed TLS digest, and a tree without its release
+	# archive is not a pinned input. There is deliberately no "use the tree if
+	# the archive is absent" path — that is what let an adjacent modified tree
+	# be built on unseen.
+	MBEDTLS_TARBALL=
+	for c in "$WORK/mbedtls-$MBEDTLS_VERSION.tar.bz2" "$WORK/mbedtls.tar.bz2"; do
+		[ -f "$c" ] && { MBEDTLS_TARBALL=$c; break; }
+	done
+	[ -n "$MBEDTLS_TARBALL" ] ||
+		die "Mbed TLS $MBEDTLS_VERSION release archive is required and not present under $WORK (expected mbedtls-$MBEDTLS_VERSION.tar.bz2). This build never downloads: place the archive there (release digest $MBEDTLS_SHA256)."
+	have=$(sha256sum "$MBEDTLS_TARBALL" | cut -d' ' -f1)
+	[ "$have" = "$MBEDTLS_SHA256" ] ||
+		die "mbedtls archive $MBEDTLS_TARBALL digest $have != pinned $MBEDTLS_SHA256"
 
-	# Tarball digests are verified when the archive is present, and recorded
-	# either way; a missing archive degrades the manifest to tree digests,
-	# which is stated in the manifest rather than hidden.
-	FACTORY_MBEDTLS_PROVENANCE=tree-digest
-	if [ -f "$WORK/mbedtls-$MBEDTLS_VERSION.tar.bz2" ]; then
-		have=$(sha256sum "$WORK/mbedtls-$MBEDTLS_VERSION.tar.bz2" | cut -d' ' -f1)
-		[ "$have" = "$MBEDTLS_SHA256" ] ||
-			die "mbedtls tarball digest $have != pinned $MBEDTLS_SHA256"
-		FACTORY_MBEDTLS_PROVENANCE="release-tarball"
-	fi
-	FACTORY_COREMQTT_PROVENANCE=tree-digest
-	if [ -f "$WORK/coremqtt-$COREMQTT_VERSION.tar.gz" ]; then
-		have=$(sha256sum "$WORK/coremqtt-$COREMQTT_VERSION.tar.gz" | cut -d' ' -f1)
-		[ "$have" = "$COREMQTT_SHA256" ] ||
-			die "coremqtt tarball digest $have != pinned $COREMQTT_SHA256"
-		FACTORY_COREMQTT_PROVENANCE="release-tarball"
-	fi
+	COREMQTT_TARBALL=
+	for c in "$WORK/coremqtt-$COREMQTT_VERSION.tar.gz" "$WORK/coreMQTT-$COREMQTT_VERSION.tar.gz"; do
+		[ -f "$c" ] && { COREMQTT_TARBALL=$c; break; }
+	done
+	[ -n "$COREMQTT_TARBALL" ] ||
+		die "coreMQTT $COREMQTT_VERSION release archive is required and not present under $WORK (expected coremqtt-$COREMQTT_VERSION.tar.gz). This build never downloads: place the archive there (release digest $COREMQTT_SHA256)."
+	have=$(sha256sum "$COREMQTT_TARBALL" | cut -d' ' -f1)
+	[ "$have" = "$COREMQTT_SHA256" ] ||
+		die "coremqtt archive $COREMQTT_TARBALL digest $have != pinned $COREMQTT_SHA256"
 
-	# Fail closed on a dirty checkout, except inside factory/ itself: the
-	# reproducibility claim is about repository inputs.
-	dirty=$(git -C "$REPO" status --porcelain 2>/dev/null | grep -v '^.. factory/' || true)
+	# Fail closed on any working-tree difference from HEAD. The build itself
+	# only reads HEAD (see export step), so dirt cannot reach the image —
+	# but a dirty tree means the manifest's commit would not describe the
+	# scripts the operator just ran, which is exactly the confusion this
+	# gate prevents.
+	dirty=$(git -C "$REPO" status --porcelain 2>/dev/null || true)
 	if [ -n "$dirty" ] && [ -z "${FACTORY_ALLOW_DIRTY:-}" ]; then
 		printf '%s\n' "$dirty" >&2
-		die "repository inputs are dirty (above); commit or revert them, or set FACTORY_ALLOW_DIRTY=1 to record a non-reproducible build"
+		die "working tree differs from HEAD (above). The image is built from \`git archive HEAD\`; commit or revert the changes (FACTORY_ALLOW_DIRTY=1 records that the built tree is HEAD but the scripts are not)"
 	fi
 
 	mkdir -p "$OUT" "$ART" "$SCRATCH"
 }
 
-# --- 2. the two binaries ------------------------------------------------------
+# --- 2. committed repository export ------------------------------------------
+# One export, every consumer. The base image, the two zig projects, the
+# manager's build script and config header, the factory overlay, and the
+# kernel artifact are all read from here — never from $REPO's working tree.
+export_repo() {
+	RUN "export: git archive HEAD -> $SRC"
+	rm -rf "$SRC"
+	mkdir -p "$SRC"
+	git -C "$REPO" archive HEAD | tar -x -C "$SRC"
+	[ -f "$SRC/zig/build.zig" ] || die "HEAD does not contain zig/build.zig"
+	[ -f "$SRC/manager/build.zig" ] || die "HEAD does not contain manager/build.zig"
+	[ -d "$SRC/OS/RootFS" ] || die "HEAD does not contain OS/RootFS"
+	[ -f "$SRC/factory/overlay/etc/init.d/goheishamon" ] || die "HEAD does not contain the factory overlay"
+	# The kernel artifact is the one committed in the repository; it is copied
+	# to the output, never reflashed here.
+	KERNEL_SRC=$SRC/OS/Kernel/$KERNEL_NAME
+	[ -f "$KERNEL_SRC" ] || die "kernel artifact $KERNEL_SRC is missing from HEAD"
+}
+
+# --- 3. digest-verified dependency extraction ---------------------------------
+# Fresh extraction for every build, into scratch, from the verified archives.
+# $WORK may contain old or modified trees with the same directory names
+# (mbedtls-3.6.2/, coremqtt-2.1.1/); this step never looks at them.
+extract_deps() {
+	RUN "extract: pinned archives -> $DEPS"
+	rm -rf "$DEPS"
+	mkdir -p "$DEPS" "$SCRATCH/tools"
+	# Re-verify at extraction time, not just at preflight: the file could have
+	# changed between the two moments (a symlinked or swapped archive).
+	have=$(sha256sum "$MBEDTLS_TARBALL" | cut -d' ' -f1)
+	[ "$have" = "$MBEDTLS_SHA256" ] || die "mbedtls archive digest changed between preflight and extract"
+	tar tjf "$MBEDTLS_TARBALL" | head -1 | grep -q "^mbedtls-$MBEDTLS_VERSION/" ||
+		die "unexpected archive layout in $MBEDTLS_TARBALL"
+	tar xjf "$MBEDTLS_TARBALL" -C "$DEPS"
+	[ -f "$DEPS/mbedtls-$MBEDTLS_VERSION/CMakeLists.txt" ] || die "mbedtls extraction incomplete"
+
+	have=$(sha256sum "$COREMQTT_TARBALL" | cut -d' ' -f1)
+	[ "$have" = "$COREMQTT_SHA256" ] || die "coremqtt archive digest changed between preflight and extract"
+	# The coreMQTT release archive's top directory is spelled coreMQTT-<ver>.
+	tar tzf "$COREMQTT_TARBALL" | head -1 | grep -q "^coreMQTT-$COREMQTT_VERSION/\$" ||
+		die "unexpected archive layout in $COREMQTT_TARBALL (expected top directory coreMQTT-$COREMQTT_VERSION/)"
+	tar xzf "$COREMQTT_TARBALL" -C "$DEPS"
+	[ -f "$DEPS/coreMQTT-$COREMQTT_VERSION/source/core_mqtt.c" ] || die "coreMQTT extraction incomplete"
+	[ -f "$DEPS/coreMQTT-$COREMQTT_VERSION/source/include/core_mqtt.h" ] || die "coreMQTT headers incomplete"
+
+	MBEDTLS_SRC=$DEPS/mbedtls-$MBEDTLS_VERSION
+	COREMQTT_SRC=$DEPS/coreMQTT-$COREMQTT_VERSION
+}
+
+# --- 4. the two binaries ------------------------------------------------------
 # The daemon must be the Zig build, never the legacy `make build-mips` Go
 # binary (docs/p3-service.md). This build compiles it from zig/build.zig
 # directly; checks/010 then proves the result is MIPS32r2/O32/soft-float ELF
 # without Go sections, byte-for-byte, on the artifact that went into the image.
 build_daemon() {
 	RUN "zig build: collector daemon ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
-	cd "$REPO/zig"
+	cd "$SRC/zig"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSmall \
-		-Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT" \
+		-Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC" \
 		--global-cache-dir "$SCRATCH/zg-cache" --cache-dir "$SCRATCH/zg-local" \
 		-p "$SCRATCH/daemon"
 	[ -f "$SCRATCH/daemon/bin/goheishamon-zig" ] || die "zig build produced no daemon"
 	cp "$SCRATCH/daemon/bin/goheishamon-zig" "$ART/goheishamon.raw"
 }
 
-# The manager links the prebuilt Mbed TLS trees; manager/scripts/build_mbedtls.sh
-# owns that (source digest verified there, symbols verified there).
+# The manager links a cmake-built Mbed TLS tree; build it directly with
+# ENABLE_PROGRAMS=Off (the demo programs segfault when cross-compiled for MIPS
+# on the host, and we only need the libraries). The repository's build_mbedtls.sh
+# does configure/build/symbol-check, but we override the cmake invocation to
+# skip the programs.
 build_manager() {
 	RUN "zig build: manager ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
-	sh "$REPO/manager/scripts/build_mbedtls.sh" mips
-	cd "$REPO/manager"
+	mkdir -p "$SCRATCH/tools"
+	# Build Mbed TLS directly (not via build_mbedtls.sh) to disable programs
+	MBEDTLS_DIR="$DEPS" \
+		MBEDTLS_TARBALL="$MBEDTLS_TARBALL" \
+		ZIG_CC="$SCRATCH/tools/zig-cc" \
+		JOBS="$FACTORY_JOBS" \
+		SRC="$SRC" \
+		MBEDTLS_VERSION="$MBEDTLS_VERSION" \
+		sh -c '
+			cat > "$ZIG_CC" <<EOF
+#!/bin/sh
+exec zig cc -target mips-linux-musleabi -mcpu=mips32r2 -static "\$@"
+EOF
+			chmod +x "$ZIG_CC"
+			cd "$MBEDTLS_DIR/mbedtls-$MBEDTLS_VERSION"
+			cmake -S . -B build-mips-manager -DCMAKE_BUILD_TYPE=Release \
+				-DMBEDTLS_CONFIG_FILE="$SRC/manager/config/mbedtls_manager_config.h" \
+				-DMBEDTLS_FATAL_WARNINGS=Off \
+				-DUSE_STATIC_MBEDTLS_LIBRARY=On \
+				-DUSE_SHARED_MBEDTLS_LIBRARY=Off \
+				-DENABLE_TESTING=Off \
+				-DENABLE_PROGRAMS=Off \
+				-DGEN_FILES=Off \
+				-DCMAKE_SYSTEM_NAME=Generic \
+				-DCMAKE_C_COMPILER="$ZIG_CC" >/dev/null
+			make -C build-mips-manager -j"$JOBS" >/dev/null
+		'
+	# Symbol check (from build_mbedtls.sh)
+	for pair in "mbedcrypto:mbedtls_pkcs5_pbkdf2_hmac_ext" \
+		"mbedcrypto:mbedtls_ctr_drbg_seed" \
+		"mbedcrypto:mbedtls_ecp_gen_key" \
+		"mbedx509:mbedtls_x509write_crt_pem" \
+		"mbedx509:mbedtls_x509write_crt_set_subject_alternative_name" \
+		"mbedtls:mbedtls_ssl_handshake"; do
+		lib=${pair%%:*}
+		sym=${pair#*:}
+		ar="$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager/library/lib$lib.a"
+		[ -f "$ar" ] || die "$ar is missing"
+		if ! nm -g "$ar" 2>/dev/null | grep -q " $sym\$"; then
+			die "$ar does not export $sym (wrong config header?)"
+		fi
+	done
+	RUN "symbol check ok: build-mips-manager"
+
+	cd "$SRC/manager"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSmall \
-		-Dmbedtls-build="$MBEDTLS_SRC/build-mips-manager" \
+		-Dmbedtls-build="$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager" \
 		--global-cache-dir "$SCRATCH/zg-cache-mgr" --cache-dir "$SCRATCH/zg-local-mgr" \
 		-p "$SCRATCH/manager"
 	[ -f "$SCRATCH/manager/bin/goheishamon-manager" ] || die "zig build produced no manager"
@@ -157,16 +277,17 @@ pack_upx() {
 	done
 }
 
-# --- 3. staging ----------------------------------------------------------------
-# OS/RootFS is the base; factory/overlay replaces or adds exactly the files it
-# contains; everything else — including the M1–M3 recovery scripts as merged by
-# #28 — ships byte-identical (checks/020 proves it per file).
+# --- 5. staging ----------------------------------------------------------------
+# The exported OS/RootFS is the base; factory/overlay (from the same export)
+# replaces or adds exactly the files it contains; everything else — including
+# the M1–M3 recovery scripts as merged by #28 — ships byte-identical (checks/020
+# proves it per file against HEAD, not against the worktree).
 stage() {
-	RUN "stage: OS/RootFS + factory/overlay -> $SCRATCH/rootfs"
+	RUN "stage: exported OS/RootFS + factory/overlay -> $SCRATCH/rootfs"
 	STAGE=$SCRATCH/rootfs
 	rm -rf "$STAGE"
 	mkdir -p "$STAGE"
-	cp -a "$REPO/OS/RootFS/." "$STAGE/"
+	cp -a "$SRC/OS/RootFS/." "$STAGE/"
 
 	# -- identities: derived from the base files, so a future added account
 	# carries through instead of being silently dropped by a static copy.
@@ -209,11 +330,11 @@ stage() {
 	mv "$STAGE/etc/shadow.new" "$STAGE/etc/shadow"
 
 	# -- overlay files
-	cp "$SCRIPT_DIR/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
-	cp "$SCRIPT_DIR/overlay/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-manager"
+	cp "$SRC/factory/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
+	cp "$SRC/factory/overlay/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-manager"
 	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager"
-	cp "$SCRIPT_DIR/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
-	cp "$SCRIPT_DIR/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
+	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
+	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
 	# and the collector reads it as uid 422; a root-owned 0600 config would
 	# make the daemon fail at its own startup gate.
@@ -258,7 +379,7 @@ stage() {
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
 }
 
-# --- 4. pack ---------------------------------------------------------------------
+# --- 6. pack ---------------------------------------------------------------------
 # Same compressor and flags as the legacy `make compilesquash` (xz, -noappend,
 # -always-use-fragments, forced uid/gid) plus the two that make it
 # reproducible: a pinned SOURCE_DATE_EPOCH (all inode times, and the
@@ -276,7 +397,7 @@ pack() {
 	cp "$KERNEL_SRC" "$OUT/kernel.bin"
 }
 
-# --- 5. budget --------------------------------------------------------------------
+# --- 7. budget --------------------------------------------------------------------
 # Fail closed before writing a manifest that would look publishable.
 budgets() {
 	RUN "flash budget"
@@ -293,9 +414,9 @@ budgets() {
 }
 
 tree_digest() {
-	# Deterministic content digest of a source tree: sorted paths + sizes +
-	# per-file digests, hash of that summary. Cache directories are excluded
-	# because they are build products, not input.
+	# Deterministic content digest of a source tree: sorted paths + per-file
+	# digests, hashed. Build directories are excluded because they are build
+	# products, not input.
 	find "$1" \( -name 'build-*' -o -name '.git' \) -prune -o -type f -printf '%P\n' |
 		sort | while read -r f; do
 			[ -f "$1/$f" ] && printf '%s %s\n' "$f" "$(sha256sum "$1/$f" | cut -d' ' -f1)"
@@ -304,40 +425,34 @@ tree_digest() {
 
 manifest() {
 	RUN "manifest -> $OUT/manifest.env"
-	git -C "$REPO" rev-parse HEAD > "$SCRATCH/head"
-	COMMIT=$(cat "$SCRATCH/head")
-	DATE_SRC=${SOURCE_DATE_EPOCH:-}
-	if [ -z "$DATE_SRC" ]; then
-		FACTORY_EPOCH=$(git -C "$REPO" log -1 --format=%ct HEAD)
-	else
-		FACTORY_EPOCH=$DATE_SRC
-	fi
+	COMMIT=$(git -C "$REPO" rev-parse HEAD)
 	: "${FACTORY_EPOCH:?}"
-	MBT=$(tree_digest "$MBEDTLS_SRC")
-	CMT=$(tree_digest "$COREMQTT")
+	MBT=$(tree_digest "$DEPS/mbedtls-$MBEDTLS_VERSION")
+	CMT=$(tree_digest "$DEPS/coreMQTT-$COREMQTT_VERSION")
 	dsha=$(sha256sum "$ART/goheishamon.raw" | cut -d' ' -f1)
 	dpk=$(sha256sum "$ART/goheishamon.packed" | cut -d' ' -f1)
 	mbt_sha=$(sha256sum "$ART/goheishamon-manager.raw" | cut -d' ' -f1)
 	mbp_sha=$(sha256sum "$ART/goheishamon-manager.packed" | cut -d' ' -f1)
 	img=$(sha256sum "$OUT/rootfs-squashfs.bin" | cut -d' ' -f1)
 	kern=$(sha256sum "$OUT/kernel.bin" | cut -d' ' -f1)
-	dirty=$(git -C "$REPO" status --porcelain 2>/dev/null | grep '^.. factory/' || true)
 
 	{
 		echo "# factory image manifest — P4a (offline, unsigned, not for deployment)"
 		echo "commit=$COMMIT"
-		echo "worktree_dirty_in_factory=$([ -n "$dirty" ] && echo yes || echo no)"
+		echo "repository_inputs=git-archive-HEAD"
 		echo "toolchain_zig=$(zig version)"
 		echo "toolchain_upx=$(upx --version | head -1 | cut -d' ' -f2)"
 		echo "toolchain_mksquashfs=$(mksquashfs -version | head -1)"
 		echo "host=$(uname -sm)"
 		echo "source_date_epoch=$FACTORY_EPOCH"
 		echo "input_mbedtls_version=$MBEDTLS_VERSION"
-		echo "input_mbedtls_provenance=$FACTORY_MBEDTLS_PROVENANCE"
-		echo "input_mbedtls_tree_sha256=$MBT"
+		echo "input_mbedtls_archive=$(basename "$MBEDTLS_TARBALL")"
+		echo "input_mbedtls_archive_sha256=$(sha256sum "$MBEDTLS_TARBALL" | cut -d' ' -f1)"
+		echo "input_mbedtls_extracted_tree_sha256=$MBT"
 		echo "input_coremqtt_version=$COREMQTT_VERSION"
-		echo "input_coremqtt_provenance=$FACTORY_COREMQTT_PROVENANCE"
-		echo "input_coremqtt_tree_sha256=$CMT"
+		echo "input_coremqtt_archive=$(basename "$COREMQTT_TARBALL")"
+		echo "input_coremqtt_archive_sha256=$(sha256sum "$COREMQTT_TARBALL" | cut -d' ' -f1)"
+		echo "input_coremqtt_extracted_tree_sha256=$CMT"
 		echo "daemon_raw_sha256=$dsha"
 		echo "daemon_raw_bytes=$(wc -c < "$ART/goheishamon.raw")"
 		echo "daemon_packed_sha256=$dpk"
@@ -359,6 +474,7 @@ manifest() {
 		echo "overlay_erase_block_bytes=$ERASE_BLOCK"
 		echo "writable_overlay_measured=no (board-only measurement; see factory/README.md)"
 		echo "signed=no; unsigned by design in P4a"
+		echo "reproducible_scope=HEAD commit + pinned release archives + pinned toolchain versions, on the same host toolset; independent of the working tree (see factory/README.md)"
 	} > "$OUT/manifest.env"
 
 	(
@@ -373,6 +489,7 @@ manifest() {
 }
 
 # --- main -------------------------------------------------------------------
+want preflight || die "FACTORY_STEPS must include preflight"
 preflight
 
 # epoch before anything stamps files; manifest() reads it back
@@ -383,6 +500,16 @@ else
 	FACTORY_EPOCH=$DATE_SRC
 fi
 export FACTORY_EPOCH
+
+want export && export_repo
+want extract && extract_deps
+
+if [ "$STEPS" != all ]; then
+	# Self-test hook (checks/080): a partial run exercises only the requested
+	# steps and stops before compiling; it produces no image by design.
+	RUN "partial run (FACTORY_STEPS=$STEPS): stopped before compile, no image produced"
+	exit 0
+fi
 
 build_daemon
 build_manager

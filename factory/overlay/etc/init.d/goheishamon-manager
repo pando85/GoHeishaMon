@@ -73,7 +73,7 @@ start_service() {
 	# mechanism described at the top; the helper needs the uid for its
 	# allowlisted operations.
 	procd_open_instance helper
-	procd_set_param command /usr/bin/start-stop-daemon -S \
+	procd_set_param command /sbin/start-stop-daemon -S \
 		-c "root:$SOCK_GROUP" -p "$HELPER_PID" -m -x "$BIN" -- \
 		helper --socket "$SOCK" \
 		--allow-uid "$MGR_UID" \
@@ -88,7 +88,7 @@ start_service() {
 
 	# --- serve: the network-facing manager ------------------------------------
 	procd_open_instance serve
-	procd_set_param command /usr/bin/start-stop-daemon -S \
+	procd_set_param command /sbin/start-stop-daemon -S \
 		-c "$MGR_ID" -p "$SERVE_PID" -m -x "$BIN" -- \
 		serve --socket "$SOCK"
 	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
@@ -98,7 +98,7 @@ start_service() {
 }
 
 stop_service() {
-	/usr/bin/start-stop-daemon -K -p "$HELPER_PID" 2>/dev/null
-	/usr/bin/start-stop-daemon -K -p "$SERVE_PID" 2>/dev/null
+	/sbin/start-stop-daemon -K -p "$HELPER_PID" 2>/dev/null
+	/sbin/start-stop-daemon -K -p "$SERVE_PID" 2>/dev/null
 	rm -f "$SOCK" "$HELPER_PID" "$SERVE_PID"
 }

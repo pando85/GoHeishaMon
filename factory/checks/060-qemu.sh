@@ -37,36 +37,55 @@ else
 	exit 1
 fi
 
-# --- start-stop-daemon exec-replacement --------------------------------------
-# The factory init scripts use start-stop-daemon without -b, which exec-replaces
-# the process after applying -c (privilege drop). This check asserts that the
-# running daemon keeps the start-stop-daemon's pid (no intermediate fork).
-# Under qemu, the exe matching is not faithful (the host kernel reports the
-# emulator as exe), but the pid equivalence is observable.
-mkdir -p "$QSCRATCH/ssd-root/bin" "$QSCRATCH/ssd-root/etc" "$QSCRATCH/ssd-root/tmp" "$QSCRATCH/ssd-root/lib"
+# --- start-stop-daemon exec-replacement, through the image's /sbin path ------
+# The factory init scripts invoke /sbin/start-stop-daemon. This probe runs the
+# same target shape — a sysroot whose /sbin/start-stop-daemon is a relative
+# symlink to ../bin/busybox, exactly as the image ships it — so the applet is
+# dispatched by argv[0], not by a direct `busybox start-stop-daemon` call.
+# It asserts the no-fork exec-replacement (the daemon keeps SSD's pid, which
+# is what makes procd supervision correct for the -c drop).
+#
+# Known limits, restated because they bound the claim: under qemu-user the
+# /proc/self/exe match is the emulator (so this proves pid continuity, not
+# dedup semantics), and setuid can only run at the *host* uid — no privilege
+# escalation is performed or possible here; on the device the caller is
+# procd running as root. Supplementary-group behaviour (initgroups) is
+# asserted statically in checks/020, not emulated.
+command -v qemu-mips-static >/dev/null || { echo "qemu-mips-static is required for the probes"; exit 1; }
+mkdir -p "$QSCRATCH/ssd-root/bin" "$QSCRATCH/ssd-root/sbin" "$QSCRATCH/ssd-root/etc" "$QSCRATCH/ssd-root/lib"
 ln -sf "$QSCRATCH/rootfs/bin/busybox" "$QSCRATCH/ssd-root/bin/ash"
 ln -sf "$QSCRATCH/rootfs/bin/busybox" "$QSCRATCH/ssd-root/bin/busybox"
+ln -sf ../bin/busybox "$QSCRATCH/ssd-root/sbin/start-stop-daemon"
 # busybox is dynamically linked and needs the interpreter + libc
-ln -sf "$QSCRATCH/rootfs/lib/ld-uClibc.so.0" "$QSCRATCH/ssd-root/lib/ld-uClibc.so.0"
-ln -sf "$QSCRATCH/rootfs/lib/ld-uClibc-0.9.33.2.so" "$QSCRATCH/ssd-root/lib/ld-uClibc-0.9.33.2.so"
-ln -sf "$QSCRATCH/rootfs/lib/libc.so.0" "$QSCRATCH/ssd-root/lib/libc.so.0"
-ln -sf "$QSCRATCH/rootfs/lib/libuClibc-0.9.33.2.so" "$QSCRATCH/ssd-root/lib/libuClibc-0.9.33.2.so"
-ln -sf "$QSCRATCH/rootfs/lib/libcrypt.so.0" "$QSCRATCH/ssd-root/lib/libcrypt.so.0"
-ln -sf "$QSCRATCH/rootfs/lib/libcrypt-0.9.33.2.so" "$QSCRATCH/ssd-root/lib/libcrypt-0.9.33.2.so"
-ln -sf "$QSCRATCH/rootfs/lib/libm.so.0" "$QSCRATCH/ssd-root/lib/libm.so.0"
-ln -sf "$QSCRATCH/rootfs/lib/libm-0.9.33.2.so" "$QSCRATCH/ssd-root/lib/libm-0.9.33.2.so"
-ln -sf "$QSCRATCH/rootfs/lib/libgcc_s.so.1" "$QSCRATCH/ssd-root/lib/libgcc_s.so.1"
-printf 'root:x:0:0:root:/root:/bin/ash\ntest:x:1000:1000:test:/tmp:/bin/ash\n' > "$QSCRATCH/ssd-root/etc/passwd"
-printf 'root:x:0\ntestgrp:x:1000:test\n' > "$QSCRATCH/ssd-root/etc/group"
+for l in ld-uClibc.so.0 ld-uClibc-0.9.33.2.so libc.so.0 libuClibc-0.9.33.2.so \
+	libcrypt.so.0 libcrypt-0.9.33.2.so libm.so.0 libm-0.9.33.2.so libgcc_s.so.1; do
+	[ -f "$QSCRATCH/rootfs/lib/$l" ] || { echo "image is missing lib/$l that busybox needs"; exit 1; }
+	ln -sf "$QSCRATCH/rootfs/lib/$l" "$QSCRATCH/ssd-root/lib/$l"
+done
+# qemu-user rewrites /etc/passwd and /etc/group lookups into the -L sysroot;
+# the test identity uses the current host uid because an unprivileged qemu
+# cannot emulate a real cross-uid setuid (see limits above).
+myuid=$(id -u)
+printf 'root:x:0:0:root:/root:/bin/ash\ntest:x:%s:%s:test:/nonexistent:/bin/false\n' "$myuid" "$myuid" > "$QSCRATCH/ssd-root/etc/passwd"
+printf 'root:x:0\ntestgrp:x:%s:test\n' "$myuid" > "$QSCRATCH/ssd-root/etc/group"
 export QEMU_LD_PREFIX="$QSCRATCH/ssd-root"
-rm -f "$QSCRATCH/ssd-root/tmp/pid.txt"
-qemu-mips-static -L "$QSCRATCH/ssd-root" "$QSCRATCH/rootfs/bin/busybox" start-stop-daemon -S -c test:testgrp -x "$QSCRATCH/ssd-root/bin/ash" -- -c 'echo $$ > /tmp/pid.txt' &
+
+# Unique, run-local output path (no host-global /tmp file, no fallback read,
+# no pre-existing file accepted): the guest writes exactly here because
+# qemu-user does NOT rewrite /tmp — writing a host-visible absolute path is
+# the only honest option, so it is this run's scratch path.
+PIDF=$QSCRATCH/ssd-exec-probe.pid.$$
+[ ! -e "$PIDF" ] || { echo "probe output already exists: $PIDF"; exit 1; }
+qemu-mips-static -L "$QSCRATCH/ssd-root" "$QSCRATCH/ssd-root/sbin/start-stop-daemon" \
+	-S -c test:testgrp -x "$QSCRATCH/ssd-root/bin/ash" -- -c "echo \$\$ > $PIDF" &
 bgpid=$!
-wait $bgpid
-child_pid=$(cat "$QSCRATCH/ssd-root/tmp/pid.txt" 2>/dev/null || cat /tmp/pid.txt 2>/dev/null || echo "")
+wait $bgpid || { echo "SSD probe exited nonzero"; exit 1; }
+[ -e "$PIDF" ] || { echo "SSD probe produced no output at $PIDF"; exit 1; }
+child_pid=$(cat "$PIDF")
+rm -f "$PIDF"
 [ "$child_pid" = "$bgpid" ] || {
 	echo "SSD did not exec-replace: bgpid=$bgpid child_pid=$child_pid"
 	exit 1
 }
 
-echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement"
+echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink"
