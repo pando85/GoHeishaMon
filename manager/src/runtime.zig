@@ -728,7 +728,26 @@ pub const Runtime = struct {
     pub const CredentialResult = struct {
         ok: bool,
         reason: []const u8,
-        fingerprint: []const u8 = "",
+        // The fingerprint is carried by value. credentialFingerprint writes into a
+        // buffer this function owns, and the result outlives the frame, so a slice
+        // would reach the response - and the console line after a re-enrolment - as
+        // whatever happened to be on the stack there.
+        fp_buf: [12]u8 = [_]u8{0} ** 12,
+        fp_len: usize = 0,
+
+        pub fn fingerprint(self: *const CredentialResult) []const u8 {
+            return self.fp_buf[0..self.fp_len];
+        }
+
+        /// The one constructor that carries a fingerprint, so no result can hold a
+        /// slice into the frame that computed it.
+        fn stamped(ok: bool, reason: []const u8, text: []const u8) CredentialResult {
+            var out = CredentialResult{ .ok = ok, .reason = reason };
+            if (text.len > out.fp_buf.len) return out;
+            @memcpy(out.fp_buf[0..text.len], text);
+            out.fp_len = text.len;
+            return out;
+        }
     };
 
     pub fn rotateCredential(self: *Runtime) CredentialResult {
@@ -741,7 +760,7 @@ pub const Runtime = struct {
         const text = config.credentialFingerprint(self.cfg.state_dir, &self.rec.cfg, &fp) orelse
             return .{ .ok = false, .reason = "storage-error" };
         sys.logMsg("recovery", "credential rotated");
-        return .{ .ok = true, .reason = "rotated", .fingerprint = text };
+        return CredentialResult.stamped(true, "rotated", text);
     }
 
     /// Remove everything a previous owner left that could still be read or used:
@@ -827,7 +846,7 @@ pub const Runtime = struct {
     pub fn credential(self: *Runtime) CredentialResult {
         var fp: [16]u8 = undefined;
         if (config.credentialFingerprint(self.cfg.state_dir, &self.rec.cfg, &fp)) |text| {
-            return .{ .ok = true, .reason = "present", .fingerprint = text };
+            return CredentialResult.stamped(true, "present", text);
         }
         return .{ .ok = false, .reason = "absent" };
     }

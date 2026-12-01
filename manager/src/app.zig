@@ -181,10 +181,20 @@ pub const max_pem_field_bytes = 16 * 1024;
 pub const max_field_storage = 56 * 1024;
 pub const max_pem_files = 3;
 
+/// How long the helper lets one operation run, and how long the manager waits for
+/// its reply. The two numbers differ on purpose: a scripted operation runs a whole
+/// uci/netifd or hostapd cycle, which takes seconds on this hardware, and the client
+/// has to outlast the server-side limit or it reports a failure for work the device is
+/// still doing (and starts a rollback that races the change it gave up on).
+pub const helper_max_runtime_ms = 20_000;
+pub const scripted_runtime_ms = 45_000;
+pub const helper_reply_slack_ms = 10_000;
+/// How long the helper waits for a client to send its one-line request.
+pub const helper_request_read_ms = 5_000;
+
 /// Mask the API returns in place of a stored secret. A submitted value equal to
 /// this means "leave the stored secret alone" — never a new secret.
 pub const secret_mask = "********";
-
 
 // ---------------------------------------------------------------------------
 // Cryptographic parameters
@@ -273,7 +283,6 @@ pub const effective_network_path = "/tmp/gh-effective-network";
 pub const default_settings_program = "/usr/bin/gh_settings.sh";
 pub const default_ap_program = "/usr/bin/gh_recovery_ap.sh";
 pub const default_reset_program = "/usr/bin/gh_factory_reset.sh";
-
 
 /// Session cookie and CSRF transport names. The CSRF token is delivered only
 /// through the authenticated API response, never through a readable cookie.

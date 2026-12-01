@@ -8,7 +8,7 @@
 #   Gesture              | Hold   | Action
 #   ---------------------+--------+-------------------------------------------
 #   Reset short          | <1s    | Supervisor restart (/etc/init.d/goheishamon restart)
-#   WPS long             | >=5s   | Recovery AP placeholder (M3) — log and exit
+#   WPS long             | >=5s   | Recovery AP (M3): witness + gh_recovery_ap.sh
 #   WPS+Reset long       | >=10s  | USB recovery mode (mount + validate)
 #   All three long       | >=10s  | Validated firmware side switch
 #
@@ -37,6 +37,10 @@ DEBOUNCE_TICKS=2
 # Gesture duration thresholds (in polling ticks, 1 tick = POLL_INTERVAL sec)
 POLL_INTERVAL=1
 WPS_LONG_TICKS=5        # WPS held >= 5s
+# How long the LED keeps the "recovery network is up" colour while the button handler
+# waits: the AP's own window is ten minutes (gh_recovery_ap.sh), and holding the LED
+# that long would stop the daemon indicator from ever coming back.
+AP_LED_HOLD_TICKS=30
 COMBO_LONG_TICKS=10     # WPS+Reset or all-three held >= 10s
 
 # (USB recovery uses its own lock — see usb_recovery.sh)
@@ -249,12 +253,106 @@ action_supervisor_restart() {
     led_off
 }
 
-action_recovery_ap_placeholder() {
-    logger -t check_buttons "Gesture: WPS 5s — recovery AP (M3 placeholder, logging and exiting safely)"
+# The witness: this boot's proof that a human held the key. It is the only thing the
+# recovery paths consume as evidence of physical presence, and it is the reason the
+# gesture is measured in the button handler rather than trusted from a request.
+#
+#   /tmp is tmpfs, so the file cannot outlive the boot it describes; the boot id
+#   inside has to match /proc/sys/kernel/random/boot_id, which the manager checks
+#   again, so a file copied from an older boot is no witness at all.
+#   The manager parses this against a fixed key list (gesture, boot, uptime_ms,
+#   sequence) and refuses anything else, so this format is a contract between two
+#   files in this repository: see manager/src/recovery.zig.
+WITNESS_FILE="/tmp/gh-recovery-witness"
+WITNESS_SEQ_FILE="/tmp/gh-recovery-witness.seq"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
+UPTIME_PROC="/proc/uptime"
+RECOVERY_AP_SCRIPT="/usr/bin/gh_recovery_ap.sh"
+
+uptime_ms() {
+    _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
+    case "$_up" in
+        ''|*[!0-9.]*|*.*.*) printf '0'; return ;;
+    esac
+    _sec="${_up%%.*}"
+    _frac="${_up#*.}"
+    if [ "$_frac" = "$_up" ]; then
+        _frac=""
+    fi
+    _frac="${_frac}000"
+    printf '%s%s' "$_sec" "$(printf '%s' "$_frac" | cut -c1-3)"
+}
+
+write_witness() {
+    _gesture="$1"
+    _boot=$(tr -d ' \n' <"$BOOT_ID_FILE" 2>/dev/null)
+    if [ -z "$_boot" ]; then
+        # No boot id means no way to tie the witness to this boot. Refuse to write a
+        # file that would be weaker than the one the recovery paths expect.
+        logger -t check_buttons "ERROR: no boot id; witness not written"
+        return 1
+    fi
+    _seq=0
+    if [ -f "$WITNESS_SEQ_FILE" ]; then
+        _seq=$(head -n 1 "$WITNESS_SEQ_FILE" 2>/dev/null)
+        case "$_seq" in
+            ''|*[!0-9]*) _seq=0 ;;
+        esac
+    fi
+    _seq=$((_seq + 1))
+    printf '%s\n' "$_seq" >"$WITNESS_SEQ_FILE" 2>/dev/null
+    # 0644: the manager runs unprivileged and must be able to read it. Forging it
+    # would take a uid that can already write root-owned files in /tmp, and the only
+    # thing it unlocks is a command that itself needs root plus a USB stick.
+    {
+        printf 'ghm-witness v=1\n'
+        printf 'gesture=%s\n' "$_gesture"
+        printf 'boot=%s\n' "$_boot"
+        printf 'uptime_ms=%s\n' "$(uptime_ms)"
+        printf 'sequence=%s\n' "$_seq"
+    } >"$WITNESS_FILE" || return 1
+    chmod 644 "$WITNESS_FILE" 2>/dev/null
+    return 0
+}
+
+action_recovery_ap() {
+    logger -t check_buttons "Gesture: WPS 5s — recovery access point"
     led_blue
-    # M3 will implement the actual recovery AP. For M1, we log and exit safely.
-    led_blink led_blue 5
-    led_off
+    if ! write_witness wps-5s; then
+        led_blink led_red 3
+        led_off
+        return 1
+    fi
+    if [ ! -x "$RECOVERY_AP_SCRIPT" ]; then
+        logger -t check_buttons "ERROR: $RECOVERY_AP_SCRIPT missing; witness left in place"
+        led_blink led_red 3
+        led_off
+        return 1
+    fi
+    "$RECOVERY_AP_SCRIPT" start
+    _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+        logger -t check_buttons "Recovery AP started (10 minute window)"
+        # Blue steady while the network is up: the handler is the only thing that
+        # knows the gesture happened, and the LED is the operator's confirmation.
+        led_blue
+        _wait=0
+        while [ "$_wait" -lt "$AP_LED_HOLD_TICKS" ]; do
+            sleep "$POLL_INTERVAL"
+            _wait=$((_wait + 1))
+            if [ ! -f /tmp/gh-recovery-ap/hostapd.pid ]; then
+                break
+            fi
+        done
+        led_off
+    else
+        logger -t check_buttons "Recovery AP did not start (exit $_rc); see /tmp/gh-recovery-ap.state"
+        # The state file says why (hostapd-missing is the common one on an image that
+        # does not ship it). Blink red so the failure is visible without a serial cable.
+        led_blink led_red 5
+        led_off
+    fi
+    return "$_rc"
 }
 
 action_usb_recovery() {
@@ -342,54 +440,67 @@ update_daemon_led() {
 
 # --- Main loop --------------------------------------------------------------
 
-init_gpios
+# Everything below is the daemon's own loop. It is a function for one reason: the
+# witness format is a security contract between this file and manager/src/recovery.zig,
+# and manager/tests/test_scripts.sh reads this file with `.` to check that contract
+# without starting a button daemon on a development host.
+main_loop() {
+    init_gpios
 
-# Previous tick values for release detection
-_prev_reset_ticks=0
-_prev_wps_ticks=0
-_prev_check_ticks=0
-_last_gesture=""
+    # Previous tick values for release detection
+    _prev_reset_ticks=0
+    _prev_wps_ticks=0
+    _prev_check_ticks=0
+    _last_gesture=""
 
-logger -t check_buttons "M1 button handler started"
+    logger -t check_buttons "M1 button handler started"
 
-while true; do
-    sample_buttons
+    while true; do
+        sample_buttons
 
-    # Detect gesture while buttons are held
-    _current_gesture=$(recognize_gesture)
+        # Detect gesture while buttons are held
+        _current_gesture=$(recognize_gesture)
 
-    # On button release: act on the recognized gesture
-    if all_released; then
-        if [ -n "$_last_gesture" ]; then
-            case "$_last_gesture" in
-                side_switch)  action_side_switch ;;
-                usb_recovery) action_usb_recovery ;;
-                recovery_ap)  action_recovery_ap_placeholder ;;
-                *)            ;; # unknown, ignore
-            esac
-            _last_gesture=""
-        elif reset_was_short; then
-            action_supervisor_restart
+        # On button release: act on the recognized gesture
+        if all_released; then
+            if [ -n "$_last_gesture" ]; then
+                case "$_last_gesture" in
+                    side_switch)  action_side_switch ;;
+                    usb_recovery) action_usb_recovery ;;
+                    recovery_ap)  action_recovery_ap ;;
+                    *)            ;; # unknown, ignore
+                esac
+                _last_gesture=""
+            elif reset_was_short; then
+                action_supervisor_restart
+            fi
+        else
+            # Buttons are down — track the highest-priority gesture seen
+            if [ -n "$_current_gesture" ]; then
+                _last_gesture="$_current_gesture"
+            fi
         fi
-    else
-        # Buttons are down — track the highest-priority gesture seen
-        if [ -n "$_current_gesture" ]; then
-            _last_gesture="$_current_gesture"
+
+        # Save previous tick counts for release detection
+        _prev_reset_ticks=$reset_ticks
+        _prev_wps_ticks=$wps_ticks
+        _prev_check_ticks=$check_ticks
+
+        # Update status indicators only when no gesture is active
+        if all_released && [ -z "$_last_gesture" ]; then
+            update_daemon_led
+            update_cncnt_led
         fi
-    fi
 
-    # Save previous tick counts for release detection
-    _prev_reset_ticks=$reset_ticks
-    _prev_wps_ticks=$wps_ticks
-    _prev_check_ticks=$check_ticks
+        sleep "$POLL_INTERVAL"
+    done
+}
 
-    # Update status indicators only when no gesture is active
-    if all_released && [ -z "$_last_gesture" ]; then
-        update_daemon_led
-        update_cncnt_led
-    fi
-
-    sleep "$POLL_INTERVAL"
-done
-
-exit 0
+# Executed, not read: `$0` is this script's own name when the init script runs it, and
+# the test's name when it is sourced.
+case "${0##*/}" in
+    check_buttons.sh)
+        main_loop
+        exit $?
+        ;;
+esac

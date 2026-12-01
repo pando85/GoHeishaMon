@@ -32,7 +32,6 @@
 //! device binding — do not exist in that version. There is no upgrade path for a
 //! v1 bundle into a re-enrolment: it is refused, not reinterpreted.
 
-
 const std = @import("std");
 const app = @import("app.zig");
 const ct = @import("ct.zig");
@@ -103,9 +102,7 @@ pub const Bundle = struct {
 /// Parse in place; `store` must outlive the returned Bundle.
 pub fn parse(store: []u8, text: []const u8) Error!Bundle {
     if (text.len > app.max_bundle_file_bytes) return error.TooLarge;
-    if (text.len > store.len) return error.TooLarge;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
 
     var b = Bundle{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
@@ -327,21 +324,25 @@ test "v2 bundles carry intent, binding and provisioning" {
 test "re-enrolment must be confirmed and device-bound" {
     var store: [8192]u8 = undefined;
     // Intent without the destructive acknowledgement.
-    try std.testing.expectError(Error.ConfirmationRequired, parse(&store,
+    try std.testing.expectError(Error.ConfirmationRequired, parse(
+        &store,
         "ghm-bundle v=2\nintent=re-enrol\nadmin_password=Correct-Horse-01\n",
     ));
     // Acknowledgement without a device binding: an unbound bundle could be
     // written on one device and used to wipe another.
-    try std.testing.expectError(Error.DeviceRequired, parse(&store,
+    try std.testing.expectError(Error.DeviceRequired, parse(
+        &store,
         "ghm-bundle v=2\nintent=re-enrol\nconfirm_wipe=yes\nadmin_password=Correct-Horse-01\n",
     ));
     // confirm_wipe accepts exactly yes or no. "true" is a format error, not a
     // confirmation: the parser never interprets a value it was not given.
-    try std.testing.expectError(Error.BadLine, parse(&store,
+    try std.testing.expectError(Error.BadLine, parse(
+        &store,
         "ghm-bundle v=2\nintent=re-enrol\nconfirm_wipe=true\ndevice=0123456789abcdef0123456789abcdef\nadmin_password=Correct-Horse-01\n",
     ));
     // confirm_wipe=no is a well-formed refusal to confirm: still no permission.
-    try std.testing.expectError(Error.ConfirmationRequired, parse(&store,
+    try std.testing.expectError(Error.ConfirmationRequired, parse(
+        &store,
         "ghm-bundle v=2\nintent=re-enrol\nconfirm_wipe=no\ndevice=0123456789abcdef0123456789abcdef\nadmin_password=Correct-Horse-01\n",
     ));
 }
@@ -361,27 +362,36 @@ test "a v1 bundle can never replace an existing owner" {
 
     // v2 keys in a v1 file are a version lie, not a v2 bundle.
     var store3: [8192]u8 = undefined;
-    try std.testing.expectError(ImportErr.BadBundle, import(&store3,
-        "ghm-bundle v=1\nintent=re-enrol\nadmin_password=Correct-Horse-01\n", "", 1000, true,
+    try std.testing.expectError(ImportErr.BadBundle, import(
+        &store3,
+        "ghm-bundle v=1\nintent=re-enrol\nadmin_password=Correct-Horse-01\n",
+        "",
+        1000,
+        true,
     ));
 }
 
 test "provisioning fields are validated, not stored as typed" {
     var store: [8192]u8 = undefined;
     // An ssid with no passphrase: never an open network, even from USB.
-    try std.testing.expectError(Error.NetworkInvalid, parse(&store,
+    try std.testing.expectError(Error.NetworkInvalid, parse(
+        &store,
         "ghm-bundle v=2\nhostname=gh-01\nadmin_password=Correct-Horse-01\nnetwork_ssid=HomeNetwork\n",
     ));
-    try std.testing.expectError(Error.NetworkInvalid, parse(&store,
+    try std.testing.expectError(Error.NetworkInvalid, parse(
+        &store,
         "ghm-bundle v=2\nhostname=gh-01\nadmin_password=Correct-Horse-01\nnetwork_psk=Passphrase-1234\n",
     ));
-    try std.testing.expectError(Error.NetworkInvalid, parse(&store,
+    try std.testing.expectError(Error.NetworkInvalid, parse(
+        &store,
         "ghm-bundle v=2\nhostname=gh-01\nadmin_password=Correct-Horse-01\nnetwork_ssid=\"quoted\"\nnetwork_psk=Passphrase-1234\n",
     ));
-    try std.testing.expectError(Error.MqttInvalid, parse(&store,
+    try std.testing.expectError(Error.MqttInvalid, parse(
+        &store,
         "ghm-bundle v=2\nhostname=gh-01\nadmin_password=Correct-Horse-01\nmqtt_port=8883\n",
     ));
-    try std.testing.expectError(Error.MqttInvalid, parse(&store,
+    try std.testing.expectError(Error.MqttInvalid, parse(
+        &store,
         "ghm-bundle v=2\nhostname=gh-01\nadmin_password=Correct-Horse-01\nmqtt_host=broker;rm -rf/\n",
     ));
 }
@@ -415,7 +425,6 @@ test "the recovery export names the device and the credential" {
         .hostname = "gh-01",
     }));
 }
-
 
 test "oversize bundle and line count are refused" {
     var store: [app.max_bundle_file_bytes + 64]u8 = undefined;

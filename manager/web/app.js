@@ -390,8 +390,10 @@ function networkFields(form) {
   const psk = form.elements.namedItem('psk');
   if (psk && psk.value) out.psk = psk.value;
   if (document.getElementById('wifi-remove') && document.getElementById('wifi-remove').checked) {
+    // Both halves say clear: turning wireless off is a pair, and an empty value
+    // here would mean "keep the stored passphrase", which is the opposite.
     out.ssid = 'clear';
-    out.psk = '';
+    out.psk = 'clear';
   }
   return out;
 }

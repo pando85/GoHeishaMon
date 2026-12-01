@@ -23,6 +23,7 @@
 const std = @import("std");
 const app = @import("app.zig");
 const ct = @import("ct.zig");
+const sys = @import("sys.zig"); // only for sys.own: parsers fill their own buffer
 const c = @import("mbedtls.zig").c;
 
 pub const Error = error{
@@ -494,12 +495,7 @@ pub fn parseNetwork(store: []u8, text: []const u8) Error!Network {
     // The parsed values point into `store`, so the text has to live there. The
     // ordinary caller read the file into this very buffer, which would make this
     // a copy onto itself: an aliasing violation that aborts a debug build.
-    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
-        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
-    const owned = if (inside) text else blk: {
-        @memcpy(store[0..text.len], text);
-        break :blk store[0..text.len];
-    };
+    const owned = sys.own(store, text);
     var n = Network{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -564,12 +560,7 @@ pub fn parseMqtt(store: []u8, text: []const u8) Error!Mqtt {
     // The parsed values point into `store`, so the text has to live there. The
     // ordinary caller read the file into this very buffer, which would make this
     // a copy onto itself: an aliasing violation that aborts a debug build.
-    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
-        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
-    const owned = if (inside) text else blk: {
-        @memcpy(store[0..text.len], text);
-        break :blk store[0..text.len];
-    };
+    const owned = sys.own(store, text);
     var m = Mqtt{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -674,7 +665,7 @@ pub fn validateCertPem(text: []const u8, want_ca: bool) Error!usize {
     @memcpy(pem_scratch[0..text.len], text);
     pem_scratch[text.len] = 0;
     const rc = c.mbedtls_x509_crt_parse(&ctx, &pem_scratch[0], text.len + 1);
-    ct.zeroBytes(pem_scratch[0..text.len + 1]);
+    ct.zeroBytes(pem_scratch[0 .. text.len + 1]);
     if (rc != 0) return error.PemInvalid;
 
     var count: usize = 0;
@@ -716,7 +707,7 @@ pub fn validateKeyPem(text: []const u8) Error!void {
     pem_scratch[text.len] = 0;
     // Unencrypted, so no passphrase and no RNG callback is needed.
     const rc = c.mbedtls_pk_parse_key(&pk, &pem_scratch[0], text.len + 1, null, 0, null, null);
-    ct.zeroBytes(pem_scratch[0..text.len + 1]);
+    ct.zeroBytes(pem_scratch[0 .. text.len + 1]);
     if (rc != 0) return error.KeyInvalid;
     if (c.mbedtls_pk_can_do(&pk, c.MBEDTLS_PK_ECDSA) == 0 and
         c.mbedtls_pk_can_do(&pk, c.MBEDTLS_PK_RSA) == 0) return error.KeyInvalid;
@@ -809,8 +800,7 @@ pub const Effective = struct {
 /// the allowlist aborts, so nothing from that file can be reflected anywhere.
 pub fn parseEffective(store: []u8, text: []const u8) ?Effective {
     if (text.len > store.len or text.len > app.max_settings_file_bytes) return null;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
     var e = Effective{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     while (lines.next()) |raw| {

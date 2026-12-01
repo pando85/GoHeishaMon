@@ -181,7 +181,16 @@ pub const Engine = struct {
         had_previous: bool = false,
         /// Merged candidate, for the caller to adopt into RAM (hostname policy).
         access_ip: ?[4]u8 = null,
-        hostname: []const u8 = "",
+        /// The candidate's hostname, copied out of the merged candidate. The candidate
+        /// itself is a local of stage(), so a slice into it would dangle by the time
+        /// the caller adopts the name and writes it into a response: this field is
+        /// read strictly after stage() returns, which is what makes it by value.
+        host_buf: [64]u8 = [_]u8{0} ** 64,
+        host_len: usize = 0,
+
+        pub fn hostnameText(self: *const Stage) []const u8 {
+            return self.host_buf[0..self.host_len];
+        }
     };
 
     pub const Done = struct {
@@ -212,7 +221,13 @@ pub const Engine = struct {
                     return s;
                 };
                 s.access_ip = net_candidate.accessIp();
-                s.hostname = net_candidate.hostnameText();
+                const h = net_candidate.hostnameText();
+                if (h.len > s.host_buf.len) {
+                    s.reason = "hostname-invalid";
+                    return s;
+                }
+                @memcpy(s.host_buf[0..h.len], h);
+                s.host_len = h.len;
             },
             .mqtt => {
                 mqtt_candidate = mergeMqtt(if (known.mqtt) |k| k else null, fields, self.material()) catch |e| {
@@ -227,6 +242,7 @@ pub const Engine = struct {
         }
 
         if (rendered.len > app.max_settings_file_bytes) {
+            s.host_len = 0;
             s.reason = "settings-too-large";
             return s;
         }
@@ -485,6 +501,10 @@ pub const Engine = struct {
             }
         }
         self.removeFile(if (kind == .network) app.candidate_network_file_name else app.candidate_mqtt_file_name);
+        // The rollback copy has just become the known-good, so it is no longer a
+        // second choice. Leaving it would let a later revert restore the very
+        // configuration this one undid - and report success while doing it.
+        self.removeFile(roll_name);
         out.ok = true;
         out.reason = "reverted";
         out.rec = live;
@@ -566,6 +586,19 @@ pub const Engine = struct {
         if (!rec.windowOpen(now, self.boot)) return null;
         return rec;
     }
+
+    /// Is there anything for reconciliation to do? Deliberately not "is a window
+    /// open": the record that has to be restored is precisely the one whose window
+    /// has closed, and a server that only wakes for open windows would never notice
+    /// the timeout it exists to enforce. Phase, not time, is the question here.
+    pub fn hasOpen(self: *Engine) bool {
+        for ([_]txn.Kind{ .network, .mqtt }) |k| {
+            if (self.record(k)) |r| {
+                if (r.phase.isOpen()) return true;
+            }
+        }
+        return false;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -579,8 +612,12 @@ pub fn find(fields: []const http.QueryField, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn setField(dst: []u8, at: *usize, value: []const u8) settings.Error!void {
-    if (value.len > dst.len) return error.NoSpace;
+/// Stores a value in the field's own buffer. The error names the field, not the
+/// file: an over-long SSID is `ssid-invalid`, and an operator who sees
+/// `settings-no-space` has nothing they can act on. Validation of the content is
+/// validate()'s job; this is only the bound, checked before the bytes are copied.
+fn setField(dst: []u8, at: *usize, value: []const u8, comptime why: settings.Error) settings.Error!void {
+    if (value.len > dst.len) return why;
     @memcpy(dst[0..value.len], value);
     at.* = value.len;
 }
@@ -618,38 +655,41 @@ pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) se
         return error.ProtocolInvalid;
     }
 
-    var wifi_off = false;
-    if (find(fields, "ssid")) |v| {
-        if (settings.isClear(v)) wifi_off = true;
-    }
-    if (find(fields, "psk")) |v| {
-        if (settings.isClear(v)) wifi_off = true;
-    }
-    if (wifi_off) {
+    // Turning wireless off is a pair. An SSID with no passphrase would be an open
+    // network, which this manager never configures, and a passphrase with no SSID
+    // points at nothing; so `clear` has to say so in both halves. The web form
+    // sends both when "remove wireless" is ticked.
+    const ssid_clear = if (find(fields, "ssid")) |v| settings.isClear(v) else false;
+    const psk_clear = if (find(fields, "psk")) |v| settings.isClear(v) else false;
+    if (ssid_clear or psk_clear) {
+        if (!ssid_clear or !psk_clear) {
+            // Which half the operator forgot is the useful thing to say.
+            return if (ssid_clear) error.SsidInvalid else error.PskInvalid;
+        }
         n.ssid_len = 0;
         n.psk_len = 0;
     } else {
         if (find(fields, "ssid")) |v| {
-            if (!settings.keepSubmitted(v) or n.ssid_len == 0) try setField(&n.ssid, &n.ssid_len, v);
+            if (!settings.keepSubmitted(v)) try setField(&n.ssid, &n.ssid_len, v, error.SsidInvalid);
         }
         if (find(fields, "psk")) |v| {
-            if (!settings.keepSubmitted(v)) try setField(&n.psk, &n.psk_len, v);
+            if (!settings.keepSubmitted(v)) try setField(&n.psk, &n.psk_len, v, error.PskInvalid);
         }
     }
     if (find(fields, "ip")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.ip, &n.ip_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&n.ip, &n.ip_len, v, error.AddressInvalid);
     }
     if (find(fields, "netmask")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.netmask, &n.netmask_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&n.netmask, &n.netmask_len, v, error.AddressInvalid);
     }
     if (find(fields, "gateway")) |v| {
-        if (settings.isClear(v)) n.gw_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.gw, &n.gw_len, v);
+        if (settings.isClear(v)) n.gw_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.gw, &n.gw_len, v, error.AddressInvalid);
     }
     if (find(fields, "dns")) |v| {
-        if (settings.isClear(v)) n.dns_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.dns, &n.dns_len, v);
+        if (settings.isClear(v)) n.dns_len = 0 else if (!settings.keepSubmitted(v)) try setField(&n.dns, &n.dns_len, v, error.AddressInvalid);
     }
     if (find(fields, "hostname")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&n.hostname, &n.hostname_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&n.hostname, &n.hostname_len, v, error.HostnameInvalid);
     }
     try n.validate();
     return n;
@@ -661,27 +701,27 @@ pub fn mergeNetwork(base: ?settings.Network, fields: []const http.QueryField) se
 pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField, stored: Material) settings.Error!settings.Mqtt {
     var m = base orelse settings.Mqtt{};
     if (find(fields, "host")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&m.host, &m.host_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.host, &m.host_len, v, error.MqttHostInvalid);
     }
     if (find(fields, "port")) |v| {
         if (!settings.keepSubmitted(v)) m.port = ct.parseU16Strict(v) orelse return error.MqttPortInvalid;
         m.port_set = true;
     }
     if (find(fields, "topic_base")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&m.topic_base, &m.topic_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.topic_base, &m.topic_len, v, error.MqttTopicInvalid);
     }
     if (find(fields, "set_base")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&m.set_base, &m.set_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.set_base, &m.set_len, v, error.MqttTopicInvalid);
     }
     if (find(fields, "client_id")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&m.client_id, &m.client_id_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.client_id, &m.client_id_len, v, error.MqttCredentialInvalid);
     }
     if (find(fields, "username")) |v| {
-        if (!settings.keepSubmitted(v)) try setField(&m.username, &m.username_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.username, &m.username_len, v, error.MqttCredentialInvalid);
     }
     if (find(fields, "password")) |v| {
         // The mask and an empty value both keep the stored broker password.
-        if (!settings.keepSubmitted(v)) try setField(&m.password, &m.password_len, v);
+        if (!settings.keepSubmitted(v)) try setField(&m.password, &m.password_len, v, error.MqttCredentialInvalid);
         m.password_set = true;
     }
     if (find(fields, "tls")) |v| {
@@ -804,6 +844,9 @@ pub const Report = struct {
 
 const report_details = [_][]const u8{
     "none",
+    "no-witness",
+    "hostapd-missing",
+    "config-failed",
     "uci-validation-failed",
     "profile-missing",
     "radio-busy",
@@ -814,9 +857,7 @@ const report_details = [_][]const u8{
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {
-    if (text.len > store.len or text.len > app.max_op_report_bytes) return null;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
     var r = Report{};
     var have_op = false;
     var have_result = false;
@@ -1155,11 +1196,11 @@ fn networkBase() settings.Network {
 test "merging keeps the stored passphrase across a mask, an empty field and no field" {
     const base = networkBase();
 
-    var a = [_]http.QueryField{field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", app.secret_mask)};
+    var a = [_]http.QueryField{ field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", app.secret_mask) };
     const ra = try mergeNetwork(base, &a);
     try std.testing.expectEqualStrings("Stored-Secret-99", ra.pskText());
 
-    var b = [_]http.QueryField{field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", "")};
+    var b = [_]http.QueryField{ field("protocol", "dhcp"), field("ssid", "HomeNetwork"), field("psk", "") };
     const rb = try mergeNetwork(base, &b);
     try std.testing.expectEqualStrings("Stored-Secret-99", rb.pskText());
 
@@ -1190,7 +1231,7 @@ test "switching to dhcp discards static addressing instead of keeping it stale" 
     @memcpy(base.ip[0.."192.168.7.9".len], "192.168.7.9");
     base.netmask_len = "255.255.255.0".len;
     @memcpy(base.netmask[0.."255.255.255.0".len], "255.255.255.0");
-    var f = [_]http.QueryField{ field("protocol", "dhcp") };
+    var f = [_]http.QueryField{field("protocol", "dhcp")};
     const r = try mergeNetwork(base, &f);
     try std.testing.expect(r.protocol == .dhcp);
     try std.testing.expectEqual(@as(usize, 0), r.ip_len);
@@ -1231,6 +1272,27 @@ test "TLS is refused without a trust anchor that exists" {
     try std.testing.expectEqual(settings.PemAction.uploaded, pair.client_cert);
 }
 
+test "an over-long value names its own field" {
+    // The buffers are fixed-size on purpose, but "settings-no-space" tells an
+    // operator nothing about which box they got wrong.
+    var n: [app.max_ssid_bytes + 1]u8 = undefined;
+    @memset(&n, 'A');
+    try std.testing.expectError(settings.Error.SsidInvalid, mergeNetwork(null, &.{ field("protocol", "dhcp"), field("ssid", &n) }));
+
+    var k: [app.max_psk_bytes + 1]u8 = undefined;
+    @memset(&k, 'k');
+    try std.testing.expectError(settings.Error.PskInvalid, mergeNetwork(null, &.{ field("protocol", "dhcp"), field("ssid", "Home"), field("psk", &k) }));
+
+    var h: [120]u8 = undefined;
+    @memset(&h, 'h');
+    try std.testing.expectError(settings.Error.HostnameInvalid, mergeNetwork(null, &.{ field("protocol", "dhcp"), field("hostname", &h) }));
+
+    // Same for the collector's file: an over-long broker host is a host problem.
+    var g: [app.max_mqtt_host_bytes + 1]u8 = undefined;
+    @memset(&g, 'a');
+    try std.testing.expectError(settings.Error.MqttHostInvalid, mergeMqtt(null, &.{field("host", &g)}, .{}));
+}
+
 test "clear removes Wi-Fi as a pair and clears optional addresses" {
     var base = settings.Network{};
     base.protocol = .static;
@@ -1253,15 +1315,14 @@ test "clear removes Wi-Fi as a pair and clears optional addresses" {
     try std.testing.expect(keep.hasSsid());
     try std.testing.expect(keep.hasPsk());
 
-    // `ssid=clear` takes the passphrase with it. An SSID with no passphrase would be
-    // an open network, which this manager refuses to create, so the two move as one.
-    const off = try mergeNetwork(base, &.{ field("protocol", "static"), field("ssid", "clear") });
-    try std.testing.expect(!off.hasSsid());
-    try std.testing.expect(!off.hasPsk());
-
-    // Same the other way round: clearing the passphrase means "no Wi-Fi".
-    const off2 = try mergeNetwork(base, &.{ field("protocol", "static"), field("psk", "clear") });
-    try std.testing.expect(!off2.hasSsid());
+    // Half a clear is refused rather than guessed at. An SSID with no passphrase
+    // would be an open network and a passphrase with no SSID points at nothing, so
+    // the only reading that is safe in both directions is "say what you mean".
+    try std.testing.expectError(settings.Error.SsidInvalid, mergeNetwork(base, &.{ field("protocol", "static"), field("ssid", "clear") }));
+    try std.testing.expectError(settings.Error.PskInvalid, mergeNetwork(base, &.{ field("protocol", "static"), field("psk", "clear") }));
+    // The other half being the mask (meaning "keep what is stored") does not turn a
+    // one-sided clear into a complete one.
+    try std.testing.expectError(settings.Error.SsidInvalid, mergeNetwork(base, &.{ field("protocol", "static"), field("ssid", "clear"), field("psk", app.secret_mask) }));
 
     // Optional addresses can be dropped; the mask is not "empty means keep".
     const trimmed = try mergeNetwork(base, &.{
@@ -1273,7 +1334,7 @@ test "clear removes Wi-Fi as a pair and clears optional addresses" {
     try std.testing.expectEqual(@as(usize, 0), trimmed.dns_len);
     try std.testing.expectEqual(@as(usize, "192.168.7.9".len), trimmed.ip_len);
 
-    // Both halves asked for the same thing: still just "no Wi-Fi".
+    // Both halves say clear: that is "no Wi-Fi", and nothing else.
     const off3 = try mergeNetwork(base, &.{
         field("protocol", "static"),
         field("ssid", "clear"),
@@ -1284,8 +1345,7 @@ test "clear removes Wi-Fi as a pair and clears optional addresses" {
 
     // The word is reserved where removal is not meaningful: it cannot become the
     // device hostname.
-    try std.testing.expectError(settings.Error.HostnameInvalid,
-        mergeNetwork(base, &.{ field("protocol", "static"), field("hostname", "clear") }));
+    try std.testing.expectError(settings.Error.HostnameInvalid, mergeNetwork(base, &.{ field("protocol", "static"), field("hostname", "clear") }));
 }
 
 test "an invalid candidate is refused before any file exists" {
@@ -1324,9 +1384,9 @@ test "mqtt merge protects the broker password" {
     try std.testing.expectEqualStrings("brand-new-secret", rg.passwordText());
 
     // An oversized port or a wildcard topic is refused, not truncated.
-    var h = [_]http.QueryField{ field("port", "70000") };
+    var h = [_]http.QueryField{field("port", "70000")};
     try std.testing.expectError(settings.Error.MqttPortInvalid, mergeMqtt(base, &h, Material{}));
-    var i = [_]http.QueryField{ field("topic_base", "a/#") };
+    var i = [_]http.QueryField{field("topic_base", "a/#")};
     try std.testing.expectError(settings.Error.MqttTopicInvalid, mergeMqtt(base, &i, Material{}));
 }
 
@@ -1346,7 +1406,7 @@ test "certificate material actions are explicit" {
     try std.testing.expect(r.client_cert == .clear);
     try std.testing.expect(r.client_key == .clear);
 
-    var g = [_]http.QueryField{ field("ca_pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n") };
+    var g = [_]http.QueryField{field("ca_pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")};
     const rg = try mergeMqtt(base, &g, Material{});
     try std.testing.expect(rg.ca == .uploaded);
 }

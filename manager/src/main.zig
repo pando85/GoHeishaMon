@@ -500,7 +500,7 @@ fn cmdEnroll(a: Args) u8 {
     // A bundle may replace a live owner only when the button was held for this
     // boot (intent=re-enrol) or when the operator typed --confirm-replace on the
     // console. Neither is reachable over the network.
-    const physical = a.witness.len > 0 and recovery.witnessOk(a.witness, sys.monotonicMs(), "wps-5s");
+    const physical = a.witness.len > 0 and recovery.physicalWitnessOk(a.witness, sys.monotonicMs());
     switch (rt.enrollBundle(text, a.kdf_iters, a.confirm_replace, physical)) {
         .ok => |res| {
             // Plaintext is wiped by the importer; report only non-secret counts.
@@ -528,8 +528,9 @@ fn cmdEnroll(a: Args) u8 {
 /// Two things have to be true at the same instant, and neither of them can be
 /// produced over the network:
 ///
-///   1. someone held the WPS key for 5 seconds on this device, in this boot
-///      (the button handler's witness file on tmpfs), and
+///   1. a physical gesture was recorded on this device, in this boot: the button
+///      handler's witness after a 5-second WPS hold, or usb_recovery.sh's witness for
+///      a bundle that is actually in the slot (tmpfs, so neither survives a reboot), and
 ///   2. someone plugged in a USB stick carrying a bundle that says
 ///      `intent=re-enrol` with `confirm_wipe=yes` and this device's id.
 ///
@@ -547,8 +548,8 @@ fn cmdReEnroll(a: Args) u8 {
         return app.Exit.usage;
     }
     const rt = prepare(a) orelse return app.Exit.identity;
-    if (!recovery.witnessOk(a.witness, sys.monotonicMs(), "wps-5s")) {
-        printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds)\n");
+    if (!recovery.physicalWitnessOk(a.witness, sys.monotonicMs())) {
+        printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds, or run this from usb_recovery.sh with the bundle in the slot)\n");
         return app.Exit.recovery;
     }
     var buf: [app.max_bundle_file_bytes]u8 = undefined;
@@ -575,7 +576,7 @@ fn cmdReEnroll(a: Args) u8 {
                 return app.Exit.recovery;
             }
             const line = std.fmt.bufPrint(&out_buf, "re-enroll: ok keys={d} hostname={s} credential={s}\n", .{
-                res.ssh_key_count, res.hostname, cred.fingerprint,
+                res.ssh_key_count, res.hostname, cred.fingerprint(),
             }) catch return app.Exit.bundle;
             printLine(line);
             printLine("re-enroll: recovery handout written (the credential itself is in that file, never here)\n");

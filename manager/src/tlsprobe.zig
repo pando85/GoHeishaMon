@@ -233,15 +233,19 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
     // Build the request. Sized above app.max_head_bytes so the tests can send
     // an oversized head and see the server refuse it.
-    var req: [65536]u8 = undefined;
+    // The request is assembled in one buffer. The size has to hold the largest body a
+    // test wants to send, which is deliberately bigger than the server's per-field
+    // bound: proving a 24 KiB field is refused as `field-too-large` means being able
+    // to ask for it.
+    var req: [98304]u8 = undefined;
     var n: usize = 0;
     if (raw_file.len > 0) {
-        var buf: [65536]u8 = undefined;
+        var buf: [98304]u8 = undefined;
         const raw = sys.readSmallFile(raw_file, &buf) catch return fail(Exit.usage_bad, "cannot read --raw file");
         @memcpy(req[0..raw.len], raw);
         n = raw.len;
     } else {
-        var body: [8192]u8 = undefined;
+        var body: [81920]u8 = undefined;
         const body_text: []const u8 = if (body_file.len > 0)
             (sys.readSmallFile(body_file, &body) catch return fail(Exit.usage_bad, "cannot read --body file"))
         else

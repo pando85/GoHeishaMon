@@ -110,7 +110,7 @@ pub const Server = struct {
     /// does not answer.
     fn nextWait(self: *Server) u64 {
         var e = self.rt.engine();
-        if (e.pending(sys.monotonicMs()) != null) return app.txn_tick_ms;
+        if (e.hasOpen()) return app.txn_tick_ms;
         return app.connect_wait_ms;
     }
 
@@ -120,7 +120,7 @@ pub const Server = struct {
         if (self.rt.tls_dirty) self.reloadTls();
         const now = sys.monotonicMs();
         var e = self.rt.engine();
-        if (e.pending(now) != null and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
+        if (e.hasOpen() and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
             _ = self.rt.reconcile(now);
         }
     }

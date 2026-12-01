@@ -22,6 +22,7 @@
 #   3 = lock held by another process
 #   4 = mount failure
 #   5 = validation failure (bad files)
+#   6 = a bundle was found but it does not belong to this device
 
 # --- Configuration ----------------------------------------------------------
 
@@ -33,8 +34,20 @@ GPIO_USB_POWER=11
 # Expected files and their maximum sizes (bytes)
 # settings.txt: network configuration (TOML or key=value)
 SETTINGS_MAX_SIZE=65536
-# provisioning bundle: future M3 format placeholder
-BUNDLE_MAX_SIZE=1048576  # 1 MiB
+# Provisioning bundle. The manager's own cap is what actually protects the device
+# (manager/src/app.zig max_bundle_file_bytes); this one exists so a 4 GB stick full of
+# junk is not read into memory just to be refused.
+BUNDLE_MAX_SIZE=65536
+BUNDLE_NAMES="goheishamon-bundle.txt ghm-bundle.txt bundle.txt"
+IDENTITY_DIR=/etc/gh/identity
+MANAGER_BIN=/usr/bin/goheishamon-manager
+WITNESS_FILE=/tmp/gh-recovery-witness
+WITNESS_SEQ_FILE=/tmp/gh-recovery-witness.seq
+BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
+UPTIME_PROC=/proc/uptime
+# Where the manager's transcript is collected before it is logged line by line; see
+# run_manager. It is on tmpfs, created 0600, and removed again.
+ENROLL_OUT=/tmp/gh-usb-enroll.out
 
 # --- Helpers ----------------------------------------------------------------
 
@@ -201,20 +214,41 @@ validate_usb_contents() {
         fi
     fi
 
-    # Check for provisioning bundle (future M3 format)
-    # Accept .prov files bounded in size
+    # Check for a provisioning bundle: the documented names first, then any .prov.
+    BUNDLE_FILE=""
+    for _name in $BUNDLE_NAMES; do
+        _cand="${USB_MOUNT}/${_name}"
+        if [ -e "$_cand" ] || [ -L "$_cand" ]; then
+            validate_file "$_cand" "$BUNDLE_MAX_SIZE" "$_name"
+            _rc=$?
+            if [ "$_rc" -eq 2 ]; then
+                _valid=1
+            elif [ "$_rc" -eq 0 ] && [ -z "$BUNDLE_FILE" ]; then
+                BUNDLE_FILE="$_cand"
+            fi
+        fi
+    done
     for _prov_file in "${USB_MOUNT}"/*.prov; do
         if [ -f "$_prov_file" ]; then
             validate_file "$_prov_file" "$BUNDLE_MAX_SIZE" "provisioning bundle"
             _rc=$?
-            if [ "$_rc" -eq 0 ]; then
-                log_msg "Valid provisioning bundle found: $(basename "$_prov_file")"
-                _found_any=1
-            elif [ "$_rc" -eq 2 ]; then
+            if [ "$_rc" -eq 2 ]; then
                 _valid=1
+            elif [ "$_rc" -eq 0 ]; then
+                log_msg "Valid provisioning bundle found: $(basename "$_prov_file")"
+                if [ -z "$BUNDLE_FILE" ]; then
+                    BUNDLE_FILE="$_prov_file"
+                fi
             fi
+            _found_any=1
         fi
     done
+    if [ -n "$BUNDLE_FILE" ]; then
+        _found_any=1
+        if ! check_bundle "$BUNDLE_FILE"; then
+            _valid=1
+        fi
+    fi
 
     if [ "$_valid" -ne 0 ]; then
         return 1
@@ -226,6 +260,207 @@ validate_usb_contents() {
     fi
 
     return 0
+}
+
+# --------------------------------------------------------------------------
+# M3: the enrollment bundle
+# --------------------------------------------------------------------------
+#
+# The authoritative parser is manager/src/bundle.zig, which is where the schema,
+# the credential strength rules and the device binding are actually enforced. What
+# happens here is a pre-check, and it exists for two reasons: a stick that is
+# obviously not a bundle should be reported by name and line to someone standing at
+# the device, and nothing malformed should be handed to the manager at all.
+#
+# Schema v2 added the two fields that make re-enrolment safe (intent=re-enrol with
+# confirm_wipe=yes, and a mandatory device= binding). v1 is still readable, but the
+# manager will only let it enrol a device with no owner yet — never displace one.
+check_bundle() {
+    _b="$1"
+    _lines=0
+    _have_ver=0
+    _ver=0
+    _intent=enrol
+    _confirm=""
+    _device=""
+    _credential=0
+    _unknown=""
+    CR=$(printf '\r')
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            *"$CR"*)
+                log_msg "REJECT: bundle has CRLF line endings (write it as plain text)"
+                return 1 ;;
+        esac
+        case "$_line" in
+            '') continue ;;
+        esac
+        _lines=$((_lines + 1))
+        if [ "$_lines" -gt 64 ]; then
+            log_msg "REJECT: bundle has more than 64 lines"
+            return 1
+        fi
+        if [ "$_have_ver" -eq 0 ]; then
+            case "$_line" in
+                'ghm-bundle v=1') _have_ver=1; _ver=1; continue ;;
+                'ghm-bundle v=2') _have_ver=1; _ver=2; continue ;;
+                *)
+                    log_msg "REJECT: bundle does not start with 'ghm-bundle v=1' or v=2"
+                    return 1 ;;
+            esac
+        fi
+        case "$_line" in
+            *=*) ;;
+            *) log_msg "REJECT: bundle line $_lines is not key=value"; return 1 ;;
+        esac
+        _key="${_line%%=*}"
+        _val="${_line#*=}"
+        case "$_key" in
+            intent) _intent="$_val" ;;
+            confirm_wipe) _confirm="$_val" ;;
+            device) _device="$_val" ;;
+            admin_password|ssh_key) _credential=1 ;;
+            hostname|network_ssid|network_psk|mqtt_host|mqtt_port|mqtt_topic_base) ;;
+            *) _unknown="$_unknown $_key" ;;
+        esac
+    done <"$_b"
+
+    if [ "$_have_ver" -ne 1 ]; then
+        log_msg "REJECT: bundle is empty"
+        return 1
+    fi
+    if [ -n "$_unknown" ]; then
+        log_msg "REJECT: bundle carries keys this device does not know:$_unknown"
+        return 1
+    fi
+    case "$_intent" in
+        enrol|re-enrol) ;;
+        *) log_msg "REJECT: intent must be enrol or re-enrol"; return 1 ;;
+    esac
+    if [ "$_credential" -eq 0 ]; then
+        log_msg "REJECT: bundle carries no credential (admin_password or ssh_key)"
+        return 1
+    fi
+    if [ "$_intent" = "re-enrol" ]; then
+        if [ "$_ver" != "2" ]; then
+            log_msg "REJECT: re-enrol needs schema v2 (a v1 bundle cannot say what it destroys)"
+            return 1
+        fi
+        if [ "$_confirm" != "yes" ]; then
+            log_msg "REJECT: re-enrol without confirm_wipe=yes"
+            return 1
+        fi
+    fi
+    _want=$(head -n 1 "$IDENTITY_DIR/device-id" 2>/dev/null | tr -d ' \r\n')
+    case "$_device" in
+        ''|*[!0-9a-f]*)
+            if [ "$_intent" = "re-enrol" ]; then
+                log_msg "REJECT: re-enrol must name the device this bundle is for"
+                return 1
+            fi ;;
+        *)
+            if [ -n "$_want" ] && [ "$_device" != "$_want" ]; then
+                log_msg "REJECT: bundle is written for another device"
+                return 2
+            fi ;;
+    esac
+    if [ "$_ver" = "1" ] && [ -n "$_want" ]; then
+        log_msg "NOTE: schema v1 bundle; the manager accepts it only on an unenrolled device"
+    fi
+    return 0
+}
+
+# A stick in the slot is physical presence. The manager's re-enroll accepts this
+# witness as an alternative to the WPS gesture; the format is its own parser's
+# contract (manager/src/recovery.zig) and nothing outside this boot can satisfy it.
+write_usb_witness() {
+    _boot=$(tr -d ' \n' <"$BOOT_ID_FILE" 2>/dev/null)
+    if [ -z "$_boot" ]; then
+        return 1
+    fi
+    _seq=0
+    if [ -f "$WITNESS_SEQ_FILE" ]; then
+        _seq=$(head -n 1 "$WITNESS_SEQ_FILE" 2>/dev/null)
+        case "$_seq" in
+            ''|*[!0-9]*) _seq=0 ;;
+        esac
+    fi
+    _seq=$((_seq + 1))
+    printf '%s\n' "$_seq" >"$WITNESS_SEQ_FILE" 2>/dev/null
+    _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
+    _sec="${_up%%.*}"
+    {
+        printf 'ghm-witness v=1\n'
+        printf 'gesture=usb-present\n'
+        printf 'boot=%s\n' "$_boot"
+        printf 'uptime_ms=%s000\n' "${_sec:-0}"
+        printf 'sequence=%s\n' "$_seq"
+    } >"$WITNESS_FILE" || return 1
+    chmod 644 "$WITNESS_FILE" 2>/dev/null
+    return 0
+}
+
+# The manager writes its own lines and none of them carry a secret (it reports counts
+# and names), but the transcript goes to a 0600 file rather than straight into the
+# system log: the log is world-readable on this image and a re-enrolment is exactly the
+# operation whose output an operator will want to look at again. Piping the command
+# straight into a reader would also hide its exit status behind the reader's, which for
+# a destructive import is the last thing we want.
+run_manager() {
+    umask 077
+    rm -f "$ENROLL_OUT" 2>/dev/null
+    "$@" >"$ENROLL_OUT" 2>&1
+    _rc=$?
+    while IFS= read -r _line; do
+        log_msg "manager: $_line"
+    done <"$ENROLL_OUT"
+    rm -f "$ENROLL_OUT" 2>/dev/null
+    return "$_rc"
+}
+
+# The handout has to land on the stick the operator is holding. That means the mount has
+# to become writable, and the only honest order of operations is: ask for the write, and
+# if it cannot be had, refuse before anything is destroyed. A re-enrolment that succeeds
+# and produces no recovery credential leaves a device with a new password nobody knows
+# and an access point nobody can join.
+prepare_export_dir() {
+    if mount -o remount,rw,noexec,nodev,nosuid "$USB_MOUNT" 2>/dev/null; then
+        return 0
+    fi
+    if mount | grep -q "on $USB_MOUNT .*[(]rw"; then
+        return 0
+    fi
+    return 1
+}
+
+# The destructive half: a bundle that re-enrols is applied here, on the device, as
+# root, because the person holding the stick has no password to authenticate with.
+# The manager refuses to do this over any socket, and the export writes the new
+# recovery credential back onto the same stick so the operator leaves with it.
+apply_bundle() {
+    _b="$1"
+    # _intent was decided by check_bundle on this same file, after the device binding
+    # and the destructive confirmation were checked.
+    if [ ! -x "$MANAGER_BIN" ]; then
+        log_msg "SKIP: $MANAGER_BIN is not installed; bundle validated only"
+        return 0
+    fi
+    if [ "$_intent" = "re-enrol" ] && ! prepare_export_dir; then
+        log_msg "REJECT: the stick is not writable, so the new recovery credential could not be handed over"
+        return 1
+    fi
+    if ! write_usb_witness; then
+        log_msg "REJECT: could not record the physical witness for this boot"
+        return 1
+    fi
+    if [ "$_intent" = "re-enrol" ]; then
+        log_msg "Physical re-enrolment: the current owner's credentials are about to be destroyed"
+        run_manager "$MANAGER_BIN" re-enroll --bundle "$_b" --witness "$WITNESS_FILE" \
+            --export "$USB_MOUNT"
+        return $?
+    fi
+    run_manager "$MANAGER_BIN" enroll --bundle "$_b"
+    return $?
 }
 
 # Process validated settings.txt (import configuration)
@@ -243,28 +478,51 @@ process_settings() {
 
 # --- Main -------------------------------------------------------------------
 
-# Fast exit if no USB device (for the polling loop)
-check_usb_present
+# The whole run is a function for one reason: check_bundle's rules are a contract with
+# manager/src/bundle.zig, and manager/tests/test_scripts.sh reads this file with `.` to
+# check that contract without mounting anything or powering the USB port on a host.
+main() {
+    # Fast exit if no USB device (for the polling loop)
+    check_usb_present
 
-acquire_lock
-# shellcheck disable=SC2064  # Expand variables now, not when trap fires
-trap "usb_umount; usb_power_off; release_lock" EXIT
+    acquire_lock
+    # shellcheck disable=SC2064  # Expand variables now, not when trap fires
+    trap "usb_umount; usb_power_off; release_lock" EXIT
 
-log_msg "USB device detected, starting recovery"
+    log_msg "USB device detected, starting recovery"
 
-usb_power_on
+    usb_power_on
 
-if ! usb_mount; then
-    log_msg "USB recovery failed: mount error"
-    exit 4
-fi
+    if ! usb_mount; then
+        log_msg "USB recovery failed: mount error"
+        exit 4
+    fi
 
-if ! validate_usb_contents; then
-    log_msg "USB recovery failed: validation error"
-    exit 5
-fi
+    if ! validate_usb_contents; then
+        log_msg "USB recovery failed: validation error"
+        exit 5
+    fi
 
-process_settings
+    process_settings
 
-log_msg "USB recovery completed successfully"
-exit 0
+    if [ -n "$BUNDLE_FILE" ]; then
+        apply_bundle "$BUNDLE_FILE"
+        _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            log_msg "USB recovery failed: the bundle was not imported (exit $_rc)"
+            exit 6
+        fi
+        log_msg "Bundle imported from $(basename "$BUNDLE_FILE")"
+    fi
+
+    log_msg "USB recovery completed successfully"
+    exit 0
+}
+
+# Executed, not read: `$0` is this script's own name when the button handler runs it,
+# and the test's name when it is sourced.
+case "${0##*/}" in
+    usb_recovery.sh)
+        main
+        ;;
+esac

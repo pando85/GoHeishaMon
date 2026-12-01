@@ -146,7 +146,15 @@ const Json = struct {
     }
 
     fn key(self: *Json, k: []const u8) void {
-        if (self.n > 1) self.raw(",");
+        // The separator belongs between members, not after an opening brace or
+        // bracket. This writer keeps no nesting stack on purpose (it is a fixed
+        // buffer with no allocator), so the last byte written is what says whether
+        // this key opens an object: `{,"k":1}` is not JSON, and a browser reading it
+        // would show an operator nothing at all.
+        if (self.n > 1) {
+            const prev = self.buf[self.n - 1];
+            if (prev != '{' and prev != '[') self.raw(",");
+        }
         self.raw("\"");
         self.raw(k);
         self.raw("\":");
@@ -241,8 +249,14 @@ fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token
 
 fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
     var j = Json{ .buf = &scratch.body };
+    // An error is an object like every other response. Without the braces the body is
+    // not JSON, and a client that parses the body to read the code falls back to the
+    // status alone - which turns "password-incorrect" into a message that cannot be
+    // acted on. retryAfter has always wrapped; this did not.
+    j.raw("{");
     j.key("error");
     j.str(msg);
+    j.raw("}");
     return json(scratch, code, &j, .none, "");
 }
 
@@ -830,9 +844,10 @@ fn apiNetworkApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Req
 
     // While the window is open the new name is part of the access policy, in RAM
     // only: if it is never confirmed, the restore has to be able to take it back.
-    if (done.ok and st.hostname.len > 0) {
-        if (!std.mem.eql(u8, st.hostname, rt.cfg.hostname)) {
-            rt.adoptPendingHostname(st.hostname);
+    if (done.ok and st.host_len > 0) {
+        const candidate_host = st.hostnameText();
+        if (!std.mem.eql(u8, candidate_host, rt.cfg.hostname)) {
+            rt.adoptPendingHostname(candidate_host);
             rt.tls_dirty = true;
         }
     }
@@ -844,7 +859,7 @@ fn apiNetworkApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Req
     j.key("txn");
     txnJson(&j, done.rec, e.boot, now);
     pendingJson(rt, &j, now);
-    if (done.ok and st.hostname.len > 0) j.keyStr("candidate_hostname", st.hostname);
+    if (done.ok and st.host_len > 0) j.keyStr("candidate_hostname", st.hostnameText());
     j.raw("}");
     if (!done.ok) {
         // The configuration the operator asked for did not become live (or could
@@ -1011,7 +1026,7 @@ fn apiRecoveryRotate(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.R
     j.raw("{");
     j.keyBool("ok", res.ok);
     j.keyStr("reason", res.reason);
-    j.keyStr("credential_fingerprint", res.fingerprint);
+    j.keyStr("credential_fingerprint", res.fingerprint());
     j.keyStr("next_step", "export-recovery-bundle-over-usb");
     j.raw("}");
     return respond(scratch, if (res.ok) 200 else 503, "application/json", scratch.body[0..j.n], .none, "", null);
@@ -1030,8 +1045,7 @@ fn apiReset(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, n
     // left advertising a passphrase that no longer exists.
     _ = rt.callHelper(.ap_stop);
     switch (rt.factoryReset(false)) {
-        .ok => return respond(scratch, 200, "application/json",
-            "{\"ok\":true,\"reason\":\"reset\",\"reauth_required\":true}", .expire, "", null),
+        .ok => return respond(scratch, 200, "application/json", "{\"ok\":true,\"reason\":\"reset\",\"reauth_required\":true}", .expire, "", null),
         .refused => |r| return err(scratch, 403, r),
         .failed => |r| return err(scratch, 500, r),
     }
@@ -1152,6 +1166,61 @@ test "json writer escapes control characters and quotes" {
     try std.testing.expectEqualStrings("{\"k\":\"a\\\"b\\\\c\\nd\\u0001\"}", buf[0..j.n]);
 }
 
+// The M3 views nest objects inside objects (`"txn":{…}`), and that is the shape the
+// writer's separator rule gets wrong: `{,"k":1}` parses as nothing, so the settings
+// page would show an operator an empty panel with no error anywhere. A flat-only test
+// cannot see this, so the nested shape is built here with every key populated.
+test "a nested object is separated from its opening brace by nothing" {
+    var buf: [1024]u8 = undefined;
+    var j = Json{ .buf = &buf };
+    var rec = txn.Record{ .kind = .network, .phase = .applied };
+    @memcpy(rec.id[0..8], "deadbeef");
+    rec.id_len = 8;
+    rec.created_ms = 1_000;
+    rec.applied_ms = 1_001;
+    rec.deadline_ms = 61_001;
+    txn.setBoot(&rec, "boot-1");
+    rec.access_pinned = true;
+    rec.attempts = 2;
+    rec.previous_known_good = true;
+    rec.prev_len = 0;
+
+    j.raw("{");
+    j.key("network");
+    txnJson(&j, rec, "boot-1", 2_000);
+    j.key("mqtt");
+    txnJson(&j, null, "boot-1", 2_000);
+    j.key("effective");
+    j.raw("{");
+    j.keyStr("interface", "eth0");
+    j.keyNum("written_ms", 5);
+    j.raw("}");
+    j.key("gestures");
+    j.raw("[");
+    j.raw("{\"gesture\":\"wps-5s\"}");
+    j.raw(",");
+    j.raw("{\"gesture\":\"usb-present\"}");
+    j.raw("]");
+    j.raw("}");
+    try std.testing.expect(!j.failed);
+    try std.testing.expect(isJson(buf[0..j.n]));
+    // Explicitly, because isJson would also accept a document that merely happens to
+    // parse: no member may begin with a separator.
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..j.n], "{,") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..j.n], "[,") == null);
+}
+
+// Every response this server sends is an object, refusals included: a client that
+// parses the body to find out what went wrong must not have to special-case errors.
+test "a refusal is a JSON object, not a bare member" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const rsp = handle(&test_scratch, rt, "GET /api/network HTTP/1.1\r\nHost: goheishamon\r\n\r\n", "", 1_001, null);
+    const text = rspBody(rsp);
+    try std.testing.expect(isJson(text));
+    try std.testing.expectEqualStrings("{\"error\":\"unauthenticated\"}", text);
+}
+
 /// The M3 views are assembled by hand, so "is this JSON?" is a property worth
 /// asserting rather than trusting: a missing key or comma is exactly the kind of
 /// error that a browser notices and a log does not.
@@ -1254,7 +1323,8 @@ test "the settings views are valid JSON and never carry a secret" {
     // handlers do: a session that the store itself minted.
     const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
     for ([_][]const u8{ "/api/network", "/api/mqtt", "/api/txn", "/api/recovery" }) |path| {
-        const req = std.fmt.bufPrint(&test_head,
+        const req = std.fmt.bufPrint(
+            &test_head,
             "GET {s} HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
             .{ path, app.session_cookie_name, tok[0..] },
         ) catch continue;

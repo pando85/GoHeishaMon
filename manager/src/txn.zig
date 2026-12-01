@@ -352,12 +352,7 @@ pub fn parse(store: []u8, text: []const u8) Error!Record {
     // The ordinary case is load(), which read the file into this very buffer:
     // copying a slice onto itself is an aliasing violation (and a panic in debug),
     // so it only happens when the caller handed in text from somewhere else.
-    const inside = @intFromPtr(text.ptr) >= @intFromPtr(store.ptr) and
-        @intFromPtr(text.ptr) + text.len <= @intFromPtr(store.ptr) + store.len;
-    const owned = if (inside) text else blk: {
-        @memcpy(store[0..text.len], text);
-        break :blk store[0..text.len];
-    };
+    const owned = sys.own(store, text);
 
     var r = Record{};
     var lines = std.mem.splitScalar(u8, owned, '\n');

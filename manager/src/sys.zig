@@ -182,6 +182,22 @@ pub fn regularFile(path: []const u8, dst: []u8) bool {
     return n > 0;
 }
 
+/// Take ownership of parsed text in `dst`.
+///
+/// Every record parser in this program is handed the same static buffer its caller
+/// read the file into — the parsed fields point into it, which is the whole reason a
+/// 4 MiB device can read a settings file without allocating. Copying that text onto
+/// itself is an aliasing violation: `@memcpy` notices in Debug and aborts the
+/// process, so a file that exists would crash the manager instead of being parsed or
+/// refused. This is the one place the rule lives.
+pub fn own(dst: []u8, text: []const u8) []const u8 {
+    const inside = @intFromPtr(text.ptr) >= @intFromPtr(dst.ptr) and
+        @intFromPtr(text.ptr) + text.len <= @intFromPtr(dst.ptr) + dst.len;
+    if (inside) return text;
+    @memcpy(dst[0..text.len], text);
+    return dst[0..text.len];
+}
+
 /// Create/replace with mode 0644 — only for deliberately public output (the
 /// exported device certificate), never for keys, state or logs.
 pub fn openWritePublic(path: []const u8) !Fd {

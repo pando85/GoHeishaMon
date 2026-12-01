@@ -51,6 +51,9 @@ pub const ApPhase = enum {
 pub const ApReason = enum {
     none,
     gesture,
+    /// The gesture never happened (or happened on an earlier boot): the script's own
+    /// witness check refused, before it touched a radio.
+    no_witness,
     timeout,
     confirmed,
     operator_stopped,
@@ -63,6 +66,7 @@ pub const ApReason = enum {
         return switch (self) {
             .none => "none",
             .gesture => "gesture",
+            .no_witness => "no-witness",
             .timeout => "timeout",
             .confirmed => "confirmed",
             .operator_stopped => "operator-stopped",
@@ -150,8 +154,7 @@ fn acceptIface(dst: []u8, at: *usize, v: []const u8) bool {
 
 pub fn parseApState(store: []u8, text: []const u8) ?ApState {
     if (text.len > store.len or text.len > app.max_ap_state_bytes) return null;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
     var s = ApState{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -215,8 +218,7 @@ const gestures = [_][]const u8{ "wps-5s", "usb-present" };
 
 pub fn parseWitness(store: []u8, text: []const u8) ?Witness {
     if (text.len > store.len or text.len > app.max_ap_state_bytes) return null;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
     var w = Witness{};
     var lines = std.mem.splitScalar(u8, owned, '\n');
     var header = false;
@@ -369,6 +371,14 @@ pub fn witnessOk(path: []const u8, now: u64, want: []const u8) bool {
 
 /// Is a physically gated operation permitted right now?
 ///
+/// Either physical gesture counts, and both are written by root during this boot:
+/// the WPS key held for five seconds, or the vendor USB path recording that a bundle
+/// was in the slot. They mean the same thing to the gate — a person was standing at
+/// this device — and neither can be produced by anything on the network.
+pub fn physicalWitnessOk(path: []const u8, now: u64) bool {
+    return witnessOk(path, now, "wps-5s") or witnessOk(path, now, "usb-present");
+}
+
 /// `want` names the gesture it needs. Same rules as witnessOk, reading the file the
 /// button handler is documented to write.
 pub fn physicalOk(state_dir: []const u8, sc: *Scratch, now: u64, want: []const u8) bool {
