@@ -16,6 +16,10 @@ pub const PolicyError = error{
     InvalidHexLength,
     RawTooLarge,
     InvalidCommand,
+    /// A numeric command payload that is not a number, in the sense Go's
+    /// `strconv.Atoi` is: no spaces, no hex, no exponent, no fraction that is not
+    /// zero. Encoding one anyway would put a value nobody asked for on the bus.
+    InvalidValue,
     EmptyInput,
 };
 
@@ -48,6 +52,7 @@ pub fn validateAndEncode(
         error.InvalidHexChar => PolicyError.InvalidHexChar,
         error.InvalidHexLength => PolicyError.InvalidHexLength,
         error.RawTooLarge => PolicyError.RawTooLarge,
+        error.InvalidPayload => PolicyError.InvalidValue,
         error.BufferTooSmall => PolicyError.InvalidCommand,
     };
 }

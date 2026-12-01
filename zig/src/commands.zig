@@ -67,19 +67,19 @@ pub fn encodeCommand(id: CommandId, input: []const u8, out: []u8) ![]const u8 {
     out[3] = 0x10;
 
     switch (id) {
-        .set_heatpump => encodeSetHeatpump(input, out),
-        .set_operation_mode => encodeSetOperationMode(input, out),
-        .set_dhw_temp => encodeSetDHWTemp(input, out),
-        .set_powerful_mode => encodeSetPowerfulMode(input, out),
-        .set_quiet_mode => encodeSetQuietMode(input, out),
-        .set_holiday_mode => encodeSetHolidayMode(input, out),
-        .set_force_dhw => encodeSetForceDHW(input, out),
-        .set_force_defrost => encodeSetForceDefrost(input, out),
-        .set_force_sterilization => encodeSetForceSterilization(input, out),
-        .set_z1_heat_request_temp => encodeSetZ1HeatRequestTemperature(input, out),
-        .set_z1_cool_request_temp => encodeSetZ1CoolRequestTemperature(input, out),
-        .set_z2_heat_request_temp => encodeSetZ2HeatRequestTemperature(input, out),
-        .set_z2_cool_request_temp => encodeSetZ2CoolRequestTemperature(input, out),
+        .set_heatpump => try encodeSetHeatpump(input, out),
+        .set_operation_mode => try encodeSetOperationMode(input, out),
+        .set_dhw_temp => try encodeSetDHWTemp(input, out),
+        .set_powerful_mode => try encodeSetPowerfulMode(input, out),
+        .set_quiet_mode => try encodeSetQuietMode(input, out),
+        .set_holiday_mode => try encodeSetHolidayMode(input, out),
+        .set_force_dhw => try encodeSetForceDHW(input, out),
+        .set_force_defrost => try encodeSetForceDefrost(input, out),
+        .set_force_sterilization => try encodeSetForceSterilization(input, out),
+        .set_z1_heat_request_temp => try encodeSetZ1HeatRequestTemperature(input, out),
+        .set_z1_cool_request_temp => try encodeSetZ1CoolRequestTemperature(input, out),
+        .set_z2_heat_request_temp => try encodeSetZ2HeatRequestTemperature(input, out),
+        .set_z2_cool_request_temp => try encodeSetZ2CoolRequestTemperature(input, out),
         .send_raw_value => return encodeSendRawValue(input, out),
     }
 
@@ -87,21 +87,34 @@ pub fn encodeCommand(id: CommandId, input: []const u8, out: []u8) ![]const u8 {
     return out[0..COMMAND_PAYLOAD_LEN];
 }
 
-fn parseI32(input: []const u8) i32 {
-    return std.fmt.parseInt(i32, input, 10) catch blk: {
-        const f = std.fmt.parseFloat(f64, input) catch return 0;
-        break :blk @as(i32, @intFromFloat(f));
-    };
+/// The integer a command payload carries, read the way Go's `strconv.Atoi` reads it.
+///
+/// A payload Go would refuse returns `error.InvalidPayload` rather than a number:
+/// the alternative is encoding whatever the parse happened to leave behind, which
+/// changes the pump's settings on a typo. The one form Go rejects and this accepts is
+/// a zero fraction ("45.0"), because that is how a Home Assistant number entity sends
+/// an integer, and the value it names is unambiguous.
+fn parseI32(input: []const u8) !i32 {
+    if (std.mem.indexOfScalar(u8, input, '_') != null) return error.InvalidPayload;
+    const dot = std.mem.indexOfScalar(u8, input, '.');
+    const whole = if (dot) |i| input[0..i] else input;
+    const value = std.fmt.parseInt(i32, whole, 10) catch return error.InvalidPayload;
+    if (dot) |i| {
+        for (input[i + 1 ..]) |c| {
+            if (c != '0') return error.InvalidPayload;
+        }
+    }
+    return value;
 }
 
-fn encodeSetHeatpump(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetHeatpump(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const heatpump_state: u8 = if (a == 1) 2 else 1;
     out[4] = heatpump_state;
 }
 
-fn encodeSetOperationMode(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetOperationMode(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const set_mode: u8 = switch (a) {
         0 => 18, // Heat
         1 => 19, // Cool
@@ -119,69 +132,69 @@ fn encodeSetOperationMode(input: []const u8, out: []u8) void {
     out[6] = set_mode;
 }
 
-fn encodeSetDHWTemp(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+fn encodeSetDHWTemp(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(a +% 128)) & 0xFF);
     out[42] = e;
 }
 
-fn encodeSetPowerfulMode(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast((@as(u32, @intCast(a)) + 1) & 0b111);
+fn encodeSetPowerfulMode(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast((@as(u32, @bitCast(a)) +% 1) & 0b111);
     out[7] = e;
 }
 
-fn encodeSetQuietMode(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast((@as(u32, @intCast(a)) + 1) * 8);
+fn encodeSetQuietMode(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @truncate((@as(u32, @bitCast(a)) +% 1) *% 8);
     out[7] = e;
 }
 
-fn encodeSetHolidayMode(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetHolidayMode(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const e: u8 = if (a == 1) 32 else 16;
     out[5] = e;
 }
 
-fn encodeSetForceDHW(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetForceDHW(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const e: u8 = if (a == 1) 128 else 64;
     out[4] = e;
 }
 
-fn encodeSetForceDefrost(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetForceDefrost(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const e: u8 = if (a == 1) 2 else 0;
     out[8] = e;
 }
 
-fn encodeSetForceSterilization(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
+fn encodeSetForceSterilization(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
     const e: u8 = if (a == 1) 4 else 0;
     out[8] = e;
 }
 
-fn encodeSetZ1HeatRequestTemperature(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+fn encodeSetZ1HeatRequestTemperature(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(a +% 128)) & 0xFF);
     out[38] = e;
 }
 
-fn encodeSetZ1CoolRequestTemperature(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+fn encodeSetZ1CoolRequestTemperature(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(a +% 128)) & 0xFF);
     out[39] = e;
 }
 
-fn encodeSetZ2HeatRequestTemperature(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+fn encodeSetZ2HeatRequestTemperature(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(a +% 128)) & 0xFF);
     out[40] = e;
 }
 
-fn encodeSetZ2CoolRequestTemperature(input: []const u8, out: []u8) void {
-    const a = parseI32(input);
-    const e: u8 = @intCast(@as(u32, @bitCast(@as(i32, a) + 128)) & 0xFF);
+fn encodeSetZ2CoolRequestTemperature(input: []const u8, out: []u8) !void {
+    const a = try parseI32(input);
+    const e: u8 = @intCast(@as(u32, @bitCast(a +% 128)) & 0xFF);
     out[41] = e;
 }
 
