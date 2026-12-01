@@ -305,6 +305,16 @@ Each entry has:
 | Rationale | A DISCONNECT tells the broker not to publish the Will, so a graceful stop that published nothing would leave Home Assistant showing a pump that was stopped on purpose as online. Taking the same action on SIGHUP is what procd's restart does, and an upgrade that had to be killed to take effect is an upgrade with a stale dashboard. |
 | Test | `daemon_test.test.a stop flushes, sends DISCONNECT and finishes`, `daemon_test.test.a stop against a broker that stopped reading still finishes`, `run.py`'s `SIGTERM exits cleanly` and `goodbye marks the pump offline` checks |
 
+### CE-030: Resynchronisation clears a backlog in one iteration, not one byte per 10 ms
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `readSerial` calls `Comms.Read()` once per loop iteration and sleeps 10 ms between calls (`taw2mqtt.go:936`-962). Each `Read()` attempts one packet, so discarding bytes costs one iteration each: a buffer whose contents hold no `0x71` at all clears at about 100 bytes/s, and a corrupt frame that makes the parser rule out 202 candidate sync bytes takes about 2 s. |
+| Zig behavior | `Loop.serviceSerial` drains until the buffer stops moving, up to `MAX_WORK_PER_STEP` (1024) iterations per step. Bytes rejected while resynchronising do not count against `MAX_FRAMES_PER_STEP` (4), which bounds delivered packets only. |
+| Rationale | Go's interval is a CPU throttle, not a semantic: nothing in the protocol requires the next discarded byte to wait for a timer. Counting rejects against the delivered-frame budget made the worst case one byte per poll interval — 202 s for one corrupt frame — and that is what the slower CI runner turned into two failing integration checks. Same framing rules, same bytes dropped, recovery bounded by the amount of work rather than by wall-clock pacing. |
+| Test | `loop_test.test.bytes discarded while resynchronising do not cost the reply behind them`, `loop_test.test.a bad checksum does not starve the good frame queued behind it`, `loop_test.test.the drain is bounded even when nothing it finds is a packet` |
+
 
 ## Valid input parity
 

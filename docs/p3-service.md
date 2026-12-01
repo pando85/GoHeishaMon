@@ -55,8 +55,8 @@ GOMIPS=softfloat go build -ldflags "-s -w" -a ./src`).
 
 | Build | Raw | UPX |
 | --- | --- | --- |
-| Zig, native `ReleaseSmall` (x86-64) | 565,048 | 158,688 |
-| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,780 | 203,616 |
+| Zig, native `ReleaseSmall` (x86-64) | 565,192 | 158,720 |
+| Zig, `mips-linux-musleabi -Dcpu=mips32r2` `ReleaseSmall` | 813,940 | 203,728 |
 | Go, current main, `make build-mips` | 8,061,119 | 1,981,184 |
 | Go, release 1.2.0 published artifact | 6,947,031 | 1,687,460 |
 
@@ -122,6 +122,12 @@ Commands are consumed at the moment their frame is written (CE-010); a queue ent
 whose deadline passed is dropped rather than sent late. Backpressure from a full
 outbox defers telemetry instead of blocking the reader (CE-009).
 
+Reading the port drains it, and a byte discarded while resynchronising is not a frame:
+`MAX_FRAMES_PER_STEP` (4) bounds what the broker is handed, `MAX_WORK_PER_STEP` (1024)
+bounds what one iteration spends finding it (CE-030). Conflating the two makes one
+corrupt frame cost 202 poll intervals, because the parser rejects it a byte at a time and
+a real tty hands it over a byte at a time.
+
 A port that will not come back is one of the few failures this device can have that the
 operator can do something about, so the reason survives the trip from the syscall to the
 log: `serial reopen failed: NoDevice`, `Permission`, `Busy`, `Termios` or `OpenFailed`.
@@ -132,11 +138,11 @@ loop step would be 7,200 lines a minute about one fact.
 
 ## Testing
 
-Four suites, 302 tests, run by `zig build test`:
+Four suites, 305 tests, run by `zig build test`:
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
-| `zig/tests/root.zig` | 147 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
+| `zig/tests/root.zig` | 150 | The C-free layer, against a real kernel: PTY, sockets, resolver, loop, config, discovery. |
 | `zig/src/self_test.zig` | 75 | The `test` blocks inside the core modules, which `zig test` only runs if a root references them. |
 | `zig/net/tests.zig` | 61 (4 skipped) | MQTT, TLS and the broker composite, against loopbacks and a TLS server. |
 | `zig/src/daemon_test.zig` | 19 | The daemon with injected files, clock, serial and broker: no sockets, no threads. |
@@ -145,7 +151,7 @@ The four skips are the server-role TLS tests: `ghm_mbedtls_config.h` does not bu
 `MBEDTLS_SSL_SRV_C`, and the client-side handshake is what ships.
 
 The same suites compile for `mips-linux-musleabi`, and the binaries run under
-`qemu-mips-static` (147, 75, 57 + 4 skipped, 19 pass). Two assertions are gated on
+`qemu-mips-static` (150, 75, 57 + 4 skipped, 19 pass). Two assertions are gated on
 the host: the `SO_ERROR` mapping to `conn_refused`, and the PTY tests. qemu-user
 passes the host kernel's errno numbers and the host's termios ioctls through
 untranslated, so those two prove nothing about the device and would be lies if they
@@ -186,7 +192,8 @@ Recorded in `docs/compat-exceptions.md` with the test that pins each one: CE-020
 (unparsable numeric payload refused), CE-025 (whitespace and zero fraction accepted),
 CE-026 (unknown keys logged), CE-027 (no timestamps in log lines), CE-028 (discovery
 paced, deferral reported once), CE-029 (graceful stop publishes the goodbye; SIGHUP
-means stop).
+means stop), CE-030 (resynchronisation clears a backlog within one iteration instead of
+one byte per Go's 10 ms).
 
 ## Not here
 
