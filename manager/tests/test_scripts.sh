@@ -273,6 +273,7 @@ ap_common() {
     REPORT_FILE=$W/report
     BOOT_ID_FILE=$W/boot_id
     UPTIME_PROC=$W/uptime
+    HOSTNAME_PROC=$W/hostname
     SYS_CLASS_NET=$W/sys
     STATIONS_DIR=$W/no-such-debugfs
     RECOVERY_IFACE=wlan0
@@ -1021,15 +1022,19 @@ case_ap_credential_never_leaks() {
     UDHCPD_PROG=$W/bin/hostapd
     witness_now_wps
     do_start >/dev/null 2>&1
+    # While the network is up, the credential is in exactly one file. This has to be
+    # checked before the stop: `take_down` removes the generated configuration, and
+    # asserting on it afterwards would be asserting on its absence.
+    t_present "the only file with it is hostapd.conf" "$W/hostapd.conf" \
+        "R3COVERY-Credential-Value"
     do_stop confirmed >/dev/null 2>&1
     for _f in report ap.state effective uci witness hostname boot_id; do
         if [ -e "$W/$_f" ]; then
             t_absent "$_f carries no credential" "$W/$_f" "R3COVERY-Credential-Value"
         fi
     done
-    t_present "the only file with it is hostapd.conf" "$W/hostapd.conf" \
-        "R3COVERY-Credential-Value"
     t_absent "the transcripts carry no credential" "$W/uci" "R3COVERY-Credential-Value"
+    t_not_exists "and the stop removed the file that did hold it" "$W/hostapd.conf"
 }
 
 # --------------------------------------------------------------------------
