@@ -201,6 +201,13 @@ stub_core() {
     mtd() { printf 'DANGER mtd %s\n' "$*" >>"$TX"; }
     sysupgrade() { printf 'DANGER sysupgrade %s\n' "$*" >>"$TX"; }
     flash_erase() { printf 'DANGER flash_erase %s\n' "$*" >>"$TX"; }
+    # The vendor's firmware tool. Everything it can do here is destructive — `fwupdate sw`
+    # flips the boot side and `fwupdate fw-write` overwrites a slot — so a host test that
+    # ever reached it would leave a marker instead of touching flash.
+    fwupdate() {
+        printf 'DANGER fwupdate %s\n' "$*" >>"$TX"
+        printf 'active side: a\n'
+    }
     kill() { printf 'kill %s\n' "$*" >>"$TX"; }
     sleep() { :; }
     find() { printf ''; }
@@ -1916,6 +1923,69 @@ sequence"
     t_not_exists "and nothing was left behind" "$W2/witness"
 }
 
+case_buttons_side_switch_inert() {
+    t_start "buttons: the firmware side switch is inert until the board is validated"
+    W=$WORK/side_switch
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/check_buttons.sh"
+    stub_core
+    LOG=$W/log
+    logger() {
+        # The button handler logs as `logger -t check_buttons "…"`, so the message is the
+        # third argument, not the first.
+        if [ "$1" = "-t" ]; then
+            shift 2
+        fi
+        printf 'log %s\n' "$*" >>"$LOG"
+    }
+    led_red() { printf 'led_red\n' >>"$TX"; }
+    led_green() { printf 'led_green\n' >>"$TX"; }
+    led_off() { printf 'led_off\n' >>"$TX"; }
+    led_blink() { printf 'led_blink %s\n' "$1" >>"$TX"; }
+    : >"$TX"
+    : >"$LOG"
+
+    t_eq "the packaged image does not claim a validated A/B switch" 0 \
+        "$FIRMWARE_SIDE_SWITCH_VALIDATED"
+    # The guard has to come first in the file, not just first in the function's execution:
+    # a status read added above it would be a call to a vendor flash utility from a build
+    # that has no business making one.
+    _guard=$(grep -n 'FIRMWARE_SIDE_SWITCH_VALIDATED" != "1"' "$SCRIPTS/check_buttons.sh" |
+        head -n 1 | cut -d: -f1)
+    _call=$(grep -n '^\s*fwupdate ' "$SCRIPTS/check_buttons.sh" | head -n 1 | cut -d: -f1)
+    if [ -n "$_guard" ] && [ -n "$_call" ] && [ "$_guard" -lt "$_call" ]; then
+        t_ok "the gate ($_guard) is above the first fwupdate call ($_call)"
+    else
+        t_bad "the side switch can reach fwupdate before it is gated" "guard=$_guard call=$_call"
+    fi
+
+    action_side_switch
+    _rc=$?
+    t_eq "the gesture refuses" 1 "$_rc"
+    t_absent "it does not even read the firmware status" "$W/uci" "fwupdate"
+    t_absent "it does not switch sides" "$W/uci" "DANGER fwupdate sw"
+    t_absent "and it does not reboot the device" "$W/uci" "DANGER reboot"
+    t_present "the log says the gesture was not performed" "$LOG" "NOT PERFORMED"
+    t_present "and names what is missing" "$LOG" "not validated on this board"
+    t_present "the operator still sees that something was refused" "$W/uci" "led_blink"
+    t_absent "and the refused run leaves no destructive marker at all" "$W/uci" "DANGER"
+
+    # What the gate is holding back. With the constant flipped, the same code path does
+    # reach the vendor tool — which is the point: enabling this is a board-validation
+    # decision recorded in docs/m3-config-recovery.md, not a state to be reached by
+    # accident. The calls land on the tripwire stub, never on flash.
+    FIRMWARE_SIDE_SWITCH_VALIDATED=1
+    : >"$TX"
+    : >"$LOG"
+    action_side_switch
+    t_eq "and it is the gate alone that stops it" 0 "$?"
+    t_present "unmasked, the path reads the status" "$W/uci" "DANGER fwupdate"
+    t_present "then switches the side" "$W/uci" "DANGER fwupdate sw"
+    t_present "and reboots" "$W/uci" "DANGER reboot"
+}
+
 # --------------------------------------------------------------------------
 # usb_recovery.sh: the bundle pre-check
 # --------------------------------------------------------------------------
@@ -2362,6 +2432,7 @@ run_case case_reset
 run_case case_reset_only_managed_keys
 run_case case_reset_missing_files
 run_case case_buttons_witness
+run_case case_buttons_side_switch_inert
 run_case case_usb_bundle
 run_case case_usb_apply
 run_case case_usb_apply_missing_manager
