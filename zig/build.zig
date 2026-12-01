@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
         std.debug.panic("the MQTT and TLS modules need both -Dmbedtls-src and -Dcoremqtt-src", .{});
     }
     if (mbedtls_src) |mb| {
-        _ = addSecureModules(
+        const secure_module = addSecureModules(
             b,
             target,
             optimize,
@@ -105,8 +105,10 @@ pub fn build(b: *std.Build) void {
             mb,
             coremqtt_src.?,
             test_step,
+            test_cfg,
         );
 
+        _ = secure_module;
     }
 }
 
@@ -126,6 +128,7 @@ fn addSecureModules(
     mbedtls_src: std.Build.LazyPath,
     coremqtt_src: std.Build.LazyPath,
     test_step: *std.Build.Step,
+    test_cfg: *std.Build.Module,
 ) *std.Build.Module {
     // `-DNDEBUG` is not optional: both libraries leave `assert()` calls in the
     // hot paths, and an abort on a device meant to run for months unsupervised
@@ -211,6 +214,7 @@ fn addSecureModules(
     net_test_module.addImport("net", net_module);
     net_test_module.addImport("secure", secure_module);
     net_test_module.addImport("protocol", protocol_module);
+    net_test_module.addImport("test_cfg", test_cfg);
     net_test_module.addIncludePath(coremqtt_src.path(b, "source/include"));
     net_test_module.addIncludePath(coremqtt_src.path(b, "source/interface"));
     net_test_module.addIncludePath(mbedtls_src.path(b, "include"));
