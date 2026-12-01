@@ -1,0 +1,183 @@
+# scripts
+
+Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
+
+## Files
+
+| File | Runs on | Touches secrets |
+| --- | --- | --- |
+| `build-release-bundle.sh` | host or CI | no |
+| `sign-release.sh` | owner's machine only | yes (pass store) |
+
+## Release flow
+
+The signing private key lives **only** in the repository owner's `pass` store
+(password-store). CI has no access to it and never will: that is the design, not
+a gap. A compromised CI runner cannot mint a release that devices trust.
+
+```
+build bundle (CI or host) -> owner signs locally -> owner uploads to GitHub Releases -> device fetches
+```
+
+### 1. Build the bundle
+
+Produces a deterministic, unsigned release bundle: the MIPS application artifact, an
+unsigned manifest candidate, SHA256SUMS, a CycloneDX SBOM, buildinfo, the release
+identity read back from the device binary, and the asset map for the upload step.
+
+```sh
+./scripts/build-release-bundle.sh \
+    --version 2.0.3 \
+    --counter 200300 \
+    --channel stable \
+    --notes "serial loop fix" \
+    --upx \
+    --mbedtls-dir /tmp/opencode/mbedtls-3.6.2 \
+    --output /tmp/m4-bundle
+```
+
+`--version` is checked against the shape `manager/src/manifest.zig` accepts, not against a
+regex the script invented: `[0-9A-Za-z.-]`, 5–24 characters, at most four digits per numeric
+core part, no zero padding, no empty part, tag of at most twelve characters. A release named
+`2.0.03` is built happily by most tooling and then refused by every device as
+`version-invalid`.
+
+The manifest field vocabulary, ordering, bounds and asset names come from the **cross-built
+MIPS binary itself**: the script runs `goheishamon-manager release-info` under
+`qemu-mips-static` and copies what it answers. Nothing here restates a constant that a device
+compares against, so a bundle cannot name an asset or a target the firmware did not compile in.
+No trailing newline is written; the signature covers the bytes as they are.
+
+Bundle layout (the artifact name is `release-info`'s `asset_app`):
+
+| File | What it is |
+| --- | --- |
+| `goheishamon-mips-linux-softfloat` | the application artifact: MIPS softfloat, static, UPX 4.x-packed |
+| `manifest-stable.json` | unsigned manifest candidate, 15 fields, one line, ≤4096 bytes |
+| `manifest-stable.json.sig.REQUIRED` | a note saying what has to be added, in a name no device reads as a signature |
+| `release-info` | the identity the firmware reports, captured verbatim |
+| `sbom.json` | CycloneDX 1.5, offline and deterministic (Mbed TLS 3.6.2, musl, zig-std, the Go module graph) |
+| `buildinfo` | toolchain version, target, cpu, optimize mode, packer, `SOURCE_DATE_EPOCH` |
+| `publish-map.txt` | which file becomes which asset, and the two fixed `latest` names |
+| `SHA256SUMS` | digests of every bundle file except itself |
+
+There is deliberately **no** `manifest-stable.json.sig` in a CI bundle. A placeholder with the
+real name is how an unsigned release gets promoted to `latest` by an upload step that only
+checks that the file exists.
+
+The script refuses to run when tracked or untracked **source** under `manager/` or
+`zig/` differs from HEAD, unless `--allow-dirty`. Build output
+(`.zig-cache`, `zig-out*`) is excluded from that check — it is not source, and the
+script creates it — while a new untracked `.zig` file still counts as dirty.
+
+Two properties matter for the reproducible-build gate, and both were measured:
+the MIPS binary is byte-identical across builds regardless of `SOURCE_DATE_EPOCH`,
+while `manifest-stable.json`, `buildinfo` and `sbom.json` embed the build date and
+so require the epoch to be pinned. `release.yml` pins it to the commit timestamp.
+
+In CI, `.github/workflows/release.yml` (workflow_dispatch) runs the build twice
+with a pinned `SOURCE_DATE_EPOCH`, fails if the two bundles differ, and uploads
+the unsigned bundle as a workflow artifact.
+
+### 2. Sign locally
+
+Reads the Ed25519 key from the pass entry, produces a **raw 64-byte** signature
+over the exact manifest bytes, self-verifies, and cross-checks against the pinned
+public key in `manager/trust/release-signing.pub`.
+
+```sh
+GHM_OWNER_LOCAL_SIGNING=yes \
+    ./scripts/sign-release.sh \
+        --manifest /tmp/m4-bundle/manifest-stable.json \
+        --pass-entry '<your pass entry name>'
+```
+
+The entry path is always an argument: nothing in this repository names, stores or
+guesses it.
+
+The pass entry holds the private key in either PEM format (`-----BEGIN PRIVATE
+KEY-----`) or as a raw 32-byte seed (64 lowercase hex characters).
+
+**How the key moves.** The script hands the entry *name* to python, which runs
+`pass show <entry>` itself and captures stdout. The key bytes therefore exist only
+inside that one process: never in an argument vector (invisible to `ps`), never in
+the environment, never in a temporary file, never in a log. The key cannot come in
+on a pipe either, because python's stdin is the script body itself. A locked
+gpg-agent is still fine — pinentry prompts on `/dev/tty`, not stdin.
+
+Refusals, checked **before** any key material is read and each with its own
+message: `GHM_OWNER_LOCAL_SIGNING` not exactly `yes`; `CI=true` or
+`GITHUB_ACTIONS=true` present; stdin not a terminal on the `--pass-entry` path.
+
+Two verifications run after signing: self-verification against the public half
+derived from the signing key, and a cross-check against the anchor the device
+actually trusts, `manager/trust/release-signing.pub`. The cross-check is fatal for
+a pass-signed bundle — a valid signature from the wrong key must never be
+published, and no `.sig` is left behind — and a loud warning under `--key-file`,
+where a mismatch is expected by construction.
+
+For testing with an ephemeral key (no pass store required):
+
+```sh
+openssl genpkey -algorithm ed25519 -out /tmp/ephemeral.pem
+GHM_OWNER_LOCAL_SIGNING=yes \
+    ./scripts/sign-release.sh \
+        --manifest /tmp/m4-bundle/manifest-stable.json \
+        --key-file /tmp/ephemeral.pem
+```
+
+### 3. Upload to GitHub Releases
+
+The release must carry exactly these asset names (pinned by `src/app.zig`):
+
+| Asset | Content |
+| --- | --- |
+| `manifest-stable.json` | the manifest, signed |
+| `manifest-stable.json.sig` | raw 64-byte Ed25519 signature |
+| `goheishamon-manager-mips-linux-softfloat` | the MIPS static binary |
+
+Tag the release `v<version>` — the download URL derives from it as
+`/pando85/GoHeishaMon/releases/download/v<version>/<asset>`.
+
+```sh
+VERSION=2.0.3
+gh release create "v$VERSION" \
+    /tmp/m4-bundle/manifest-stable.json \
+    /tmp/m4-bundle/manifest-stable.json.sig \
+    /tmp/m4-bundle/goheishamon-manager-mips-linux-softfloat \
+    --title "GoHeishaMon manager $VERSION" \
+    --notes "serial loop fix"
+```
+
+The device fetches `releases/latest/download/manifest-stable.json` and the
+companion `.sig` via HTTPS from GitHub's pinned hosts, verifies the signature
+against the embedded trust anchor, then checks policy (channel, model, ABI,
+counter).
+
+## Verifying a bundle by hand
+
+```sh
+# checksums
+(cd bundle && sha256sum -c SHA256SUMS)
+
+# signature (owner's public key in OpenSSH format)
+python3 - <<'EOF'
+import base64
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+line = open('manager/trust/release-signing.pub').read().split()
+blob = base64.b64decode(line[1])
+key = Ed25519PublicKey.from_bytes(blob[19:51])
+key.verify(open('bundle/manifest-stable.json.sig','rb').read(),
+           open('bundle/manifest-stable.json','rb').read())
+print('signature valid')
+EOF
+```
+
+## Tooling prerequisites
+
+- `zig` 0.16.0 (the version pinned by `.github/workflows/zig.yml`)
+- Mbed TLS 3.6.2 source + the mips tree, built with
+  `manager/scripts/build_mbedtls.sh mips`
+- `python3` with the `cryptography` package (signing / verification)
+- `shellcheck` 0.11+ for CI lint of these scripts
+- `pass` (owner only; not needed to build a bundle)

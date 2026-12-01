@@ -1,0 +1,255 @@
+name: Release Bundle
+
+# workflow_dispatch-only: CI builds the bundle and proves it is reproducible, then
+# hands the UNSIGNED bundle to the owner.  CI never signs, never creates a GitHub
+# Release, never uploads to a release: the Ed25519 private key exists only in the
+# repository owner's pass store, so a compromised runner cannot mint a release that
+# devices trust.  See scripts/README.md and docs/m4-ota.md.
+#
+# This workflow does not overlap CI (ci.yml) or Zig Tests (zig.yml): distinct name,
+# distinct trigger, distinct job ids.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, e.g. 2.0.3 or 2.0.3-rc1'
+        required: true
+        type: string
+      counter:
+        description: 'Monotonic security counter (positive integer, must exceed the last release)'
+        required: true
+        type: string
+      channel:
+        description: 'Release channel'
+        required: false
+        type: choice
+        default: stable
+        options:
+          - stable
+          - testing
+      notes:
+        description: 'Release notes (<=200 printable ASCII chars, no quotes or backslashes)'
+        required: false
+        type: string
+        default: ''
+      pack:
+        description: 'Pack the artifact with UPX 4.x (required for the app on current images)'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  # Mbed TLS is pinned by version and verified by digest inside the build script;
+  # this only says where the source and the two build trees live on the runner.
+  MBEDTLS_WORK: ${{ github.workspace }}/mbedtls-work
+
+# No writes to the repository: this workflow only produces an artifact.
+permissions: {}
+
+jobs:
+  bundle:
+    name: Build and verify reproducible bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_VER=0.16.0
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl --fail --location --silent --show-error "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Install shellcheck and UPX
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck upx
+
+      - name: Lint release scripts
+        run: |
+          shellcheck scripts/build-release-bundle.sh scripts/sign-release.sh
+          shellcheck -s sh manager/scripts/build_mbedtls.sh
+          # The packaged root script is POSIX/ash: -s sh is the closest shellcheck
+          # dialect and the one the host-side test suite runs it under.
+          shellcheck -s sh OS/RootFS/usr/bin/gh_update.sh
+
+      - name: Build Mbed TLS (mips)
+        working-directory: manager
+        env:
+          MBEDTLS_DIR: ${{ env.MBEDTLS_WORK }}
+        run: scripts/build_mbedtls.sh mips
+
+      # Pin the build date so the two bundles are byte-comparable. The MIPS binary is
+      # already timestamp-independent; this is what makes buildinfo, sbom.json and the
+      # manifest's `issued` field reproducible too.
+      - name: Resolve SOURCE_DATE_EPOCH
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      # Inputs reach the shell through the environment, never as inline ${{ }} text,
+      # so a note or version string cannot become a command line.
+      - name: Build bundle (pass 1)
+        env:
+          REL_VERSION: ${{ inputs.version }}
+          REL_COUNTER: ${{ inputs.counter }}
+          REL_CHANNEL: ${{ inputs.channel }}
+          REL_NOTES: ${{ inputs.notes }}
+          REL_PACK: ${{ inputs.pack }}
+        run: |
+          pack=""
+          [ "$REL_PACK" = "true" ] && pack="--upx"
+          ./scripts/build-release-bundle.sh \
+            --version "$REL_VERSION" \
+            --counter "$REL_COUNTER" \
+            --channel "$REL_CHANNEL" \
+            --notes "$REL_NOTES" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            $pack \
+            --output /tmp/bundle-a
+
+      - name: Build bundle (pass 2)
+        env:
+          REL_VERSION: ${{ inputs.version }}
+          REL_COUNTER: ${{ inputs.counter }}
+          REL_CHANNEL: ${{ inputs.channel }}
+          REL_NOTES: ${{ inputs.notes }}
+          REL_PACK: ${{ inputs.pack }}
+        run: |
+          pack=""
+          [ "$REL_PACK" = "true" ] && pack="--upx"
+          ./scripts/build-release-bundle.sh \
+            --version "$REL_VERSION" \
+            --counter "$REL_COUNTER" \
+            --channel "$REL_CHANNEL" \
+            --notes "$REL_NOTES" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            $pack \
+            --output /tmp/bundle-b
+
+      - name: Verify reproducible build
+        # Whole-directory comparison, so no artifact can be forgotten from a
+        # hardcoded list and a new bundle file is covered automatically.
+        run: |
+          if diff -r /tmp/bundle-a /tmp/bundle-b; then
+            echo "All artifacts are byte-identical across two builds."
+          else
+            echo "MISMATCH between pass 1 and pass 2:"
+            for f in /tmp/bundle-a/*; do
+              b="/tmp/bundle-b/$(basename "$f")"
+              echo "  $(basename "$f"): pass1=$(wc -c < "$f") sha256:$(sha256sum < "$f" | cut -d' ' -f1)"
+              echo "  $(basename "$f"): pass2=$(wc -c < "$b") sha256:$(sha256sum < "$b" | cut -d' ' -f1)"
+            done
+            echo "::error::reproducible build check failed"
+            exit 1
+          fi
+
+      - name: Verify bundle checksums
+        working-directory: /tmp/bundle-a
+        run: sha256sum -c SHA256SUMS
+
+      - name: Verify SBOM is valid JSON
+        run: python3 -c "import json; d=json.load(open('/tmp/bundle-a/sbom.json')); print('sbom.json valid:', d['bomFormat'], d['specVersion'])"
+
+      # The manifest is only a promise about bytes if those promises are true of the
+      # bundle that was built. Re-deriving the digest, the size, the artifact name and
+      # the target from the built files catches a bundle script that drifted from the
+      # firmware it describes, which is the failure that produces a release no device
+      # will install.
+      - name: Verify the manifest describes this bundle
+        run: |
+          python3 - <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import sys
+
+          bundle = "/tmp/bundle-a"
+          channel = os.environ.get("REL_CHANNEL", "stable")
+          man_path = os.path.join(bundle, "manifest-%s.json" % channel)
+          with open(man_path, "rb") as fh:
+              raw = fh.read()
+          man = json.loads(raw.decode("utf-8"))
+
+          # Read back what the build script recorded when it asked the cross-compiled
+          # manager who it is. This re-checks the bundle rather than trusting it: the
+          # file is the same one a device's refusal would have been blamed on.
+          with open(os.path.join(bundle, "release-info"), encoding="utf-8") as fh:
+              info = dict(line.rstrip("\n").split("=", 1) for line in fh if "=" in line)
+          if info.get("schema") != "ghm-release-info-v1":
+              print("::error::release-info is not the expected schema")
+              sys.exit(1)
+
+          blob = open(os.path.join(bundle, man["artifact"]), "rb").read()
+          problems = []
+          if len(blob) != man["size"]:
+              problems.append("size: manifest %d, artifact %d" % (man["size"], len(blob)))
+          digest = hashlib.sha256(blob).hexdigest()
+          if digest != man["sha256"]:
+              problems.append("sha256: manifest %s, artifact %s" % (man["sha256"], digest))
+          if man["artifact"] != info["asset_app"]:
+              problems.append("asset: manifest %s, device asks for %s" % (man["artifact"], info["asset_app"]))
+          if man["target"] != info["target"]:
+              problems.append("target: manifest %s, device %s" % (man["target"], info["target"]))
+          if man["component"] != info["component_allowed"]:
+              problems.append("component: manifest %s, device accepts %s" % (man["component"], info["component_allowed"]))
+          if man["channel"] != info["channel_allowed"]:
+              problems.append("channel: manifest %s, device reads %s" % (man["channel"], info["channel_allowed"]))
+          if os.path.getsize(man_path) > int(info["max_manifest_bytes"]):
+              problems.append("manifest is %d bytes, the device reads at most %s"
+                              % (len(raw), info["max_manifest_bytes"]))
+          if raw.endswith(b"\n"):
+              problems.append("the manifest must not end with a newline: the signature covers these exact bytes")
+          # A signature here would mean CI held a private key, which is exactly what
+          # this workflow must never do: the owner signs the manifest locally, after
+          # reading it. Nothing on the way out of CI may look like a published release.
+          if os.path.exists(man_path + ".sig"):
+              problems.append("the bundle is signed, but CI must leave signing to the owner")
+
+          if problems:
+              print("::error::the manifest does not describe this bundle, or not in terms a device accepts:")
+              for item in problems:
+                  print("  " + item)
+              sys.exit(1)
+          print("manifest verified against the built artifact and the device's own release identity")
+          PYEOF
+        env:
+          REL_CHANNEL: ${{ inputs.channel }}
+
+      - name: Show bundle
+        run: ls -la /tmp/bundle-a && sha256sum /tmp/bundle-a/*
+
+      - name: Upload unsigned bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ inputs.version }}-unsigned
+          path: /tmp/bundle-a
+          if-no-files-found: error
+
+      # The asset names come out of the bundle rather than out of this file, because
+      # the bundle script read them from the firmware binary: a hardcoded list here is
+      # one more place that could disagree with what a device asks for.
+      - name: Owner next steps
+        run: |
+          echo "====================================================================="
+          echo "The uploaded artifact is UNSIGNED. CI has no signing key by design and"
+          echo "this workflow will never create or upload a GitHub Release."
+          echo
+          echo "The owner must:"
+          echo "  1. Download the release-bundle-<version>-unsigned artifact."
+          echo "  2. Sign the manifest on their own machine, from their own pass store:"
+          echo "       GHM_OWNER_LOCAL_SIGNING=yes \\"
+          echo "         ./scripts/sign-release.sh \\"
+          echo "           --manifest bundle/manifest-<channel>.json \\"
+          echo "           --pass-entry <pass entry holding the ed25519 key>"
+          echo "     which writes bundle/manifest-<channel>.json.sig (raw 64 bytes) and"
+          echo "     verifies it against manager/trust/release-signing.pub."
+          echo "  3. Publish, replacing the fixed 'latest' assets on every release:"
+          sed -e 's/^/       /' /tmp/bundle-a/publish-map.txt
+          echo
+          echo "     Signing and publishing are manual by policy: an unreviewed build"
+          echo "     must not reach devices because a pipeline finished."
+          echo "See scripts/README.md and docs/m4-ota.md."
+          echo "====================================================================="

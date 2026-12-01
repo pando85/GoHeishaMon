@@ -6,3 +6,4 @@ OS/RootFS/etc/dropbear/authorized_keys
 dist
 goheishamon
 core.*
+__pycache__/
