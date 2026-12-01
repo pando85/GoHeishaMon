@@ -200,13 +200,12 @@ pub const Device = struct {
             // other failure is treated the same way and closes the link.
             else => return serial.ReadError.Io,
         };
-        // A non-blocking descriptor reports 0 bytes at end of file. For a PTY
-        // that was just reopened after a stall, this can happen before any data
-        // arrives. Go treats `io.EOF` as harmless and waits for the stall timer;
-        // matching that behavior here prevents a cycle where the link is
-        // repeatedly closed and reopened. The stall timer still detects a truly
-        // dead link after 30 seconds of silence.
-        if (n == 0) return serial.ReadError.WouldBlock;
+        // A non-blocking descriptor reports 0 bytes only at end of file, which
+        // for a tty means the peer or the device is gone for good. Go treats
+        // `io.EOF` as harmless and waits for the stall timer; treating it as a
+        // lost link here reacts immediately and reopens, which is what the
+        // stall timer would decide a few seconds later anyway.
+        if (n == 0) return serial.ReadError.Io;
         return n;
     }
 
