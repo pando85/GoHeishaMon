@@ -84,7 +84,7 @@ pub const Device = struct {
     fn configureMips(self: *Device) !void {
         var t: mips.Termios = std.mem.zeroes(mips.Termios);
         const get = std.os.linux.ioctl(self.fd, mips.TCGETS, @intFromPtr(&t));
-        if (std.posix.errno(get) != .SUCCESS) return error.OpenFailed;
+        if (std.os.linux.errno(get) != .SUCCESS) return error.OpenFailed;
 
         // Keep the driver's c_cc and line discipline, replace everything that
         // defines the link: 8 data bits, even parity, one stop bit, receiver
@@ -103,7 +103,7 @@ pub const Device = struct {
         t.ospeed = baud;
 
         const set = std.os.linux.ioctl(self.fd, mips.TCSETS, @intFromPtr(&t));
-        if (std.posix.errno(set) != .SUCCESS) return error.OpenFailed;
+        if (std.os.linux.errno(set) != .SUCCESS) return error.OpenFailed;
     }
 
     pub fn close(self: *Device) void {
@@ -142,7 +142,7 @@ pub const Device = struct {
         if (self.fd < 0) return serial.WriteError.Io;
         while (true) {
             const rc = std.os.linux.write(self.fd, data.ptr, data.len);
-            switch (std.posix.errno(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => return @intCast(rc),
                 .INTR => continue, // interrupted before any byte was transferred
                 .AGAIN => return serial.WriteError.WouldBlock,

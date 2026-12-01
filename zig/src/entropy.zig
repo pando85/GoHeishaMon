@@ -784,7 +784,7 @@ pub const PosixReader = struct {
         var off: usize = 0;
         while (off < data.len) {
             const rc = std.os.linux.write(fd, data.ptr + off, data.len - off);
-            switch (std.posix.errno(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => {
                     const n: usize = @intCast(rc);
                     if (n == 0) return ReadError.Unavailable;

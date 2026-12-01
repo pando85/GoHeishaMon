@@ -516,8 +516,9 @@ test "down port exposes its reopen deadline to the loop" {
 fn writeAll(fd: std.posix.fd_t, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {
+        // Raw syscall, so the errno comes from the return value, not from libc.
         const rc = std.os.linux.write(fd, data[sent..].ptr, data.len - sent);
-        switch (std.posix.errno(rc)) {
+        switch (std.os.linux.errno(rc)) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
                 if (n == 0) return error.ShortWrite;

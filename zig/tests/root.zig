@@ -16,4 +16,5 @@ comptime {
     _ = @import("config_test.zig");
     _ = @import("loop_test.zig");
     _ = @import("discovery_test.zig");
+    _ = @import("errno_test.zig");
 }
