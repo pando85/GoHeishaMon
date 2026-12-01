@@ -39,7 +39,11 @@
 # and reassigns the ones it must not touch, which is how the whole script can be
 # driven without root and without touching a live device.
 STATE_DIR="/etc/gh/manager"
-COLLECTOR_CONFIG="/etc/goheishamon.toml"
+# The file the collector actually reads: src/taw2mqtt.go sets configfile to
+# /etc/config/goheishamon.toml on every non-Windows build. Writing anywhere else would
+# produce a configuration that is applied, restarted and reported as applied while the
+# running daemon reads the old file.
+COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
 HOSTNAME_PROC="/proc/sys/kernel/hostname"
 UPTIME_PROC="/proc/uptime"
 SYS_CLASS_NET="/sys/class/net"

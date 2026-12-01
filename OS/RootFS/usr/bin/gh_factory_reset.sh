@@ -15,7 +15,7 @@
 #   /etc/config/wireless              the Wi-Fi passphrase, in the copy root keeps
 #   /etc/config/network               the static address block, in the copy root keeps
 #   /etc/config/system                the hostname the owner chose
-#   /etc/goheishamon.toml             broker host, credentials, certificate paths
+#   /etc/config/goheishamon.toml      broker host, credentials, certificate paths
 #   /tmp/gh-recovery-*                the AP, its configuration, the witness, the reports
 #
 # What it does NOT touch (and this is the difference between a reset and a brick):
@@ -40,7 +40,10 @@
 # The host-side test suite (manager/tests/test_scripts.sh) reads this file with `.`
 # and reassigns the ones it must not touch, which is how the whole script can be
 # driven without root and without touching a live device.
-COLLECTOR_CONFIG="/etc/goheishamon.toml"
+# The file the collector reads (src/taw2mqtt.go, and the packaged init script refuses to
+# start a service without it). Resetting any other path would leave the owner's broker
+# credentials and certificate references exactly where they were, and report success.
+COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
 DROPBEAR_KEYS="/etc/dropbear/authorized_keys"
 REPORT_FILE="/tmp/gh-op-report"
 RECOVERY_AP_SCRIPT=/usr/bin/gh_recovery_ap.sh

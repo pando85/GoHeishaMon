@@ -1282,6 +1282,96 @@ case_reset_missing_files() {
 }
 
 # --------------------------------------------------------------------------
+# the layout the shipped image actually has
+# --------------------------------------------------------------------------
+#
+# Every case above drives a script with its packaged constants reassigned, which is what
+# makes them runnable here without root and without a radio. The price is that a constant
+# pointing somewhere the daemons never look would pass all of them. These cases read the
+# shipped artifacts instead of running them: the collector's own source, the init script in
+# OS/RootFS, and the vendor Wi-Fi scripts, which are the only description of this device's
+# configuration layout that cannot drift from the image.
+
+# Value of a `NAME = "value"` / `NAME="value"` assignment in a shipped file, in shell or
+# in Zig (`pub const`).
+shipped_const() {
+    sed -n -e "s/^[[:space:]]*\(pub \)\?const $2 *= *\"\([^\"]*\)\".*/\2/p" \
+        -e "s/^$2=\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1
+}
+
+case_layout_collector_config() {
+    t_start "layout: every writer targets the collector configuration that exists"
+    _go=$ROOT/src/taw2mqtt.go
+    _init=$ROOT/OS/RootFS/etc/init.d/goheishamon
+    _daemon=$(grep -oE 'configfile = "[^"]+"' "$_go" | sed -e 's/.*"\(.*\)"/\1/' | head -n 1)
+    t_eq "the Go daemon reads /etc/config/goheishamon.toml" "/etc/config/goheishamon.toml" "$_daemon"
+    # The init script is the second witness: it refuses to build an instance without that
+    # file, so a configuration written anywhere else never reaches the collector at all.
+    _inits=$(grep -oE '/etc/config/goheishamon\.toml' "$_init" | sort -u | tr '\n' ' ')
+    t_eq "and the packaged init script names exactly that one" "/etc/config/goheishamon.toml " "$_inits"
+
+    for _f in OS/RootFS/usr/bin/gh_settings.sh OS/RootFS/usr/bin/gh_factory_reset.sh; do
+        _v=$(shipped_const "$ROOT/$_f" COLLECTOR_CONFIG)
+        t_eq "$_f writes the file the daemon reads" "$_daemon" "$_v"
+        # Not just the constant: any second hardcoded copy would be a path a packaging
+        # change leaves behind, and a factory reset that misses it keeps the old secrets.
+        _extra=$(grep -n 'goheishamon\.toml' "$ROOT/$_f" |
+            grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE '^[0-9]+:COLLECTOR_CONFIG=' |
+            sed -e 's/:.*//' | tr '\n' ' ')
+        t_eq "$_f names no other collector path outside comments" "" "$_extra"
+    done
+    _zig=$(shipped_const "$SRC/app.zig" default_config_path)
+    t_eq "manager/src/app.zig agrees with the daemon" "$_daemon" "$_zig"
+}
+
+case_layout_reset_artifact() {
+    t_start "layout: the owner reset wipes the artifact under the real directory"
+    W=$WORK/layout_reset
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_factory_reset.sh"
+    reset_overrides
+    # The packaged layout, mirrored under the scratch root: /etc/config/goheishamon.toml
+    # rather than /etc/goheishamon.toml. A reset that hardcoded the wrong directory would
+    # write its result here and leave the owner's credentials where the collector reads.
+    mkdir -p "$W/etc/config"
+    COLLECTOR_CONFIG=$W/etc/config/goheishamon.toml
+    printf '%s\n' 'LogLevel = "info"' 'MqttServer = "192.0.2.1"' \
+        'MqttPass = "Old-Secret-Value-1"' 'EnableCommand = true' 'Readonly = false' \
+        >"$COLLECTOR_CONFIG"
+    do_reset
+    t_eq "the reset succeeds" 0 "$?"
+    t_absent "the credential is gone from that artifact" "$COLLECTOR_CONFIG" "MqttPass"
+    t_present "the broker is cleared there" "$COLLECTOR_CONFIG" "MqttServer = \"\""
+    t_eq "the command channel is off there" "false" "$(toml_value "$COLLECTOR_CONFIG" EnableCommand)"
+    t_eq "and it is the only copy of that key" "1" "$(toml_count "$COLLECTOR_CONFIG" EnableCommand)"
+    t_present "the application's own keys still survive" "$COLLECTOR_CONFIG" "LogLevel = \"info\""
+    # The temp name the reset writes must not be left behind either: a `.reset` file in
+    # /etc/config holds the old credentials on a device whose filesystem failed mid-move.
+    t_not_exists "no half-written copy is left next to it" "$COLLECTOR_CONFIG.reset"
+}
+
+case_layout_wifi_sections() {
+    t_start "layout: the vendor scripts own anonymous wifi-iface sections, not wireless.wlan"
+    _start=$SCRIPTS/wifi_startup.sh
+    _conn=$SCRIPTS/specify_ssid_connect.sh
+    _named=$(grep -c 'wireless\.wlan\.' "$_start" "$_conn" | grep -v ':0$' | wc -l | tr -d ' ')
+    t_eq "neither vendor script uses a named wireless.wlan section" "0" "$_named"
+    _anon=$(grep -ho 'wireless\.@wifi-iface\[[0-9]\]' "$_start" "$_conn" | sort -u | tr '\n' ' ')
+    t_eq "both address the station through @wifi-iface[0]" "wireless.@wifi-iface[0] " "$_anon"
+    # The network name `wlan` is real — it is the netifd interface those scripts bind the
+    # section to — and gh_settings.sh may only use it for network.*, never for wireless.*.
+    for _f in gh_settings.sh gh_factory_reset.sh; do
+        _phantom=$(grep -n 'wireless\.wlan' "$SCRIPTS/$_f" |
+            grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+        t_eq "$_f never writes to a wireless.wlan section" "" "$_phantom"
+        t_present "$_f still binds the wlan network the vendor uses" "$SCRIPTS/$_f" \
+            "network.\$WLAN_NET"
+    done
+}
+
+# --------------------------------------------------------------------------
 # check_buttons.sh: the physical-presence witness
 # --------------------------------------------------------------------------
 
@@ -1777,6 +1867,8 @@ run_case case_buttons_witness
 run_case case_usb_bundle
 run_case case_usb_apply
 run_case case_executed_guard
+run_case case_layout_collector_config
+run_case case_layout_reset_artifact
 
 PASS=$(grep -c '^P$' "$COUNTS")
 FAIL=$(grep -c '^F$' "$COUNTS")
