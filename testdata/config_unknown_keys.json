@@ -1,0 +1,31 @@
+{
+  "undecoded_keys": [
+    "UnknownKey",
+    "AnotherUnknown"
+  ],
+  "config": {
+    "Readonly": true,
+    "LogLevel": "debug",
+    "Device": "/dev/ttyUSB0",
+    "ReadInterval": 5,
+    "MqttServer": "192.168.1.100",
+    "MqttPort": "8883",
+    "MqttLogin": "mqttuser",
+    "Aquarea2mqttCompatible": false,
+    "Mqtt_topic_base": "heatpump/main",
+    "Mqtt_set_base": "heatpump/set",
+    "Aquarea2mqttPumpID": "",
+    "MqttPass": "mqttpass",
+    "MqttClientID": "",
+    "MqttKeepalive": 0,
+    "MqttUseTLS": false,
+    "MqttTLSInsecure": false,
+    "MqttCaCertFile": "",
+    "MqttClientCertFile": "",
+    "MqttClientKeyFile": "",
+    "ForceRefreshTime": 0,
+    "EnableCommand": false,
+    "SleepAfterCommand": 0,
+    "HAAutoDiscover": false
+  }
+}

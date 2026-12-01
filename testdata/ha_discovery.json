@@ -1,0 +1,1142 @@
+{
+  "sensors": [
+    {
+      "index": 0,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Heatpump_State/config",
+      "payload": {
+        "name": "TEST-Heatpump_State",
+        "state_topic": "panasonic_heat_pump/main/Heatpump_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-0",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 1,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Pump_Flow/config",
+      "payload": {
+        "name": "TEST-Pump_Flow",
+        "state_topic": "panasonic_heat_pump/main/Pump_Flow",
+        "unit_of_measurement": "L/m",
+        "unique_id": "Aquarea-testuser-1"
+      }
+    },
+    {
+      "index": 2,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Force_DHW_State/config",
+      "payload": {
+        "name": "TEST-Force_DHW_State",
+        "state_topic": "panasonic_heat_pump/main/Force_DHW_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-2",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 3,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Quiet_Mode_Schedule/config",
+      "payload": {
+        "name": "TEST-Quiet_Mode_Schedule",
+        "state_topic": "panasonic_heat_pump/main/Quiet_Mode_Schedule",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-3",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 4,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Operating_Mode_State/config",
+      "payload": {
+        "name": "TEST-Operating_Mode_State",
+        "state_topic": "panasonic_heat_pump/main/Operating_Mode_State",
+        "value_template": "{%- if value == \"0\" -%} Heat {%- elif value == \"1\" -%} Cool {%- elif value == \"2\" -%} Auto(Heat) {%- elif value == \"3\" -%} DHW {%- elif value == \"4\" -%} Heat+DHW {%- elif value == \"5\" -%} Cool+DHW {%- elif value == \"6\" -%} Auto(Heat)+DHW {%- elif value == \"7\" -%} Auto(Cool) {%- elif value == \"8\" -%} Auto(Cool)+DHW {%- endif -%}",
+        "unique_id": "Aquarea-testuser-4"
+      }
+    },
+    {
+      "index": 5,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Main_Inlet_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Main_Inlet_Temp",
+        "state_topic": "panasonic_heat_pump/main/Main_Inlet_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-5"
+      }
+    },
+    {
+      "index": 6,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Main_Outlet_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Main_Outlet_Temp",
+        "state_topic": "panasonic_heat_pump/main/Main_Outlet_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-6"
+      }
+    },
+    {
+      "index": 7,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Main_Target_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Main_Target_Temp",
+        "state_topic": "panasonic_heat_pump/main/Main_Target_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-7"
+      }
+    },
+    {
+      "index": 8,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Compressor_Freq/config",
+      "payload": {
+        "name": "TEST-Compressor_Freq",
+        "state_topic": "panasonic_heat_pump/main/Compressor_Freq",
+        "unit_of_measurement": "hz",
+        "unique_id": "Aquarea-testuser-8"
+      }
+    },
+    {
+      "index": 9,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Target_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-DHW_Target_Temp",
+        "state_topic": "panasonic_heat_pump/main/DHW_Target_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-9"
+      }
+    },
+    {
+      "index": 10,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-DHW_Temp",
+        "state_topic": "panasonic_heat_pump/main/DHW_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-10"
+      }
+    },
+    {
+      "index": 11,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Operations_Hours/config",
+      "payload": {
+        "name": "TEST-Operations_Hours",
+        "state_topic": "panasonic_heat_pump/main/Operations_Hours",
+        "unit_of_measurement": "h",
+        "unique_id": "Aquarea-testuser-11"
+      }
+    },
+    {
+      "index": 12,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Operations_Counter/config",
+      "payload": {
+        "name": "TEST-Operations_Counter",
+        "state_topic": "panasonic_heat_pump/main/Operations_Counter",
+        "unique_id": "Aquarea-testuser-12"
+      }
+    },
+    {
+      "index": 13,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Main_Schedule_State/config",
+      "payload": {
+        "name": "TEST-Main_Schedule_State",
+        "state_topic": "panasonic_heat_pump/main/Main_Schedule_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-13",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 14,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Outside_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Outside_Temp",
+        "state_topic": "panasonic_heat_pump/main/Outside_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-14"
+      }
+    },
+    {
+      "index": 15,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heat_Power_Production/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-Heat_Power_Production",
+        "state_topic": "panasonic_heat_pump/main/Heat_Power_Production",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-15"
+      }
+    },
+    {
+      "index": 16,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heat_Power_Consumption/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-Heat_Power_Consumption",
+        "state_topic": "panasonic_heat_pump/main/Heat_Power_Consumption",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-16"
+      }
+    },
+    {
+      "index": 17,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Powerful_Mode_Time/config",
+      "payload": {
+        "name": "TEST-Powerful_Mode_Time",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "unit_of_measurement": "Min",
+        "value_template": "{{ (value | int) * 30 }}",
+        "unique_id": "Aquarea-testuser-17"
+      }
+    },
+    {
+      "index": 18,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Quiet_Mode_Level/config",
+      "payload": {
+        "name": "TEST-Quiet_Mode_Level",
+        "state_topic": "panasonic_heat_pump/main/Quiet_Mode_Level",
+        "value_template": "{%- if value == \"4\" -%} Scheduled {%- else -%} {{ value }} {%- endif -%}",
+        "unique_id": "Aquarea-testuser-18"
+      }
+    },
+    {
+      "index": 19,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Holiday_Mode_State/config",
+      "payload": {
+        "name": "TEST-Holiday_Mode_State",
+        "state_topic": "panasonic_heat_pump/main/Holiday_Mode_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-19",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 20,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-ThreeWay_Valve_State/config",
+      "payload": {
+        "name": "TEST-ThreeWay_Valve_State",
+        "state_topic": "panasonic_heat_pump/main/ThreeWay_Valve_State",
+        "value_template": "{%- if value == \"0\" -%} Room {%- elif value == \"1\" -%} Tank {%- endif -%}",
+        "unique_id": "Aquarea-testuser-20"
+      }
+    },
+    {
+      "index": 21,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Outside_Pipe_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Outside_Pipe_Temp",
+        "state_topic": "panasonic_heat_pump/main/Outside_Pipe_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-21"
+      }
+    },
+    {
+      "index": 22,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Heat_Delta/config",
+      "payload": {
+        "name": "TEST-DHW_Heat_Delta",
+        "state_topic": "panasonic_heat_pump/main/DHW_Heat_Delta",
+        "unit_of_measurement": "°K",
+        "unique_id": "Aquarea-testuser-22"
+      }
+    },
+    {
+      "index": 23,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heat_Delta/config",
+      "payload": {
+        "name": "TEST-Heat_Delta",
+        "state_topic": "panasonic_heat_pump/main/Heat_Delta",
+        "unit_of_measurement": "°K",
+        "unique_id": "Aquarea-testuser-23"
+      }
+    },
+    {
+      "index": 24,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Cool_Delta/config",
+      "payload": {
+        "name": "TEST-Cool_Delta",
+        "state_topic": "panasonic_heat_pump/main/Cool_Delta",
+        "unit_of_measurement": "°K",
+        "unique_id": "Aquarea-testuser-24"
+      }
+    },
+    {
+      "index": 25,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Holiday_Shift_Temp/config",
+      "payload": {
+        "name": "TEST-DHW_Holiday_Shift_Temp",
+        "state_topic": "panasonic_heat_pump/main/DHW_Holiday_Shift_Temp",
+        "unit_of_measurement": "°K",
+        "unique_id": "Aquarea-testuser-25"
+      }
+    },
+    {
+      "index": 26,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Defrosting_State/config",
+      "payload": {
+        "name": "TEST-Defrosting_State",
+        "state_topic": "panasonic_heat_pump/main/Defrosting_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-26",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 27,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Heat_Request_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Heat_Request_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Heat_Request_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-27"
+      }
+    },
+    {
+      "index": 28,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Cool_Request_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Cool_Request_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Cool_Request_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-28"
+      }
+    },
+    {
+      "index": 29,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Heat_Curve_Target_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Heat_Curve_Target_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Heat_Curve_Target_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-29"
+      }
+    },
+    {
+      "index": 30,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Heat_Curve_Target_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Heat_Curve_Target_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Heat_Curve_Target_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-30"
+      }
+    },
+    {
+      "index": 31,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Heat_Curve_Outside_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Heat_Curve_Outside_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Heat_Curve_Outside_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-31"
+      }
+    },
+    {
+      "index": 32,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Heat_Curve_Outside_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Heat_Curve_Outside_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Heat_Curve_Outside_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-32"
+      }
+    },
+    {
+      "index": 33,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Room_Thermostat_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Room_Thermostat_Temp",
+        "state_topic": "panasonic_heat_pump/main/Room_Thermostat_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-33"
+      }
+    },
+    {
+      "index": 34,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Heat_Request_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Heat_Request_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Heat_Request_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-34"
+      }
+    },
+    {
+      "index": 35,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Cool_Request_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Cool_Request_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Cool_Request_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-35"
+      }
+    },
+    {
+      "index": 36,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Water_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Water_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Water_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-36"
+      }
+    },
+    {
+      "index": 37,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Water_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Water_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Water_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-37"
+      }
+    },
+    {
+      "index": 38,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Cool_Power_Production/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-Cool_Power_Production",
+        "state_topic": "panasonic_heat_pump/main/Cool_Power_Production",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-38"
+      }
+    },
+    {
+      "index": 39,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Cool_Power_Consumption/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-Cool_Power_Consumption",
+        "state_topic": "panasonic_heat_pump/main/Cool_Power_Consumption",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-39"
+      }
+    },
+    {
+      "index": 40,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Power_Production/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-DHW_Power_Production",
+        "state_topic": "panasonic_heat_pump/main/DHW_Power_Production",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-40"
+      }
+    },
+    {
+      "index": 41,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Power_Consumption/config",
+      "payload": {
+        "device_class": "power",
+        "name": "TEST-DHW_Power_Consumption",
+        "state_topic": "panasonic_heat_pump/main/DHW_Power_Consumption",
+        "unit_of_measurement": "W",
+        "unique_id": "Aquarea-testuser-41"
+      }
+    },
+    {
+      "index": 42,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Water_Target_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Water_Target_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Water_Target_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-42"
+      }
+    },
+    {
+      "index": 43,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Water_Target_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Water_Target_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Water_Target_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-43"
+      }
+    },
+    {
+      "index": 44,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Error/config",
+      "payload": {
+        "name": "TEST-Error",
+        "state_topic": "panasonic_heat_pump/main/Error",
+        "unique_id": "Aquarea-testuser-44"
+      }
+    },
+    {
+      "index": 45,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Room_Holiday_Shift_Temp/config",
+      "payload": {
+        "name": "TEST-Room_Holiday_Shift_Temp",
+        "state_topic": "panasonic_heat_pump/main/Room_Holiday_Shift_Temp",
+        "unit_of_measurement": "°K",
+        "unique_id": "Aquarea-testuser-45"
+      }
+    },
+    {
+      "index": 46,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Buffer_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Buffer_Temp",
+        "state_topic": "panasonic_heat_pump/main/Buffer_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-46"
+      }
+    },
+    {
+      "index": 47,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Solar_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Solar_Temp",
+        "state_topic": "panasonic_heat_pump/main/Solar_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-47"
+      }
+    },
+    {
+      "index": 48,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Pool_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Pool_Temp",
+        "state_topic": "panasonic_heat_pump/main/Pool_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-48"
+      }
+    },
+    {
+      "index": 49,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Main_Hex_Outlet_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Main_Hex_Outlet_Temp",
+        "state_topic": "panasonic_heat_pump/main/Main_Hex_Outlet_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-49"
+      }
+    },
+    {
+      "index": 50,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Discharge_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Discharge_Temp",
+        "state_topic": "panasonic_heat_pump/main/Discharge_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-50"
+      }
+    },
+    {
+      "index": 51,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Inside_Pipe_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Inside_Pipe_Temp",
+        "state_topic": "panasonic_heat_pump/main/Inside_Pipe_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-51"
+      }
+    },
+    {
+      "index": 52,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Defrost_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Defrost_Temp",
+        "state_topic": "panasonic_heat_pump/main/Defrost_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-52"
+      }
+    },
+    {
+      "index": 53,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Eva_Outlet_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Eva_Outlet_Temp",
+        "state_topic": "panasonic_heat_pump/main/Eva_Outlet_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-53"
+      }
+    },
+    {
+      "index": 54,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Bypass_Outlet_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Bypass_Outlet_Temp",
+        "state_topic": "panasonic_heat_pump/main/Bypass_Outlet_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-54"
+      }
+    },
+    {
+      "index": 55,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Ipm_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Ipm_Temp",
+        "state_topic": "panasonic_heat_pump/main/Ipm_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-55"
+      }
+    },
+    {
+      "index": 56,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-56"
+      }
+    },
+    {
+      "index": 57,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-57"
+      }
+    },
+    {
+      "index": 58,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-DHW_Heater_State/config",
+      "payload": {
+        "name": "TEST-DHW_Heater_State",
+        "state_topic": "panasonic_heat_pump/main/DHW_Heater_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-58",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 59,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Room_Heater_State/config",
+      "payload": {
+        "name": "TEST-Room_Heater_State",
+        "state_topic": "panasonic_heat_pump/main/Room_Heater_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-59",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 60,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Internal_Heater_State/config",
+      "payload": {
+        "name": "TEST-Internal_Heater_State",
+        "state_topic": "panasonic_heat_pump/main/Internal_Heater_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-60",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 61,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-External_Heater_State/config",
+      "payload": {
+        "name": "TEST-External_Heater_State",
+        "state_topic": "panasonic_heat_pump/main/External_Heater_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-61",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 62,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Fan1_Motor_Speed/config",
+      "payload": {
+        "name": "TEST-Fan1_Motor_Speed",
+        "state_topic": "panasonic_heat_pump/main/Fan1_Motor_Speed",
+        "unit_of_measurement": "R/min",
+        "unique_id": "Aquarea-testuser-62"
+      }
+    },
+    {
+      "index": 63,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Fan2_Motor_Speed/config",
+      "payload": {
+        "name": "TEST-Fan2_Motor_Speed",
+        "state_topic": "panasonic_heat_pump/main/Fan2_Motor_Speed",
+        "unit_of_measurement": "R/min",
+        "unique_id": "Aquarea-testuser-63"
+      }
+    },
+    {
+      "index": 64,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-High_Pressure/config",
+      "payload": {
+        "name": "TEST-High_Pressure",
+        "state_topic": "panasonic_heat_pump/main/High_Pressure",
+        "unit_of_measurement": "Kgf/cm2",
+        "unique_id": "Aquarea-testuser-64"
+      }
+    },
+    {
+      "index": 65,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Pump_Speed/config",
+      "payload": {
+        "name": "TEST-Pump_Speed",
+        "state_topic": "panasonic_heat_pump/main/Pump_Speed",
+        "unit_of_measurement": "R/mini",
+        "unique_id": "Aquarea-testuser-65"
+      }
+    },
+    {
+      "index": 66,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Low_Pressure/config",
+      "payload": {
+        "name": "TEST-Low_Pressure",
+        "state_topic": "panasonic_heat_pump/main/Low_Pressure",
+        "unit_of_measurement": "Kgf/cm2",
+        "unique_id": "Aquarea-testuser-66"
+      }
+    },
+    {
+      "index": 67,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Compressor_Current/config",
+      "payload": {
+        "name": "TEST-Compressor_Current",
+        "state_topic": "panasonic_heat_pump/main/Compressor_Current",
+        "unit_of_measurement": "A",
+        "unique_id": "Aquarea-testuser-67"
+      }
+    },
+    {
+      "index": 68,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Force_Heater_State/config",
+      "payload": {
+        "name": "TEST-Force_Heater_State",
+        "state_topic": "panasonic_heat_pump/main/Force_Heater_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-68",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 69,
+      "topic": "panasonic_heat_pump/main/binary_sensor/TEST-Sterilization_State/config",
+      "payload": {
+        "name": "TEST-Sterilization_State",
+        "state_topic": "panasonic_heat_pump/main/Sterilization_State",
+        "value_template": "{{ value }}",
+        "unique_id": "Aquarea-testuser-69",
+        "payload_on": "1",
+        "payload_off": "0"
+      }
+    },
+    {
+      "index": 70,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Sterilization_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Sterilization_Temp",
+        "state_topic": "panasonic_heat_pump/main/Sterilization_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-70"
+      }
+    },
+    {
+      "index": 71,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Sterilization_Max_Time/config",
+      "payload": {
+        "name": "TEST-Sterilization_Max_Time",
+        "state_topic": "panasonic_heat_pump/main/Sterilization_Max_Time",
+        "unit_of_measurement": "min",
+        "unique_id": "Aquarea-testuser-71"
+      }
+    },
+    {
+      "index": 72,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Cool_Curve_Target_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Cool_Curve_Target_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Cool_Curve_Target_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-72"
+      }
+    },
+    {
+      "index": 73,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Cool_Curve_Target_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Cool_Curve_Target_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Cool_Curve_Target_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-73"
+      }
+    },
+    {
+      "index": 74,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Cool_Curve_Outside_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Cool_Curve_Outside_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Cool_Curve_Outside_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-74"
+      }
+    },
+    {
+      "index": 75,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z1_Cool_Curve_Outside_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z1_Cool_Curve_Outside_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z1_Cool_Curve_Outside_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-75"
+      }
+    },
+    {
+      "index": 76,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heating_Mode/config",
+      "payload": {
+        "name": "TEST-Heating_Mode",
+        "state_topic": "panasonic_heat_pump/main/Heating_Mode",
+        "unique_id": "Aquarea-testuser-76"
+      }
+    },
+    {
+      "index": 77,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heating_Off_Outdoor_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Heating_Off_Outdoor_Temp",
+        "state_topic": "panasonic_heat_pump/main/Heating_Off_Outdoor_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-77"
+      }
+    },
+    {
+      "index": 78,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heater_On_Outdoor_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Heater_On_Outdoor_Temp",
+        "state_topic": "panasonic_heat_pump/main/Heater_On_Outdoor_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-78"
+      }
+    },
+    {
+      "index": 79,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heat_To_Cool_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Heat_To_Cool_Temp",
+        "state_topic": "panasonic_heat_pump/main/Heat_To_Cool_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-79"
+      }
+    },
+    {
+      "index": 80,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Cool_To_Heat_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Cool_To_Heat_Temp",
+        "state_topic": "panasonic_heat_pump/main/Cool_To_Heat_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-80"
+      }
+    },
+    {
+      "index": 81,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Cooling_Mode/config",
+      "payload": {
+        "name": "TEST-Cooling_Mode",
+        "state_topic": "panasonic_heat_pump/main/Cooling_Mode",
+        "unique_id": "Aquarea-testuser-81"
+      }
+    },
+    {
+      "index": 82,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Heat_Curve_Target_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Heat_Curve_Target_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Heat_Curve_Target_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-82"
+      }
+    },
+    {
+      "index": 83,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Heat_Curve_Target_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Heat_Curve_Target_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Heat_Curve_Target_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-83"
+      }
+    },
+    {
+      "index": 84,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Heat_Curve_Outside_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Heat_Curve_Outside_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Heat_Curve_Outside_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-84"
+      }
+    },
+    {
+      "index": 85,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Heat_Curve_Outside_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Heat_Curve_Outside_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Heat_Curve_Outside_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-85"
+      }
+    },
+    {
+      "index": 86,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Cool_Curve_Target_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Cool_Curve_Target_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Cool_Curve_Target_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-86"
+      }
+    },
+    {
+      "index": 87,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Cool_Curve_Target_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Cool_Curve_Target_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Cool_Curve_Target_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-87"
+      }
+    },
+    {
+      "index": 88,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Cool_Curve_Outside_High_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Cool_Curve_Outside_High_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Cool_Curve_Outside_High_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-88"
+      }
+    },
+    {
+      "index": 89,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Z2_Cool_Curve_Outside_Low_Temp/config",
+      "payload": {
+        "device_class": "temperature",
+        "name": "TEST-Z2_Cool_Curve_Outside_Low_Temp",
+        "state_topic": "panasonic_heat_pump/main/Z2_Cool_Curve_Outside_Low_Temp",
+        "unit_of_measurement": "°C",
+        "unique_id": "Aquarea-testuser-89"
+      }
+    },
+    {
+      "index": 90,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Room_Heater_Operations_Hours/config",
+      "payload": {
+        "name": "TEST-Room_Heater_Operations_Hours",
+        "state_topic": "panasonic_heat_pump/main/Room_Heater_Operations_Hours",
+        "unit_of_measurement": "h",
+        "unique_id": "Aquarea-testuser-90"
+      }
+    },
+    {
+      "index": 91,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-DHW_Heater_Operations_Hours/config",
+      "payload": {
+        "name": "TEST-DHW_Heater_Operations_Hours",
+        "state_topic": "panasonic_heat_pump/main/DHW_Heater_Operations_Hours",
+        "unit_of_measurement": "h",
+        "unique_id": "Aquarea-testuser-91"
+      }
+    },
+    {
+      "index": 92,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Heat_Pump_Model/config",
+      "payload": {
+        "name": "TEST-Heat_Pump_Model",
+        "state_topic": "panasonic_heat_pump/main/Heat_Pump_Model",
+        "unit_of_measurement": "Model",
+        "unique_id": "Aquarea-testuser-92"
+      }
+    },
+    {
+      "index": 93,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Pump_Duty/config",
+      "payload": {
+        "name": "TEST-Pump_Duty",
+        "state_topic": "panasonic_heat_pump/main/Pump_Duty",
+        "unit_of_measurement": "Duty",
+        "unique_id": "Aquarea-testuser-93"
+      }
+    },
+    {
+      "index": 94,
+      "topic": "panasonic_heat_pump/main/sensor/TEST-Zones_State/config",
+      "payload": {
+        "name": "TEST-Zones_State",
+        "state_topic": "panasonic_heat_pump/main/Zones_State",
+        "unit_of_measurement": "ZonesState",
+        "unique_id": "Aquarea-testuser-94"
+      }
+    }
+  ],
+  "switches": [
+    {
+      "key": "SetPowerfulMode2",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-60min/config",
+      "payload": {
+        "name": "TEST-SetPowerfulMode-60min",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "value_template": "{%- if value == \"2\" -%} on {%- else -%} off {%- endif -%}",
+        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
+        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-60min",
+        "payload_on": "2",
+        "optimistic": "true",
+        "state_on": "on",
+        "state_off": "off"
+      }
+    },
+    {
+      "key": "SetPowerfulMode3",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-90min/config",
+      "payload": {
+        "name": "TEST-SetPowerfulMode-90min",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "value_template": "{%- if value == \"3\" -%} on {%- else -%} off {%- endif -%}",
+        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
+        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-90min",
+        "payload_on": "3",
+        "optimistic": "true",
+        "state_on": "on",
+        "state_off": "off"
+      }
+    },
+    {
+      "key": "SetHeatpump",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetHeatpump/config",
+      "payload": {
+        "name": "TEST-SetHeatpump",
+        "state_topic": "panasonic_heat_pump/main/Heatpump_State",
+        "command_topic": "panasonic_heat_pump/commands/SetHeatpump",
+        "unique_id": "Aquarea-testuser-TEST-SetHeatpump",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
+      "key": "SetForceDHW",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetForceDHW/config",
+      "payload": {
+        "name": "TEST-SetForceDHW",
+        "state_topic": "panasonic_heat_pump/main/Force_DHW_State",
+        "command_topic": "panasonic_heat_pump/commands/SetForceDHW",
+        "unique_id": "Aquarea-testuser-TEST-SetForceDHW",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
+      "key": "SetForceDefrost",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetForceDefrost/config",
+      "payload": {
+        "name": "TEST-SetForceDefrost",
+        "state_topic": "panasonic_heat_pump/main/Defrosting_State",
+        "command_topic": "panasonic_heat_pump/commands/SetForceDefrost",
+        "unique_id": "Aquarea-testuser-TEST-SetForceDefrost",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
+      "key": "SetForceSterilization",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetForceSterilization/config",
+      "payload": {
+        "name": "TEST-SetForceSterilization",
+        "state_topic": "panasonic_heat_pump/main/Sterilization_State",
+        "command_topic": "panasonic_heat_pump/commands/SetForceSterilization",
+        "unique_id": "Aquarea-testuser-TEST-SetForceSterilization",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
+      "key": "SetHolidayMode",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetHolidayMode/config",
+      "payload": {
+        "name": "TEST-SetHolidayMode",
+        "state_topic": "panasonic_heat_pump/main/Holiday_Mode_State",
+        "command_topic": "panasonic_heat_pump/commands/SetHolidayMode",
+        "unique_id": "Aquarea-testuser-TEST-SetHolidayMode",
+        "payload_on": "1",
+        "payload_off": "0",
+        "optimistic": "true"
+      }
+    },
+    {
+      "key": "SetPowerfulMode1",
+      "topic": "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-30min/config",
+      "payload": {
+        "name": "TEST-SetPowerfulMode-30min",
+        "state_topic": "panasonic_heat_pump/main/Powerful_Mode_Time",
+        "value_template": "{%- if value == \"1\" -%} on {%- else -%} off {%- endif -%}",
+        "command_topic": "panasonic_heat_pump/commands/SetPowerfulMode",
+        "unique_id": "Aquarea-testuser-TEST-SetPowerfulMode-30min",
+        "payload_on": "1",
+        "optimistic": "true",
+        "state_on": "on",
+        "state_off": "off"
+      }
+    }
+  ]
+}

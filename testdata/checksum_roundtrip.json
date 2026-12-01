@@ -1,0 +1,32 @@
+[
+  {
+    "hex_command": "f16c011000",
+    "checksum": "92",
+    "valid": true
+  },
+  {
+    "hex_command": "f16c011001",
+    "checksum": "91",
+    "valid": true
+  },
+  {
+    "hex_command": "f16c011002",
+    "checksum": "90",
+    "valid": true
+  },
+  {
+    "hex_command": "f16c0110000012",
+    "checksum": "80",
+    "valid": true
+  },
+  {
+    "hex_command": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "checksum": "6e",
+    "valid": true
+  },
+  {
+    "hex_command": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "checksum": "00",
+    "valid": true
+  }
+]

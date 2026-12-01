@@ -1,0 +1,477 @@
+[
+  {
+    "index": 0,
+    "name": "Heatpump_State",
+    "value": "2"
+  },
+  {
+    "index": 1,
+    "name": "Pump_Flow",
+    "value": "5.00"
+  },
+  {
+    "index": 2,
+    "name": "Force_DHW_State",
+    "value": "255"
+  },
+  {
+    "index": 3,
+    "name": "Quiet_Mode_Schedule",
+    "value": "255"
+  },
+  {
+    "index": 4,
+    "name": "Operating_Mode_State",
+    "value": "0"
+  },
+  {
+    "index": 5,
+    "name": "Main_Inlet_Temp",
+    "value": "22"
+  },
+  {
+    "index": 6,
+    "name": "Main_Outlet_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 7,
+    "name": "Main_Target_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 8,
+    "name": "Compressor_Freq",
+    "value": "-1"
+  },
+  {
+    "index": 9,
+    "name": "DHW_Target_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 10,
+    "name": "DHW_Temp",
+    "value": "32"
+  },
+  {
+    "index": 11,
+    "name": "Operations_Hours",
+    "value": "-1"
+  },
+  {
+    "index": 12,
+    "name": "Operations_Counter",
+    "value": "-1"
+  },
+  {
+    "index": 13,
+    "name": "Main_Schedule_State",
+    "value": "255"
+  },
+  {
+    "index": 14,
+    "name": "Outside_Temp",
+    "value": "0"
+  },
+  {
+    "index": 15,
+    "name": "Heat_Power_Production",
+    "value": "1800"
+  },
+  {
+    "index": 16,
+    "name": "Heat_Power_Consumption",
+    "value": "-200"
+  },
+  {
+    "index": 17,
+    "name": "Powerful_Mode_Time",
+    "value": "255"
+  },
+  {
+    "index": 18,
+    "name": "Quiet_Mode_Level",
+    "value": "0"
+  },
+  {
+    "index": 19,
+    "name": "Holiday_Mode_State",
+    "value": "255"
+  },
+  {
+    "index": 20,
+    "name": "ThreeWay_Valve_State",
+    "value": "255"
+  },
+  {
+    "index": 21,
+    "name": "Outside_Pipe_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 22,
+    "name": "DHW_Heat_Delta",
+    "value": "-128"
+  },
+  {
+    "index": 23,
+    "name": "Heat_Delta",
+    "value": "-128"
+  },
+  {
+    "index": 24,
+    "name": "Cool_Delta",
+    "value": "-128"
+  },
+  {
+    "index": 25,
+    "name": "DHW_Holiday_Shift_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 26,
+    "name": "Defrosting_State",
+    "value": "255"
+  },
+  {
+    "index": 27,
+    "name": "Z1_Heat_Request_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 28,
+    "name": "Z1_Cool_Request_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 29,
+    "name": "Z1_Heat_Curve_Target_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 30,
+    "name": "Z1_Heat_Curve_Target_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 31,
+    "name": "Z1_Heat_Curve_Outside_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 32,
+    "name": "Z1_Heat_Curve_Outside_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 33,
+    "name": "Room_Thermostat_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 34,
+    "name": "Z2_Heat_Request_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 35,
+    "name": "Z2_Cool_Request_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 36,
+    "name": "Z1_Water_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 37,
+    "name": "Z2_Water_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 38,
+    "name": "Cool_Power_Production",
+    "value": "-200"
+  },
+  {
+    "index": 39,
+    "name": "Cool_Power_Consumption",
+    "value": "-200"
+  },
+  {
+    "index": 40,
+    "name": "DHW_Power_Production",
+    "value": "-200"
+  },
+  {
+    "index": 41,
+    "name": "DHW_Power_Consumption",
+    "value": "-200"
+  },
+  {
+    "index": 42,
+    "name": "Z1_Water_Target_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 43,
+    "name": "Z2_Water_Target_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 44,
+    "name": "Error",
+    "value": "No error"
+  },
+  {
+    "index": 45,
+    "name": "Room_Holiday_Shift_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 46,
+    "name": "Buffer_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 47,
+    "name": "Solar_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 48,
+    "name": "Pool_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 49,
+    "name": "Main_Hex_Outlet_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 50,
+    "name": "Discharge_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 51,
+    "name": "Inside_Pipe_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 52,
+    "name": "Defrost_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 53,
+    "name": "Eva_Outlet_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 54,
+    "name": "Bypass_Outlet_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 55,
+    "name": "Ipm_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 56,
+    "name": "Z1_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 57,
+    "name": "Z2_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 58,
+    "name": "DHW_Heater_State",
+    "value": "255"
+  },
+  {
+    "index": 59,
+    "name": "Room_Heater_State",
+    "value": "255"
+  },
+  {
+    "index": 60,
+    "name": "Internal_Heater_State",
+    "value": "255"
+  },
+  {
+    "index": 61,
+    "name": "External_Heater_State",
+    "value": "255"
+  },
+  {
+    "index": 62,
+    "name": "Fan1_Motor_Speed",
+    "value": "-10"
+  },
+  {
+    "index": 63,
+    "name": "Fan2_Motor_Speed",
+    "value": "-10"
+  },
+  {
+    "index": 64,
+    "name": "High_Pressure",
+    "value": "-0.20"
+  },
+  {
+    "index": 65,
+    "name": "Pump_Speed",
+    "value": "-50"
+  },
+  {
+    "index": 66,
+    "name": "Low_Pressure",
+    "value": "-1"
+  },
+  {
+    "index": 67,
+    "name": "Compressor_Current",
+    "value": "-0.20"
+  },
+  {
+    "index": 68,
+    "name": "Force_Heater_State",
+    "value": "255"
+  },
+  {
+    "index": 69,
+    "name": "Sterilization_State",
+    "value": "255"
+  },
+  {
+    "index": 70,
+    "name": "Sterilization_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 71,
+    "name": "Sterilization_Max_Time",
+    "value": "-1"
+  },
+  {
+    "index": 72,
+    "name": "Z1_Cool_Curve_Target_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 73,
+    "name": "Z1_Cool_Curve_Target_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 74,
+    "name": "Z1_Cool_Curve_Outside_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 75,
+    "name": "Z1_Cool_Curve_Outside_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 76,
+    "name": "Heating_Mode",
+    "value": "255"
+  },
+  {
+    "index": 77,
+    "name": "Heating_Off_Outdoor_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 78,
+    "name": "Heater_On_Outdoor_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 79,
+    "name": "Heat_To_Cool_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 80,
+    "name": "Cool_To_Heat_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 81,
+    "name": "Cooling_Mode",
+    "value": "255"
+  },
+  {
+    "index": 82,
+    "name": "Z2_Heat_Curve_Target_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 83,
+    "name": "Z2_Heat_Curve_Target_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 84,
+    "name": "Z2_Heat_Curve_Outside_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 85,
+    "name": "Z2_Heat_Curve_Outside_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 86,
+    "name": "Z2_Cool_Curve_Target_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 87,
+    "name": "Z2_Cool_Curve_Target_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 88,
+    "name": "Z2_Cool_Curve_Outside_High_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 89,
+    "name": "Z2_Cool_Curve_Outside_Low_Temp",
+    "value": "-128"
+  },
+  {
+    "index": 90,
+    "name": "Room_Heater_Operations_Hours",
+    "value": "-1"
+  },
+  {
+    "index": 91,
+    "name": "DHW_Heater_Operations_Hours",
+    "value": "-1"
+  },
+  {
+    "index": 92,
+    "name": "Heat_Pump_Model",
+    "value": "-1"
+  },
+  {
+    "index": 93,
+    "name": "Pump_Duty",
+    "value": "-1"
+  },
+  {
+    "index": 94,
+    "name": "Zones_State",
+    "value": "255"
+  }
+]

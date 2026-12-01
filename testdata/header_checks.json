@@ -1,0 +1,50 @@
+[
+  {
+    "name": "valid_data_header",
+    "hex_buffer": "71c80110",
+    "expected_length": 203,
+    "expected_valid": true
+  },
+  {
+    "name": "valid_optional_header",
+    "hex_buffer": "71110150",
+    "expected_length": 20,
+    "expected_valid": true
+  },
+  {
+    "name": "wrong_first_byte",
+    "hex_buffer": "72c80110",
+    "expected_length": 203,
+    "expected_valid": false
+  },
+  {
+    "name": "wrong_third_byte",
+    "hex_buffer": "71c80210",
+    "expected_length": 203,
+    "expected_valid": false
+  },
+  {
+    "name": "wrong_fourth_byte",
+    "hex_buffer": "71c80120",
+    "expected_length": 203,
+    "expected_valid": false
+  },
+  {
+    "name": "too_short_3",
+    "hex_buffer": "71c801",
+    "expected_length": 0,
+    "expected_valid": false
+  },
+  {
+    "name": "too_short_1",
+    "hex_buffer": "71",
+    "expected_length": 0,
+    "expected_valid": false
+  },
+  {
+    "name": "empty",
+    "hex_buffer": "",
+    "expected_length": 0,
+    "expected_valid": false
+  }
+]
