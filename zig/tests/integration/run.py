@@ -16,8 +16,11 @@ directory. Exit status is non-zero if any check failed.
 """
 
 import argparse
+import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import time
 
@@ -573,6 +576,467 @@ def scenario_config_errors(report, binary, runner):
         proc.kill()
 
 
+# ---------------------------------------------------------------------------
+# The local readiness signal (docs/p4-daemon-progress.md)
+#
+# Deliberately broker-free and pump-free. The roadmap defines health as configuration
+# validity plus event-loop progress and says in the same sentence that it "does not
+# require broker availability or a physically attached heat pump" — so a scenario that
+# supplied both would be testing something other than the claim. Here neither exists:
+# the device is a path with no tty behind it and the broker port is closed.
+# ---------------------------------------------------------------------------
+
+# The keys a v1 reader may rely on. A record missing one of these is a different
+# protocol, and the supervisor's job is to notice, not to guess.
+SIGNAL_KEYS = (
+    "v", "seq", "nonce", "pid", "uid", "boot_id", "start_ticks", "mono_ms",
+    "interval_ms", "stale_ms", "steps", "last_step_ms", "up_ms", "polls", "sent",
+    "frames", "pump_online", "entropy_open", "cfg_hash", "cfg_len", "unknown_keys",
+)
+
+
+def _record_read(path):
+    """One whole read of the record: `(text, parsed)`, with `parsed` None if the bytes
+    are not the JSON the protocol promises. A torn write would show up here."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None, None
+    text = raw.decode("utf-8", "replace")
+    try:
+        return text, json.loads(text)
+    except ValueError:
+        return text, None
+
+
+def _mono_ms():
+    """The clock the daemon stamps `mono_ms` with. A reader on the same box reads the
+    same counter, which is why freshness needs no agreement about the wall clock — and
+    on this hardware there is no usable wall clock to agree about (CE-009)."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC) * 1000.0
+
+
+def _kernel_starttime(pid):
+    """Field 22 of /proc/pid/stat, counted from the closing paren because comm may
+    contain anything. This is the value a supervisor compares against the record."""
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            stat = fh.read()
+    except OSError:
+        return None
+    tail = stat[stat.rindex(")") + 1:].split()
+    if len(tail) <= 19:
+        return None
+    return int(tail[19])
+
+
+def _mount_type(path):
+    """The filesystem `path` sits on, by the longest covering entry in /proc/mounts:
+    the same rule the daemon applies to itself before it decides how often to write."""
+    try:
+        with open("/proc/mounts") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    best, best_len = None, 0
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        at, kind = fields[1], fields[2]
+        covers = at == "/" or path == at or (path.startswith(at) and path[len(at):len(at) + 1] == "/")
+        if covers and len(at) > best_len:
+            best, best_len = kind, len(at)
+    return best
+
+
+def _signal_config(wd, port, name="good"):
+    """A configuration that is valid, and describes two things that do not exist."""
+    path = os.path.join(wd, "%s.toml" % name)
+    options = H.base_options(
+        os.path.join(wd, "no-such-serial-port"),
+        port,
+        MqttClientID="ghm-it-signal-%d" % os.getpid(),
+        LogLevel="info",
+    )
+    with open(path, "w") as fh:
+        fh.write(H.render_config(options))
+    return path
+
+
+def scenario_progress(report, binary, runner):
+    slow = 4.0 if runner else 1.0
+    wd = H.workdir_for("progress")
+    sig_dir = os.path.join(wd, "sig")
+    record = os.path.join(sig_dir, "record.json")
+    port = H.free_port()
+    cfg = _signal_config(wd, port)
+    procs = []
+
+    def spawn(args, env=None, tag="daemon"):
+        log = open(os.path.join(wd, "%s.out" % tag), "wb")
+        procs.append(log)
+        proc = subprocess.Popen(list(runner) + [binary] + args, stdout=log,
+                                stderr=subprocess.STDOUT, env=env)
+        return proc
+
+    def log_of(tag):
+        try:
+            with open(os.path.join(wd, "%s.out" % tag), "r", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def check(label, passed, detail=""):
+        return _record(report, "signal", label, passed, detail)
+
+    def wait_record(deadline_s):
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            text, data = _record_read(record)
+            if data is not None:
+                return text, data
+            time.sleep(0.1 * slow)
+        return None, None
+
+    try:
+        # --- opt-in: with nothing asked for, nothing happens ------------------
+        plain = spawn([cfg], tag="unconfigured")
+        time.sleep(2.5 * slow)
+        check("unconfigured: the daemon runs", plain.poll() is None,
+              "exit=%s %s" % (plain.poll(), log_of("unconfigured")[-160:]))
+        check("unconfigured: no record, and no directory created for one",
+              not os.path.exists(record) and not os.path.exists(sig_dir),
+              "found %s" % (os.listdir(sig_dir) if os.path.exists(sig_dir) else "-"))
+        check("unconfigured: it says nothing about a signal either",
+              "signal:" not in log_of("unconfigured"))
+        check("unconfigured: it read the configuration it was given",
+              "no-such-serial-port" in log_of("unconfigured") or "opened" in log_of("unconfigured"),
+              log_of("unconfigured")[-160:])
+        plain.terminate()
+        plain.wait(timeout=20)
+
+        # A flag the daemon does not know is still ignored, and the path after it is
+        # still the configuration: an older caller's invocation cannot break.
+        legacy = spawn(["-d", "--no-such-option", cfg], tag="legacy")
+        time.sleep(1.5 * slow)
+        check("an unrelated flag changes nothing",
+              legacy.poll() is None and not os.path.exists(sig_dir),
+              "exit=%s" % legacy.poll())
+        legacy.terminate()
+        legacy.wait(timeout=20)
+
+        # --- configured: the record, and what it has to prove -----------------
+        live = spawn(["--progress-file", record, "--progress-interval", "250",
+                      "--progress-nonce", "act-7", cfg], tag="configured")
+        first_text, first = wait_record(20.0 * slow)
+        check("record published with no broker and no pump", first is not None,
+              log_of("configured")[-200:])
+        if first is None:
+            return
+        check("every v1 key is present", all(k in first for k in SIGNAL_KEYS),
+              "missing %s" % [k for k in SIGNAL_KEYS if k not in first])
+        check("version is 1 and the nonce came back",
+              first["v"] == 1 and first["nonce"] == "act-7", json.dumps(first)[:160])
+        check("the record is one bounded line",
+              first_text.count("\n") == 1 and first_text.endswith("\n") and len(first_text) <= 1024,
+              "%d bytes, %d newlines" % (len(first_text), first_text.count("\n")))
+        check("readiness was not declared before real steps", first["steps"] >= 2,
+              "steps=%s" % first["steps"])
+        check("and the pump is still absent, which is allowed", first["pump_online"] == 0)
+        check("with the broker unreachable too",
+              "broker online" not in log_of("configured"))
+        check("mode 0600 in a 0700 directory",
+              (os.stat(record).st_mode & 0o777) == 0o600
+              and (os.stat(sig_dir).st_mode & 0o777) == 0o700,
+              "record=%o dir=%o" % (os.stat(record).st_mode & 0o777,
+                                    os.stat(sig_dir).st_mode & 0o777))
+        check("pid names the process the supervisor started",
+              first["pid"] == live.pid, "record=%s spawned=%s" % (first["pid"], live.pid))
+        check("start time matches the kernel's",
+              first["start_ticks"] == _kernel_starttime(live.pid),
+              "record=%s kernel=%s" % (first["start_ticks"], _kernel_starttime(live.pid)))
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            check("boot id matches this boot", first["boot_id"] == fh.read().strip(),
+                  "record=%s" % first["boot_id"])
+        check("it describes the configuration file it loaded",
+              first["cfg_len"] == os.path.getsize(cfg) and len(first["cfg_hash"]) == 16,
+              "cfg_len=%s size=%d" % (first["cfg_len"], os.path.getsize(cfg)))
+        check("freshness rule is published and sane",
+              first["stale_ms"] >= 5000 and first["interval_ms"] >= 250,
+              "stale_ms=%s interval_ms=%s" % (first["stale_ms"], first["interval_ms"]))
+        check("fresh right now, by the record's own rule",
+              _mono_ms() - first["mono_ms"] <= first["stale_ms"],
+              "age=%.0fms" % (_mono_ms() - first["mono_ms"]))
+
+        # --- progress: the counters move, and the writes stay bounded --------
+        samples = []
+        for _ in range(4):
+            time.sleep(0.9 * slow)
+            text, data = _record_read(record)
+            if data is not None:
+                samples.append(data)
+        moved = len(samples) >= 3
+        check("repeated samples all parse", moved, "got %d" % len(samples))
+        if moved:
+            seqs = [s["seq"] for s in samples]
+            steps = [s["steps"] for s in samples]
+            stamps = [s["mono_ms"] for s in samples]
+            check("seq advances", all(b > a for a, b in zip(seqs, seqs[1:])), str(seqs))
+            check("steps advance", all(b > a for a, b in zip(steps, steps[1:])), str(steps))
+            check("the stamp advances", all(b > a for a, b in zip(stamps, stamps[1:])), str(stamps))
+            check("each record reports work newer than the last one",
+                  all(s["steps"] > p["steps"] and s["last_step_ms"] >= p["last_step_ms"]
+                      for p, s in zip(samples, samples[1:])),
+                  "steps=%s" % steps)
+            window = (samples[-1]["mono_ms"] - samples[0]["mono_ms"]) / 1000.0
+            written = samples[-1]["seq"] - samples[0]["seq"]
+            limit = window / (samples[0]["interval_ms"] / 1000.0) + 2
+            check("writes are rate limited", written <= limit,
+                  "%d writes in %.1fs (limit %.1f)" % (written, window, limit))
+            check("still fresh at the last sample",
+                  _mono_ms() - samples[-1]["mono_ms"] <= samples[-1]["stale_ms"])
+
+        # Tearing: a reader running alongside the writer must never see half a record.
+        torn, regress, reads = 0, 0, 0
+        seen_seq = samples[-1]["seq"]
+        end = time.monotonic() + 2.0 * slow
+        while time.monotonic() < end:
+            text, data = _record_read(record)
+            reads += 1
+            if data is None:
+                torn += 1
+            elif data["seq"] < seen_seq:
+                regress += 1
+            else:
+                seen_seq = data["seq"]
+        check("no torn record in %d concurrent reads" % reads, torn == 0, "torn=%d" % torn)
+        check("and no out-of-order sequence", regress == 0, "regress=%d" % regress)
+        check("no temporary file left beside the record",
+              sorted(os.listdir(sig_dir)) == ["record.json"], str(os.listdir(sig_dir)))
+
+        # --- a stop must not leave a claim behind ---------------------------
+        stale_path = os.path.join(wd, "forged.json")
+        forged = json.dumps({"v": 1, "seq": 4242, "steps": 999, "mono_ms": _mono_ms(),
+                             "pid": 1, "uid": 0, "start_ticks": 1, "nonce": "old",
+                             "interval_ms": 250, "stale_ms": 5000, "cfg_hash": "0" * 16,
+                             "cfg_len": 0, "unknown_keys": 0, "polls": 0, "sent": 0,
+                             "frames": 0, "pump_online": 1, "entropy_open": 1,
+                             "last_step_ms": 0, "up_ms": 0}) + "\n"
+        with open(stale_path, "w") as fh:
+            fh.write(forged)
+
+        broken = os.path.join(wd, "broken.toml")
+        with open(broken, "w") as fh:
+            fh.write('MqttServer="127.0.0.1"\nThisIsNotToml\n')
+        bad = spawn(["--progress-file", stale_path, broken], tag="badconfig")
+        code = bad.wait(timeout=30)
+        with open(stale_path) as fh:
+            kept = fh.read()
+        check("a malformed configuration exits non-zero", code != 0, "exit=%s" % code)
+        check("and publishes no fresh ready indication", kept == forged,
+              "the record changed during a failed startup")
+        check("nor says anything about a signal", "signal:" not in log_of("badconfig"),
+              log_of("badconfig")[-160:])
+
+        nodesired = os.path.join(wd, "nodevice.toml")
+        with open(nodesired, "w") as fh:
+            fh.write('MqttServer="127.0.0.1"\nMqttPort="1883"\nReadInterval=1\n')
+        missing = spawn(["--progress-file", stale_path, nodesired], tag="nodevice")
+        code = missing.wait(timeout=30)
+        with open(stale_path) as fh:
+            kept = fh.read()
+        check("a configuration with no device exits non-zero", code != 0, "exit=%s" % code)
+        check("and leaves the old record untouched", kept == forged)
+
+        # A valid start does clear what an earlier instance left behind, so the first
+        # record after this point is this process's and not an inherited claim.
+        relaunched = spawn(["--progress-file", stale_path, "--progress-interval", "250", cfg],
+                           tag="relaunched")
+        # Wait for the daemon to actually start (log something) before polling the record.
+        # Without this, the test races with startup and reads the old forged content.
+        started = False
+        end = time.monotonic() + 20.0 * slow
+        while time.monotonic() < end:
+            if "signal:" in log_of("relaunched") or "starting:" in log_of("relaunched"):
+                started = True
+                break
+            if relaunched.poll() is not None:
+                break
+            time.sleep(0.1 * slow)
+        check("the relaunched instance started", started and relaunched.poll() is None,
+              "exit=%s log=%s" % (relaunched.poll(), log_of("relaunched")[-200:]))
+        if not started or relaunched.poll() is not None:
+            return
+        
+        # Now wait for the NEW record (pid == relaunched.pid), not just any parseable content.
+        fresh = None
+        end = time.monotonic() + 20.0 * slow
+        while time.monotonic() < end:
+            _, data = _record_read(stale_path)
+            if data is not None and data.get("pid") == relaunched.pid:
+                fresh = data
+                break
+            time.sleep(0.1 * slow)
+        check("a leftover record is gone before the first write of the new instance",
+              fresh is not None and fresh["seq"] == 1,
+              json.dumps(fresh or {})[:160])
+        check("and it names a process the kernel still agrees on",
+              fresh is not None and fresh["start_ticks"] == _kernel_starttime(relaunched.pid))
+
+        # --- SIGTERM: the clean end removes the claim ------------------------
+        relaunched.terminate()
+        code = relaunched.wait(timeout=25)
+        gone = _wait_gone(stale_path, 15.0 * slow)
+        check("SIGTERM exits cleanly", code == 0, "exit=%s" % code)
+        check("and the record goes with the process", gone,
+              "still there: %s" % (_read_text(stale_path) or "")[:120])
+        check("with no temporary file left behind",
+              not any(n.startswith(".") for n in os.listdir(os.path.dirname(stale_path))),
+              str([n for n in os.listdir(os.path.dirname(stale_path)) if n.startswith(".")]))
+
+        # --- SIGKILL: nothing may keep claiming readiness --------------------
+        # Terminate the `live` process first, so it doesn't conflict with `crashed`.
+        live.terminate()
+        live.wait(timeout=20)
+        # Use a separate path for the crash test to avoid conflicts.
+        crash_path = os.path.join(wd, "crash.json")
+        crashed = spawn(["--progress-file", crash_path, "--progress-interval", "250", cfg],
+                        tag="crashed")
+        # Wait for the crashed process to start and write at least one record.
+        before = None
+        end = time.monotonic() + 20.0 * slow
+        while time.monotonic() < end:
+            _, data = _record_read(crash_path)
+            if data is not None and data.get("pid") == crashed.pid:
+                before = data
+                break
+            time.sleep(0.1 * slow)
+        check("crash run published a record first", before is not None,
+              log_of("crashed")[-200:])
+        if before is None:
+            return
+        crashed.kill()
+        crashed.wait(timeout=20)
+        pid = before["pid"]
+        time.sleep(1.2 * slow)
+        _, after = _record_read(crash_path)
+        check("after SIGKILL the record is still there but frozen",
+              after is not None and after["seq"] == before["seq"] and after["steps"] == before["steps"],
+              "seq %s->%s steps %s->%s" % (before["seq"], (after or {}).get("seq"),
+                                           before["steps"], (after or {}).get("steps")))
+        end = time.monotonic() + (before["stale_ms"] / 1000.0) + 1.5
+        aged = None
+        while time.monotonic() < end:
+            time.sleep(0.2 * slow)
+            _, aged = _record_read(crash_path)
+            if aged is not None and _mono_ms() - aged["mono_ms"] > aged["stale_ms"]:
+                break
+        check("and it ages out: a stopped instance cannot prove fresh progress",
+              aged is not None and _mono_ms() - aged["mono_ms"] > aged["stale_ms"],
+              "age=%.0fms stale_ms=%s" % (_mono_ms() - (aged or {}).get("mono_ms", 0),
+                                          (aged or {}).get("stale_ms")))
+        kernel = _kernel_starttime(pid)
+        check("its identity no longer resolves to a live process",
+              kernel is None or kernel != aged["start_ticks"],
+              "pid=%s kernel_starttime=%s record=%s" % (pid, kernel, aged["start_ticks"]))
+        check("and a reader that checks identity sees the mismatch",
+              aged["pid"] == pid and (kernel is None or kernel != aged["start_ticks"]))
+
+        # --- the environment interface, which an older binary simply ignores --
+        env_record = os.path.join(sig_dir, "from-env.json")
+        env = dict(os.environ)
+        env["GHM_PROGRESS_FILE"] = env_record
+        env["GHM_PROGRESS_INTERVAL_MS"] = "250"
+        env["GHM_PROGRESS_NONCE"] = "env-1"
+        by_env = spawn([cfg], env=env, tag="byenv")
+        end = time.monotonic() + 20.0 * slow
+        seen = None
+        while time.monotonic() < end:
+            text, data = _record_read(env_record)
+            if data is not None:
+                seen = data
+                break
+            time.sleep(0.1 * slow)
+        check("GHM_PROGRESS_FILE opts in without a command-line change",
+              seen is not None and seen["nonce"] == "env-1" and seen["interval_ms"] >= 250,
+              json.dumps(seen or {})[:160])
+        by_env.terminate()
+        by_env.wait(timeout=20)
+
+        # --- a location on flash is written slowly, and says so --------------
+        spill = "/var/tmp/ghm-progress-%d/record.json" % os.getpid()
+        kind = _mount_type("/var/tmp")
+        if kind in ("tmpfs", "ramfs"):
+            check("flash-friendly clamp (skipped: /var/tmp is %s)" % kind, True)
+        else:
+            shutil.rmtree(os.path.dirname(spill), ignore_errors=True)
+            noisy = spawn(["--progress-file", spill, "--progress-interval", "250", cfg],
+                          tag="spill")
+            end = time.monotonic() + 20.0 * slow
+            spilled = None
+            while time.monotonic() < end:
+                text, data = _record_read(spill)
+                if data is not None:
+                    spilled = data
+                    break
+                time.sleep(0.1 * slow)
+            check("a non-tmpfs target is refused the fast interval",
+                  spilled is not None and spilled["interval_ms"] >= 5000,
+                  "mount=%s record=%s" % (kind, json.dumps(spilled or {})[:140]))
+            check("and the daemon warns about it",
+                  "not on tmpfs" in log_of("spill"), log_of("spill")[-160:])
+            if spilled is not None:
+                time.sleep(2.0 * slow)
+                _, later = _record_read(spill)
+                check("writes there are capped at the raised interval",
+                      later is None or later["seq"] <= spilled["seq"] + 1,
+                      "seq %s -> %s" % (spilled["seq"], (later or {}).get("seq")))
+            noisy.terminate()
+            try:
+                noisy.wait(timeout=20)
+            except Exception:
+                noisy.kill()
+            shutil.rmtree(os.path.dirname(spill), ignore_errors=True)
+    finally:
+        for fh in procs:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        shutil.rmtree(sig_dir, ignore_errors=True)
+
+
+def wait_path(path, deadline_s):
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            return raw.decode("utf-8", "replace"), json.loads(raw.decode())
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    return None, None
+
+
+def _wait_gone(path, deadline_s):
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        if not os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    return not os.path.exists(path)
+
+
+def _read_text(path):
+    try:
+        with open(path, "r", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
 def _run(binary, args, wd, name, runner):
     log = open(os.path.join(wd, "%s.out" % name), "w")
     proc = subprocess_run([binary] + args, log, runner)
@@ -621,6 +1085,7 @@ SCENARIOS = {
     "tls_no_ca": scenario_tls_no_ca,
     "serial": scenario_serial_faults,
     "config": scenario_config_errors,
+    "progress": scenario_progress,
 }
 
 

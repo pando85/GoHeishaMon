@@ -20,3 +20,4 @@ pub const telemetry = @import("telemetry.zig");
 pub const loop = @import("loop.zig");
 pub const entropy = @import("entropy.zig");
 pub const discovery = @import("discovery.zig");
+pub const progress = @import("progress.zig");
