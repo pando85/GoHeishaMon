@@ -107,6 +107,9 @@ const Fixture = struct {
     port_count: usize = 0,
     opens: usize = 0,
     fail: bool = false,
+    /// What a failed open reports, so the reason the link carries can be tested with a
+    /// name that says something.
+    open_error: serial.OpenError = error.OpenFailed,
 
     fn init(self: *Fixture) void {
         for (&port_pool) |*p| p.reset();
@@ -139,7 +142,7 @@ const Fixture = struct {
     fn openFn(ptr: *anyopaque) serial.OpenError!serial.Transport {
         const self: *Fixture = @ptrCast(@alignCast(ptr));
         self.opens += 1;
-        if (self.fail) return serial.OpenError.OpenFailed;
+        if (self.fail) return self.open_error;
         const p = &port_pool[self.port_count];
         self.ports[self.port_count] = p;
         self.port_count += 1;
@@ -209,6 +212,33 @@ test "failed open retries with backoff" {
     f.time.advance(30_000);
     try f.link.sendCommand(&.{0x71});
     try std.testing.expectEqual(@as(usize, 2), f.port().writtenSlice().len);
+}
+
+test "a failed open keeps the reason it failed for" {
+    // The link is the only thing that saw the syscall, and the loop is the only thing
+    // that writes the log, so the reason has to survive the trip between them: this is
+    // the difference between `serial reopen failed: Permission` and `...: OpenFailed`.
+    var f: Fixture = undefined;
+    f.init();
+    f.fail = true;
+    f.open_error = error.Permission;
+    try std.testing.expect(!f.open());
+    try std.testing.expect(f.link.open_fail_pending);
+    try std.testing.expectEqual(@as(?serial.OpenError, error.Permission), f.link.last_open_error);
+    try std.testing.expectEqual(@as(u64, 1), f.link.stats.open_failures);
+
+    // A second failure replaces it: the line an operator reads describes the attempt
+    // that just happened, not the first one an hour ago.
+    f.time.advance(1_000);
+    try std.testing.expect(!f.open());
+    try std.testing.expectEqual(@as(?serial.OpenError, error.Permission), f.link.last_open_error);
+    try std.testing.expectEqual(@as(u64, 2), f.link.stats.open_failures);
+
+    f.fail = false;
+    f.time.advance(2_000);
+    try std.testing.expect(f.open());
+    try std.testing.expectEqual(@as(?serial.OpenError, null), f.link.last_open_error);
+    try std.testing.expect(!f.link.open_fail_pending);
 }
 
 test "write error closes and reopens" {

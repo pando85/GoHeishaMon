@@ -46,6 +46,9 @@ const Port = struct {
     closes: usize = 0,
     flushes: usize = 0,
     refuse_open: bool = false,
+    /// The reason a refused open reports, so the loop's log line can be tested with a
+    /// name that is not the fallback.
+    open_error: serial.OpenError = error.OpenFailed,
     fail_read: bool = false,
 
     fn reset(self: *Port) void {
@@ -58,6 +61,7 @@ const Port = struct {
         self.closes = 0;
         self.flushes = 0;
         self.refuse_open = false;
+        self.open_error = .OpenFailed;
         self.fail_read = false;
     }
 
@@ -111,7 +115,7 @@ const Port = struct {
     fn openFn(ptr: *anyopaque) serial.OpenError!serial.Transport {
         const self: *Port = @ptrCast(@alignCast(ptr));
         self.opens += 1;
-        if (self.refuse_open) return serial.OpenError.OpenFailed;
+        if (self.refuse_open) return self.open_error;
         return self.transport();
     }
 
@@ -515,6 +519,32 @@ test "a command stays queued while the port is down and costs no pause" {
     try testing.expectEqual(@as(u64, 1), h.lp.stats.commands_sent);
     try testing.expectEqual(@as(u64, 0), h.lp.stats.commands_lost);
     try testing.expect(h.port.sawBytes(&cmd));
+}
+
+test "a port that will not reopen names the reason, once per attempt" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    h.port.refuse_open = true;
+    h.port.open_error = error.NoDevice;
+
+    _ = h.lp.step();
+    try testing.expect(h.logged("serial reopen failed: NoDevice"));
+    // The pending flag is consumed with the line, so the rate of lines is the rate of
+    // attempts, which the reopen backoff decides: a USB adapter that was pulled out
+    // produces one line at 1 s, one at 3 s, one at 7 s, then one every 30 s. A loop that
+    // logged every step would print a thousand lines a minute about the same event.
+    try testing.expect(!h.link.open_fail_pending);
+
+    // Inside the backoff window there is no attempt, and therefore no line.
+    const logged_before = h.log_count;
+    _ = h.advance(500);
+    try testing.expectEqual(logged_before, h.log_count);
+
+    // An open that works clears the reason, so a later failure reports its own.
+    h.port.refuse_open = false;
+    _ = h.advance(1_000);
+    try testing.expectEqual(@as(?serial.OpenError, null), h.link.last_open_error);
+    try testing.expectEqual(@as(u64, 1), h.link.stats.open_failures);
+    try testing.expect(h.logged("serial port open"));
 }
 
 test "an ambiguous write consumes the command and it is never replayed" {

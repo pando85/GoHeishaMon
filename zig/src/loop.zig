@@ -294,6 +294,14 @@ pub const Loop = struct {
             self.link.loss_pending = null;
             self.logf(.err, "serial link lost: {s}", .{@tagName(reason)});
         }
+        if (self.link.open_fail_pending) {
+            self.link.open_fail_pending = false;
+            // The backoff is what limits the rate here, so the line arrives once per
+            // widening interval rather than once per second: a port that is gone is a
+            // state to watch, not a stream to drown in.
+            const why = self.link.last_open_error orelse serial.OpenError.OpenFailed;
+            self.logf(.warn, "serial reopen failed: {s}", .{@errorName(why)});
+        }
     }
 
     // -------------------------------------------------------------------------

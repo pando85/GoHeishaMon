@@ -41,7 +41,11 @@ pub const REOPEN_MIN_MS: i64 = 1_000;
 pub const REOPEN_MAX_MS: i64 = 30_000;
 pub const DEFAULT_STALL_MS: i64 = 30_000;
 
-pub const OpenError = error{OpenFailed};
+/// Why `open` did not work. The names reach the log, so they are the kernel's reasons
+/// rather than one category: a UART node that disappeared, a port another process holds
+/// and a node that is not a tty at all need different fixes, and the operator sees only
+/// this line.
+pub const OpenError = error{ NoDevice, Permission, Busy, Termios, OpenFailed };
 /// `WouldBlock` means "nothing available right now", which is not an error and
 /// does not count against the link. Any other read failure ends it.
 pub const ReadError = error{ WouldBlock, Io };
@@ -140,6 +144,11 @@ pub const Link = struct {
     loss_pending: ?LossReason = null,
     /// Set when the link came back up, cleared by the event loop.
     opened_pending: bool = false,
+    /// Set when an open attempt failed, with the reason. Failed attempts are
+    /// rate limited by the backoff below, so one line per attempt is also one line
+    /// per widening interval: 1 s, 2 s, 4 s … 30 s.
+    open_fail_pending: bool = false,
+    last_open_error: ?OpenError = null,
     /// Last log-worthy write failure, for the daemon's bounded logging.
     last_reason: ?LossReason = null,
 
@@ -162,7 +171,7 @@ pub const Link = struct {
 
     fn tryOpen(self: *Link, now: i64) bool {
         self.stats.reopen_attempts += 1;
-        const t = self.opener.open(self.opener.ptr) catch {
+        const t = self.opener.open(self.opener.ptr) catch |err| {
             // First failure waits the minimum delay; each consecutive failure
             // doubles it, capped. Receiving any byte resets it.
             if (self.reopen_delay_ms < self.opts.reopen_min_ms) {
@@ -171,12 +180,16 @@ pub const Link = struct {
             self.next_reopen_ms = now +| self.reopen_delay_ms;
             self.reopen_delay_ms = @min(self.reopen_delay_ms * 2, self.opts.reopen_max_ms);
             self.stats.open_failures += 1;
+            self.last_open_error = err;
+            self.open_fail_pending = true;
             return false;
         };
         self.transport = t;
         self.last_rx_ms = now;
         t.flush(t.ptr);
         self.opened_pending = true;
+        self.open_fail_pending = false;
+        self.last_open_error = null;
         return true;
     }
 

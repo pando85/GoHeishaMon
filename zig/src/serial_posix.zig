@@ -18,10 +18,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const serial = @import("serial.zig");
 
-pub const OpenError = error{
-    OpenFailed,
-    NotSupported,
-};
+/// The link's error set, widened by what the kernel can actually say. `Device.open` is
+/// the only producer.
+pub const OpenError = serial.OpenError;
 
 pub const Settings = struct {
     /// UART settings of the Panasonic IoT connector: 9600 baud, 8 data bits,
@@ -50,41 +49,67 @@ pub const Device = struct {
                 .CLOEXEC = true,
             },
             0,
-        ) catch return OpenError.OpenFailed;
+        ) catch |err| return why(err);
 
         var dev = Device{ .fd = fd, .path = path, .settings = settings };
-        dev.configureDevice() catch {
+        dev.configureDevice() catch |err| {
             _ = std.os.linux.close(fd);
-            return OpenError.OpenFailed;
+            return err;
         };
         return dev;
     }
 
-    /// Applies `Settings` to the open descriptor.
-    fn configureDevice(self: *Device) OpenError!void {
-        return self.configure() catch OpenError.OpenFailed;
+    /// Maps a failed syscall to the reason an operator can act on. The comparison is by
+    /// error name rather than a `switch` over the error set because which members exist
+    /// depends on the OS module and the target: this file is compiled for the host and
+    /// for mips-linux-musleabi, and a `switch` that is correct on one is a compile error
+    /// on the other. A name that does not exist simply never matches, and the answer
+    /// falls back to `OpenFailed`.
+    fn why(err: anyerror) OpenError {
+        const name = @errorName(err);
+        if (is(name, "FileNotFound") or is(name, "NoDevice") or is(name, "IsDir") or is(name, "NameTooLong")) {
+            return error.NoDevice;
+        }
+        if (is(name, "AccessDenied") or is(name, "PermissionDenied")) return error.Permission;
+        if (is(name, "DeviceBusy")) return error.Busy;
+        if (is(name, "NotATerminal") or is(name, "InvalidArgument")) return error.Termios;
+        return error.OpenFailed;
     }
 
-    fn configure(self: *Device) !void {
+    fn is(a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+
+    /// Applies `Settings` to the open descriptor.
+    fn configureDevice(self: *Device) OpenError!void {
+        return self.configure();
+    }
+
+    fn configure(self: *Device) OpenError!void {
         if (builtin.target.cpu.arch == .mips) return self.configureMips();
         return self.configureGeneric();
     }
 
-    fn configureGeneric(self: *Device) !void {
-        var t = std.posix.tcgetattr(self.fd) catch return error.OpenFailed;
+    fn configureGeneric(self: *Device) OpenError!void {
+        var t = std.posix.tcgetattr(self.fd) catch |err| return why(err);
         applyFlags(&t.cflag, self.settings);
         t.iflag = .{};
         t.oflag = .{};
         t.lflag = .{};
         t.ispeed = self.settings.baud;
         t.ospeed = self.settings.baud;
-        std.posix.tcsetattr(self.fd, .NOW, t) catch return error.OpenFailed;
+        std.posix.tcsetattr(self.fd, .NOW, t) catch |err| return why(err);
     }
 
-    fn configureMips(self: *Device) !void {
+    fn configureMips(self: *Device) OpenError!void {
         var t: mips.Termios = std.mem.zeroes(mips.Termios);
         const get = std.os.linux.ioctl(self.fd, mips.TCGETS, @intFromPtr(&t));
-        if (std.os.linux.errno(get) != .SUCCESS) return error.OpenFailed;
+        switch (std.os.linux.errno(get)) {
+            .SUCCESS => {},
+            .NOTTY, .INVAL => return error.Termios,
+            .PERM, .ACCES => return error.Permission,
+            else => return error.OpenFailed,
+        }
 
         // Keep the driver's c_cc and line discipline, replace everything that
         // defines the link: 8 data bits, even parity, one stop bit, receiver
@@ -103,7 +128,12 @@ pub const Device = struct {
         t.ospeed = baud;
 
         const set = std.os.linux.ioctl(self.fd, mips.TCSETS, @intFromPtr(&t));
-        if (std.os.linux.errno(set) != .SUCCESS) return error.OpenFailed;
+        switch (std.os.linux.errno(set)) {
+            .SUCCESS => {},
+            .NOTTY, .INVAL => return error.Termios,
+            .PERM, .ACCES => return error.Permission,
+            else => return error.OpenFailed,
+        }
     }
 
     pub fn close(self: *Device) void {
@@ -270,7 +300,7 @@ pub const Opener = struct {
             old.close();
             self.device = null;
         }
-        const dev = Device.open(self.path, self.settings) catch return serial.OpenError.OpenFailed;
+        const dev = Device.open(self.path, self.settings) catch |err| return err;
         self.device = dev;
         return self.device.?.transport();
     }
