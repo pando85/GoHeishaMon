@@ -36,6 +36,11 @@ and is independent of the OS. The management plan's proposed gesture table super
 combos in the 2.0 image, pending board validation; the green-button default-password restore
 is removed outright (no shared default password in 2.0).
 
+The 2.0 handler recognises the all-three gesture and **refuses** it:
+`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`, so no `fwupdate` call and no
+reboot happen until both sides have been booted on spare hardware (m3-config-recovery.md
+§12). The row above describes the base image, which remains the only way to switch sides.
+
 ## Removal sequencing (the contract)
 
 The replacement is the device-management architecture: embedded HTTPS manager + narrow
@@ -60,3 +65,20 @@ and opt-in, hardened USB recovery, and physical gestures.
   600/10/40 measured).
 - GPIO gesture durations/polarities and AP support (ath9k/hostapd) are provisional in the
   management plan until validated on the actual board.
+- Two layout facts about this image are now constants under test rather than assumptions, so
+  a packaging change cannot diverge from them silently (`manager/tests/test_scripts.sh`,
+  m3-config-recovery.md §10.2): the collector reads exactly
+  `/etc/config/goheishamon.toml` (`src/taw2mqtt.go`, and the packaged init script builds no
+  service without it), and the station is an anonymous `wifi-iface` identified by its
+  `network=wlan` binding — there is no `wireless.wlan` section, and creating one writes a
+  configuration no radio reads.
+- OSCommand cannot be turned on by the management layer any more (`gh_settings.sh` pins
+  `EnableCommand = false` on every path, `gh_factory_reset.sh` writes the pin, and the
+  first-boot script no longer copies a stick's `settings.txt` over the collector config).
+  That is not the boundary: `src/taw2mqtt.go` gates `HandleOSCommand` on `EnableCommand` and
+  does not enforce `Readonly`, so step 3 above is still what closes the channel — and the
+  repo's own `goheishamon.toml.sample` still sets it to `true` (m3-config-recovery.md §14).
+- USB recovery reads a stick and imports nothing: `settings.txt` is validated and reported
+  `NOT APPLIED`, and a bundle cannot be imported because the manager binary is not in the
+  image — a run now fails with exit 6 instead of reporting success (m3-config-recovery.md
+  §14, items 1 and 2).

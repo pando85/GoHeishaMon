@@ -209,6 +209,12 @@ too, which is what makes the browser's placeholder behaviour harmless.
 Applied by `gh_settings.sh`: candidate → `uci set` per key → `uci commit wireless` /
 `network` → `netifd reload`, hostname by writing `/proc/sys/kernel/hostname` (the
 image has no `hostname` binary). Restore re-applies the rollback copy the same way.
+The wireless half addresses the section that is really bound to `wlan`: before staging
+anything, `resolve_wifi_section` scans a bounded range of `wireless.@wifi-iface[N]`, treats
+`network=wlan` as the station's identity (`ifname` only breaks a tie, because this
+generation of OpenWrt names the radio there), and skips a section whose mode is not `sta`.
+No section, or more than one, is a refusal — an SSID written to a name the radio does not
+read, or to a stranger's access point, is a change that reports success and does nothing.
 `iwinfo`/`uci show`/`ifstatus` output reaches the manager only through allowlisted
 parsers in `settings.zig`, which accept a fixed vocabulary and discard the rest; an
 unparseable report is reported as absent, never guessed.
@@ -222,6 +228,17 @@ unparseable report is reported as absent, never guessed.
 `readonly`, `keepalive` (10–3600). TLS without a trust anchor after this request is
 `mqtt-tls-invalid`: a `tls=on` with no CA and no system trust would silently stop
 collecting, so it is refused instead.
+
+Three collector keys are pinned by `gh_settings.sh` and `gh_factory_reset.sh` and are never
+taken from a record: `EnableCommand` (always `false`), `MqttTLSInsecure` (always `false`),
+and `Readonly` (written only from this request's `readonly` field — turning read-only mode
+off is a request to control the heat pump over MQTT, which is not a request to hand the
+device's shell to whoever can publish to the broker, so the two options are decoupled and no
+combination of them re-enables the command channel). Any other collector key in the candidate
+is carried through verbatim, because the file belongs to the collector; the three pinned
+names are the exception, and a record that carries one is dropped rather than duplicated — a
+second copy of a TOML key makes the whole file unparseable, and a daemon that cannot read its
+configuration runs with none of it. The dropped key is named in the log; its value is not.
 
 Certificate material is handled as a unit:
 
@@ -402,7 +419,7 @@ unverified — same script, different board revision; see the hardware gates tab
 | Reset, short | <5 s, released | yellow blink ×3 | supervisor restart (M1) |
 | WPS, long | ≥5 s | blue while the AP comes up, then restored | recovery access point for 10 minutes (M3) |
 | WPS + Reset | ≥10 s | green blink ×3 on success, red on failure | USB recovery / re-enrolment (M1 discovery, M3 re-enrolment) |
-| All three | ≥10 s | red blink ×3 then reboot | `fwupdate sw` (base image) |
+| All three | ≥10 s | red blink ×5, nothing else | refused: firmware side switching is gated until validated on the board (`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`) |
 
 | LED state | Meaning |
 | --- | --- |
@@ -429,7 +446,7 @@ gpio3 = CNCNT link. gpio0 = Reset, gpio1 = WPS, gpio16 = Check (active low).
 | --- | --- | --- |
 | `zig build test` | **120 pass, 0 fail** | unit: txn engine, settings parse/render/validate, recovery allowlists, bundle v2, API routing and views, JSON well-formedness |
 | `manager/tests/run.sh` | **527 checks, 0 failed, 0 skipped** | black-box: real process, real TLS client (§10.1) |
-| `manager/tests/test_scripts.sh` | **297 checks, 0 failed (37 cases)** | the root scripts' contracts, driven on the host |
+| `manager/tests/test_scripts.sh` | **527 checks, 0 failed (56 cases)** | the root scripts' contracts, driven on the host |
 | `tests/gesture_state_machine_test.sh` | **12 pass** | M1's gesture state machine, still green |
 | `manager/tests/run_qemu_mips.sh` | **56 pass** | the shipping MIPS binary under qemu-mips + syscall audit |
 
@@ -476,7 +493,36 @@ and the radio's is the board's (§6.4). What the 527 checks cover, in sections 8
   to happen **before** destruction, the handout's contents and mode, the generation
   bump, and that after a reset both old passwords are refused (`503 not-enrolled`).
 
-### 10.2 Syscall audit
+### 10.2 The shell contracts, and the image they are checked against
+
+The three root scripts (`gh_settings.sh`, `gh_recovery_ap.sh`, `gh_factory_reset.sh`), the
+button handler and `usb_recovery.sh` are tested by `test_scripts.sh`, which reads each file
+with `.` inside a subshell, reassigns the paths it must not touch, and replaces the handful
+of commands that talk to a live system with stubs that record what they were asked to do.
+Everything that could damage the host — `reboot`, `firstboot`, `mtd`, `sysupgrade`,
+`fwupdate` — is a tripwire that writes `DANGER` instead of running, and the cases assert the
+marker never appears.
+
+Two kinds of assertion matter there beyond the usual "the refusal wrote nothing":
+
+* **the vocabulary is the manager's.** Report files and witness files are checked against
+  key and token lists read out of `manager/src/config.zig`, so a script cannot invent a
+  detail string the parser would silently discard.
+* **the layout is the image's.** A case that drives a script with its own constants
+  reassigned cannot notice a constant that points somewhere nothing reads. So a separate
+  group reads the shipped artefacts instead of running them: the collector's configuration
+  path comes out of `src/taw2mqtt.go` and out of the packaged init script
+  `OS/RootFS/etc/init.d/goheishamon` (which refuses to build a service instance without
+  that file) and is asserted against both shell scripts and `manager/src/app.zig`;
+  the wireless section is asserted against the six vendor scripts that write
+  `wireless.@wifi-iface[0]`; `nextboot.sh.disabled` is asserted to install nothing; the
+  reset is driven against a scratch tree laid out like the device so the wiped artifact is
+  the one under `/etc/config`.
+
+`tests/gesture_state_machine_test.sh` (12 checks) covers the button state machine itself and
+is unchanged.
+
+### 10.3 Syscall audit
 
 Unchanged in kind from M2 §11 and still clean on the shipping binary: no `getrandom`,
 `statx`, `openat2`, `copy_file_range`, `memfd_create`, `renameat2`, `rseq`; entropy
@@ -547,6 +593,17 @@ and `factory-reset` (needs `--confirm ERASE`). Exit codes: `0` ok, `2` usage,
    the next boot, which needs a board to confirm is not a loop worth worrying about.
 8. Re-enrolment against a real stick with a real v2 bundle, including the handout's
    file mode on vfat (where `0600` is advisory at best).
+9. Firmware side switching. `fwupdate sw` and the bootloader's side selection have never
+   been exercised on spare hardware for this image, and nothing establishes that the
+   alternate slot holds a bootable system on a device that has been updated since it left
+   the vendor. The gesture is therefore recognised and refused
+   (`FIRMWARE_SIDE_SWITCH_VALIDATED=0`); it becomes real only with a board that has booted
+   both sides and a way back from the wrong one.
+10. The wireless section the station lives in. The scripts resolve it from the device
+    (`network=wlan`, §6.1) rather than from a name, and the resolution is tested against
+    described layouts. On the board it has to agree with whatever the vendor's own scripts
+    left behind, including a config that carries `ifname=radio0` — the spelling this
+    generation of OpenWrt writes when it writes that option at all.
 
 ## 13. Known limitations, by design
 
@@ -570,3 +627,73 @@ and `factory-reset` (needs `--confirm ERASE`). Exit codes: `0` ok, `2` usage,
   physical re-enrolment.
 * `/api/config` and `/api/update` remain `501`. The vendor TOML and signed updates
   are M4; nothing in M3 depends on them.
+
+---
+
+## 14. What still blocks the cutover
+
+M1–M3 are wired correctly against each other now (§10.2). They are not wired into a
+shippable image. Before a device leaves a box with this stack on it, each of these has to
+be closed by its owner, and none of them is a code change that can be made defensively in
+this branch:
+
+1. **The manager and helper are not packaged, and nothing starts them.**
+   `make compilesquash` (Makefile:73-76) copies one binary — the Go collector — into
+   `OS/RootFS/usr/bin/goheishamon`; there is no target that installs
+   `manager/zig-out/bin/*`, and `OS/RootFS/etc/init.d/` has no entry for the manager
+   (`goheishamon` there is the collector's). Every path that reaches the manager from the
+   device is therefore unreachable on a flashed board. The one that is observable is
+   `usb_recovery.sh`: with no `$MANAGER_BIN` it now fails the run loudly (exit 6, reason in
+   the log) instead of reporting a successful recovery, but the flow it fails is the flow
+   that still has to be packaged. M4's manager-OTA owns the install and init script.
+2. **Nothing is imported from USB.** `process_settings` validates `settings.txt` and says
+   `NOT APPLIED`; `nextboot.sh.disabled` no longer copies it over the collector's
+   configuration either. Factory provisioning from a stick is not implemented — it needs
+   the manager's transaction so a bad file can be rolled back, which is also why it cannot
+   be a boot script.
+3. **The command channel's remaining door is the collector, not these scripts.**
+   `Readonly` is written and preserved by the manager and the reset, but
+   `src/taw2mqtt.go` does not enforce it: what gates `HandleOSCommand` is `EnableCommand`.
+   Pinning `EnableCommand = false` on every path these scripts own is defence in depth, not
+   the boundary. The boundary is either `EnableCommand=false` on the running daemon or
+   removing OSCommand at cutover, and both are owner-approved live changes
+   ([recovery-access.md](recovery-access.md) §Removal sequencing step 3).
+4. **The repo's TOML template still enables it.** `goheishamon.toml.sample:22` is
+   `EnableCommand=true`, and `testdata/config_full.json:24` is generated from that sample
+   ([compat-fixtures.md](compat-fixtures.md), `src/compat_config_test.go`). Changing either
+   is a Go-side fixture regeneration, so it is recorded here rather than done in a branch
+   about shell wiring. Whoever packages the factory image must not assemble it from this
+   sample as it stands.
+5. **A first change has no rollback baseline.** The transaction records
+   `previous=none` on a device's first network change, so the fallback is
+   `reverted-to-physical-setup` and not the configuration the device had. That is by design
+   (§3.1) — but a factory image that has never been configured has never had a known-good
+   either, so the first change on a new device is protected by the timeout, not by a
+   rollback. Shipping a baseline alongside the first boot, or documenting "the first change
+   cannot be undone, only abandoned", is a release decision.
+6. **The recovery access point cannot come up on this image.** `hostapd` is not installed
+   (`OS/RootFS/usr/sbin/` has `udhcpd` and `wpa_supplicant`, and the `hostapd-common`
+   package contributes only `/lib/netifd/hostapd.sh`), so `gh_recovery_ap.sh` refuses with
+   `hostapd-missing` — correctly, and only after it has checked. Adding the binary has to
+   be paid for out of the 512 KiB overlay (§12.1) before the gesture means anything, and
+   §12's other radio items (interface name, `iptables -m comment`, channel/`ieee80211n`
+   acceptance) are still open.
+7. **The listening services the cutover is supposed to replace are still there.**
+   `OS/RootFS/etc/config/uhttpd` listens on `0.0.0.0:80` and `:443`, and
+   `OS/RootFS/etc/config/dropbear` still has `PasswordAuth 'on'` and `RootPasswordAuth 'on'`.
+   `nextboot.sh` starts dropbear and enables uhttpd. The
+   factory reset removes credentials and authorized keys, but the image as packaged today
+   would boot with the legacy web listener and password SSH enabled, which is the opposite
+   of the removal contract's step 4.
+8. **Side switching is inert** (§12.9), so the physical A/B recovery the base image offered
+   is not currently available from the button handler on purpose. Until it is validated, a
+   device that cannot boot its active side needs the vendor's own recovery, which is why
+   the vendor instructions stay in the documentation even though the gesture exists.
+
+These blockers were written down while preparing the packaging branch that carries the
+fixes §10.2 now tests: `fix: never let the settings layer enable the legacy OSCommand
+channel`, `fix: target the collector configuration the daemons actually read`,
+`fix: power the USB port before probing it, and fail when nothing can import`,
+`fix: address the wireless station through the section that owns it`,
+`fix: make the unvalidated firmware side switch non-operational`, and
+`fix: stop first-boot provisioning from installing a stick's configuration`.
