@@ -1,0 +1,34 @@
+name: Zig Tests
+
+on:
+  push:
+    branches: [main, feat/zig-core]
+  pull_request:
+    branches: [main]
+
+jobs:
+  zig-test:
+    name: Zig Protocol Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_VER=0.16.0
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Run native tests
+        working-directory: zig
+        run: zig build test --summary all
+
+      - name: Cross-compile MIPS32r2 BE test binary
+        working-directory: zig
+        run: zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 test --summary all
