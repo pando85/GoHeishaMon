@@ -9,7 +9,9 @@
 #   ---------------------+--------+-------------------------------------------
 #   Reset short          | <1s    | Supervisor restart (/etc/init.d/goheishamon restart)
 #   WPS long             | >=5s   | Recovery AP (M3): witness + gh_recovery_ap.sh
-#   WPS+Reset long       | >=10s  | USB recovery mode (mount + validate)
+#   WPS+Reset long       | >=10s  | USB recovery (mount + validate); the LED answers
+#                        |        | "did the device change?" — green only for an import,
+#                        |        | yellow for a stick read with nothing applied (exit 7)
 #   All three long       | >=10s  | Firmware side switch — inert until validated (see
 #                        |        | FIRMWARE_SIDE_SWITCH_VALIDATED)
 #
@@ -289,6 +291,7 @@ WITNESS_SEQ_FILE="/tmp/gh-recovery-witness.seq"
 BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
 UPTIME_PROC="/proc/uptime"
 RECOVERY_AP_SCRIPT="/usr/bin/gh_recovery_ap.sh"
+USB_RECOVERY_SCRIPT="/usr/bin/usb_recovery.sh"
 
 uptime_ms() {
     _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
@@ -379,23 +382,37 @@ action_recovery_ap() {
 action_usb_recovery() {
     logger -t check_buttons "Gesture: WPS+Reset 10s — USB recovery mode"
     led_green
-    if [ -f /usr/bin/usb_recovery.sh ]; then
-        /usr/bin/usb_recovery.sh
-        _rc=$?
-        if [ "$_rc" -eq 0 ]; then
-            logger -t check_buttons "USB recovery completed successfully"
+    if [ ! -x "$USB_RECOVERY_SCRIPT" ]; then
+        logger -t check_buttons "ERROR: $USB_RECOVERY_SCRIPT not found or not executable"
+        led_red
+        sleep 2
+        led_off
+        return 1
+    fi
+    "$USB_RECOVERY_SCRIPT"
+    _rc=$?
+    # The LED is the operator's only feedback while holding buttons, so it has to answer the
+    # question they are actually asking — "did the device change?" — and not "did the script
+    # finish?". usb_recovery.sh distinguishes these and exits 7 for a stick it read and
+    # applied nothing from; showing that as the success blink would teach people that a
+    # settings.txt on a stick does something on this build, which it does not.
+    case "$_rc" in
+        0)
+            logger -t check_buttons "USB recovery imported a provisioning bundle: the device changed"
             led_blink led_green 3
-        else
+            ;;
+        7)
+            logger -t check_buttons "USB recovery applied nothing: the stick was validated only (yellow: read, not applied)"
+            led_blink led_yellow 3
+            ;;
+        *)
             logger -t check_buttons "USB recovery failed (exit $_rc)"
             led_red
             sleep 2
-        fi
-    else
-        logger -t check_buttons "ERROR: usb_recovery.sh not found"
-        led_red
-        sleep 2
-    fi
+            ;;
+    esac
     led_off
+    return "$_rc"
 }
 
 action_side_switch() {

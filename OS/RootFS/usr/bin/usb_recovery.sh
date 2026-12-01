@@ -6,11 +6,14 @@
 #
 # Design constraints (from docs/device-management.md):
 #   - Mount read-only with noexec,nodev,nosuid
+#   - Mount at a point this script owns and created, and never disturb a mount it did not
+#     make: /mnt/usb belongs to the vendor scripts, and a stick someone else mounted there
+#     is not this run's to read, remount writable, or take away
 #   - Validate expected file names, types, bounded sizes
 #   - No script execution from USB
 #   - Serialize mount ownership (lock)
 #   - Check every mount/unmount error
-#   - Explicit unmount on all paths
+#   - Explicit unmount on all paths, and only of the mount this invocation owns
 #   - Keep GPIO 11 power sequencing, and power the port *before* looking for the stick:
 #     the supply is off until this script turns it on, so an unpowered port and an absent
 #     stick are indistinguishable to a probe that runs first.
@@ -18,20 +21,42 @@
 #     port, then a fast exit) so the existing Go polling loop stops flooding.
 #
 # Exit codes:
-#   0 = success (valid USB content found and processed)
+#   0 = a provisioning bundle was imported: the device changed (see apply_bundle)
 #   1 = generic error
 #   2 = no USB device on the powered port, after the bounded probe
 #   3 = lock held by another process
-#   4 = mount failure
+#   4 = mount failure, including a mount point this run does not own
 #   5 = validation failure (bad files)
 #   6 = a bundle was found and not imported: it belongs to another device, or the manager
 #       that would import it is not installed (see apply_bundle)
+#   7 = the stick was read and nothing was applied: it held only a settings.txt, and this
+#       build does not import one (see process_settings). Not a success: the caller's LED
+#       and the boot log have to say so, because "recovery completed" for a file that was
+#       never read into the configuration is how a recovery procedure quietly stops working.
+#
+# Nothing in this file returns 0 for a stick that changed the device in no way.
 
 # --- Configuration ----------------------------------------------------------
 
 USB_DEV="/dev/sda1"
-USB_MOUNT="/mnt/usb"
+# A staging point of this script's own. /mnt/usb is the vendor path: usb_mount.sh,
+# specify_ssid_connect.sh, wifi_setting_check.sh and others read and mount there without any
+# of the checks in this file, so a run that accepted whatever was already mounted at that
+# shared name could be handed a stick (or a directory) by an unrelated script, could export
+# a recovery credential onto it, and could unmount it out from under that script on a path
+# where this run never mounted anything at all.
+USB_MOUNT="/mnt/gh-recovery"
 USB_LOCK="/var/lock/usb_recovery.lock"
+# What the kernel says is mounted where. /proc/mounts is the authoritative table and has the
+# VFS flags in its fourth field; `mount` is the fallback for a system without it.
+MOUNTS_FILE=/proc/mounts
+# Set by usb_mount: 1 only when this invocation either created the mount or adopted one it
+# can prove is the stick it came to read. Nothing is unmounted and nothing is remounted
+# writable unless this says so. See usb_umount and prepare_export_dir.
+USB_MOUNT_OWNED=0
+# Set when this run made the directory itself, which is the only case in which it removes it
+# again.
+USB_MOUNTPOINT_CREATED=0
 GPIO_USB_POWER=11
 
 # How long to wait for a stick to enumerate after the port is powered: USB_PROBE_TRIES
@@ -140,18 +165,74 @@ usb_power_off() {
     echo "$GPIO_USB_POWER" > /sys/class/gpio/unexport 2>/dev/null
 }
 
-# Mount USB read-only with security flags
+# What sits at $USB_MOUNT, as `source options`, or nothing when the directory is not a mount
+# point.
+#
+# The kernel's own table is used rather than the `mount` utility's formatting: the fourth
+# field of /proc/mounts is where the VFS flags (ro/rw, nodev, noexec, nosuid) actually live,
+# and it is the same file the kernel updates when a mount succeeds, so nothing a shell
+# wrapper prints can talk this script into believing a mount is read-only when it is not.
+usb_mount_state() {
+    if [ -r "$MOUNTS_FILE" ]; then
+        awk -v m="$USB_MOUNT" '$2 == m { print $1 " " $4; exit }' "$MOUNTS_FILE"
+        return 0
+    fi
+    _line=$(mount 2>/dev/null | grep " on ${USB_MOUNT} ")
+    if [ -z "$_line" ]; then
+        return 0
+    fi
+    _src=$(printf '%s' "$_line" | sed -e 's/^\([^ ]*\) on .*/\1/')
+    _opt=$(printf '%s' "$_line" | sed -e 's/.*(\([^)]*\)).*/\1/')
+    printf '%s %s\n' "$_src" "$_opt"
+}
+
+# Is `options` (the flag list from the mount table) safe for content from removable media,
+# and in the read/write state $2 asked for? Every flag has to be named: a filesystem that
+# silently ignored noexec would still have been mounted, and the point of mounting read-only
+# with those flags is not served by assuming they took effect.
+usb_mount_flags_ok() {
+    _opt=$1
+    _want=$2
+    for _f in "$_want" nodev noexec nosuid; do
+        case ",$_opt," in
+            *",$_f,"*) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Mount USB read-only with security flags, and take ownership of that mount.
+#
+# A mount already at the staging point is refused unless it can be shown to be *this*
+# stick: same source, same hardening flags, read-only. That is the leftover from a run that
+# was killed before its trap could unmount (SIGKILL runs no traps), and refusing outright
+# would wedge USB recovery until a reboot — so it is adopted, with ownership recorded so the
+# cleanup still unmounts it. Anything else — another device, a bind of a directory, a mount
+# without noexec, an entry the table does not describe — is not this run's, is not used, and
+# is not taken down.
 usb_mount() {
     if [ ! -d "$USB_MOUNT" ]; then
         if ! mkdir -p "$USB_MOUNT" 2>/dev/null; then
             log_msg "Failed to create mount point $USB_MOUNT"
             return 1
         fi
+        USB_MOUNTPOINT_CREATED=1
     fi
 
-    # Check if already mounted
-    if mount | grep -q "on ${USB_MOUNT} "; then
-        log_msg "USB already mounted at $USB_MOUNT"
+    _state=$(usb_mount_state)
+    if [ -n "$_state" ]; then
+        _src=${_state%% *}
+        _opt=${_state#* }
+        if [ "$_src" != "$USB_DEV" ] || ! usb_mount_flags_ok "$_opt" ro; then
+            # Deliberately no umount on this path, and no reuse: whatever is at that
+            # directory, some other actor put it there and may still be reading it.
+            log_msg "REJECT: something this run did not mount is at $USB_MOUNT; not using it, not unmounting it"
+            USB_MOUNT_OWNED=0
+            return 1
+        fi
+        log_msg "Adopting the mount already at $USB_MOUNT from $USB_DEV"
+        USB_MOUNT_OWNED=1
         return 0
     fi
 
@@ -163,26 +244,46 @@ usb_mount() {
             return 1
         fi
     fi
+    USB_MOUNT_OWNED=1
 
-    # Verify mount succeeded
-    if ! mount | grep -q "on ${USB_MOUNT} "; then
-        log_msg "Mount appeared to succeed but is not in mount table"
+    # Verify the mount the kernel actually has, not the exit status of the tool that asked
+    # for it: if the flags did not stick, this is the moment to take it back down and say no.
+    _state=$(usb_mount_state)
+    _src=${_state%% *}
+    _opt=${_state#* }
+    if [ -z "$_state" ] || [ "$_src" != "$USB_DEV" ] ||
+        ! usb_mount_flags_ok "$_opt" ro; then
+        log_msg "REJECT: the mount at $USB_MOUNT is not read-only and hardened as asked"
+        usb_umount
         return 1
     fi
 
     return 0
 }
 
-# Unmount USB with error checking (called via cleanup trap and release_lock)
+# Unmount USB with error checking (called via the cleanup trap on every way out).
+#
+# Two separate permissions, because the two operations destroy different things:
+#
+#   - Taking a mount down is only ever allowed for the mount this invocation owns. Without
+#     that rule a run that found no stick, or that was refused before mounting anything, would
+#     remove whatever the legacy scripts had mounted at a shared name and leave them reading
+#     an empty directory.
+#   - Removing a directory is allowed only when this run created it and nothing is mounted on
+#     it. A mount point that already existed is part of the image, not this run's business.
 usb_umount() {
-    if mount | grep -q "on ${USB_MOUNT} "; then
+    if [ "$USB_MOUNT_OWNED" = "1" ] && [ -n "$(usb_mount_state)" ]; then
         if ! umount "$USB_MOUNT" 2>/dev/null; then
             log_msg "WARNING: umount failed, trying lazy unmount"
             umount -l "$USB_MOUNT" 2>/dev/null
         fi
+        USB_MOUNT_OWNED=0
     fi
-    # Clean up mount point
-    rmdir "$USB_MOUNT" 2>/dev/null
+    if [ "$USB_MOUNTPOINT_CREATED" = "1" ] && [ -z "$(usb_mount_state)" ]; then
+        # rmdir only succeeds on an empty directory, so this can never take anything
+        # belonging to someone else out of the path.
+        rmdir "$USB_MOUNT" 2>/dev/null
+    fi
 }
 
 # Validate a file: exists, regular file, bounded size, no symlinks
@@ -453,11 +554,21 @@ run_manager() {
 # if it cannot be had, refuse before anything is destroyed. A re-enrolment that succeeds
 # and produces no recovery credential leaves a device with a new password nobody knows
 # and an access point nobody can join.
+#
+# Remounting a filesystem read-write is the one place where this script would be doing to
+# someone else's mount exactly what the ownership rule exists to prevent, so it checks the
+# rule first and re-checks the kernel's table afterwards: `rw` is only accepted if the
+# device is still the one it mounted and noexec/nodev/nosuid are still there.
 prepare_export_dir() {
-    if mount -o remount,rw,noexec,nodev,nosuid "$USB_MOUNT" 2>/dev/null; then
-        return 0
+    if [ "$USB_MOUNT_OWNED" != "1" ]; then
+        log_msg "REJECT: the mount at $USB_MOUNT is not this run's, so it will not be remounted writable"
+        return 1
     fi
-    if mount | grep -q "on $USB_MOUNT .*[(]rw"; then
+    mount -o remount,rw,noexec,nodev,nosuid "$USB_MOUNT" 2>/dev/null
+    _state=$(usb_mount_state)
+    _src=${_state%% *}
+    _opt=${_state#* }
+    if [ "$_src" = "$USB_DEV" ] && usb_mount_flags_ok "$_opt" rw; then
         return 0
     fi
     return 1
@@ -556,6 +667,10 @@ main() {
 
     process_settings
 
+    # Only an imported bundle is a recovery that happened. Everything else that gets this far
+    # was read, checked, and applied to nothing — and exit 0 here is what the button handler
+    # turns into a green LED and the boot log turns into "completed successfully".
+    _applied=0
     if [ -n "$BUNDLE_FILE" ]; then
         apply_bundle "$BUNDLE_FILE"
         _rc=$?
@@ -563,18 +678,22 @@ main() {
             log_msg "USB recovery failed: the bundle was not imported (exit $_rc)"
             exit 6
         fi
+        _applied=1
         log_msg "Bundle imported from $(basename "$BUNDLE_FILE")"
     fi
 
-    if [ "$SETTINGS_SEEN" -eq 1 ] && [ -z "$BUNDLE_FILE" ]; then
-        # Nothing on this stick was capable of reaching the device: the only importable
-        # artifact was the one this build does not import. Green means "the stick was read",
-        # and that is what is said.
-        log_msg "USB recovery finished having changed nothing: settings.txt is not imported by this build"
-        exit 0
+    if [ "$_applied" -ne 1 ]; then
+        # Nothing on this stick was capable of reaching the device: the only artifact it
+        # carried was the one this build does not import.
+        if [ "$SETTINGS_SEEN" -eq 1 ]; then
+            log_msg "USB recovery applied NOTHING: settings.txt was validated, and this build imports no configuration from USB"
+        else
+            log_msg "USB recovery applied NOTHING: the stick carried no importable bundle"
+        fi
+        exit 7
     fi
 
-    log_msg "USB recovery completed successfully"
+    log_msg "USB recovery completed: a provisioning bundle was imported"
     exit 0
 }
 

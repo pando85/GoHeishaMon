@@ -1752,10 +1752,163 @@ case_usb_apply_missing_manager() {
 # usb_recovery.sh: power sequencing, the bound, and what a run may claim
 # --------------------------------------------------------------------------
 
-# Stubs for driving main() as a whole. Nothing here reaches /dev, /sys or the mount
-# table: the lock is a directory in the scratch tree, the GPIO writes and the mount are
-# transcript lines, and the exit status comes from the subshell main() ran in — which is
-# also what makes the cleanup trap observable.
+case_usb_recovery_led() {
+    t_start "buttons: the USB gesture reports what happened to the device"
+    W=$WORK/usb_led
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1090,SC1091
+    . "$SCRIPTS/check_buttons.sh"
+    stub_core
+    LOG=$W/log
+    logger() {
+        if [ "$1" = "-t" ]; then
+            shift 2
+        fi
+        printf 'log %s\n' "$*" >>"$LOG"
+    }
+    led_red() { printf 'led_red\n' >>"$TX"; }
+    led_green() { printf 'led_green\n' >>"$TX"; }
+    led_yellow() { printf 'led_yellow\n' >>"$TX"; }
+    led_blue() { printf 'led_blue\n' >>"$TX"; }
+    led_off() { printf 'led_off\n' >>"$TX"; }
+    led_blink() { printf 'led_blink %s\n' "$1" >>"$TX"; }
+    sleep() { printf 'sleep %s\n' "$1" >>"$TX"; }
+
+    # The handler has to name the script through a variable, or there is no way to test the
+    # outcomes on a host without replacing a file under /usr/bin.
+    t_present "the recovery script is a variable" "$SCRIPTS/check_buttons.sh" \
+        'USB_RECOVERY_SCRIPT='
+    _hard=$(grep -n '^[[:space:]]*/usr/bin/usb_recovery.sh' "$SCRIPTS/check_buttons.sh" |
+        sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "and it is never invoked by a hardcoded path" "" "$_hard"
+
+    _fake=$W/fake-usb.sh
+    USB_RECOVERY_SCRIPT="$_fake"
+    fake_usb_exit() {
+        printf '#!/bin/sh\nexit %s\n' "$1" >"$_fake"
+        chmod 755 "$_fake"
+    }
+
+    # exit 0 — a bundle was imported: the device changed.
+    : >"$TX"
+    : >"$LOG"
+    fake_usb_exit 0
+    action_usb_recovery
+    t_eq "an imported bundle is a success" 0 "$?"
+    t_present "shown as the success blink" "$TX" "led_blink led_green"
+    t_absent "and not as a warning" "$TX" "led_yellow"
+    t_present "the log says the device changed" "$LOG" "imported a provisioning bundle"
+
+    # exit 7 — the stick was read and nothing was applied. This is the case the operator
+    # actually hits with a settings.txt on this build, and it used to be green.
+    : >"$TX"
+    : >"$LOG"
+    fake_usb_exit 7
+    action_usb_recovery
+    # The handler does not flatten this to success: exit 7 is how the log and any caller
+    # downstream distinguish "read the stick" from "changed the device". What has to change is
+    # the operator-facing signal, which used to be a green blink.
+    t_eq "the distinct code reaches the caller" 7 "$?"
+    t_present "it is shown in yellow: read, not applied" "$TX" "led_blink led_yellow"
+    t_absent "and never with the success blink" "$TX" "led_blink led_green"
+    t_absent "nor as a failure" "$TX" "led_red"
+    t_present "the log says the stick was validated only" "$LOG" "validated only"
+    t_absent "the operator is never told the recovery succeeded" "$LOG" "completed successfully"
+
+    # exit 2/4/6 — nothing on the stick reached the device.
+    for _code in 2 4 5 6; do
+        : >"$TX"
+        : >"$LOG"
+        fake_usb_exit $_code
+        action_usb_recovery
+        _rc=$?
+        t_eq "exit $_code is passed on as a failure" "$_code" "$_rc"
+        t_present "and shown in red" "$TX" "led_red"
+        t_absent "never as success" "$TX" "led_blink led_green"
+        t_present "the log carries the code" "$LOG" "exit $_code"
+    done
+
+    # The handler must not claim anything about a script that is not there: on this image
+    # usb_recovery.sh is in RootFS but the manager it needs is not, so both the missing-file
+    # and the missing-importer outcomes have to be visible.
+    : >"$TX"
+    : >"$LOG"
+    USB_RECOVERY_SCRIPT=$W/not-installed.sh
+    action_usb_recovery
+    t_eq "a missing recovery script is a failure" 1 "$?"
+    t_present "named as such in the log" "$LOG" "not found or not executable"
+    t_present "and shown in red" "$TX" "led_red"
+
+    # The exit codes the handler branches on must be the ones the script documents, or the
+    # two files drift apart exactly as the path constants did.
+    _documented=$(grep -oE '^#[[:space:]]+[0-9]+ =' "$SCRIPTS/usb_recovery.sh" |
+        grep -oE '[0-9]+')
+    t_eq "the header table lists 0 through 7" "0 1 2 3 4 5 6 7" \
+        "$(printf '%s\n' $_documented | sort -un | paste -sd' ' -)"
+    _undocumented=""
+    for _c in $(grep -nE 'exit [0-9]+' "$SCRIPTS/usb_recovery.sh" |
+        grep -v '^[0-9]*:[[:space:]]*#' | grep -oE 'exit [0-9]+' | awk '{print $2}' |
+        sort -un); do
+        if printf '%s\n' "$_documented" | grep -qx "$_c"; then
+            t_ok "exit $_c is documented and handled"
+        else
+            _undocumented="$_undocumented $_c"
+        fi
+    done
+    t_eq "nothing exits with a code the header does not document" "" "$_undocumented"
+    _branches=$(grep -oE '^[[:space:]]+[0-9]+\)' "$SCRIPTS/check_buttons.sh" | grep -oE '[0-9]+')
+    for _c in 0 7; do
+        if printf '%s\n' "$_branches" | grep -qx "$_c"; then
+            t_ok "the handler branches on exit $_c by name"
+        else
+            t_bad "the handler does not branch on exit $_c" ""
+        fi
+    done
+}
+
+# Stubs for driving main() as a whole. Nothing here reaches /dev, /sys or the real mount
+# table: the lock is a directory in the scratch tree, the GPIO writes are transcript lines,
+# and the mount is a model — a file with /proc/mounts' columns plus a directory whose contents
+# appear when it says something is mounted and disappear when it says it is not. That is what
+# lets the real usb_mount and usb_umount run here, because which mount this invocation owns is
+# the thing that has to be tested, and overriding them would test nothing.
+fake_mount_add() {
+    printf '%s %s %s %s 0 0\n' "$1" "$2" "$3" "$4" >>"$MOUNTS_FILE"
+}
+
+fake_mount_remove() {
+    _keep=$(awk -v m="$1" '$2 != m' "$MOUNTS_FILE" 2>/dev/null)
+    if [ -n "$_keep" ]; then
+        printf '%s\n' "$_keep" >"$MOUNTS_FILE"
+    else
+        : >"$MOUNTS_FILE"
+    fi
+}
+
+# What the fake kernel has at a path, as `source options`.
+fake_mount_at() {
+    awk -v m="$1" '$2 == m { print $1 " " $4; exit }' "$MOUNTS_FILE"
+}
+
+# Puts a file on the stick. It becomes visible only once the stick is mounted.
+stick_put() {
+    _f=$1
+    shift
+    mkdir -p "$STICK"
+    printf '%s\n' "$@" >"$STICK/$_f"
+}
+
+# Tells the presence probe that a stick is there. The probe's own bound and its ordering
+# against the power are tested by case_usb_power_order with the real function; a host test
+# cannot make a block device appear.
+stick_present() {
+    check_usb_present() {
+        printf 'check_usb_present\n' >>"$TX"
+        return 0
+    }
+}
+
 usb_run_setup() {
     W=$1
     shift
@@ -1763,22 +1916,111 @@ usb_run_setup() {
     TX=$W/uci
     # shellcheck disable=SC1090,SC1091
     . "$SCRIPTS/usb_recovery.sh"
-    USB_MOUNT=$W/usb
+    USB_MOUNT=$W/mnt/gh-recovery
     USB_LOCK=$W/lock
-    USB_DEV=$W/no-such-device
+    USB_DEV=$W/stick-dev
+    MOUNTS_FILE=$W/mounts
+    STICK=$W/stickfs
     IDENTITY_DIR=$W/identity
     MANAGER_BIN=$W/bin/no-manager
     ENROLL_OUT=$W/enroll.out
     WITNESS_FILE=$W/witness
     WITNESS_SEQ_FILE=$W/seq
-    mkdir -p "$W/usb" "$W/identity" "$W/bin"
+    mkdir -p "$W/identity" "$W/bin" "$STICK"
+    : >"$MOUNTS_FILE"
     printf '%s\n' "$DEV_ID" >"$W/identity/device-id"
     stub_core
     log_msg() { printf 'log %s\n' "$1" >>"$TX"; }
     usb_power_on() { printf 'usb_power_on\n' >>"$TX"; }
     usb_power_off() { printf 'usb_power_off\n' >>"$TX"; }
-    usb_umount() { printf 'usb_umount\n' >>"$TX"; }
     sleep() { printf 'sleep %s\n' "$1" >>"$TX"; }
+    # A model of mount(8), not a stub: the whole point of the ownership rules is what the
+    # kernel's table says after a mount or a remount, so `mount` and `umount` update a fake
+    # /proc/mounts and move the stick's contents in and out of the mount point the way a real
+    # mount hides and restores a directory. That lets the real usb_mount, usb_umount and
+    # prepare_export_dir run here.
+    mount() {
+        printf 'mount %s\n' "$*" >>"$TX"
+        if [ -n "${MOUNT_RC:-}" ]; then
+            return "$MOUNT_RC"
+        fi
+        _all="$*"
+        _dev=""
+        _mp=""
+        _skip=""
+        for _a in "$@"; do
+            if [ -n "$_skip" ]; then
+                _skip=""
+                continue
+            fi
+            case "$_a" in
+                -o | -t)
+                    _skip=1
+                    continue
+                    ;;
+                -*) continue ;;
+            esac
+            if [ -z "$_dev" ]; then _dev="$_a"; fi
+            _mp="$_a"
+        done
+        if [ "$_dev" = "$_mp" ]; then
+            # One operand only: mounting by mount point, or a remount. The device is whatever
+            # the table already has there.
+            _dev=$(fake_mount_at "$_mp" | cut -d' ' -f1)
+        fi
+        [ -n "$_dev" ] || _dev=$USB_DEV
+        _opts=ro,noexec,nodev,nosuid
+        case "$_all" in
+            *remount,rw*) _opts=rw,noexec,nodev,nosuid ;;
+            *remount,ro*) _opts=ro,noexec,nodev,nosuid ;;
+        esac
+        # MOUNT_OPTS makes the fake kernel ignore what was asked for: the case where a
+        # filesystem accepts the mount and not the flags.
+        if [ -n "${MOUNT_OPTS:-}" ]; then
+            _opts=$MOUNT_OPTS
+        fi
+        case "$_all" in
+            *remount*)
+                fake_mount_remove "$_mp"
+                fake_mount_add "$_dev" "$_mp" vfat "$_opts"
+                return 0
+                ;;
+        esac
+        fake_mount_remove "$_mp"
+        fake_mount_add "$_dev" "$_mp" vfat "$_opts"
+        mkdir -p "$_mp" || return 1
+        if [ -d "$STICK" ]; then
+            mv "$STICK"/* "$_mp"/ 2>/dev/null
+        fi
+        return 0
+    }
+    umount() {
+        printf 'umount %s\n' "$*" >>"$TX"
+        if [ -n "${UMOUNT_RC:-}" ]; then
+            return "$UMOUNT_RC"
+        fi
+        _mp=""
+        for _a in "$@"; do
+            case "$_a" in
+                -*) continue ;;
+            esac
+            _mp="$_a"
+        done
+        # A tripwire for the one mistake that would matter on a build host: unmounting a path
+        # this case did not create.
+        case "$_mp" in
+            "$W"/*) ;;
+            *)
+                printf 'DANGER umount-outside %s\n' "$_mp" >>"$TX"
+                return 1
+                ;;
+        esac
+        fake_mount_remove "$_mp"
+        mkdir -p "$STICK"
+        mv "$_mp"/* "$STICK"/ 2>/dev/null
+        rm -rf "$_mp"
+        return 0
+    }
     : >"$TX"
 }
 
@@ -1802,7 +2044,7 @@ case_usb_power_order() {
     else
         t_bad "the probe ran before the port was powered" "power=$_p first-sleep=$_s"
     fi
-    t_absent "an absent stick is never mounted" "$TX" "usb_mount"
+    t_absent "an absent stick is never mounted" "$TX" "mount -t vfat"
     t_present "the log says which case it was" "$TX" "no device on the powered port"
 }
 
@@ -1811,8 +2053,8 @@ case_usb_cleanup() {
     usb_run_setup "$WORK/usb_mountfail"
     # A stick that is there: the probe is told so, and the mount then fails, which is the
     # earliest path that leaves the port powered and the lock held.
-    check_usb_present() { printf 'check_usb_present\n' >>"$TX"; return 0; }
-    usb_mount() { printf 'usb_mount\n' >>"$TX"; return 1; }
+    stick_present
+    MOUNT_RC=1
     ( main )
     _rc=$?
     t_eq "a mount failure is exit 4" 4 "$_rc"
@@ -1824,7 +2066,9 @@ case_usb_cleanup() {
         t_bad "the probe ran before the port was powered" "power=$_p probe=$_c"
     fi
     t_present "the trap turned the port back off" "$TX" "usb_power_off"
+    t_absent "and a mount it never made is not taken down" "$TX" "umount "
     t_not_exists "and the lock directory is gone" "$W/lock"
+    t_not_exists "with the mount point removed again, since this run made it" "$W/mnt/gh-recovery"
 }
 
 case_usb_import_cannot_happen() {
@@ -1832,43 +2076,173 @@ case_usb_import_cannot_happen() {
     usb_run_setup "$WORK/usb_nomgr"
     # The manager is not installed — which is the state of this image today. The stick and
     # its bundle are otherwise perfect, so the only thing missing is the importer.
-    check_usb_present() { return 0; }
-    usb_mount() {
-        printf 'usb_mount\n' >>"$TX"
-        bundle_write "$USB_MOUNT/ghm-bundle.txt" 'ghm-bundle v=2' 'hostname=ghm-test' \
-            "device=$DEV_ID" "admin_password=$DEV_PW"
-        return 0
-    }
+    stick_present
+    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'hostname=ghm-test' "device=$DEV_ID" \
+        "admin_password=$DEV_PW"
     ( main )
     _rc=$?
     t_eq "the run fails" 6 "$_rc"
     t_present "the log names the missing manager" "$TX" "not installed"
-    t_present "and says nothing was imported" "$TX" "was not imported"
-    t_absent "the run never claims success" "$TX" "completed successfully"
+    t_present "and says nothing was imported" "$TX" "nothing was imported"
+    t_present "the summary calls it a failure, not a completion" "$TX" "the bundle was not imported"
+    t_absent "the run never claims success" "$TX" "completed"
     t_not_exists "no witness was written for an import that did not run" "$W/witness"
+    t_present "the mount it did make is taken down" "$TX" "umount "
     t_present "cleanup still happened" "$TX" "usb_power_off"
 }
 
 case_usb_settings_not_applied() {
-    t_start "usb: a settings.txt stick says out loud that nothing was applied"
+    t_start "usb: a settings.txt stick is a run that applied nothing, and exits as one"
     usb_run_setup "$WORK/usb_settings"
-    check_usb_present() { return 0; }
-    usb_mount() {
-        printf 'usb_mount\n' >>"$TX"
-        printf 'SSID=GHM-Lab\nKEY=A-Secret-Passphrase-1\n' >"$USB_MOUNT/settings.txt"
-        return 0
-    }
+    stick_present
+    stick_put settings.txt 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1'
     ( main )
     _rc=$?
-    t_eq "a read-only, import-less run is still a completed read" 0 "$_rc"
+    # The number is the whole point: check_buttons.sh and nextboot.sh branch on it, and an
+    # exit 0 here is what used to be reported to the operator as a completed recovery.
+    t_eq "a stick that changed nothing is not reported as success" 7 "$_rc"
     t_present "the log says the file was not applied" "$TX" "settings.txt NOT APPLIED"
-    t_present "and the summary says nothing changed" "$TX" "having changed nothing"
-    t_absent "it never claims the recovery succeeded" "$TX" "completed successfully"
-    # The stick's passphrase must not have made it out of the mount point at all —
-    # which is exactly what an "import" that was never implemented used to promise.
+    t_present "and the summary says nothing was applied" "$TX" "applied NOTHING"
+    t_absent "it never claims the recovery succeeded" "$TX" "completed"
+    t_present "the mount this run made is taken down" "$TX" "umount "
+    # The stick's passphrase must not have made it out of the stick at all — which is exactly
+    # what an "import" that was never implemented used to promise.
     _hits=$(grep -rl 'A-Secret-Passphrase-1' "$W" 2>/dev/null | sed -e "s#$W/##" | sort |
         tr '\n' ' ')
-    t_eq "it survives only on the stick" "usb/settings.txt " "$_hits"
+    t_eq "it survives only on the stick" "stickfs/settings.txt " "$_hits"
+}
+
+case_usb_bundle_applied() {
+    t_start "usb: exit 0 means an actually imported bundle, not a validated one"
+    usb_run_setup "$WORK/usb_enrol"
+    stick_present
+    MANAGER_BIN=$W/bin/manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "enroll: ok"' \
+        >"$W/bin/manager"
+    chmod 755 "$W/bin/manager"
+    GHM_TX=$W/uci
+    export GHM_TX
+    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'intent=enrol' "device=$DEV_ID" \
+        'hostname=ghm-test' \
+        'ssh_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm ghm@laptop'
+    ( main )
+    _rc=$?
+    t_eq "a bundle the manager accepted is success" 0 "$_rc"
+    t_present "the manager was asked to import it" "$TX" "manager enroll --bundle"
+    t_present "the log names the file it imported" "$TX" "Bundle imported from ghm-bundle.txt"
+    t_present "and says the device changed" "$TX" "a provisioning bundle was imported"
+    _n=$(grep -c '^mount -o remount' "$TX")
+    t_eq "an enrol bundle never needs a writable stick" 0 "$_n"
+    t_present "cleanup unmounted the stick" "$TX" "umount "
+}
+
+# --------------------------------------------------------------------------
+# usb_recovery.sh: mount ownership
+#
+# /mnt/usb was the shared name: the vendor scripts (usb_mount.sh, usbupd.sh,
+# specify_ssid_connect.sh) mount there with none of the checks in usb_recovery.sh, so a run
+# that accepted whatever was already mounted could read a stick it never validated, export a
+# recovery credential onto somebody else's filesystem, and unmount it out from under them on a
+# path where it had mounted nothing. These cases drive the real usb_mount, usb_umount and
+# prepare_export_dir against a modelled mount table.
+# --------------------------------------------------------------------------
+
+case_usb_foreign_mount() {
+    t_start "usb: a mount this run did not make is neither used nor taken down"
+    usb_run_setup "$WORK/usb_foreign"
+    stick_present
+    # Something else already has this directory mounted, from another device, read-write.
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    printf 'someone else\n' >"$_mp/settings.txt"
+    fake_mount_add /dev/sdb1 "$_mp" vfat rw,nodiratime
+
+    ( main )
+    _rc=$?
+    t_eq "the run refuses rather than reading it" 4 "$_rc"
+    t_present "and says the mount is not this run's" "$TX" "not using it, not unmounting it"
+    t_absent "it never asks the kernel to unmount it" "$TX" "umount "
+    t_present "the foreign entry is still in the table" "$MOUNTS_FILE" "/dev/sdb1"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and nothing else was remounted in its place" "/dev/sdb1 rw,nodiratime" "$_line"
+    _hits=$(grep -rl 'someone else' "$W" 2>/dev/null | wc -l | tr -d ' ')
+    t_eq "the foreign content was not moved or deleted" 1 "$_hits"
+    t_absent "nothing was read off it" "$TX" "settings.txt NOT APPLIED"
+    t_present "the port is still powered back off" "$TX" "usb_power_off"
+}
+
+case_usb_adopt_leftover() {
+    t_start "usb: the leftovers of a killed run are adopted, read, then taken down"
+    usb_run_setup "$WORK/usb_adopt"
+    stick_present
+    # A run that was killed before its EXIT trap (SIGKILL runs no traps) leaves the stick
+    # mounted by the device this script would have mounted, read-only and hardened. Refusing
+    # here would wedge USB recovery until a reboot, so it is adopted — and ownership recorded,
+    # which is what makes the cleanup allowed to unmount it.
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    printf '%s\n' 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1' >"$_mp/settings.txt"
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,loop
+
+    ( main )
+    _rc=$?
+    t_eq "the stick is read and nothing is applied" 7 "$_rc"
+    t_present "the log says the mount was adopted, not assumed" "$TX" "Adopting the mount"
+    t_present "settings.txt was seen on it" "$TX" "settings.txt NOT APPLIED"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and the trap took it down again" "" "$_line"
+}
+
+case_usb_unhardened_mount() {
+    t_start "usb: a mount that did not take the hardening flags is not kept"
+    usb_run_setup "$WORK/usb_hard"
+    stick_present
+    stick_put settings.txt 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1'
+    # The filesystem is accepted and the flags are not: exactly the case where trusting the
+    # exit status of mount(8) would let executable, device-bearing, writable media into a
+    # read-only, noexec pipeline.
+    MOUNT_OPTS=rw
+
+    ( main )
+    _rc=$?
+    t_eq "the run fails rather than reading it" 4 "$_rc"
+    t_present "the log says the mount is not hardened as asked" "$TX" "not read-only and hardened"
+    t_present "and it unmounts the mount it did make" "$TX" "umount "
+    _line=$(fake_mount_at "$W/mnt/gh-recovery")
+    t_eq "leaving nothing mounted behind it" "" "$_line"
+    t_absent "the stick's contents were never processed" "$TX" "settings.txt NOT APPLIED"
+}
+
+case_export_needs_owned_mount() {
+    t_start "usb: the handout remount only ever touches this run's mount"
+    usb_run_setup "$WORK/usb_export"
+    _mp=$W/mnt/gh-recovery
+    mkdir -p "$_mp"
+    fake_mount_add /dev/sdb1 "$_mp" vfat ro,noexec,nodev,nosuid
+
+    # A mount this run did not make, however well hardened, is not its to make writable.
+    USB_MOUNT_OWNED=0
+    prepare_export_dir
+    t_eq "remounting it read-write is refused" 1 "$?"
+    t_absent "and no remount is even attempted" "$TX" "mount -o remount"
+
+    # Now the same mount, adopted by this run because the source and flags match.
+    fake_mount_remove "$_mp"
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid
+    USB_MOUNT_OWNED=1
+    prepare_export_dir
+    t_eq "an owned mount is made writable for the handout" 0 "$?"
+    t_present "with the hardening flags kept in the request" "$TX" "remount,rw,noexec,nodev,nosuid"
+    _line=$(fake_mount_at "$_mp")
+    t_eq "and the table now says read-write" "$USB_DEV rw,noexec,nodev,nosuid" "$_line"
+
+    # And a remount the kernel accepted without the flags is not believed.
+    fake_mount_remove "$_mp"
+    fake_mount_add "$USB_DEV" "$_mp" vfat rw
+    MOUNT_OPTS=rw
+    USB_MOUNT_OWNED=1
+    prepare_export_dir
+    t_eq "a writable mount without noexec is refused" 1 "$?"
 }
 
 case_layout_nextboot_imports_nothing() {
@@ -1883,15 +2257,61 @@ case_layout_nextboot_imports_nothing() {
         grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
     t_eq "and neither is the collector's configuration" "" "$_writes"
     t_present "the stick is handed to the hardened reader" "$_nb" "/usr/bin/usb_recovery.sh"
-    t_present "and its exit status is reported" "$_nb" "USB recovery did not complete"
-    t_present "a completed run still says nothing was imported" "$_nb" \
-        "imports no configuration"
-    # The unmount stays: without usb_recovery.sh installed, nothing else would drop the
-    # stick, and the legacy scripts in the base image read /mnt/usb without checking it.
-    t_present "the fallback unmount is still there" "$_nb" "umount /mnt/usb"
+    # The log line has to carry the difference between a bundle that was imported and a stick
+    # that was only validated, because this run is the one nobody is watching with buttons in
+    # hand; a person reading the boot log later is deciding whether the device is configured.
+    t_present "an applied bundle is reported as applied" "$_nb" "was imported and applied"
+    t_present "and a validated-only stick is reported as that" "$_nb" "validated only"
+    _success_words=$(grep -n 'recovery completed\|completed successfully' "$_nb" |
+        grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "nothing in the file says a run completed without saying what it did" "" \
+        "$_success_words"
+    # Not one line of unmounting: the fallback this file used to keep was `umount /mnt/usb`
+    # whenever anything happened to be mounted there, which is a boot script taking down a
+    # filesystem it never mounted and that the vendor scripts may still be reading.
+    _umount=$(grep -n 'umount' "$_nb" | grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' |
+        tr '\n' ' ')
+    t_eq "it unmounts nothing itself" "" "$_umount"
     _cmd=$(grep -n 'EnableCommand' "$_nb" |
         grep -vE '^[0-9]+:[[:space:]]*#' | sed -e 's/:.*//' | tr '\n' ' ')
     t_eq "the command channel is named nowhere outside a comment" "" "$_cmd"
+}
+
+case_layout_mount_is_private() {
+    t_start "layout: USB recovery stages at a mount point of its own"
+    # The shared name is what makes a mount dangerous: other scripts in the image mount
+    # removable media at /mnt/usb with none of the checks in usb_recovery.sh, so a run that
+    # used that name could read content it never validated, write a recovery credential onto
+    # somebody else's filesystem, or take their mount away.
+    _usb=$SCRIPTS/usb_recovery.sh
+    _assign=$(grep -n '^[[:space:]]*USB_MOUNT=' "$_usb" | wc -l | tr -d ' ')
+    t_eq "the staging point is assigned exactly once" 1 "$_assign"
+    _val=$(grep -m1 '^[[:space:]]*USB_MOUNT=' "$_usb" | cut -d= -f2- | tr -d '"')
+    t_eq "and it is not the vendor path" "/mnt/gh-recovery" "$_val"
+    _vendor=$(grep -n '^[^#]*"/mnt/usb"' "$_usb" | sed -e 's/:.*//' | tr '\n' ' ')
+    t_eq "usb_recovery.sh never names the vendor path outside a comment" "" "$_vendor"
+    # Ownership is what gates the two destructive actions, so both must ask it. The behaviour
+    # itself is tested by case_usb_foreign_mount and case_export_needs_owned_mount; this only
+    # stops a later edit from dropping the check without a test noticing.
+    for _fn in usb_umount prepare_export_dir; do
+        _body=$(sed -n "/^$_fn()/,/^}/p" "$_usb")
+        if printf '%s' "$_body" | grep -qF 'USB_MOUNT_OWNED'; then
+            t_ok "$_fn is gated on mount ownership"
+        else
+            t_bad "$_fn no longer asks who owns the mount" \
+                "extracted $(printf '%s\n' "$_body" | wc -l | tr -d ' ') lines"
+        fi
+    done
+    # And the mount is believed only from the kernel's own table, never from the exit status
+    # of the tool that asked for it.
+    t_present "the table it reads is the kernel's" "$_usb" "MOUNTS_FILE=/proc/mounts"
+    _checks=$(grep -c 'usb_mount_state' "$_usb")
+    if [ "$_checks" -ge 5 ]; then
+        t_ok "mount state is re-checked, not assumed ($_checks uses)"
+    else
+        t_bad "mount state is checked once at most" "uses=$_checks"
+    fi
+    t_present "flags are verified, not trusted" "$_usb" "usb_mount_flags_ok"
 }
 
 # --------------------------------------------------------------------------
@@ -2456,6 +2876,7 @@ run_case case_reset_only_managed_keys
 run_case case_reset_missing_files
 run_case case_buttons_witness
 run_case case_buttons_side_switch_inert
+run_case case_usb_recovery_led
 run_case case_usb_bundle
 run_case case_usb_apply
 run_case case_usb_apply_missing_manager
@@ -2463,11 +2884,17 @@ run_case case_usb_power_order
 run_case case_usb_cleanup
 run_case case_usb_import_cannot_happen
 run_case case_usb_settings_not_applied
+run_case case_usb_bundle_applied
+run_case case_usb_foreign_mount
+run_case case_usb_adopt_leftover
+run_case case_usb_unhardened_mount
+run_case case_export_needs_owned_mount
 run_case case_executed_guard
 run_case case_layout_collector_config
 run_case case_layout_reset_artifact
 run_case case_layout_wifi_sections
 run_case case_layout_nextboot_imports_nothing
+run_case case_layout_mount_is_private
 run_case case_reset_strips_every_section
 
 PASS=$(grep -c '^P$' "$COUNTS")
