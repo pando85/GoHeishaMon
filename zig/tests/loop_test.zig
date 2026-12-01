@@ -49,6 +49,8 @@ const Port = struct {
     /// The reason a refused open reports, so the loop's log line can be tested with a
     /// name that is not the fallback.
     open_error: serial.OpenError = error.OpenFailed,
+    /// What the transport says behind that reason.
+    open_detail: []const u8 = "",
     fail_read: bool = false,
     /// Caps each read at this many bytes (0 = no cap). A real tty whose peer wrote a frame
     /// in pieces hands them over one byte at a time, which is the case that turns one
@@ -66,6 +68,7 @@ const Port = struct {
         self.flushes = 0;
         self.refuse_open = false;
         self.open_error = error.OpenFailed;
+        self.open_detail = "";
         self.fail_read = false;
         self.read_limit = 0;
     }
@@ -114,7 +117,13 @@ const Port = struct {
     }
 
     fn opener(self: *Port) serial.Opener {
-        return .{ .ptr = @ptrCast(self), .open = openFn };
+        return .{ .ptr = @ptrCast(self), .open = openFn, .detail = detailFn };
+    }
+
+    /// Stands in for `serial_posix.Detail`: the syscall's own words beside the cause.
+    fn detailFn(ptr: *anyopaque) []const u8 {
+        const self: *Port = @ptrCast(@alignCast(ptr));
+        return self.open_detail;
     }
 
     fn openFn(ptr: *anyopaque) serial.OpenError!serial.Transport {
@@ -531,9 +540,10 @@ test "a port that will not reopen names the reason, once per attempt" {
     var h = try harnessFor(.{ .poll_ms = 1_000 });
     h.port.refuse_open = true;
     h.port.open_error = error.NoDevice;
+    h.port.open_detail = "open:NXIO";
 
     _ = h.lp.step();
-    try testing.expect(h.logged("serial reopen failed: NoDevice"));
+    try testing.expect(h.logged("serial reopen failed: NoDevice open:NXIO"));
     // The pending flag is consumed with the line, so the rate of lines is the rate of
     // attempts, which the reopen backoff decides: a USB adapter that was pulled out
     // produces one line at 1 s, one at 3 s, one at 7 s, then one every 30 s. A loop that

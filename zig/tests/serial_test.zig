@@ -618,12 +618,34 @@ const PtyOpener = struct {
         if (self.device) |*d| d.close();
         self.device = null;
         if (self.fail or self.pty.master < 0) return serial.OpenError.OpenFailed;
-        const dev = serial_posix.Device.open(self.pty.slavePath(), .{}) catch
+        const dev = serial_posix.Device.openSimple(self.pty.slavePath(), .{}) catch
             return serial.OpenError.OpenFailed;
         self.device = dev;
         return self.device.?.transport();
     }
 };
+
+test "a failed open says which call failed and what the kernel answered" {
+    // The whole point of `Detail`: `OpenFailed` on its own asks the operator to guess,
+    // and the two failures below look identical from the error set alone on a target
+    // whose std does not name the errno.
+    var d: serial_posix.Detail = .{};
+    const gone = serial_posix.Device.openDetail("/dev/no-such-uart-ghm-test", .{}, &d);
+    if (gone) |_| return error.UnexpectedOpen else |err| {
+        try std.testing.expectEqual(serial.OpenError.NoDevice, err);
+        try std.testing.expectEqualStrings("open:NOENT", d.slice());
+    }
+
+    // A real file that is not a tty: the open succeeds, the termios call is what fails,
+    // and the log has to say so. Which name appears depends on how std reports ENOTTY
+    // for the target, so only the stage is asserted here.
+    var d2: serial_posix.Detail = .{};
+    const wrong = serial_posix.Device.openDetail("/dev/null", .{}, &d2);
+    if (wrong) |_| return error.UnexpectedOpen else |err| {
+        try std.testing.expectEqual(serial.OpenError.Termios, err);
+        try std.testing.expect(std.mem.startsWith(u8, d2.slice(), "tcgetattr:"));
+    }
+}
 
 test "pty: frames received over a real tty device" {
     if (!cfg.pty_tests) return; // cross targets cannot emulate tty ioctls

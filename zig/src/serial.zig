@@ -77,6 +77,11 @@ pub const Transport = struct {
 pub const Opener = struct {
     ptr: *anyopaque,
     open: *const fn (ptr: *anyopaque) OpenError!Transport,
+    /// What the syscall said, in its own words: "open:NXIO", "tcsetattr:InvalidArgument".
+    /// `OpenError` is a small set of causes an operator can act on, which is the right
+    /// granularity for a log line most of the time and the wrong one when a port fails for
+    /// a reason nobody predicted. Empty or null means the opener has nothing to add.
+    detail: ?*const fn (ptr: *anyopaque) []const u8 = null,
 };
 
 pub const Kind = enum { data, optional, unknown };
@@ -157,6 +162,8 @@ pub const Link = struct {
     /// per widening interval: 1 s, 2 s, 4 s … 30 s.
     open_fail_pending: bool = false,
     last_open_error: ?OpenError = null,
+    /// The opener's own words about the failed attempt, valid until the next one.
+    open_detail: []const u8 = "",
     /// Last log-worthy write failure, for the daemon's bounded logging.
     last_reason: ?LossReason = null,
 
@@ -189,6 +196,7 @@ pub const Link = struct {
             self.reopen_delay_ms = @min(self.reopen_delay_ms * 2, self.opts.reopen_max_ms);
             self.stats.open_failures += 1;
             self.last_open_error = err;
+            self.open_detail = if (self.opener.detail) |f| f(self.opener.ptr) else "";
             self.open_fail_pending = true;
             return false;
         };
@@ -198,6 +206,7 @@ pub const Link = struct {
         self.opened_pending = true;
         self.open_fail_pending = false;
         self.last_open_error = null;
+        self.open_detail = "";
         return true;
     }
 

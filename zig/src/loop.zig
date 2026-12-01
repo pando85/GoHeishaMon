@@ -325,7 +325,14 @@ pub const Loop = struct {
             // widening interval rather than once per second: a port that is gone is a
             // state to watch, not a stream to drown in.
             const why = self.link.last_open_error orelse serial.OpenError.OpenFailed;
-            self.logf(.warn, "serial reopen failed: {s}", .{@errorName(why)});
+            if (self.link.open_detail.len == 0) {
+                self.logf(.warn, "serial reopen failed: {s}", .{@errorName(why)});
+            } else {
+                self.logf(.warn, "serial reopen failed: {s} {s}", .{
+                    @errorName(why),
+                    self.link.open_detail,
+                });
+            }
         }
     }
 
