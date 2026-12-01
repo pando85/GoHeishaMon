@@ -108,7 +108,50 @@ pub fn build(b: *std.Build) void {
             test_cfg,
         );
 
-        _ = secure_module;
+        // The daemon is the only thing that needs both the broker transport and
+        // the MQTT session, so it is built after them and only when they exist.
+        const daemon_module = b.createModule(.{
+            .root_source_file = b.path("src/daemon.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        daemon_module.addImport("protocol", protocol_module);
+        daemon_module.addImport("net", net_module);
+        daemon_module.addImport("secure", secure_module);
+
+        const main_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        main_module.addImport("protocol", protocol_module);
+        main_module.addImport("net", net_module);
+        main_module.addImport("secure", secure_module);
+        main_module.addImport("daemon", daemon_module);
+
+        const daemon = b.addExecutable(.{
+            .name = "goheishamon-zig",
+            .root_module = main_module,
+        });
+        const install_daemon = b.addInstallArtifact(daemon, .{});
+        b.getInstallStep().dependOn(&install_daemon.step);
+
+        // `zig build daemon-size` prints the sizes the roadmap asks about, because
+        // "does it fit in the overlay" is the only question the binary has to
+        // answer that a source tree cannot.
+        const size_step = b.step("daemon-size", "Report the daemon binary size, packed and not");
+        const size_run = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            "f=$(find .zig-cache -name goheishamon-zig -type f | head -1); " ++
+                "ls -l \"$f\"; upx -q \"$f\" >/dev/null 2>&1; ls -l \"$f\"",
+        });
+        size_run.step.dependOn(&install_daemon.step);
+        size_step.dependOn(&size_run.step);
+
+        addDaemonTests(b, target, optimize, net_module, protocol_module, daemon_module, secure_module, test_step);
     }
 }
 
@@ -230,6 +273,35 @@ fn addSecureModules(
     return secure_module;
 }
 
+/// Tests for the daemon, which lives in its own module because it is the only
+/// thing that has to see the MQTT session and the protocol core at once.
+fn addDaemonTests(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    net_module: *std.Build.Module,
+    protocol_module: *std.Build.Module,
+    daemon_module: *std.Build.Module,
+    secure_module: *std.Build.Module,
+    test_step: *std.Build.Step,
+) void {
+    const daemon_test_module = b.createModule(.{
+        .root_source_file = b.path("src/daemon_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    daemon_test_module.addImport("protocol", protocol_module);
+    daemon_test_module.addImport("net", net_module);
+    daemon_test_module.addImport("daemon", daemon_module);
+    daemon_test_module.addImport("secure", secure_module);
+
+    const daemon_tests = b.addTest(.{ .root_module = daemon_test_module });
+    const run_daemon_tests = b.addRunArtifact(daemon_tests);
+    run_daemon_tests.setCwd(.{ .cwd_relative = ".." });
+    run_daemon_tests.skip_foreign_checks = true;
+    test_step.dependOn(&run_daemon_tests.step);
+}
 
 /// Every `.c` file in the Mbed TLS `library` directory. The list is read at
 /// configure time so a point release that adds or renames a file does not break

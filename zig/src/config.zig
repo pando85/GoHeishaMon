@@ -173,6 +173,22 @@ pub const Warning = enum {
     mqtt_server_missing,
 };
 
+/// One line per warning, for the startup log. These are the choices the daemon
+/// honours but does not hide: an operator who set `MqttTLSInsecure`, or who turned
+/// on `EnableCommand` on the assumption the new binary behaves like the old one,
+/// has to be able to see that in the log and in `docs`.
+pub fn warningText(w: Warning) []const u8 {
+    return switch (w) {
+        .plaintext_mqtt => "the broker connection is not encrypted",
+        .tls_insecure => "certificate and hostname verification are switched off",
+        .command_enabled => "EnableCommand is set; this build does not implement OSCommand",
+        .tls_without_ca => "TLS is enabled with no CA file, so nothing can be verified",
+        .read_interval_invalid => "ReadInterval is missing or not positive; using the default",
+        .device_missing => "no serial device configured",
+        .mqtt_server_missing => "no broker host configured",
+    };
+}
+
 /// One option, named exactly as the Go struct names it. Matching is
 /// case-insensitive, which is what BurntSushi/toml falls back to when no exact
 /// field name exists.
