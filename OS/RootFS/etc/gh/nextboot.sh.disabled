@@ -1,6 +1,24 @@
-/usr/bin/usb_mount.sh
-cp /mnt/usb/GoHeishaMonConfig.new /etc/config/goheishamon.toml
-/usr/bin/usb_umount.sh
+# nextboot.sh — First-boot provisioning (legacy format, M1 hardened)
+#
+# WARNING: This script runs once after firmware installation.
+# The old version used usb_mount.sh directly with no validation.
+# M1 replaces that with usb_recovery.sh (read-only mount, file validation,
+# lock serialization, bounded sizes, no script execution from USB).
+#
+# To use: copy this file to /etc/gh/nextboot.sh before flashing.
+#
+# M3 will implement full provisioning bundle validation and import.
+
+/usr/bin/usb_recovery.sh
+
+if [ -f /mnt/usb/settings.txt ]; then
+    cp /mnt/usb/settings.txt /etc/config/goheishamon.toml
+fi
+
+# Explicit unmount after processing
+if mount | grep -q "on /mnt/usb "; then
+    umount /mnt/usb
+fi
 
 reload_config
 /etc/init.d/dropbear start
