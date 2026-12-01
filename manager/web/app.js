@@ -639,7 +639,201 @@ async function loadAccess() {
 
 /* ------------------------------------------------------------- navigation */
 
-const PAGE_LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt };
+
+/* ------------------------------------------------------------- M4: updates */
+
+/* The update page is the only one that moves files, so it needs a request with a raw body and
+ * one extra header. Everything else about it is the same: same-origin, cookie session, CSRF
+ * header, and textContent for every value that came from the device. */
+async function apiRaw(path, method, body, headers) {
+  const h = headers || {};
+  h[CSRF_HEADER] = csrfToken;
+  const res = await fetch(path, { method: method, headers: h, body: body, credentials: 'same-origin', redirect: 'error' });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  return { status: res.status, data };
+}
+
+function bytes(n) {
+  if (n === null || n === undefined) return 'unknown';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MiB';
+}
+
+function hexOf(buffer) {
+  const b = new Uint8Array(buffer);
+  let out = '';
+  for (let i = 0; i < b.length; i += 1) out += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+  return out;
+}
+
+async function loadUpdate() {
+  const r = await api('/api/update');
+  if (r.status !== 200) { note('update-note', 'Update state unavailable: ' + errCode(r), 'bad'); return; }
+  const d = r.data;
+
+  setText('phase', d.update_phase);
+  setText('reason', d.update_reason);
+  setText('restores', d.restore_count);
+  setText('reconcile', d.reconcile === 'none' || d.reconcile === null ? 'nothing to decide' : d.reconcile + ' (' + d.reconcile_reason + ')');
+  setText('ident', d.model + ' / ' + d.target + ' / base ' + d.base_version);
+  setText('channel', d.channel);
+  setText('known-good', d.known_good_factory ? 'the factory application (nothing committed yet)' : d.known_good_version);
+  setText('app-live', d.known_good_factory ? 'factory application' : d.known_good_version);
+  setText('pending-version', d.pending_version);
+  setText('pending-counter', d.pending_counter);
+  setText('pending-size', bytes(d.pending_bytes));
+  setText('received', bytes(d.received_bytes) + (d.download_stage ? ' (' + d.download_stage + ')' : ''));
+  setText('pending-digest', d.staged_digest);
+  setText('source', d.update_source);
+  setText('free', bytes(d.stage_free_bytes) + (d.stage_limit_bytes ? ' (capped at ' + bytes(d.stage_limit_bytes) + ')' : ''));
+  setText('detail', d.manifest_refusal || d.github_refusal || d.download_reason || 'none');
+
+  const pending = d.update_phase === 'pending';
+  const live = d.update_phase === 'probation' || d.update_phase === 'activating';
+  const staging = d.update_phase === 'staging' || d.update_phase === 'staged';
+  const approve = document.getElementById('approve');
+  if (approve) {
+    approve.disabled = !pending;
+    approve.textContent = pending ? 'Approve and activate (' + (d.pending_version || 'candidate') + ')' : 'Approve and activate';
+  }
+  const discard = document.getElementById('discard');
+  if (discard) discard.disabled = !(pending || staging);
+  const check = document.getElementById('check');
+  if (check) check.disabled = !d.github_available;
+  setText('github-state', d.github_available
+    ? 'This device can fetch releases: a trusted clock and a CA bundle were given at startup.'
+    : 'Over-the-air fetching is off: ' + d.github_refusal + '. The upload below is the way to update.');
+  if (d.release_extra_anchors) {
+    setText('detail', (d.manifest_refusal || 'none') + ' — note: ' + d.release_extra_anchors + ' extra signing key(s) adopted at startup');
+  }
+  if (live) {
+    note('update-note', 'The candidate is running and being watched (' + (d.probation_samples || 0) +
+      ' healthy samples, ' + Math.ceil((d.probation_remaining_ms || 0) / 1000) + 's left). ' +
+      'If the application is not working, restore the known-good one below; otherwise this keeps itself.', 'warn');
+  }
+  // Bytes arriving and probation sampling are both driven by the server's clock rather than by
+  // this page, so the only way to show the truth is to ask again. Polling stops as soon as the
+  // machine reaches a state where waiting changes nothing.
+  if (staging || live) startUpdatePolling();
+  return d;
+}
+
+function updateAction(path, okText, noteId) {
+  return async function () {
+    const el = document.getElementById(noteId);
+    if (el) el.textContent = 'Working…';
+    const r = await api(path, { method: 'POST' });
+    const d = r.data || {};
+    if (r.status === 200 && d.ok) {
+      note(noteId, okText + ' (' + d.reason + ')', 'ok');
+    } else {
+      note(noteId, 'Refused: ' + (d.reason || d.error || errCode(r)), 'bad');
+    }
+    await loadUpdate();
+  };
+}
+
+async function checkReleases() {
+  const r = await api('/api/update/check', { method: 'POST' });
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('update-note', 'Asking the release channel now. This page updates itself as bytes arrive.', 'ok');
+  } else {
+    note('update-note', 'Not checked: ' + (d.reason || d.error || errCode(r)), 'bad');
+  }
+  await loadUpdate();
+}
+
+async function uploadBundle(event) {
+  event.preventDefault();
+  const form = event.target;
+  const manifest = form.elements.namedItem('manifest-file').files[0];
+  const signature = form.elements.namedItem('signature-file').files[0];
+  const artifact = form.elements.namedItem('artifact-file').files[0];
+  const bar = document.getElementById('upload-progress');
+  if (!manifest || !signature || !artifact) {
+    note('update-note', 'Pick all three files: the manifest, its .sig, and the artifact the manifest names.', 'bad');
+    return;
+  }
+  if (signature.size !== 64) {
+    note('update-note', 'The signature file must be exactly 64 bytes; this one is ' + signature.size + '. ' +
+      'Use the binary .sig from the release, not a text checksum list.', 'bad');
+    return;
+  }
+  bar.hidden = false;
+  bar.value = 0;
+  note('update-note', 'Verifying the manifest…', '');
+  try {
+    const sigBuf = await signature.arrayBuffer();
+    const manBuf = await manifest.arrayBuffer();
+    const r = await apiRaw('/api/update/manifest', 'POST', manBuf, {
+      'Content-Type': 'application/json',
+      'X-GHM-Signature': hexOf(sigBuf),
+    });
+    const d = r.data || {};
+    if (!(r.status === 200 && d.ok)) {
+      note('update-note', 'Manifest refused: ' + (d.reason || d.error || errCode(r)) +
+        (d.manifest_refusal ? ' (' + d.manifest_refusal + ')' : ''), 'bad');
+      return;
+    }
+    const total = d.pending_bytes;
+    const chunk = d.upload_chunk_bytes || 40960;
+    const buf = await artifact.arrayBuffer();
+    if (buf.byteLength !== total) {
+      note('update-note', 'This artifact is ' + buf.byteLength + ' bytes and the signed manifest promises ' +
+        total + '. Nothing further was written; discard the candidate if you meant to send a different file.', 'bad');
+      return;
+    }
+    let off = 0;
+    while (off < buf.byteLength) {
+      const n = Math.min(chunk, buf.byteLength - off);
+      const part = buf.slice(off, off + n);
+      const u = await apiRaw('/api/update/upload', 'POST', part, {
+        'Content-Type': 'application/octet-stream',
+        'X-GHM-Offset': String(off),
+      });
+      const ud = u.data || {};
+      if (!(u.status === 200 && ud.ok)) {
+        note('update-note', 'Upload stopped at ' + bytes(off) + ': ' + (ud.reason || ud.error || errCode(u)), 'bad');
+        await loadUpdate();
+        return;
+      }
+      off += n;
+      bar.value = Math.round((off / buf.byteLength) * 100);
+    }
+    const f = await api('/api/update/upload/finish', { method: 'POST' });
+    const fd = f.data || {};
+    if (f.status === 200 && fd.ok) {
+      note('update-note', 'Staged and hashed: ' + (fd.pending_version || 'candidate') +
+        ' matches the signed manifest. Approve it below to activate.', 'ok');
+    } else {
+      note('update-note', 'Not staged: ' + (fd.reason || errCode(f)) +
+        ' — the bytes did not hash to what the manifest promised.', 'bad');
+    }
+  } catch (e) {
+    note('update-note', 'Upload failed: the request did not complete. Nothing was activated.', 'bad');
+  }
+  await loadUpdate();
+}
+
+let updateTimer = null;
+
+function startUpdatePolling() {
+  if (updateTimer) return;
+  updateTimer = setInterval(async function () {
+    const d = await loadUpdate();
+    if (!d) return;
+    const quiet = d.update_phase !== 'staging' && d.update_phase !== 'probation' && d.update_phase !== 'activating';
+    if (quiet && d.update_phase !== 'none') {
+      clearInterval(updateTimer);
+      updateTimer = null;
+    }
+  }, 1000);
+}
+
+const PAGE_LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: loadUpdate };
 
 document.addEventListener('DOMContentLoaded', function () {
   const loginForm = document.getElementById('login-form');
@@ -684,6 +878,28 @@ document.addEventListener('DOMContentLoaded', function () {
   if (rotate) rotate.addEventListener('submit', rotateCredential);
   const reset = document.getElementById('reset-form');
   if (reset) reset.addEventListener('submit', factoryReset);
+
+  // M4
+  const uploadForm = document.getElementById('upload-form');
+  if (uploadForm) uploadForm.addEventListener('submit', uploadBundle);
+  const approve = document.getElementById('approve');
+  if (approve) approve.addEventListener('click', function () {
+    if (!confirm('This replaces the running application and restarts it. The manager keeps the ' +
+        'previous binary and puts it back on its own if the new one does not work. Continue?')) return;
+    updateAction('/api/update/approve', 'Activated; watching the application now', 'update-note')();
+    startUpdatePolling();
+  });
+  const updDiscard = document.getElementById('discard');
+  if (updDiscard) updDiscard.addEventListener('click', updateAction('/api/update/discard', 'Candidate thrown away', 'update-note'));
+  const check = document.getElementById('check');
+  if (check) check.addEventListener('click', function () { checkReleases(); startUpdatePolling(); });
+  const restoreForm = document.getElementById('restore-form');
+  if (restoreForm) restoreForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (!confirm('Put the factory application back? Anything the current release changed in its own ' +
+        'configuration stays, but the running binary is replaced and restarted.')) return;
+    updateAction('/api/update/restore', 'Factory application restored', 'restore-note')();
+  });
   boot();
 });
 

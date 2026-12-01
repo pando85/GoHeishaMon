@@ -227,6 +227,50 @@ pub fn writePrivateFile(path: []const u8, bytes: []const u8) !void {
     syncDirFor(path);
 }
 
+/// Open for append with mode 0600, creating when absent. The release staging path writes
+/// one chunk per request and keeps no descriptor between requests: a descriptor that
+/// outlives a killed process is state a file cannot recover from, and O_APPEND means two
+/// writers of the same chunk land at the end instead of both at offset zero.
+pub fn openAppendPrivate(path: []const u8) !Fd {
+    return std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+        0o600,
+    );
+}
+
+/// Length of a file, or null when it cannot be opened or sized. Used to reconcile the
+/// bytes this process wrote in earlier requests with what the filesystem now holds — the
+/// question a chunked upload always has to answer.
+///
+/// Size comes from libc lseek rather than fstat, for the reason src/status.zig documents:
+/// std.os.linux.lseek is 64-bit-only and the cimport leaves `struct stat` opaque on MIPS.
+/// This is an equality check only; what a file actually IS gets proven by reading it
+/// (src/update.zig re-hashes the bytes), so a non-regular path here cannot pass for real.
+pub fn fileSize(path: []const u8) ?u64 {
+    const pz = pathZ(path);
+    if (!pz.ok) return null;
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, pz.constPtr(), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch
+        return null;
+    defer closeFd(fd);
+    const end = std.c.lseek(fd, 0, 2); // SEEK_END
+    if (end < 0) return null;
+    return @intCast(end);
+}
+
+/// One read(): a short count is normal and null means an error. Streaming a
+/// multi-megabyte artifact through a fixed buffer needs exactly this, not `readBounded`.
+pub fn readSome(fd: Fd, dst: []u8) ?usize {
+    return std.posix.read(fd, dst) catch null;
+}
+
+/// fsync one descriptor. Exposed so the staging layer can flush a candidate once, at the
+/// point where it becomes durable, instead of on every chunk.
+pub fn syncFd(fd: Fd) bool {
+    return std.os.linux.fsync(fd) == 0;
+}
+
 /// Atomic replacement: write a sibling with 0600, fsync, rename, fsync dir.
 pub fn writePrivateFileAtomic(dir: []const u8, path: []const u8, bytes: []const u8) !void {
     var tmp: [512]u8 = undefined;
@@ -704,7 +748,7 @@ pub fn runFixed(argv: [*:null]const ?[*:0]const u8, timeout_ms: u64) ?u32 {
     var envp = [_:null]?[*:0]const u8{null};
     const pid_raw = std.os.linux.fork();
     const pid: i32 = @bitCast(@as(u32, @truncate(pid_raw)));
-    if (pid <= 0) return null;
+    if (pid < 0) return null;
     if (pid == 0) {
         // Child: no buffered I/O, no cleanup. execve failing exits 127, which the
         // parent reports as a generic error without echoing the path.

@@ -22,27 +22,86 @@
 </nav>
 <main>
   <p class="msg" id="session-note"></p>
+
   <section class="card">
-    <h2>Update</h2>
-    <p><span class="stub">Not implemented in M2.</span> Planned for M4.</p>
-    <p>This build neither downloads nor installs anything. There is no update check, no
-      upload form, no progress display and no rollback control, because the signed-manifest
-      and A/B activation machinery it would depend on does not exist yet. The manager cannot
-      even report the installed application version as anything other than
-      <em>unknown</em> on the Status page.</p>
-    <p>Planned for M4, in the order that makes each step safe to ship: read-only installed and
-      available versions plus changelog, storage preflight, then manual upload of a signed
-      bundle, then an authenticated download with pinned release keys, then progress and
-      activation, and only after that rollback.</p>
-    <p>Why it is empty rather than partially wired: an update path that verifies a signature
-      badly is worse than no update path. A missing release counter, a redirect that is not
-      checked, or activation before digest verification turns a network-facing parser into a
-      way to write a permanent root binary.</p>
-    <p>Until M4, apply updates the way the base image documents (bundle plus
-      <code>fwupdate</code>), and treat any tool that offers to update this device without a
-      verified manifest as untrusted.</p>
+    <h2>What is running</h2>
+    <dl class="facts">
+      <dt>Application now live</dt><dd id="app-live">unknown</dd>
+      <dt>Known-good release</dt><dd id="known-good">unknown</dd>
+      <dt>Update state</dt><dd id="phase">unknown</dd>
+      <dt>Last reason</dt><dd id="reason">unknown</dd>
+      <dt>Restores since last commit</dt><dd id="restores">unknown</dd>
+      <dt>Decided at this boot</dt><dd id="reconcile">unknown</dd>
+    </dl>
+    <p class="meta">This device is <span id="ident">unknown</span>, following the
+      <span id="channel">unknown</span> channel. Releases for anything else are refused.</p>
+  </section>
+
+  <section class="card">
+    <h2>Candidate</h2>
+    <dl class="facts">
+      <dt>Version</dt><dd id="pending-version">none</dd>
+      <dt>Release counter</dt><dd id="pending-counter">none</dd>
+      <dt>Size</dt><dd id="pending-size">none</dd>
+      <dt>Received</dt><dd id="received">none</dd>
+      <dt>Digest</dt><dd id="pending-digest">none</dd>
+      <dt>Source</dt><dd id="source">none</dd>
+      <dt>Free space on the stage filesystem</dt><dd id="free">unknown</dd>
+      <dt>Refusal detail</dt><dd id="detail">none</dd>
+    </dl>
+    <p class="msg" id="update-note"></p>
+    <p>A candidate is only a file that has been hashed. Nothing runs until the button below
+      it is pressed, and nothing is kept unless the application survives on its own.</p>
+    <div class="actions">
+      <button type="button" id="approve" disabled>Approve and activate</button>
+      <button type="button" id="discard" class="secondary" disabled>Discard candidate</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Check the release channel</h2>
+    <p class="meta" id="github-state">unknown</p>
+    <div class="actions">
+      <button type="button" id="check" class="secondary" disabled>Check GitHub releases</button>
+    </div>
+    <p>Over-the-air fetching needs two things this board does not have by itself: a wall clock
+      that can be trusted to validate the server's certificate, and the CA bundle to validate it
+      against. Both are started by the manager's command line, never by a request. When either
+      is missing, the button says so and the upload below is the way to update.</p>
+  </section>
+
+  <section class="card">
+    <h2>Upload a signed bundle</h2>
+    <p>Take the three files from the release: <code>manifest-stable.json</code>, its
+      <code>manifest-stable.json.sig</code>, and the artifact named inside the manifest. The
+      signature is verified before anything is written, and a manifest that does not name this
+      device, this channel and this component is refused without staging a byte.</p>
+    <form id="upload-form">
+      <label>Manifest
+        <input type="file" id="manifest-file" accept=".json,application/json" required></label>
+      <label>Signature (binary, 64 bytes)
+        <input type="file" id="signature-file" accept="application/octet-stream" required></label>
+      <label>Artifact
+        <input type="file" id="artifact-file" required></label>
+      <button type="submit">Upload to device</button>
+      <progress id="upload-progress" max="100" value="0" hidden></progress>
+    </form>
+    <p class="meta">Nothing leaves this browser except the bytes you selected. The manager keeps
+      the candidate in its own staging area and never overwrites the running application from
+      here.</p>
+  </section>
+
+  <section class="card">
+    <h2>Put the known-good application back</h2>
+    <p>If the current release misbehaves, this copies the factory application back over the
+      live one and restarts it. It works with no network, no manifest and no candidate.</p>
+    <form id="restore-form">
+      <button type="submit" class="danger">Restore factory application</button>
+    </form>
+    <p class="msg" id="restore-note"></p>
   </section>
 </main>
-<footer>GoHeishaMon manager — nothing is fetched or flashed until its verification path exists.</footer>
+<footer>GoHeishaMon manager — a release is only as good as its signature, and an activation is
+  only as good as the health check that follows it.</footer>
 </body>
 </html>

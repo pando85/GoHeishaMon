@@ -31,6 +31,9 @@ const settings = @import("settings.zig");
 const txn = @import("txn.zig");
 const recovery = @import("recovery.zig");
 const web = @import("web_assets");
+const update = @import("update.zig");
+const manifest = @import("manifest.zig");
+const trust = @import("trust.zig");
 
 pub const Scratch = struct {
     rsp: [app.max_api_response_bytes]u8 = undefined,
@@ -317,7 +320,10 @@ pub fn handle(
         if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
         if (p(req.path, "/api/keys")) return apiKeys(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
-        if (p(req.path, "/api/config")) return err(scratch, 501, "not-implemented-before-M4");
+        // A dump of the effective configuration is still not what any page asks for: the views
+        // the console needs are /api/status, /api/network, /api/mqtt, /api/txn and /api/update,
+        // each of which states its own source of truth. This stays a refusal, not a fake answer.
+        if (p(req.path, "/api/config")) return err(scratch, 501, "not-implemented");
         // M3: settings views. Both are readable once authenticated and neither
         // contains a secret: passphrases and broker passwords come back as the mask,
         // and certificate material only ever as "stored" or "none".
@@ -325,9 +331,10 @@ pub fn handle(
         if (p(req.path, "/api/mqtt")) return apiMqtt(scratch, rt, auth_idx, now);
         if (p(req.path, "/api/recovery")) return apiRecovery(scratch, rt, auth_idx, now);
         if (p(req.path, "/api/txn")) return apiTxn(scratch, rt, auth_idx, local_ip, now);
-        // Honest milestones: the placeholder page asks for this and must be told the
-        // truth rather than receive an empty 200.
-        if (p(req.path, "/api/update")) return err(scratch, 501, "not-implemented-in-M2:M4");
+        // M4: the update view. It says what is in flight and what the device will do about it,
+        // and it refuses a state the machine does not have instead of answering with an empty
+        // 200 that a page would render as "up to date".
+        if (p(req.path, "/api/update")) return apiUpdate(scratch, rt, auth_idx, now);
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
 
@@ -364,6 +371,17 @@ pub fn handle(
     if (p(req.path, "/api/recovery/stop")) return apiHelper(scratch, rt, .ap_stop);
     if (p(req.path, "/api/recovery/rotate")) return apiRecoveryRotate(scratch, rt, &req);
     if (p(req.path, "/api/reset")) return apiReset(scratch, rt, &req, now);
+    // M4: the release surface. Every one of these is post-authentication, post-CSRF, and
+    // returns only fixed reason tokens. Nothing here takes a path, a program name, a URL or a
+    // version from the request: the manifest says what the artifact is, the signature says who
+    // approved it, and only a signed manifest can open a staging slot.
+    if (p(req.path, "/api/update/check")) return apiUpdateCheck(scratch, rt, now);
+    if (p(req.path, "/api/update/manifest")) return apiUpdateManifest(scratch, rt, &req, now);
+    if (p(req.path, "/api/update/upload")) return apiUpdateUpload(scratch, rt, &req, now);
+    if (p(req.path, "/api/update/upload/finish")) return apiUpdateFinish(scratch, rt, now);
+    if (p(req.path, "/api/update/approve")) return apiUpdateApprove(scratch, rt, now);
+    if (p(req.path, "/api/update/discard")) return apiUpdateDiscard(scratch, rt, now);
+    if (p(req.path, "/api/update/restore")) return apiUpdateRestore(scratch, rt, now);
     return err(scratch, 404, "no-such-endpoint");
 }
 
@@ -419,7 +437,7 @@ fn apiSession(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, cookie:
     j.keyStr("manager_version", app.manager_version);
     j.keyStr("csrf_header", app.csrf_header_name);
     if (auth_idx) |i| {
-        j.key("\"csrf\"");
+        j.key("csrf");
         if (rt.csrfFor(i)) |c| j.str(c) else j.raw("null");
     }
     j.raw("}");
@@ -442,6 +460,11 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     j.keyStr("device_id", clamp(snap.device_id));
     j.keyStr("manager_version", app.manager_version);
     j.keyStr("base_version", clamp(snap.base_version));
+    j.keyStr("model", clamp(snap.model));
+    // The OTA summary belongs on the page an operator already reads: a device with a candidate
+    // waiting for approval, or one that rolled itself back overnight, should be obvious before
+    // anyone navigates to the update page.
+    updateSummaryJson(rt, &j);
     j.keyBool("enrolled", snap.enrolled);
     j.keyBool("daemon_running", snap.daemon_running);
     j.keyBool("sshd_running", snap.sshd_running);
@@ -471,6 +494,223 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
 
 /// Values from files or /proc are not trusted to be printable: cap the length
 /// before it reaches the (escaping) JSON writer.
+// ---------------------------------------------------------------------------
+// M4: signed releases (docs/m4-ota.md)
+// ---------------------------------------------------------------------------
+
+/// The machine, as the console sees it. Every value is a token this program produced or a
+/// number the device measured: no manifest field, filename or URL is echoed back, so a hostile
+/// release document cannot put text on the operator's screen through an error path.
+fn updateJson(rt: *runtime.Runtime, j: *Json, now: u64) void {
+    const e = rt.updater();
+    const r = e.rec;
+    const k = e.known;
+    j.keyStr("update_phase", r.phase.name());
+    j.keyStr("update_reason", r.reason.name());
+    j.keyStr("update_source", if (r.phase == .none) "none" else r.source.name());
+    j.keyStr("update_id", r.idText());
+    j.keyStr("pending_version", r.versionText());
+    j.keyNum("pending_counter", if (r.counter == 0) null else r.counter);
+    j.keyNum("pending_bytes", r.size);
+    j.keyNum("received_bytes", r.received);
+    j.keyStr("staged_digest", r.digestText());
+    j.keyNum("probation_remaining_ms", if (r.phase == .probation and r.deadline_ms > now) r.deadline_ms - now else null);
+    j.keyNum("probation_samples", if (r.phase == .probation) r.healthy_samples else null);
+    j.keyStr("known_good_version", k.versionText());
+    j.keyNum("known_good_counter", k.counter);
+    j.keyBool("known_good_factory", k.factory);
+    j.keyNum("restore_count", k.restores);
+    j.keyStr("reconcile", rt.upd_reconcile_action);
+    j.keyStr("reconcile_reason", rt.upd_reconcile_reason);
+    j.keyStr("target", app.target_id);
+    j.keyStr("model", modelText(rt));
+    j.keyStr("channel", e.channelName());
+    j.keyStr("base_version", baseText(rt));
+    j.keyBool("github_available", update.githubBlock(e) == null);
+    if (update.githubBlock(e)) |b| j.keyStr("github_refusal", b.name());
+    if (e.verify_detail.len > 0) j.keyStr("manifest_refusal", e.verify_detail);
+    if (e.dl.active) {
+        j.keyStr("download_stage", e.dl.stage.name());
+        j.keyNum("download_next_byte", e.dl.next);
+        if (e.dl.reason.len > 0) j.keyStr("download_reason", e.dl.reason);
+    } else if (e.rec.phase == .failed and e.rec.reason == .download_failed and e.dl.reason.len > 0) {
+        // The phase says a download failed; only the transport token says what the host did.
+        // Abandoning the attempt must not take that with it, or the operator is left reading
+        // "download failed" with no way to tell a dead route from a truncated answer.
+        j.keyStr("download_reason", e.dl.reason);
+    }
+    j.keyNum("stage_free_bytes", rt.stageFreeBytes());
+    j.keyNum("stage_limit_bytes", e.stage_limit_bytes);
+    j.keyNum("upload_chunk_bytes", app.upload_chunk_bytes);
+    j.keyNum("release_extra_anchors", trust.extraCount());
+}
+
+fn modelText(rt: *runtime.Runtime) []const u8 {
+    return if (rt.upd_model_len > 0) rt.upd_model[0..rt.upd_model_len] else "unknown";
+}
+
+fn baseText(rt: *runtime.Runtime) []const u8 {
+    return if (rt.upd_base_len > 0) rt.upd_base[0..rt.upd_base_len] else "unknown";
+}
+
+fn apiUpdate(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", true);
+    updateJson(rt, &j, now);
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+/// Adds the summary the status page needs without duplicating the whole view: enough for an
+/// operator to see "this device has a candidate waiting" from the page they already look at.
+fn updateSummaryJson(rt: *runtime.Runtime, j: *Json) void {
+    const e = rt.updater();
+    j.keyStr("update_phase", e.rec.phase.name());
+    j.keyStr("update_reason", e.rec.reason.name());
+    j.keyStr("known_good_version", e.known.versionText());
+    j.keyBool("known_good_factory", e.known.factory);
+    j.keyNum("release_extra_anchors", trust.extraCount());
+    j.keyBool("release_github", update.githubBlock(e) == null);
+}
+
+/// Arms a fetch of the pinned release channel. The work itself happens one bounded chunk per
+/// server tick, never inside this request: an operator pressing a button must not be able to
+/// make the manager hold a browser open while it waits on a network it may never get an answer
+/// from.
+fn apiUpdateCheck(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
+    const e = rt.updater();
+    e.free_bytes = rt.stageFreeBytes();
+    const r = update.startFetch(e, &.{ .now = now, .free_bytes = e.free_bytes });
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", r == .ok);
+    j.keyStr("reason", r.name());
+    if (r == .ok) j.keyStr("note", "fetch-armed");
+    updateJson(rt, &j, now);
+    j.raw("}");
+    return json(scratch, if (r == .ok) 200 else reasonStatus(r), &j, .none, "");
+}
+
+/// The manual bundle path: the signed manifest and its detached signature, exactly as
+/// published, in the request body and one header. Verification happens over the bytes as they
+/// arrived, before the document is interpreted, and a refusal leaves nothing staged.
+fn apiUpdateManifest(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    // An empty document and an oversized one are different complaints: one is a client that sent
+    // nothing, the other is a client that sent too much, and only the second is a 413.
+    if (req.body.len == 0) return err(scratch, 400, manifest.Reason.empty.name());
+    if (req.body.len > app.max_manifest_bytes) return err(scratch, 413, "manifest-too-large");
+    if (rt.updater().corrupt) return err(scratch, 503, update.Reason.record_corrupt.name());
+    const hex = req.header(app.manifest_sig_header) orelse return err(scratch, 400, "missing-signature");
+    if (hex.len != app.manifest_sig_hex_len) return err(scratch, 400, "bad-signature-length");
+    var raw: [trust.sig_bytes]u8 = undefined;
+    const dec = ct.hexDecode(&raw, hex) catch return err(scratch, 400, "bad-signature-hex");
+    if (dec.len != trust.sig_bytes) return err(scratch, 400, "bad-signature-hex");
+    var sig: [trust.sig_bytes]u8 = [_]u8{0} ** trust.sig_bytes;
+    @memcpy(&sig, &raw);
+    defer ct.zeroBytes(&raw);
+    defer ct.zeroBytes(&sig);
+
+    // Copied into the engine's own buffer first: verification and staging both run against
+    // memory this program owns, and the request buffer is reused by the very next response.
+    const e2 = rt.updater();
+    @memcpy(e2.sc.man[0..req.body.len], req.body);
+    e2.sc.man_len = req.body.len;
+    e2.free_bytes = rt.stageFreeBytes();
+    const r = update.acceptBundle(e2, e2.sc.man[0..req.body.len], sig, now);
+    // The staged size promise came from the verified manifest, so the console can report
+    // progress immediately after this call without re-reading anything the client says.
+    return updateReasonResponse(scratch, rt, r, now);
+}
+
+/// One chunk of a manually uploaded artifact. The offset comes from the client, but it is
+/// checked against the stage file's actual length rather than trusted: resuming, replaying and
+/// skipping are all refused, and the record is only advanced by bytes that were really appended.
+fn apiUpdateUpload(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    const e = rt.updater();
+    const txt = req.header(app.upload_offset_header) orelse return err(scratch, 400, "missing-offset");
+    const off = ct.parseU64Strict(txt, app.max_artifact_bytes) orelse return err(scratch, 400, "bad-offset");
+    const r = e.acceptChunk(off, req.body);
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", r == .ok);
+    // How long this candidate has been half-finished. An upload that stalls in the middle is
+    // visible as a growing number here, which is the only way an operator can tell a slow
+    // network from a dead one without reading the record by hand.
+    j.keyNum("staging_age_ms", now -% e.rec.created_ms);
+    j.keyStr("reason", r.name());
+    j.keyNum("received_bytes", e.rec.received);
+    j.keyNum("pending_bytes", e.rec.size);
+    j.raw("}");
+    return json(scratch, if (r == .ok) 200 else reasonStatus(r), &j, .none, "");
+}
+
+fn apiUpdateFinish(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
+    const e = rt.updater();
+    const r = e.completeStaging(now);
+    return updateReasonResponse(scratch, rt, r, now);
+}
+
+/// The only step that changes which binary runs, and it exists only here: no timer, no tick,
+/// no network response reaches it. An operator clicked approve, or its equivalent on the
+/// command line, and nothing less.
+fn apiUpdateApprove(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
+    const e = rt.updater();
+    const r = e.approve(now);
+    return updateReasonResponse(scratch, rt, r, now);
+}
+
+fn apiUpdateDiscard(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
+    const e = rt.updater();
+    if (e.rec.phase == .probation or e.rec.phase == .activating) {
+        // A candidate that is running is not a pending download: throwing away the record
+        // would leave the device on bytes it stopped keeping evidence for. That is what
+        // restore is for.
+        return err(scratch, 409, "update-is-live");
+    }
+    e.discard();
+    return updateReasonResponse(scratch, rt, .ok, now);
+}
+
+fn apiUpdateRestore(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
+    const e = rt.updater();
+    const r = e.restore(.operator_requested, now);
+    // A rollback that completed is a success even though the reason the record carries is a cause
+    // rather than .ok -- but the verdict comes from what this call did, not from the record. A
+    // device that already holds a `restored` record from an earlier rollback and is then refused
+    // for want of a factory copy must not be read as having just rolled back.
+    const answered: update.Reason = if (e.restore_ran) .ok else r;
+    return updateReasonResponse(scratch, rt, answered, now);
+}
+
+fn updateReasonResponse(scratch: *Scratch, rt: *runtime.Runtime, r: update.Reason, now: u64) []const u8 {
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", r == .ok);
+    j.keyStr("reason", r.name());
+    updateJson(rt, &j, now);
+    j.raw("}");
+    return json(scratch, if (r == .ok) 200 else reasonStatus(r), &j, .none, "");
+}
+
+/// Reason to HTTP status. A refusal the operator caused is 4xx; a device that could not do the
+/// work it agreed to is 5xx. Nothing here leaks anything beyond the token.
+fn reasonStatus(r: update.Reason) u16 {
+    return switch (r) {
+        .ok => 200,
+        .busy, .not_pending, .already_active, .too_soon, .clock_unavailable, .network_unverified => 409,
+        .bad_request, .verify_failed, .model_unknown => 400,
+        // The bytes and the signed document disagree. That is a conflict between what the
+        // operator sent and what the release promised, not a device that broke: it is answerable
+        // without an operator reading a log, and 5xx would tell them to go check the flash.
+        .digest_mismatch, .size_mismatch, .stage_sequence, .no_manifest, .stage_missing => 409,
+        .storage, .stage_full => 507,
+        .helper_failed, .restore_failed, .record_corrupt, .factory_missing, .download_failed => 503,
+        else => 503,
+    };
+}
+
 fn clamp(s: []const u8) []const u8 {
     if (s.len <= app.max_log_response_bytes) return s;
     return s[0..app.max_log_response_bytes];
@@ -563,8 +803,7 @@ fn retryAfter(scratch: *Scratch, code: u16, msg: []const u8, ms: u64) []const u8
     var j = Json{ .buf = &scratch.body };
     j.raw("{");
     j.keyStr("error", msg);
-    j.key("\"retry_after_sec\"");
-    j.raw(secs);
+    j.keyNum("retry_after_sec", (ms + 999) / 1000);
     j.raw("}");
     if (j.failed) return err(scratch, 500, "response-error");
     return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", secs);
@@ -1341,6 +1580,33 @@ test "the settings views are valid JSON and never carry a secret" {
         // None of these views may name a secret, present or otherwise.
         try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
     }
+}
+
+// The field names the console reads are part of the interface. A member written as `"\"csrf\""`
+// is still valid JSON, still parses, and still shows an operator nothing: the script looks up
+// `csrf` and finds a member whose name contains quotes. Both shapes below were real output of this
+// file, so the exact spelling is asserted rather than the syntax.
+test "the names the console looks up are the names the handlers write" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    // Signed in the way the handlers themselves do: a session the store minted.
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    const req = std.fmt.bufPrint(
+        &test_head,
+        "GET /api/session HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+        .{ app.session_cookie_name, tok[0..] },
+    ) catch return error.TestUnexpectedResult;
+    const rsp = handle(&test_scratch, rt, req, "", 1_001, null);
+    const text = rspBody(rsp);
+    try std.testing.expect(isJson(text));
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"csrf\":\"") != null);
+    // No member name here carries an escaped quote.
+    try std.testing.expect(std.mem.indexOf(u8, text, "\\\"") == null);
+
+    // The lockout response tells the operator how long to wait, under the name the page reads.
+    const locked = rspBody(retryAfter(&test_scratch, 429, "slow-down", 45_000));
+    try std.testing.expect(isJson(locked));
+    try std.testing.expect(std.mem.indexOf(u8, locked, "\"retry_after_sec\":45") != null);
 }
 
 test "key comment extraction is bounded" {

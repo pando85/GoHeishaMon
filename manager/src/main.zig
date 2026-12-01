@@ -10,6 +10,7 @@
 //!   cert-export   copy the public certificate to a directory (USB trust)
 //!   helper        privileged operation broker on a unix socket
 //!   kdf-bench     measure PBKDF2 cost on this CPU (calibration, no secrets)
+//!   release-info  print the release identity compiled into this build (no state, no keys)
 //!   entropy-probe verify the entropy source; non-zero exit when unusable
 //!
 //! Fail-closed rules: no verified entropy means no key generation and no
@@ -30,6 +31,9 @@ const helper = @import("helper.zig");
 const config = @import("config.zig");
 const recovery = @import("recovery.zig");
 const bundle = @import("bundle.zig");
+const trust = @import("trust.zig");
+const manifest = @import("manifest.zig");
+const https = @import("https.zig");
 
 const usage =
     \\usage: goheishamon-manager <command> [options]
@@ -46,6 +50,7 @@ const usage =
     \\  helper        run the privileged operation broker
     \\  helper-call   ask the running helper to do one operation
     \\  kdf-bench     measure PBKDF2 iterations for a target latency
+    \\  release-info  print the release identity this build applies to updates
     \\  entropy-probe check the entropy source (exit 3 when unusable)
     \\
     \\Common options:
@@ -65,9 +70,11 @@ const usage =
     \\helper:       --socket PATH --allow-uid UID [--allow-uid UID ...]
     \\              [--require-exe PATH] [--dry-run] [--max-connections N]
     \\              [--settings-script PATH] [--ap-script PATH]
-    \\              [--reset-script PATH]
+    \\              [--reset-script PATH] [--update-script PATH]
+    \\              [--app-init-script PATH]
     \\helper-call:  --op NAME [--socket PATH]
     \\kdf-bench:    --target-ms N
+    \\release-info: (no options)
     \\
 ;
 
@@ -110,10 +117,59 @@ const Args = struct {
     settings_script: [:0]const u8 = "",
     ap_script: [:0]const u8 = "",
     reset_script: [:0]const u8 = "",
+    /// The release script the helper may run for an activation (`--update-script`). A path, so
+    /// it is a pointer into a static buffer like the others rather than a slice of `Args`.
+    update_script: [:0]const u8 = "",
+    /// The application's init script (`--app-init-script`), which activation restarts the
+    /// application through. Same shape and same reason as the others: packaged default,
+    /// operator override at startup, never a value that arrives on the wire.
+    app_init_script: [:0]const u8 = "",
     /// `re-enroll --export DIR`: where to write the recovery handout (the new AP
     /// credential and the fingerprint), on the same stick the bundle came from.
     export_dir: []const u8 = "",
+    // M4: the release surface. These are values, not slices, because `Args` is passed by
+    // value: a slice into this struct's own buffer would point into the copy it was made
+    // from. The strings are read out of `release_store` after parsing.
+    app_live_path: []const u8 = app.default_app_live_path,
+    app_factory_path: []const u8 = app.default_app_factory_path,
+    stage_dir: []const u8 = "",
+    stage_limit: u64 = 0,
+    channel: []const u8 = "stable",
+    model_file: []const u8 = app.default_model_file,
+    base_version_file: []const u8 = "/etc/gh/base-version",
+    ca_file: []const u8 = "",
+    clock_ok: bool = false,
+    release_port: u16 = app.release_port,
+    update_report: []const u8 = "",
 };
+
+/// Startup-only release material, held in module scope so the slices handed to the runtime
+/// outlive the `Args` copy they were parsed into. Bounded like everything else: four extra
+/// trust anchors and four address overrides, no more.
+const ReleaseArgs = struct {
+    anchor_paths: [trust.max_extra_keys][256]u8 = [_][256]u8{[_]u8{0} ** 256} ** trust.max_extra_keys,
+    anchor_lens: [trust.max_extra_keys]usize = [_]usize{0} ** trust.max_extra_keys,
+    anchor_count: usize = 0,
+    hosts: [4][64]u8 = [_][64]u8{[_]u8{0} ** 64} ** 4,
+    ips: [4][128]u8 = [_][128]u8{[_]u8{0} ** 128} ** 4,
+    host_lens: [4]usize = [_]usize{0} ** 4,
+    ip_lens: [4]usize = [_]usize{0} ** 4,
+    resolve_count: usize = 0,
+
+    fn mappings(self: *ReleaseArgs) []https.Mapping {
+        var i: usize = 0;
+        while (i < self.resolve_count and i < resolve_maps.len) : (i += 1) {
+            resolve_maps[i] = .{
+                .host = self.hosts[i][0..self.host_lens[i]],
+                .ip = self.ips[i][0..self.ip_lens[i]],
+            };
+        }
+        return resolve_maps[0..self.resolve_count];
+    }
+};
+
+var release_args: ReleaseArgs = .{};
+var resolve_maps: [4]https.Mapping = [_]https.Mapping{.{ .host = "", .ip = "" }} ** 4;
 
 fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
     var a = Args{};
@@ -170,6 +226,43 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.confirm_word = val(it) catch return error.Usage;
         } else if (eq(arg, "--txn-window")) {
             a.txn_window = ct.parseU64Strict(val(it) catch return error.Usage, app.txn_window_ms) orelse return error.Usage;
+        } else if (eq(arg, "--app-live-path")) {
+            a.app_live_path = val(it) catch return error.Usage;
+            if (a.app_live_path.len >= 512) return error.Usage;
+        } else if (eq(arg, "--app-factory-path")) {
+            a.app_factory_path = val(it) catch return error.Usage;
+            if (a.app_factory_path.len >= 512) return error.Usage;
+        } else if (eq(arg, "--stage-dir")) {
+            a.stage_dir = val(it) catch return error.Usage;
+            if (a.stage_dir.len >= 512) return error.Usage;
+        } else if (eq(arg, "--stage-limit")) {
+            a.stage_limit = ct.parseU64Strict(val(it) catch return error.Usage, app.max_artifact_bytes) orelse return error.Usage;
+        } else if (eq(arg, "--channel")) {
+            a.channel = val(it) catch return error.Usage;
+            // An unknown channel is a typo, and a typo that silently became "stable" would
+            // install releases the operator never meant to follow.
+            if (manifest.Channel.parse(a.channel) == null) return error.Usage;
+        } else if (eq(arg, "--model-file")) {
+            a.model_file = val(it) catch return error.Usage;
+        } else if (eq(arg, "--base-version-file")) {
+            a.base_version_file = val(it) catch return error.Usage;
+        } else if (eq(arg, "--release-ca")) {
+            a.ca_file = val(it) catch return error.Usage;
+            if (a.ca_file.len >= 512) return error.Usage;
+        } else if (eq(arg, "--release-port")) {
+            a.release_port = ct.parseU16Strict(val(it) catch return error.Usage) orelse return error.Usage;
+            // A release fetch to an unprivileged port is only ever a test: refusing 80 and any
+            // other number here keeps "we talked to GitHub over TLS on 443" true on a device.
+            if (a.release_port != app.release_port and a.release_port < 1024) return error.Usage;
+        } else if (eq(arg, "--update-report")) {
+            a.update_report = val(it) catch return error.Usage;
+            if (a.update_report.len == 0 or a.update_report.len >= 512) return error.Usage;
+        } else if (eq(arg, "--release-clock")) {
+            a.clock_ok = true;
+        } else if (eq(arg, "--release-anchor")) {
+            addAnchor(val(it) catch return error.Usage) catch return error.Usage;
+        } else if (eq(arg, "--resolve")) {
+            addResolve(val(it) catch return error.Usage) catch return error.Usage;
         } else if (eq(arg, "--export")) {
             a.export_dir = val(it) catch return error.Usage;
         } else if (eq(arg, "--settings-script")) {
@@ -178,6 +271,12 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.ap_script = it.next() orelse return error.Usage;
         } else if (eq(arg, "--reset-script")) {
             a.reset_script = it.next() orelse return error.Usage;
+        } else if (eq(arg, "--update-script")) {
+            a.update_script = it.next() orelse return error.Usage;
+            if (a.update_script.len == 0 or a.update_script.len >= 512) return error.Usage;
+        } else if (eq(arg, "--app-init-script")) {
+            a.app_init_script = it.next() orelse return error.Usage;
+            if (a.app_init_script.len == 0 or a.app_init_script.len >= 512) return error.Usage;
         } else if (eq(arg, "--help") or eq(arg, "-h")) {
             return error.Usage;
         } else {
@@ -255,6 +354,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
     if (eq(command, "entropy-probe")) return cmdEntropyProbe(a);
     if (eq(command, "kdf-bench")) return cmdKdfBench(a);
+    // Read-only, no state and no key material: this may run on a build host before entropy
+    // has any reason to be needed, and a release build must be able to ask it.
+    if (eq(command, "release-info")) return cmdReleaseInfo(a);
     if (eq(command, "helper")) return cmdHelper(a);
     if (eq(command, "helper-call")) return cmdHelperCall(a);
 
@@ -342,6 +444,60 @@ fn cmdKdfBench(a: Args) u8 {
     return app.Exit.ok;
 }
 
+/// The release identity as `key=value` lines. Kept as a pure formatter so the exact text a
+/// release tool must parse is something a test can pin, rather than a side effect of printing.
+///
+/// These are the strings a manifest is measured against on the device: a bundle whose `target` or
+/// asset name differs by one character from what this build compiled in is refused by every
+/// device, and the refusal looks like a bad release rather than a drifted shell variable. So the
+/// values are read from the binary that applies them instead of being repeated in a script.
+fn releaseInfoText(out: []u8) ?[]const u8 {
+    // Joined into its own buffer: `out` is the destination of the text below, and copying a slice
+    // out of the buffer being written into is the aliasing bug this whole file keeps avoiding.
+    var hosts: [512]u8 = undefined;
+    var hosts_len: usize = 0;
+    for (app.release_hosts, 0..) |h, i| {
+        if (i != 0) {
+            if (hosts_len + 1 > hosts.len) return null;
+            hosts[hosts_len] = ',';
+            hosts_len += 1;
+        }
+        if (hosts_len + h.len > hosts.len) return null;
+        @memcpy(hosts[hosts_len..][0..h.len], h);
+        hosts_len += h.len;
+    }
+    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n"
+        ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n"
+        ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n"
+        ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n"
+        ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n"
+        ++ "anchor_extra={d}\n";
+    const text = std.fmt.bufPrint(out, fmt, .{
+        app.target_id,
+        app.release_path_prefix,
+        app.release_latest_manifest,
+        app.release_latest_signature,
+        app.release_asset_app,
+        app.release_asset_manager,
+        hosts[0..hosts_len],
+        app.release_port,
+        app.max_manifest_bytes,
+        trust.sig_bytes,
+        app.upload_chunk_bytes,
+        trust.keys[0].id(),
+        trust.extraCount(),
+    }) catch return null;
+    return text;
+}
+
+fn cmdReleaseInfo(a: Args) u8 {
+    _ = a;
+    var buf: [4096]u8 = undefined;
+    const text = releaseInfoText(&buf) orelse return app.Exit.usage;
+    printLine(text);
+    return app.Exit.ok;
+}
+
 fn cmdHelper(a: Args) u8 {
     var policy: helper.Policy = .{};
     policy.allow_uids = a.allow_uids;
@@ -351,6 +507,8 @@ fn cmdHelper(a: Args) u8 {
     if (a.settings_script.len > 0) policy.paths.settings = a.settings_script;
     if (a.ap_script.len > 0) policy.paths.ap = a.ap_script;
     if (a.reset_script.len > 0) policy.paths.reset = a.reset_script;
+    if (a.update_script.len > 0) policy.paths.update = a.update_script;
+    if (a.app_init_script.len > 0) policy.paths.app_init = a.app_init_script;
     // The helper is started by the init system with explicit uids. Refusing to
     // start without any is the fail-closed default.
     if (a.allow_count == 0) {
@@ -384,6 +542,34 @@ fn cmdHelperCall(a: Args) u8 {
 }
 
 /// Read the M1 device id, make sure an HTTPS identity exists, load state.
+/// The whole command line, translated into the runtime's startup facts. A function rather than
+/// a literal inside `prepare` for one reason: every field of it is a flag an operator can pass,
+/// and a flag that is parsed and then dropped on the floor is worse than a flag that does not
+/// exist -- the manager would report it is using one report file while reading another. Kept
+/// pure so a test can compare "flag given" with "config says" without touching a filesystem.
+fn runtimeConfig(a: Args) runtime.Runtime.Config {
+    return .{
+        .state_dir = a.state_dir,
+        .identity_dir = a.identity_dir,
+        .hostname = a.hostname,
+        .helper_socket = a.socket,
+        .kdf_iters = a.kdf_iters,
+        .log_path = a.log_path,
+        .app_live_path = a.app_live_path,
+        .app_factory_path = a.app_factory_path,
+        .stage_dir = if (a.stage_dir.len > 0) a.stage_dir else a.state_dir,
+        .update_report = if (a.update_report.len > 0) a.update_report else app.update_report_path,
+        .stage_limit_bytes = if (a.stage_limit > 0) a.stage_limit else null,
+        .ca_file = a.ca_file,
+        .resolves = release_args.mappings(),
+        .release_port = a.release_port,
+        .channel = manifest.Channel.parse(a.channel) orelse .stable,
+        .clock_ok = a.clock_ok,
+        .model_file = a.model_file,
+        .base_version_file = a.base_version_file,
+    };
+}
+
 fn prepare(a: Args) ?*runtime.Runtime {
     sys.mkdirPrivate(a.state_dir) catch {};
 
@@ -396,14 +582,7 @@ fn prepare(a: Args) ?*runtime.Runtime {
         break :blk "";
     };
 
-    runtime_store = runtime.Runtime.init(.{
-        .state_dir = a.state_dir,
-        .identity_dir = a.identity_dir,
-        .hostname = a.hostname,
-        .helper_socket = a.socket,
-        .kdf_iters = a.kdf_iters,
-        .log_path = a.log_path,
-    });
+    runtime_store = runtime.Runtime.init(runtimeConfig(a));
     runtime_store.device_id = std.mem.trim(u8, raw_id, " \r\n");
     runtime_store.loadState();
 
@@ -434,6 +613,61 @@ fn prepare(a: Args) ?*runtime.Runtime {
     return &runtime_store;
 }
 
+/// `--release-anchor FILE`: adopt one additional signing key, before anything is served. The
+/// file holds an SSH-format public key, exactly like the pinned one. A device started this way
+/// reports the count in `/api/status` as `release_extra_anchors`, so a leftover test seam is
+/// visible instead of silently widening what the device will accept (docs/m4-ota.md §3).
+fn addAnchor(path: []const u8) !void {
+    if (path.len == 0 or path.len >= 256) return error.Usage;
+    if (release_args.anchor_count >= trust.max_extra_keys) return error.Usage;
+    const i = release_args.anchor_count;
+    @memcpy(release_args.anchor_paths[i][0..path.len], path);
+    release_args.anchor_lens[i] = path.len;
+    release_args.anchor_count += 1;
+}
+
+/// `--resolve host=addr`: a startup-only address override, so the release path can be exercised
+/// against a test server (and so a device with no working resolver can still be told where its
+/// release host is). The host must be one the manager is already willing to talk to: an override
+/// cannot add a destination to the allowlist, only say where an allowed name lives.
+fn addResolve(text: []const u8) !void {
+    const sep = std.mem.indexOfScalar(u8, text, '=') orelse return error.Usage;
+    const host = text[0..sep];
+    const ip = text[sep + 1 ..];
+    if (host.len == 0 or host.len >= 64) return error.Usage;
+    if (ip.len == 0 or ip.len >= 128) return error.Usage;
+    if (!https.hostAllowed(host)) return error.Usage;
+    for (release_args.hosts[0..release_args.resolve_count]) |h| {
+        if (std.mem.eql(u8, h[0..host.len], host)) return error.Usage;
+    }
+    const i = release_args.resolve_count;
+    @memcpy(release_args.hosts[i][0..host.len], host);
+    release_args.host_lens[i] = host.len;
+    @memcpy(release_args.ips[i][0..ip.len], ip);
+    release_args.ip_lens[i] = ip.len;
+    release_args.resolve_count += 1;
+}
+
+/// Adopts the command-line anchors. Returns how many were accepted: an anchor file that cannot
+/// be read is a startup failure the operator is told about on stderr, never a silent skip,
+/// because "the update was refused" and "this device cannot check updates" are different
+/// problems to debug.
+fn adoptAnchors() usize {
+    var ok: usize = 0;
+    var i: usize = 0;
+    while (i < release_args.anchor_count) : (i += 1) {
+        const path = release_args.anchor_paths[i][0..release_args.anchor_lens[i]];
+        if (trust.adoptAnchorFile(path) != null) {
+            ok += 1;
+        } else {
+            printLine("serve: release anchor unusable: ");
+            printLine(path);
+            printLine("\n");
+        }
+    }
+    return ok;
+}
+
 fn cmdServe(a: Args) u8 {
     const rt = prepare(a) orelse return app.Exit.identity;
     if (a.txn_window > 0) rt.window_ms = a.txn_window;
@@ -462,6 +696,22 @@ fn cmdServe(a: Args) u8 {
     // recovery attempt depends on entropy being available at that instant.
     const cred = config.ensureCredential(a.state_dir, &rt.rec.cfg);
     sys.logMsg("recovery", cred.reason);
+
+    // Release trust material is decided here and nowhere else: the pinned anchor plus at most
+    // `trust.max_extra_keys` files named on the command line. The count is printed, because an
+    // extra anchor is the one startup option that makes the device accept *more*, and an
+    // operator has to be able to see that it is running with it.
+    const anchors = adoptAnchors();
+    if (anchors > 0) {
+        // Printed, not just logged: this line describes how much the process is willing to
+        // trust, and it should be visible in the terminal that started the manager.
+        const line = std.fmt.bufPrint(&out_buf, "serve: release anchors adopted={d}\n", .{anchors}) catch "";
+        printLine(line);
+    }
+    // And the same for the OTA machine: whatever an interrupted activation left behind is
+    // settled before the first connection is accepted, so nobody can be served a status page
+    // that describes a firmware state the device has not decided about yet.
+    rt.reconcileUpdate();
 
     const srv = server.Server.start(rt, a.bind, a.port) catch {
         printLine("serve: cannot bind or load identity\n");
@@ -706,4 +956,82 @@ test "defaults are the documented production paths" {
     try std.testing.expectEqual(@as(usize, 0), a.allow_count);
     try std.testing.expect(!a.dry_run);
     try std.testing.expectEqual(@as(?usize, null), a.max_connections);
+}
+
+test "the release paths an operator selects reach the runtime" {
+    // Every one of these is a flag with a production default. A flag that parses and is then
+    // dropped would leave the manager reading the packaged location while reporting the chosen
+    // one, so the mapping is asserted in both directions: absent means default, present means
+    // exactly what was given. This is the test that the `--update-report` wiring needed.
+    const a = Args{
+        .state_dir = "/tmp/opencode/ghm-m4-test-state",
+        .stage_dir = "/tmp/opencode/ghm-m4-test-stage",
+        .stage_limit = 4_194_304,
+        .update_report = "/tmp/opencode/ghm-m4-test-report",
+        .ca_file = "/tmp/opencode/ghm-m4-test-ca.pem",
+        .model_file = "/tmp/opencode/ghm-m4-test-model",
+        .base_version_file = "/tmp/opencode/ghm-m4-test-base",
+        .app_live_path = "/tmp/opencode/ghm-m4-test-live",
+        .app_factory_path = "/tmp/opencode/ghm-m4-test-factory",
+        .release_port = 4443,
+        .clock_ok = true,
+    };
+    const c = runtimeConfig(a);
+    try std.testing.expectEqualStrings(a.update_report, c.update_report);
+    try std.testing.expectEqualStrings(a.stage_dir, c.stage_dir);
+    try std.testing.expectEqualStrings(a.ca_file, c.ca_file);
+    try std.testing.expectEqualStrings(a.model_file, c.model_file);
+    try std.testing.expectEqualStrings(a.base_version_file, c.base_version_file);
+    try std.testing.expectEqualStrings(a.app_live_path, c.app_live_path);
+    try std.testing.expectEqualStrings(a.app_factory_path, c.app_factory_path);
+    try std.testing.expectEqual(@as(u64, 4_194_304), c.stage_limit_bytes.?);
+    try std.testing.expectEqual(@as(u16, 4443), c.release_port);
+    try std.testing.expect(c.clock_ok);
+
+    // And the defaults: nothing selected still means a real, packaged location rather than an
+    // empty path that would make every later open() fail in a way no operator could read.
+    const d = runtimeConfig(Args{});
+    try std.testing.expectEqualStrings(app.update_report_path, d.update_report);
+    try std.testing.expectEqualStrings(app.default_state_dir, d.stage_dir);
+    try std.testing.expectEqual(@as(?u64, null), d.stage_limit_bytes);
+    try std.testing.expect(!d.clock_ok);
+
+    // `--stage-dir` is optional and means "the state directory": one place may not silently
+    // become two, because the storage gate measures the directory a candidate lands in.
+    const s = runtimeConfig(Args{ .state_dir = "/tmp/opencode/ghm-m4-test-state" });
+    try std.testing.expectEqualStrings("/tmp/opencode/ghm-m4-test-state", s.stage_dir);
+}
+
+// The release tooling reads its constants out of this output instead of repeating them in a shell
+// script, so the key names and the shape are a contract worth pinning: a manifest built with a
+// target or asset name that differs from what this binary compiled in is refused by every device,
+// and the refusal looks like a bad release rather than a drifted variable.
+test "release-info states the identity a manifest is measured against" {
+    var buf: [4096]u8 = undefined;
+    const text = releaseInfoText(&buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, text, "schema=ghm-release-info-v1\n"));
+
+    // Every line is `key=value` with a non-empty value and no spaces: the script parses this with
+    // sed, and an empty or wrapped value would match nothing while still looking like a success.
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const sep = std.mem.indexOfScalar(u8, line, '=') orelse return error.TestUnexpectedResult;
+        try std.testing.expect(sep > 0);
+        try std.testing.expect(sep + 1 < line.len);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, ' ') == null);
+        lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 16), lines);
+
+    // The values are the ones the update policy actually compares against, not copies.
+    try std.testing.expect(std.mem.indexOf(u8, text, "target=" ++ app.target_id ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "asset_app=" ++ app.release_asset_app ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "latest_manifest=" ++ app.release_latest_manifest ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "latest_signature=" ++ app.release_latest_signature ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "release_prefix=" ++ app.release_path_prefix ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nanchor=") != null);
+    // Only the application has a proven way back, and this is what the tooling is told.
+    try std.testing.expect(std.mem.indexOf(u8, text, "component_allowed=app\n") != null);
 }

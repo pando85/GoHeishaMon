@@ -111,6 +111,11 @@ pub const Server = struct {
     fn nextWait(self: *Server) u64 {
         var e = self.rt.engine();
         if (e.hasOpen()) return app.txn_tick_ms;
+        // An update in flight is a second reason to wake on a schedule: the download advances
+        // one bounded chunk per tick and probation samples have their own deadlines, and both
+        // are time facts rather than traffic. A device nobody is talking to still has to
+        // finish deciding about its own firmware.
+        if (self.rt.updateBusy()) return app.txn_tick_ms;
         return app.connect_wait_ms;
     }
 
@@ -123,6 +128,7 @@ pub const Server = struct {
         if (e.hasOpen() and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
             _ = self.rt.reconcile(now);
         }
+        self.rt.tickUpdate(now);
     }
 
     /// Re-issue and adopt the certificate for the current hostname. The key is
@@ -169,12 +175,17 @@ pub const Server = struct {
     /// Accept and fully handle one connection. Exposed separately so tests can
     /// drive an exact number of connections.
     pub fn serveOne(self: *Server, wait_ms: u64) !void {
+        // First the time-driven work, whether or not anyone knocked. A confirmation window
+        // that elapses, a download that is due for its next chunk and a probation sample that
+        // is due are all facts about time: on a device nobody is talking to, an update that
+        // only advances while the console is open is not an update path, and a change that is
+        // only reverted when someone reconnects is not a safety net.
+        self.tick();
         const fd = sys.accept(self.listen_fd, wait_ms) catch return error.WouldBlock;
         defer sys.closeFd(fd);
-        // The window can have elapsed while this connection was being set up, and
-        // the answer to "is a restore due?" must not depend on when a client shows
-        // up. Reconciling here (rather than only in run()) also covers the test
-        // harness and any caller that drives serveOne directly.
+        // And again after the connection was set up: the wait itself can have been long
+        // enough for a deadline to pass, and the answer to "is a restore due?" must not depend
+        // on when a client shows up.
         self.tick();
         // Where this connection arrived at, from the kernel. This is the only way
         // the confirmation gate can learn anything about the operator's path: the

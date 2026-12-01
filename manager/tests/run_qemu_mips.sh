@@ -309,8 +309,11 @@ rc=$(p "$WORK/big2" --raw "$WORK/raw_bigcl" --timeout-ms 8000)
 check "http: an oversized declared body is 413" 413 "$(status_of "$WORK/big2")"
 
 # Unimplemented milestones stay honest on the target build too.
+# M4: the update view answers on the emulated target too, with the same fixed tokens.
 rc=$(p "$WORK/n1" --path /api/update --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n1")"
+check "update: /api/update answers under qemu" 200 "$(status_of "$WORK/n1")"
+grep -q '"update_phase":"none"' "$WORK/n1" && r=0 || r=1
+check "update: the machine reports a durable phase" 0 "$r"
 
 # Replacing the credential from the device console, against the running target
 # build: the old password has to stop working without restarting the server.

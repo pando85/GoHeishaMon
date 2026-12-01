@@ -854,6 +854,17 @@ const report_details = [_][]const u8{
     "app-restart-failed",
     "file-missing",
     "rollback-missing",
+    // M4: the release activation script's vocabulary. One allowlist for every root script,
+    // because a report is written as root and read by a process that must not reflect
+    // anything it did not approve.
+    "size-mismatch",
+    "digest-mismatch",
+    "staging-missing",
+    "factory-missing",
+    "not-same-fs",
+    "live-not-writable",
+    "fsync-failed",
+    "busy",
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {

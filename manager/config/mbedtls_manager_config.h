@@ -101,11 +101,22 @@
 #define MBEDTLS_SSL_PROTO_TLS1_2
 #define MBEDTLS_SSL_ALPN
 #define MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
-/* 3.6 replaced MBEDTLS_SSL_MAX_CONTENT_LEN with separate in/out limits. 4096
- * keeps each record buffer at 4 KiB (plus overhead) instead of 16 KiB: the
- * manager writes whole responses in one record and its bodies are far smaller,
- * and the gain is ~24 KiB of static buffers per TLS context. */
-#define MBEDTLS_SSL_IN_CONTENT_LEN 4096
+/* 3.6 replaced MBEDTLS_SSL_MAX_CONTENT_LEN with separate in/out limits.
+
+ * The receiving limit has to be 16384, not 4096: RFC 5246 §6.2.1 lets a peer send a
+ * plaintext fragment of up to 2^14 bytes, so a smaller buffer cannot hold a legal TLS 1.2
+ * record. 4096 appeared to work everywhere it was tested because both ends of every earlier
+ * test were this same library, which never writes more than its own limit; the M4 release
+ * fetch is the first place the manager talks to software it does not control, and OpenSSL
+ * (GitHub) sends full-size records. manager/tests/run_update.sh §5 downloads a 64 KiB chunk
+ * and fails with response-invalid on any build where this line is set below 16384, so the
+ * limit is covered by a test rather than by argument.
+
+ * The sending limit stays at 4096: mbedtls splits a larger write across records by itself,
+ * the manager's own responses are small, and nothing about a peer's choice of record size is
+ * affected by it. The cost of the asymmetry is 12 KiB of static buffer, once, because
+ * app.max_connections is 1 and the client uses a single context. */
+#define MBEDTLS_SSL_IN_CONTENT_LEN 16384
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
 
 /* ---- Diagnostics (added, numeric-safe) ---------------------------- */

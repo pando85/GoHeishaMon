@@ -5,12 +5,27 @@
 //! untrusted input.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const options = @import("options");
 
 pub const app_name = "goheishamon-manager";
+/// The collector binary this manager updates and monitors: the process name in
+/// /proc/<pid>/comm and the file name the release asset becomes on the device.
+pub const collector_daemon = "goheishamon";
 
 /// Manager build version, injected by build.zig as the `options` module.
 pub const manager_version = options.version;
+/// The release target identity this binary may install: triple, cpu and float ABI, from the
+/// build. A manifest whose `target` is not exactly this string is refused, which is what
+/// stops an artifact built for another ABI or another board from being offered here.
+pub const target_id = if (options.target_id.len > 0)
+    options.target_id
+else
+    // arch-os-abi-cpu. The ABI is part of the identity because that is where this toolchain
+    // records musl-eabi (soft float) versus gnu (hard float): a hard-float artifact faults on
+    // this board rather than failing cleanly, so the two must never look interchangeable.
+    @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag) ++ "-" ++
+    @tagName(builtin.target.abi) ++ "-" ++ builtin.target.cpu.model.name;
 pub const mbedtls_version_expected = options.mbedtls_version;
 
 /// Protocol/schema versions that become durable once written to flash.
@@ -27,6 +42,13 @@ pub const bundle_schema_legacy = 1;
 pub const txn_schema = 1;
 pub const settings_schema = 1;
 pub const ap_state_schema = 1;
+/// M4: the signed release manifest (src/manifest.zig), the update transaction
+/// record and the known-good application record (src/update.zig). A manifest from a
+/// future schema is refused outright: a verifier that "kept going" past a field it
+/// did not understand would be accepting something it never checked.
+pub const manifest_schema = 1;
+pub const update_schema = 1;
+pub const app_schema = 1;
 
 // ---------------------------------------------------------------------------
 // Hard bounds (all enforced, none grown at runtime)
@@ -197,6 +219,150 @@ pub const helper_request_read_ms = 5_000;
 pub const secret_mask = "********";
 
 // ---------------------------------------------------------------------------
+// M4: signed releases, staging and activation
+// ---------------------------------------------------------------------------
+
+/// The manifest is parsed only after its size and its signature have been checked,
+/// so this bound is the "bounded framing" the design asks for: nothing beyond it is
+/// ever interpreted, and a download that exceeds it mid-transfer is a failure rather
+/// than a bigger buffer.
+pub const max_manifest_bytes = 4 * 1024;
+/// A detached signature is 64 raw bytes; the upload header carries it as 128 hex
+/// characters so no binary has to survive a form encoding.
+pub const manifest_sig_bytes = 64;
+pub const manifest_sig_hex_len = manifest_sig_bytes * 2;
+/// Request headers the release endpoints read. Both carry a fixed-length value that is
+/// validated in code, and neither is a name or a path a client gets to choose.
+pub const manifest_sig_header = "x-ghm-signature";
+pub const upload_offset_header = "x-ghm-offset";
+/// Number of manifest fields. Anything else is a schema this verifier does not know.
+pub const max_manifest_fields = 20;
+/// A release artifact is a static executable: never trivially small (that is a
+/// truncated download), never larger than the flash can hold.
+pub const min_artifact_bytes = 512;
+pub const max_artifact_bytes = 4 * 1024 * 1024;
+/// Longest version / artifact-name / model token accepted anywhere in the schema.
+pub const max_version_bytes = 32;
+pub const max_artifact_name_bytes = 64;
+pub const max_model_bytes = 32;
+pub const max_notes_bytes = 200;
+
+/// Channels. A device is configured for exactly one at startup; a manifest on
+/// another channel is refused, so "testing" releases cannot reach a stable device
+/// by being published to the same asset name.
+pub const channel_stable = "stable";
+pub const channel_testing = "testing";
+
+/// Components. `app` is the heat-pump collector. `manager` and `base` are parsed,
+/// verified and then refused: their recovery path is not proven, and
+/// docs/device-management.md is explicit that an unproven component must not be
+/// advertised. The refusal is a distinct reason token so the UI can say why.
+pub const component_app = "app";
+pub const component_manager = "manager";
+pub const component_base = "base";
+
+/// The pinned release location. These are compile-time constants, not configuration:
+/// the only thing a manifest contributes to a URL is the version (validated as
+/// digits-and-dots) and the asset name (validated against the expected name for its
+/// component). There is no arbitrary-URL fetcher anywhere in this path.
+pub const release_owner = "pando85";
+pub const release_repo = "GoHeishaMon";
+pub const release_path_prefix = "/pando85/GoHeishaMon/releases/";
+pub const release_latest_manifest = "manifest-stable.json";
+pub const release_latest_signature = "manifest-stable.json.sig";
+pub const release_asset_app = "goheishamon-mips-linux-softfloat";
+pub const release_asset_manager = "goheishamon-manager-mips-linux-softfloat";
+/// Every host this manager will ever open an outbound connection to, and the only
+/// ones a redirect may name. `github.com` is the initial target (the stable asset
+/// path); the two `objects`/`release-assets` names are GitHub's signed CDN for
+/// release downloads. Documented in docs/m4-ota.md §4; adding one is a code change.
+pub const release_hosts = [_][]const u8{
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+};
+/// Only these may be contacted *first*; a redirect to any host in release_hosts is
+/// allowed, so the CDN hop is possible but an off-list hop is not.
+pub const release_initial_hosts = [_][]const u8{"github.com"};
+pub const release_port: u16 = 443;
+pub const max_redirect_hops = 4;
+/// Outbound bounds for one fetch (one HTTPS connection, one range).
+pub const release_connect_timeout_ms = 10_000;
+pub const release_handshake_timeout_ms = 15_000;
+pub const release_transfer_timeout_ms = 25_000;
+
+/// The transfer budget for one step of a firmware download, which is deliberately shorter than
+/// the general timeout: a fetch step runs inside the server loop, so the time it blocks is time
+/// the console does not answer. Chunks are 64 KiB, so ten seconds is generous for a healthy
+/// link and bounds the stall on a hostile or stalling one.
+pub const release_download_timeout_ms = 10_000;
+pub const max_response_head_bytes = 8 * 1024;
+pub const max_response_headers = 32;
+/// Bytes fetched per step. The download is a sequence of bounded steps so no request,
+/// connection or busy loop can hold the manager away from the serial loop for long,
+/// and so a killed process loses at most one chunk of work.
+pub const download_chunk_bytes = 64 * 1024;
+pub const download_step_min_ms = 200;
+/// Bytes accepted per upload request: it must fit inside max_body_bytes together with
+/// the field names, and the body bound is what an attacker actually runs into.
+pub const upload_chunk_bytes = 40 * 1024;
+pub const max_upload_chunks = max_artifact_bytes / upload_chunk_bytes + 1;
+
+/// Rate limiting for release checks: a manual check at most this often, and an
+/// automatic background check at this interval. Failures back off by doubling up to
+/// release_check_backoff_max_ms, which is what keeps a device with no route to
+/// GitHub from hammering the network every tick.
+pub const release_check_min_interval_ms = 60 * 1000;
+pub const release_check_interval_ms = 24 * 60 * 60 * 1000;
+pub const release_check_backoff_max_ms = 60 * 60 * 1000;
+
+/// Health probation after activation. Local only: the daemon must be running, must
+/// stay running, must be making progress (its CPU time advances) and its
+/// configuration must still be the one the manager committed. Broker reachability and
+/// a heat pump on the wire are explicitly not part of this (docs/device-management.md
+/// "Health means local daemon readiness... It does not require broker availability").
+pub const probe_ready_delay_ms = 3_000;
+pub const probe_interval_ms = 2_000;
+pub const probe_required_samples = 3;
+pub const probe_max_restarts = 0;
+pub const probe_timeout_ms = 60_000;
+
+/// Storage gate. The device must be able to hold: the staged artifact, the live
+/// artifact, and in the keep-previous case a third copy - plus room for the config,
+/// identity, certificates, transaction records and the two free erase blocks JFFS2
+/// needs to collect garbage. Measured numbers are in docs/m4-ota.md §5.
+pub const update_flash_reserve_bytes = 128 * 1024;
+pub const update_erase_reserve_blocks = 2;
+pub const default_erase_block_bytes = 64 * 1024;
+
+/// Maximum bytes of an update transaction record and of the known-good record.
+pub const max_update_file_bytes = 4 * 1024;
+
+pub const known_app_file_name = "known-app";
+pub const stage_app_file_name = "stage-app";
+pub const previous_app_file_name = "app-previous";
+pub const update_txn_file_name = "update-txn";
+
+/// Where the live application binary is and what the immutable factory copy is.
+/// On the device /usr/bin is the writable overlay (the squashfs file is shadowed by
+/// the copy-up), /rom is the read-only squashfs: the factory app is therefore always
+/// reachable, and restoring it never needs a partition write. Both are overridable
+/// (`--app-live-path`, `--app-factory-path`) so the same code runs, unprivileged,
+/// against a directory the test suite owns.
+pub const default_app_live_path = "/usr/bin/goheishamon";
+pub const default_app_factory_path = "/rom/usr/bin/goheishamon";
+pub const default_model_file = "/tmp/sysinfo/model";
+pub const default_update_program = "/usr/bin/gh_update.sh";
+/// What the update script reports back, in the same allowlisted shape as the other
+/// root scripts (/tmp/gh-op-report): never a path or a value from a request.
+pub const update_report_path = "/tmp/gh-update-report";
+pub const max_update_report_bytes = 2 * 1024;
+
+/// Maximum daemon pid file / /proc reads during one probation sample.
+pub const max_probe_pids = 64;
+
+// ---------------------------------------------------------------------------
 // Cryptographic parameters
 // ---------------------------------------------------------------------------
 
@@ -304,4 +470,5 @@ pub const Exit = struct {
     pub const bundle: u8 = 7;
     pub const txn: u8 = 8; // transaction refused, or reconciliation failed
     pub const recovery: u8 = 9; // physically gated operation without its witness
+    pub const update: u8 = 10; // M4: release verification or activation refused
 };

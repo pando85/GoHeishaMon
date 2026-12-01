@@ -617,15 +617,21 @@ check "network view: unauthenticated is 401" 401 "$(status_of "$WORK/n0")"
 rc=$(p "$WORK/n4" --path /api/recovery --header "Cookie: ghm_session=$CK2")
 check "recovery view: 200 once authenticated" 200 "$(status_of "$WORK/n4")"
 hasnt "recovery view: no recovery credential in the response" "$WORK/n4" "recovery-credential="
-# Milestone placeholders must say so instead of returning an empty success.
+# M4: the update view. It is readable once authenticated and it says nothing that has not
+# happened: no candidate, no version, the factory application as known-good.
 rc=$(p "$WORK/n3" --path /api/update --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n3")"
-has "placeholder: /api/update names M4" "$WORK/n3" "not-implemented-in-M2:M4"
+check "update: /api/update answers once authenticated" 200 "$(status_of "$WORK/n3")"
+has "update: the machine reports a durable phase" "$WORK/n3" '"update_phase":"none"'
+has "update: with nothing staged" "$WORK/n3" '"pending_bytes":0'
+has "update: and the factory app as known-good" "$WORK/n3" '"known_good_factory":true'
+has "update: the OTA path is closed without a trusted clock" "$WORK/n3" '"github_refusal":"clock-unavailable"'
+rc=$(p "$WORK/n3u" --path /api/update)
+check "update: unauthenticated is 401" 401 "$(status_of "$WORK/n3u")"
 for page in network mqtt update; do
     rc=$(p "$WORK/p-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p-$page")"
 done
-has "page: /update admits it is not implemented" "$WORK/p-update" "Not implemented"
+has "page: /update explains the trust model" "$WORK/p-update" "signed bundle"
 for page in "" status access; do
     rc=$(p "$WORK/p2-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p2-$page")"

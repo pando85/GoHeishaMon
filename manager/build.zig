@@ -15,13 +15,62 @@ const MbedTLS = struct {
     build_dir: []const u8,
 };
 
+/// SHA-256 of the crypto configuration this source tree compiles against, lowercase hex: the
+/// same text sha256sum writes, and the same text scripts/build_mbedtls.sh records next to the
+/// libraries it built.
+fn configDigest(b: *std.Build, io: std.Io) []const u8 {
+    const path = b.pathFromRoot("config/mbedtls_manager_config.h");
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, b.allocator, .limited(1 << 20))
+        catch return "";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    const digits = "0123456789abcdef";
+    const hex = b.allocator.alloc(u8, 64) catch @panic("oom");
+    for (digest, 0..) |byte, i| {
+        hex[i * 2] = digits[byte >> 4];
+        hex[i * 2 + 1] = digits[byte & 0x0f];
+    }
+    return hex;
+}
+
+/// True when dir holds the three static libraries and records this exact header as their source.
+fn mbedtlsTreeMatches(b: *std.Build, io: std.Io, dir: []const u8, want: []const u8) bool {
+    if (want.len != 64) return false;
+    const record = std.fmt.allocPrint(b.allocator, "{s}/config.sha256", .{dir}) catch return false;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, record, b.allocator, .limited(256)) catch return false;
+    if (!std.mem.eql(u8, std.mem.trim(u8, text, " \r\n"), want)) return false;
+    for ([_][]const u8{ "mbedtls", "mbedx509", "mbedcrypto" }) |lib| {
+        const ar = std.fmt.allocPrint(b.allocator, "{s}/library/lib{s}.a", .{ dir, lib }) catch
+            return false;
+        std.Io.Dir.cwd().access(io, ar, .{}) catch return false;
+    }
+    return true;
+}
+
 fn mbedtlsFor(base: []const u8, override: ?[]const u8, b: *std.Build, arch: std.Target.Cpu.Arch) MbedTLS {
+    const io = b.graph.io;
+    const mips = arch == .mips or arch == .mips64 or arch == .mipsel or arch == .mips64el;
+    const name = if (mips) "mips-manager" else "native-manager";
+    const which = if (mips) "mips" else "native";
+    const want = configDigest(b, io);
+
+    // The library is compiled from config/mbedtls_manager_config.h and Zig reads the same header
+    // to lay out `mbedtls_ssl_context`. If the two disagree, every TLS call writes through the
+    // wrong layout: no error, just a handshake that fails against software the manager does not
+    // control. So the tree has to prove which header it came from.
     const build_dir = if (override) |o| o else blk: {
-        const mips = arch == .mips or arch == .mips64 or arch == .mipsel or arch == .mips64el;
-        break :blk std.fmt.allocPrint(b.allocator, "{s}/{s}", .{
-            base,
-            if (mips) "build-mips-manager" else "build-native-manager",
-        }) catch @panic("out of memory");
+        const per_config = std.fmt.allocPrint(b.allocator, "{s}/build-{s}-{s}", .{ base, name, want }) catch
+            @panic("oom");
+        if (mbedtlsTreeMatches(b, io, per_config, want)) break :blk per_config;
+        // A tree built before the records existed keeps its old name.
+        const legacy = std.fmt.allocPrint(b.allocator, "{s}/build-{s}", .{ base, name }) catch
+            @panic("oom");
+        if (mbedtlsTreeMatches(b, io, legacy, want)) break :blk legacy;
+        @panic(std.fmt.allocPrint(
+            b.allocator,
+            "Mbed TLS libraries under {s} were not built from this tree's config/mbedtls_manager_config.h ({s}). Rebuild them with: manager/scripts/build_mbedtls.sh {s}",
+            .{ base, want[0..8], which },
+        ) catch "Mbed TLS configuration does not match the prebuilt libraries");
     };
     return .{
         .include_dir = std.fmt.allocPrint(b.allocator, "{s}/include", .{base}) catch @panic("oom"),
@@ -56,6 +105,15 @@ fn webModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module 
     });
 }
 
+fn trustModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    // Same reason as webModule: @embedFile resolves relative to the importing file and
+    // cannot reach above it, so the trust directory gets its own module root.
+    return b.createModule(.{
+        .root_source_file = b.path("trust/pin.zig"),
+        .target = target,
+    });
+}
+
 fn buildExe(
     b: *std.Build,
     name: []const u8,
@@ -77,6 +135,7 @@ fn buildExe(
     linkMbedtls(b, exe, mb);
     exe.root_module.addOptions("options", options);
     exe.root_module.addImport("web_assets", webModule(b, target));
+    exe.root_module.addImport("release_trust", trustModule(b, target));
     return exe;
 }
 
@@ -85,8 +144,15 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const version = b.option([]const u8, "version", "manager version string") orelse "0.0.0-m2";
+    // The release identity a manifest must name for this binary to install anything. Derived
+    // from the build target so it cannot drift from what was compiled, and overridable so a
+    // release build can pin the exact string the manifest carries.
+    // Empty means "derive it from the compiled target" (src/app.zig). A release build pins it
+    // so the manifest and the binary agree on a name even if the toolchain's triple changes.
+    const target_id = b.option([]const u8, "target-id", "release target identity for manifests") orelse "";
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
+    options.addOption([]const u8, "target_id", target_id);
     options.addOption([]const u8, "mbedtls_version", "3.6.2");
 
     const base = b.option([]const u8, "mbedtls-dir", "Mbed TLS source directory") orelse
@@ -114,6 +180,7 @@ pub fn build(b: *std.Build) void {
     linkMbedtls(b, test_exe, native);
     test_exe.root_module.addOptions("options", options);
     test_exe.root_module.addImport("web_assets", webModule(b, b.graph.host));
+    test_exe.root_module.addImport("release_trust", trustModule(b, b.graph.host));
     const run_test = b.addRunArtifact(test_exe);
     const test_step = b.step("test", "Run native unit tests");
     test_step.dependOn(&run_test.step);
