@@ -90,17 +90,22 @@ build for a reason that has nothing to do with the manager.
 
 | Artifact | M3 | M4 |
 | --- | --- | --- |
-| MIPS static ReleaseSmall `goheishamon-manager` | 1 126 596 B | **1 522 964 B** |
-| same, `upx -q` | 247 316 B | **340 592 B** |
-| same, `upx -f --brute` (what `--upx` produces) | — | 277 316 B |
-| host build (x86-64) | ~20.1 MB | 20 920 418 B |
-| MIPS `.text` / `.rodata` | — | 600 624 B / 808 000 B |
+| MIPS static ReleaseSmall `goheishamon-manager` | 1 126 596 B | **1 525 652 B** |
+| same, `upx -q` | 247 316 B | **341 728 B** |
+| same, `upx -f --brute` (what `--upx` produces) | — | 278 408 B |
+| host build (x86-64) | ~20.1 MB | 20 921 357 B |
+| MIPS `.text` / `.rodata` | 600 624 B / 808 000 B | 602 564 B / 808 016 B |
 | MIPS `.bss` + `.tbss` (static buffers, measured) | — | 757 640 + 262 148 = 1 019 788 B |
 
-Of the 396 368 B (+387 KiB), the 16 KiB receive buffer accounts for 48 bytes of `.text` and nothing in
-`.bss`: the two configurations of the same source differ by 48 bytes of code, because the
-buffer itself lives on the heap. The
-growth is the TLS **client** path — handshake, CA parsing, DNS — which the linker could
+Of the 399 056 B (+390 KiB), the 16 KiB receive buffer accounts for 48 bytes of `.text` and nothing
+in `.bss`: the two configurations of the same source differ by 48 bytes of code, because the buffer
+itself lives on the heap. Certificate date validation (§5.2) is +1 940 B of `.text`, +16 B of
+`.rodata` and +120 B of unwind tables (`.eh_frame` plus `.eh_frame_hdr`), or +2 688 B of file (`1
+522 964 → 1 525 652 B`), the remainder being section alignment. That comparison is between two real
+binaries, not a remembered number: the previous configuration was rebuilt from `HEAD` in a scratch
+tree with its own library directory and linked to exactly 1 522 964 B, which is also the proof that
+a header edit changes the library tree the build selects. The rest of the growth is the TLS
+**client** path — handshake, CA parsing, DNS — which the linker could
 discard while only a server existed. The runtime cost of the larger buffer is heap, not
 flash: `mbedtls_ssl_setup` allocates the record buffers per context, and
 `app.max_connections` is 1, so this is 12 KiB more on one server context plus whatever one
@@ -139,8 +144,10 @@ reviewer should ask.
 | Path | Change | Why it could not be avoided |
 | --- | --- | --- |
 | `OS/RootFS/usr/bin/gh_update.sh` (new, outside `manager/`) | the root half of activation and rollback: `activate`, `restore`, a `ghm-report` line each, a lock directory, and no partition or reboot calls | Activation replaces the file the manager runs beside, so it has to be performed by a different process running as root. The manager's own privilege model (M2's helper) is a fixed-argv allowlist, and the image tree is where those scripts live. It belongs to the milestone even though it is not in `manager/`, and it is why an unsigned manager can never move the application binary by itself. |
-| `manager/config/mbedtls_manager_config.h` | `MBEDTLS_SSL_IN_CONTENT_LEN` 4096 → 16384 | The release fetch is the first time this manager talks to TLS software it does not write. RFC 5246 permits a 2^14-byte plaintext fragment; a 4 KiB receive buffer cannot hold one, so every fetch from OpenSSL answered `response-invalid`. `MBEDTLS_SSL_OUT_CONTENT_LEN` is unchanged: the sending limit never affected a peer's records. |
-| `manager/scripts/build_mbedtls.sh` | build trees named by the SHA-256 of the config header, `config.sha256` recorded beside the libraries, only the three linked targets built | Changing a config macro while a stale build tree exists is silent ABI corruption. The digest in the directory name and in a record file makes the mismatch a hard error instead. The upstream demo programs failed to link for MIPS on this host, which has nothing to do with the manager. |
+| `manager/config/mbedtls_manager_config.h` | `MBEDTLS_SSL_IN_CONTENT_LEN` 4096 → 16384, and `MBEDTLS_HAVE_TIME_DATE` added next to the `MBEDTLS_HAVE_TIME` that was already there | The release fetch is the first time this manager talks to TLS software it does not write. RFC 5246 permits a 2^14-byte plaintext fragment; a 4 KiB receive buffer cannot hold one, so every fetch from OpenSSL answered `response-invalid`. `MBEDTLS_SSL_OUT_CONTENT_LEN` is unchanged: the sending limit never affected a peer's records. The
+second define is not about size at all: without it Mbed TLS never compares a certificate's validity
+window to the clock, so an expired release host verified successfully (§5.2, §13.7). |
+| `manager/scripts/build_mbedtls.sh` | build trees named by the SHA-256 of the config header, `config.sha256` recorded beside the libraries, only the three linked targets built, and `mbedtls_x509_time_gmtime` added to the required-symbol list | Changing a config macro while a stale build tree exists is silent ABI corruption. The digest in the directory name and in a record file makes the mismatch a hard error instead. The extra symbol is a different kind of guard: it exists only when `MBEDTLS_HAVE_TIME_DATE` is defined, so removing that line fails the build rather than removing expiry checking from every HTTPS fetch (§13.7). The upstream demo programs failed to link for MIPS on this host, which has nothing to do with the manager. |
 | `manager/build.zig` | computes the header digest, refuses a library set whose record disagrees, links only `mbedtls/mbedx509/mbedcrypto` | Same reason, enforced at the place the link happens. |
 | `manager/src/api.zig`, `status.zig`, `app.zig`, `config.zig`, `runtime.zig`, `server.zig`, `sys.zig`, `helper.zig`, `http.zig`, `main.zig` | the update routes, the update view, the new startup seams, the helper operations, the client-side response-head reader in `http.zig` (see below), and `main.zig`'s argument handling for those seams plus the `release-info` subcommand | In scope: the milestone is the manager's update path. |
 | `manager/src/tests.zig` | unit tests for schema, anchors, state machine, URL policy, response-head reading, and the `release-info` output shape | The output shape of `release-info` is what the shell tooling parses, so it is pinned by a test rather than by prose. |
@@ -351,6 +358,44 @@ Each fetch step is bounded by `app.release_download_timeout_ms` = 10 000, not by
 in flight holds the console open. 10 s is the documented worst-case stall for one
 misbehaving read, and three consecutive step failures abandon the download
 (`download_max_fails` = 3) with doubling backoff up to `release_check_backoff_max_ms`.
+
+**The certificate's dates were not checked at all, and the missing config line is not obvious.**
+`manager/src/https.zig` asks Mbed TLS for `MBEDTLS_SSL_VERIFY_REQUIRED`, supplies the pinned CA and
+sets the hostname, which *looks* like verification. It was not complete: `library/x509_crt.c` sets
+`MBEDTLS_X509_BADCERT_EXPIRED` and `MBEDTLS_X509_BADCERT_FUTURE` only inside
+`#if defined(MBEDTLS_HAVE_TIME_DATE)` (in 3.6.2, `x509_crt.c:2565-2573`), and
+`mbedtls_x509_time_gmtime()` — the function that reads the clock for those comparisons — is compiled
+out of `x509.c` without it either. This milestone's config defined `MBEDTLS_HAVE_TIME` (the SSL
+timers need it) and not `MBEDTLS_HAVE_TIME_DATE`, so a release host presenting a certificate that
+expired a year ago completed the handshake, and every TLS assertion in this document still passed.
+`docs/device-management.md` asks for "HTTPS with valid chain/hostname **and time**": chain and
+hostname were enforced, time was silently absent.
+
+Nothing about that failure is visible to a caller, which is why it survived: `mbedtls_x509_time_is_past()`
+and `mbedtls_x509_time_is_future()` are declared either way, and in the `#else` branch (x509.c:1097-1110)
+they discard their argument and `return 0` — "not expired, not future" — unconditionally. The API is
+identical; only the answer differs. The only thing that changes when the define goes missing is whether a
+certificate's dates mean anything.
+
+`MBEDTLS_HAVE_TIME_DATE` is defined now, in the one header both trees are configured from, so the
+host build the unit tests use and the MIPS build that ships cannot drift apart. The refusal token is
+`tls-certificate-invalid`, the same one a bad chain produces, because from the caller's side it is
+the same event: the peer is not the peer it claims to be. The refusal lands before anything is
+durable: no manifest has been verified at handshake time, so there is no transaction record to mark
+failed, and the machine returns to `none` with nothing staged and nothing offered for approval.
+§13.7 records the three fixtures that prove all of this, and the build-time guard that keeps the
+config line from quietly regressing again.
+
+**What this does not do is make the clock trustworthy.** Date validation reads `CLOCK_REALTIME`
+through `time()`, and on this board that is whatever the kernel came up with. An unsynced clock will
+now refuse *valid* certificates — the correct direction to fail, and still not the same thing as a
+verified chain. Nothing here substitutes a heuristic for a bootstrap: no "assume the build date", no
+acceptance window invented inside the manager, no clamping a wild clock into plausibility. The
+GitHub path consequently has two independent requirements, and they are deliberately not merged
+into one: the operator's `--release-clock` assertion, which is what makes the manifest's `issued`
+field meaningful, and a certificate that is in date according to that same clock. Trustworthy time on
+the target — an RTC, or a signed time source bound to the pinned anchor — remains a **release gate**
+owned outside this milestone (§12).
 
 **How a head is read was wrong until this milestone tested it.** The response parser slices
 the buffer at `\r\n\r\n` and hands the remainder to the header lookups, so the head it passes
@@ -782,7 +827,7 @@ claim in the previous sections is "correct on the abstraction", not "verified on
 | Whether the kernel can decompress the packed app | UPX 4.2.4 packs 8 061 119 B to 1 981 408 B and `build-release-bundle.sh` refuses an unpacked artifact; nothing here proves the board's kernel executes a packed MIPS softfloat binary. The suite's activations use unpacked files. | Boot the packed artifact once on hardware. |
 | The 16 KiB record buffer on the device | The buffer is heap — `mbedtls_ssl_setup` does `mbedtls_calloc(1, in_buf_len)` per context — so the change costs 48 bytes of `.text` and no `.bss` (§1). What is unmeasured is the runtime cost on a 16 MiB board: one server context plus at most one client context alive during a fetch, against whatever the rest of the system has left. | `ps -o rss` on a device mid-download, or a build with the counter wired to `/proc`. |
 | Real GitHub TLS and redirects | The mock host presents the fixed alias path, the CDN hop, bounded ranges, wrong lengths, truncation and silence, with a certificate chain the manager validates through `--release-ca`. It is not GitHub's certificate, its chain depth, its intermediates, or its HTTP/2 (the manager speaks HTTP/1.1 and would be downgraded by a server that insists otherwise). | One fetch from a real pre-release asset, once, with a throwaway manifest. |
-| Clock reality | The board has no RTC, so `issued` cannot be freshness-checked and the GitHub path stays closed unless `--release-clock` asserts otherwise. The suite proves the closed door and the behaviour behind it separately; it cannot prove what the device's clock will actually say after an NTP-less boot. | Observe a real device's `date` after boot on the target base image. |
+| Clock reality | The board has no RTC, so `issued` cannot be freshness-checked and the GitHub path stays closed unless `--release-clock` asserts otherwise. Since §5.2 the clock is load-bearing twice: certificate expiry is compared against `CLOCK_REALTIME`, so a device whose clock is behind will reject a *valid* release host as not-yet-valid. Refusing is the safe direction, but it is a refusal, not a verification, and no heuristic was substituted for the missing trust. | Observe a real device's `date` after boot on the target base image, and land a trustworthy bootstrap (RTC, or a signed time source bound to the pinned anchor). Until then the clock is a **release gate** for OTA-over-HTTPS, not a detail. |
 | Root-helper crash semantics | `kill -9` in the suite lands on the manager, and the wrapper scripts make the kill happen either side of the rename. The helper's own death mid-operation, and what its `waitpid` leaves in the child, is tested by the M2/M3 helper suite rather than against a flash write. | Same power-cut rig. |
 
 Two things that look like gaps and are not:
@@ -805,16 +850,28 @@ driver, in the order given, each recorded with its own exit status: **driver ste
 failed: 0**. A suite that reports a tally and still exits 0 on a failure is not evidence, so
 the exit status is quoted beside the count rather than assumed.
 
+The certificate work took four passes over this suite and that is worth saying plainly, because every
+failure was in the tests or the harness and none in the device. The first run died on a setup error:
+§6b guessed which tag owned the release host, so a stale server kept `$GPORT` and the next case could
+not start. The second printed six failures from assertions copied from neighbouring sections or
+reading files that did not exist. The third was green (477 checks) but predated a wording change to
+the Mbed TLS config header, which the digest guard caught when a later step rebuilt the libraries —
+see the last bullet of §13.7. The table below is the fourth pass: **all eleven steps, one driver run,
+steps that failed: 0**, after both library trees were rebuilt from the header this branch carries. A
+suite that goes red because the code is wrong is doing its job; one that goes red because a test was
+written from an assumption is how assumptions get caught. Both kinds are recorded here rather than
+only the passing one.
+
 | Suite | Command | Result |
 | --- | --- | --- |
 | unit | `cd manager && zig build test --summary all` | **178/178 tests passed**, 4/4 steps succeeded, exit 0 |
 | build | `cd manager && zig build` | exit 0 |
-| cross build | `cd manager && zig build -p zig-out-mips -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall` | exit 0, `1 522 964 B` |
+| cross build | `cd manager && zig build -p zig-out-mips -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall` | exit 0, `1 525 652 B` |
 | M1–M3 integration | `sh manager/tests/run.sh` | **531 checks, 0 failed**, exit 0 |
 | scripts | `sh manager/tests/test_scripts.sh` | **415 checks, 0 failed** in 51 cases, exit 0 |
 | gestures | `sh tests/gesture_state_machine_test.sh` | **12 tests, 12 passed, 0 failed**, exit 0 |
 | MIPS under qemu | `QEMU_MIPS=/usr/bin/qemu-mips-static sh manager/tests/run_qemu_mips.sh` | **57 checks, 0 failed, 0 skipped**, exit 0 |
-| OTA / release | `KEEP=1 sh manager/tests/run_update.sh` | **441 checks, 0 failed, 0 skipped**, exit 0 |
+| OTA / release | `KEEP=1 TEST_PORT=29600 sh manager/tests/run_update.sh` | **477 checks, 0 failed, 0 skipped**, exit 0 |
 | release tooling | `sh manager/tests/run_release_tooling.sh` | **157 checks, 0 failures**, exit 0 |
 | lint | `shellcheck` over `scripts/build-release-bundle.sh`, `scripts/sign-release.sh`, `manager/scripts/build_mbedtls.sh`, `OS/RootFS/usr/bin/gh_update.sh` | 0 diagnostics, exit 0 |
 | syscall audit | same qemu run, §5: a served session and a real login under `qemu-mips-static -strace` | 6 forbidden calls absent, `/dev/urandom` and plain `socket`/`bind`/`listen` present, within the 57 above |
@@ -830,7 +887,8 @@ restarted process is asked what it thinks happened.
 
 The sections: the device and its application; the update view before anything happens; the
 release host and every way a signed document can still be wrong; the manual upload end to end;
-the GitHub path and what the host sees; the host misbehaving; durability; the way back; the
+the GitHub path and what the host sees; the host misbehaving; the certificate's dates (§6b,
+`manager/tests/mkrelease.py` writes `certs/{valid,expired,future}`); durability; the way back; the
 storage gate; the console page.
 
 It ends with its own tally — `N checks passed, M failed, K skipped` — and exits non-zero when
@@ -946,6 +1004,91 @@ that the device does send, at the moment they matter.
   the bundle's own `buildinfo` claimed a packed artifact that was not packed. The suite now packs,
   and reads back the manifest, `SHA256SUMS` and `upx -t` against the packed bytes.
 
+### 13.7 Certificate dates: the fixture, and a guard that has teeth
+
+The defect in §5.2 was invisible to every test that existed, because nothing ever presented a
+certificate that was wrong *only* about its dates. §6b of `manager/tests/run_update.sh` now does,
+against three fixtures written by `manager/tests/mkrelease.py`:
+
+| Fixture | `notBefore` | `notAfter` | Expected |
+| --- | --- | --- | --- |
+| `valid` | now − 30 d | now + 335 d | accepted; the offer arrives and can be declined |
+| `expired` | now − 400 d | now − 30 d | `tls-certificate-invalid` |
+| `future` | now + 30 d | now + 365 d | `tls-certificate-invalid` |
+
+Each is a separate RSA-2048 key and a separate self-signed certificate with the *same* subject, the
+same four SANs, the same `BasicConstraints` and the same signature algorithm — the validity window is
+the only variable, which is what makes the token mean "dates". The host presents that certificate and
+the manager pins that same PEM as its CA, so a refusal cannot be a trust failure in date clothing.
+The suite also runs `nm` on the host `tls-probe` first, and requires `mbedtls_x509_time_gmtime`
+exactly once: the shipped MIPS artifact is stripped, so the library-level witness for it lives in
+`build_mbedtls.sh` (last bullet below), while this one says which half regressed if a behaviour and
+a symbol ever disagree. Four things are asserted per refusal case, and the order is the point:
+
+* the transport token is `tls-certificate-invalid` while the attempt is alive, `pending_version`
+  stays empty, and `download_stage` disappears once the fetch's three-step failure budget is spent
+  (`download_max_fails`), so the refusal cannot leave a permanently retrying fetch behind;
+* the machine ends in phase `none` rather than `failed`, and nothing is written to the state
+  directory. That is the stronger of the two claims — the reason is below, and why it was written
+  wrongly on the first pass is in the lessons at the end of this section;
+* **the release host answered no HTTP request at all** (`0` request records in the access log). A
+  handshake that fails before the first `GET` is the observable form of "refused before staging";
+* no candidate exists in the staging directory, the activation helper's report file was never
+  written (so no `update-activate` ran), and the live application hashes to what it hashed before.
+
+The `valid` row is not a formality. Every other TLS property in this suite was asserted against a
+single certificate; if the harness were misconfiguring TLS wholesale, the two refusals would have
+"passed" while proving nothing. The control is what makes them evidence.
+
+What else came out of writing it — including two fixture problems and two guard problems:
+
+* **Three assertions were wrong on the first pass, and each one was plausible.** *"The update ends
+  failed"* was copied from the neighbouring transport cases, which do end `failed` — because they fail
+  *after* a transaction record exists. `abortFetch()` transitions a record already in `staging`, and a
+  handshake refusal happens before any manifest has been verified, so there is no record to fail: the
+  machine returns to `none`, which §5 already asserts is the state after arming a fetch. *"The helper
+  was never invoked"* tested whether the helper's report file existed — and it did, written by the
+  activations in §4 and §5, so the case measured the suite's history instead of this request; §3's
+  `refuse()` already clears that file before every variant, and §6b now does the same. The third is
+  the one worth remembering: a
+  final check read a poll file that the loop does not always write, `jf` raised `FileNotFoundError`,
+  the traceback went to stderr, the command substitution came back empty, and **the check passed
+  having tested nothing**. State is now read into variables inside the loop from responses that exist,
+  and `jf()` prints `<no-response-file>` when there is no response — "the manager said nothing" and
+  "nobody asked" are different claims, and any assertion that compares against an empty string was
+  depending on the difference. A red test that measures the wrong thing is worse than no test; a green
+  test that measured nothing is worse than that.
+
+* **The fixture was a date bomb.** `write_server_cert` hardcoded `2026-01-01 + 365 days`. A suite
+  whose trust material expires on a calendar date fails one day as a mysterious TLS error, so the
+  window is now relative to the moment the fixtures are written, and §6b asserts from the PEM
+  (`cert_state`) that each certificate's window matches its name — including the default host
+  certificate, because a fixture that is wrong turns the refusal below it into an unexplained event.
+* **A config assertion belongs in the build, not only in a test.** `manager/scripts/build_mbedtls.sh`
+  already fails when a library tree does not export the symbols the manager links. It now also
+  requires `mbedtls_x509_time_gmtime` from `libmbedx509.a`. That symbol exists *only* when
+  `MBEDTLS_HAVE_TIME_DATE` is defined, so trimming it from the header stops the build instead of
+  quietly removing expiry checking from every HTTPS fetch. The two trees this leaves side by side —
+  keyed by config digest — are the proof the guard is not vacuous:
+
+  ```
+  $ nm -g build-native-manager-305aff92…/library/libmbedx509.a | grep -c mbedtls_x509_time_gmtime
+  0        # the config this milestone started with: HAVE_TIME only
+  $ nm -g build-native-manager-c7f6c933…/library/libmbedx509.a | grep -c mbedtls_x509_time_gmtime
+  2        # with HAVE_TIME_DATE
+  ```
+
+  Both trees were rebuilt for both targets, and the same holds for the MIPS one. The cost is
+  measurable and small: `1 522 964 → 1 525 652 B` on MIPS (+1 940 B `.text`, +16 B `.rodata`, +120 B
+  unwind tables, §1), and the TLS probe `12 379 064 → 12 384 098 B`.
+* **The digest guard earned its keep during this very change.** Rewording a comment in the config
+  header changes its SHA-256, and the next `zig build` refused instead of linking the libraries that
+  were built from the previous text: `Mbed TLS libraries under … were not built from this tree's
+  config/mbedtls_manager_config.h (c7f6c933). Rebuild them with: manager/scripts/build_mbedtls.sh
+  native` (`build.zig:69`). It surfaced as a failure in the release-tooling suite, whose bundle build
+  runs `zig build` — a confusing place to find it, which is the point: the alternative is a stale tree
+  that links and behaves differently from the header in review.
+
 ## 14. Not proven, and not implemented
 
 Stated as a list rather than as a disclaimer, because the difference between "not finished" and
@@ -988,6 +1131,14 @@ Stated as a list rather than as a disclaimer, because the difference between "no
   redirect shape and range semantics are reproduced, not observed. The mock now writes its headers
   in the order that broke the parser (`Content-Length` last) because that is what a CDN can do, but
   which order `objects.githubusercontent.com` actually uses was never captured from the real host.
+* **Whether probation measures the thing it is meant to measure.** `update.procHealth` establishes
+  that a process named `goheishamon` exists and that its utime+stime is advancing; the suite's own
+  fixture is `yes` renamed to that name, a busy loop, because that is precisely what the probe reads.
+  Candidate identity and event-loop readiness are therefore unproven by construction, and on a bench
+  with no broker and no heat pump the probe is more likely to roll back a good, idle release than to
+  promote a broken one. That is a usability failure rather than a security one, and the wiring P4
+  should replace it with is §15 — not work this milestone improvised on a branch that has to agree
+  with PR #26 first.
 
 **Implemented but deliberately not automatic:**
 
@@ -1017,3 +1168,88 @@ Stated as a list rather than as a disclaimer, because the difference between "no
 * No fleet view, no telemetry, no report back to the release host: the device never tells
   GitHub that it installed something.
 * `/api/config` (the vendor TOML) remains a placeholder from M2; this milestone did not touch it.
+
+---
+
+## 15. The handoff to P4, written as a contract
+
+This section is documentation, not work. Nothing here changes `zig/`, PR #26's files, or the shape of
+the health probe: P3 (#26) is still open and the decisions below are P4's to make with P3 landed. They
+are written down because each one is a fact about *this* branch that P4 would otherwise have to
+rediscover by reading `app.zig`, `gh_update.sh` and `update.zig` and noticing the mismatch.
+
+### 15.1 The names do not refer to the same program
+
+| What | Where it is stated | Value |
+| --- | --- | --- |
+| the file OTA replaces | `app.default_app_live_path`, mirrored in `OS/RootFS/usr/bin/gh_update.sh` (`LIVE_PATH`) | `/usr/bin/goheishamon` |
+| the file OTA rolls back to | `app.default_app_factory_path`, `gh_update.sh` (`FACTORY_PATH`) | `/rom/usr/bin/goheishamon` |
+| the process probation looks for | `app.collector_daemon`, used by `status.findDaemon` | `goheishamon` |
+| the Zig daemon P3 installs | PR #26: `/usr/bin/goheishamon-zig`, `/etc/init.d/goheishamon-zig` | a *different* program, alongside the Go one |
+
+So on a device that has both: activating a release writes `/usr/bin/goheishamon`, and the observation
+window then measures whatever process is called `goheishamon` — which after a switch to the Zig daemon
+is not the thing the release replaced. The artifact path and the health subject are one decision, not
+two: whichever binary P4 declares to be "the app component" must be the one `gh_update.sh` renames
+**and** the one probation measures, or the rollback logic will faithfully undo updates it was never
+asked to judge.
+
+### 15.2 What `procHealth` actually measures today
+
+`update.procHealth` (wired at `runtime.zig`, `Health` callback) does two things:
+
+```zig
+const pid = status.findDaemon(&.{app.collector_daemon}) orelse return .{ .running = false };
+// /proc/<pid>/stat fields 14 and 15 (utime + stime), parsed after the ')' so that a comm
+// containing spaces is harmless
+const cpu = procCpuTime(text) orelse return .{ .running = true };
+return .{ .running = true, .progressing = was == 0 or cpu > was };
+```
+
+That is *presence* plus *CPU ticks consumed*. It is deliberately conservative — it needs nothing from
+the daemon, so it cannot be fooled by a daemon that lies — and it has three known blind spots, which
+is why the milestone's own test fixture is `yes` copied to `$WORK/bin/goheishamon`: a busy loop,
+because that is what "healthy" means to this function.
+
+* **No candidate identity.** Any process named `goheishamon` satisfies it: an old Go daemon that
+  survived the restart, a shell, or a leftover from before activation. The probe cannot tell the
+  renamed candidate from an impostor, so a release that never ran can pass probation and become
+  known-good.
+* **No event-loop readiness.** A binary that execs and then wedges — before opening its socket,
+  before reading config, in a tight retry loop against an absent broker — is *progressing* by this
+  measure. Conversely, a fully working daemon that is merely idle is not.
+* **A false-rollback risk in exactly the environment that has no heat pump and no broker.** If the
+  collector has nothing to do, its utime+stime stops advancing, three samples report no progress, and
+  the device restores the factory application after a release that was fine. In the lab, with a
+  captive network and no pump on the bench, that is the normal case, not the exotic one.
+
+### 15.3 What P4 should wire
+
+Requirements, in the order they matter. No code for them is in this branch.
+
+1. A **positive readiness signal the candidate emits itself**, monotonic over the observation window:
+   a counter the daemon increments per completed loop iteration (a state file the manager can read
+   unprivileged, or a management socket that answers with an increasing sequence). Presence and CPU
+   become the fallback, not the criterion.
+2. **Attribution to the activated bytes.** The helper knows which inode it renamed and which pid it
+   started; probation should measure that pid — or a pid whose `/proc/<pid>/exe` resolves to the
+   activated path — so a same-named process cannot stand in for the candidate. If the kernel's 3.14
+   `exe` symlink cannot be relied on, carry the identity in the signal of (1).
+3. **It must hold with the broker and the pump offline.** Readiness cannot depend on MQTT being
+   reachable or on the serial device answering, or every bench run rolls back a good release (§15.2).
+   A daemon that is up, configured, and unable to reach its broker is healthy *as software*; the
+   console already reports connectivity separately.
+4. **Keep the transaction semantics untouched.** P4 changes what a sample *means*; it must not change
+   the three-sample window (§8), the per-call `restore_ran` rule (§7.3), the durable-record shape, or
+   the `kill -9` boundaries §6.2 proves. Those are the parts of M4 that a new health signal could
+   silently break, and `manager/tests/run_update.sh` is where the breakage would show up.
+5. **Decide whether the Zig daemon is a new component.** `manifest.zig` accepts `component=app` and
+   refuses every other value as `component-unproven-recovery` (§7.4). If P4 wants manager or
+   daemon-binary updates, that is a schema decision with its own activation path and its own rollback
+   story — not a value to relax because a fixture happens to send it.
+
+Until item (1) exists, OTA on a real device is safe in the narrow sense that matters most — an
+unhealthy candidate is rolled back — and wrong in the direction of rolling back good releases, which
+is a usability failure rather than a security one. That asymmetry is why this milestone shipped the
+transaction and left the readiness contract here.
+
