@@ -32,6 +32,10 @@ ID="$WORK/id"
 ST="$WORK/st"
 STAGE="$WORK/stage"
 REL="$WORK/rel"
+# The trust anchor the serving instance is started with. Empty means the bundle's own CA; §6b
+# points it at a fixture certificate so that the certificate's dates are the only difference
+# between a case that must be accepted and a case that must be refused.
+REL_CA=""
 # Where the mock host publishes, spelled once: `latest/download/` is the alias the device is
 # allowed to resolve a release from, so both the fixtures and the assertions mean the same file.
 LATEST="$REL/webroot/pando85/GoHeishaMon/releases/latest/download"
@@ -74,7 +78,18 @@ csrf_of() { sed -n 's/.*"csrf":"\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1
 # how an assertion distinguishes "the manager said no" from "the manager did not answer".
 jf() {
     "$PY" - "$1" "$2" <<'PYEOF'
-import json, sys
+import json
+import os
+import sys
+
+# "The manager said nothing" and "there is no response file to read" are different claims, and an
+# assertion that compares against an empty string cannot tell them apart: a poll loop that ran out
+# of iterations leaves the file it then reads nonexistent, the exception goes to stderr, the
+# substitution is empty, and the check passes having tested nothing. A missing response is printed
+# as a token instead, so it fails every comparison it would otherwise have vacuously satisfied.
+if not os.path.isfile(sys.argv[1]):
+    print("<no-response-file>")
+    sys.exit(0)
 raw = open(sys.argv[1], "rb").read()
 # tls-probe records the whole exchange, headers included.
 split = raw.find(b"\r\n\r\n")
@@ -328,6 +343,7 @@ for f in "$MANAGER" "$PROBE"; do
     [ -x "$f" ] || die "missing $f (run: cd manager && zig build)"
 done
 command -v "$PY" >/dev/null 2>&1 || die "missing $PY"
+command -v nm >/dev/null 2>&1 || die "nm is required (§6b asserts certificate-date support in the linked library)"
 "$PY" -c 'import cryptography' >/dev/null 2>&1 || die "python cryptography is required (pip install cryptography)"
 [ -x "$SCRIPTS/gh_update.sh" ] || die "missing $SCRIPTS/gh_update.sh"
 for t in mkrelease.py m4server.py mkbundle.py; do
@@ -437,7 +453,7 @@ start_serve() { # start_serve TAG PORT EXTRA...
         --app-live-path "$WORK/app-live" --app-factory-path "$WORK/app-factory" \
         --stage-dir "$STAGE" --update-report "$WORK/gh-update-report" \
         --model-file "$WORK/model" --base-version-file "$WORK/basever" \
-        --release-anchor "$REL/anchor.pub" --release-ca "$REL/ca-bundle.pem" \
+        --release-anchor "$REL/anchor.pub" --release-ca "${REL_CA:-$REL/ca-bundle.pem}" \
         --resolve "github.com=127.0.0.1" \
         --resolve "objects.githubusercontent.com=127.0.0.1" \
         --resolve "release-assets.githubusercontent.com=127.0.0.1" \
@@ -512,6 +528,11 @@ echo "normal" >"$WORK/mode"
 : >"$WORK/access.log"
 start release "$PY" "$TESTS/m4server.py" "$REL/webroot" "$GPORT" "$REL/server-cert.pem" \
     "$REL/server-key.pem" "$WORK/access.log" "$WORK/mode"
+# Which tag currently owns the release host on $GPORT. §6b runs the same host on several
+# certificates, and the tag is what has to be stopped between them: guessing "the last one"
+# left the previous host listening, and a port held by an old server makes the next case
+# refuse for a reason that has nothing to do with what it is testing.
+RELEASE_TAG=release
 i=0
 while [ "$i" -lt 100 ] && ! grep -q ready "$SRVLOG" 2>/dev/null; do i=$((i + 1)); sleep 0.1; done
 grep -q ready "$SRVLOG" && ok "release: the mock host is serving HTTPS" || die "release host never started"
@@ -1117,6 +1138,194 @@ check "redirect to the CDN: and the offer can still be declined" 200 "$(status_o
     ok "discard: declining an offer removes its bytes"
 free_port flok "$PORT" || die "the instance on $PORT would not exit"
 printf 'normal\n' >"$WORK/mode"
+
+# ---------------------------------------------------------------------------
+# 6b. the certificate's dates, because "verified HTTPS" has three parts
+# ---------------------------------------------------------------------------
+# docs/device-management.md asks for HTTPS with a valid chain, hostname *and time*. The time half
+# is not a policy the manager can implement for itself: library/x509_crt.c sets
+# MBEDTLS_X509_BADCERT_EXPIRED and MBEDTLS_X509_BADCERT_FUTURE only inside
+# `#if defined(MBEDTLS_HAVE_TIME_DATE)` (x509_crt.c:2565-2573 in 3.6.2), and the function that
+# reads the clock for those comparisons, mbedtls_x509_time_gmtime, is compiled out without it. So
+# with MBEDTLS_HAVE_TIME alone, an expired release host completes the handshake, the chain and the
+# hostname both check out, and every other TLS assertion in this file passes while the device has
+# verified nothing about dates. These cases are the regression for that.
+#
+# Each fixture is a separate key and a separate self-signed certificate carrying the same subject,
+# the same four SANs, the same extensions and the same signature algorithm; the only thing that
+# varies is the validity window. And both ends move together: the host presents that certificate
+# and the manager pins that same PEM as its CA, so a refusal cannot be a trust failure wearing a
+# date failure's clothes, and the accepted case cannot be a pinning accident.
+CERTS="$REL/certs"
+# The behavioural cases below are the proof; this is the diagnostic that says which half regressed
+# if they ever stop agreeing. mbedtls_x509_time_gmtime exists only when MBEDTLS_HAVE_TIME_DATE is
+# defined, so its absence would mean every date in this file is being ignored by the library rather
+# than by the device. tls-probe is the binary inspected because it links the same library tree as
+# the manager and keeps its symbol table -- the ReleaseSmall MIPS manager is stripped, and the
+# guard for that one lives in build_mbedtls.sh, where the tree is built.
+check "cert: the linked library can compare certificate dates" 1 \
+    "$(nm "$PROBE" 2>/dev/null | grep -c ' mbedtls_x509_time_gmtime$')"
+[ -f "$CERTS/valid/server-cert.pem" ] ||
+    die "no certificate fixtures (mkrelease.py writes certs/{valid,expired,future})"
+
+cert_state() { # cert_state PEM: valid|expired|future, read from the certificate, not from a name
+    "$PY" - "$1" <<'PYCERT'
+import datetime
+import sys
+
+from cryptography import x509
+
+crt = x509.load_pem_x509_certificate(open(sys.argv[1], "rb").read())
+now = datetime.datetime.now(datetime.timezone.utc)
+if crt.not_valid_after_utc < now:
+    print("expired")
+elif crt.not_valid_before_utc > now:
+    print("future")
+else:
+    print("valid")
+PYCERT
+}
+
+port_listening() { # port_listening PORT: 0 while something accepts a connection on loopback:PORT
+    "$PY" - "$1" <<'PYCERT'
+import socket
+import sys
+
+sock = socket.socket()
+sock.settimeout(0.3)
+try:
+    sock.connect(("127.0.0.1", int(sys.argv[1])))
+    up = True
+except OSError:
+    up = False
+sock.close()
+sys.exit(0 if up else 1)
+PYCERT
+}
+
+serve_with_cert() { # serve_with_cert LABEL DIR: the release host, on the certificate in DIR
+    sc_label=$1
+    sc_dir=$2
+    [ -f "$sc_dir/server-cert.pem" ] && [ -f "$sc_dir/server-key.pem" ] ||
+        die "cert/$sc_label: no certificate material in $sc_dir"
+    stop "$RELEASE_TAG"
+    stop "release-$sc_label"
+    i=0
+    while port_listening "$GPORT" && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+    port_listening "$GPORT" && die "cert/$sc_label: nothing would release port $GPORT"
+    sc_mark=$(wc -c <"$SRVLOG")
+    start "release-$sc_label" "$PY" "$TESTS/m4server.py" "$REL/webroot" "$GPORT" \
+        "$sc_dir/server-cert.pem" "$sc_dir/server-key.pem" "$WORK/access.log" "$WORK/mode"
+    # Only what this start appended counts as readiness. The log is shared by every host this
+    # suite has run, so an older `ready` line would let a server that never came up be mistaken
+    # for a healthy one -- and a TLS section whose host is down proves refusal, not acceptance.
+    i=0
+    while [ "$i" -lt 100 ]; do
+        if tail -c +"$((sc_mark + 1))" "$SRVLOG" 2>/dev/null | grep -q ready; then break; fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    tail -c +"$((sc_mark + 1))" "$SRVLOG" 2>/dev/null | grep -q ready ||
+        die "cert/$sc_label: the host never reported ready on $GPORT"
+    RELEASE_TAG="release-$sc_label"
+    REL_CA="$sc_dir/ca-bundle.pem"
+    [ -f "$REL_CA" ] || die "cert/$sc_label: no CA bundle at $REL_CA"
+    ok "cert/$sc_label: the host is serving, and the manager pins exactly this PEM"
+}
+
+cert_case() { # cert_case NAME WANT: fetch against certs/NAME, expecting WANT to decide the answer
+    cc_name=$1
+    cc_want=$2
+    # Asserted from the PEM itself: a fixture whose window is not what its name claims turns the
+    # refusal below into an unexplained event rather than evidence about dates.
+    check "cert/$cc_name: the fixture's own window says $cc_want" "$cc_want" \
+        "$(cert_state "$CERTS/$cc_name/server-cert.pem")"
+    # The helper's report file is what earlier activations left behind, and it is the only record
+    # of "the helper was called", so it is cleared before the case rather than interpreted as
+    # debris from it. Same reason refuse() in §3 clears it before every manifest variant.
+    rm -f "$WORK/gh-update-report"
+    serve_with_cert "$cc_name" "$CERTS/$cc_name"
+    cc_live=$(sha_of "$WORK/app-live")
+    restart_fetch "cc-$cc_name" normal
+    if [ "$cc_want" = valid ]; then
+        # The control. Without a case that succeeds under identical settings, "the dates are
+        # checked" is indistinguishable from "TLS is broken", and the two have opposite fixes.
+        cc_state=$(await_fetch "cc-$cc_name" 120)
+        p "$WORK/cc-$cc_name-view" --path /api/update --header "$SESS" >/dev/null
+        check "cert/valid: a certificate inside its window is accepted (reason $(jf "$WORK/cc-$cc_name-view" download_reason))" \
+            "pending" "$cc_state"
+        check "cert/valid: with the digest the manifest promised" "$(rel_of next sha256)" \
+            "$(jf "$WORK/cc-$cc_name-view" staged_digest)"
+        p "$WORK/cc-$cc_name-d" --method POST --path /api/update/discard \
+            --header "$SESS" --header "$CSRHDR" >/dev/null
+        check "cert/valid: and the offer is declined to leave the state clean" 200 \
+            "$(status_of "$WORK/cc-$cc_name-d")"
+        return 0
+    fi
+    got=$(watch_reason "cc-$cc_name")
+    check "cert/$cc_name: the transport names the certificate, not the network" \
+        "tls-certificate-invalid" "$got"
+    # What the machine ends in is worth stating exactly, and it is not `failed`. A handshake
+    # refusal happens before any manifest has been verified, so there is no transaction record
+    # for anything to fail: abortFetch() transitions a record that is already `staging`, and §5
+    # already asserts that arming a fetch creates nothing. So the honest claim here is the
+    # stronger one -- nothing durable survives, and nothing stays in flight -- read from the
+    # response itself rather than from the last file the loop happened to write.
+    cc_phase=""
+    cc_stage="unset"
+    cc_pending="unset"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        p "$WORK/cc-$cc_name-a-$i" --path /api/update --header "$SESS" >/dev/null
+        cc_stage=$(jf "$WORK/cc-$cc_name-a-$i" download_stage)
+        cc_phase=$(jf "$WORK/cc-$cc_name-a-$i" update_phase)
+        cc_pending=$(jf "$WORK/cc-$cc_name-a-$i" pending_version)
+        [ -z "$cc_stage" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    check "cert/$cc_name: the attempt is over rather than wedged mid-flight" "" "$cc_stage"
+    check "cert/$cc_name: no record exists for the refusal to have failed ($cc_phase)" "none" \
+        "$cc_phase"
+    check "cert/$cc_name: and nothing was written to the state directory" 0 \
+        "$([ -e "$ST/update-txn" ] && echo 1 || echo 0)"
+    # The order of the claims matters. An expired chain must be refused during the handshake, so
+    # the release host never sees an HTTP request: that is what "before any staging or activation"
+    # means in observable terms, and it is checkable from the server side rather than only from
+    # the device's own account of itself.
+    check "cert/$cc_name: the release host answered no request at all" 0 \
+        "$(grep -c ' host=' "$WORK/access.log")"
+    [ -e "$STAGE/stage-app" ] && bad "cert/$cc_name: left a candidate on the stack" ||
+        ok "cert/$cc_name: nothing was staged"
+    [ -e "$WORK/gh-update-report" ] && bad "cert/$cc_name: consulted the activation helper" ||
+        ok "cert/$cc_name: the helper was never invoked"
+    check "cert/$cc_name: the live application is still the bytes it was" "$cc_live" \
+        "$(sha_of "$WORK/app-live")"
+    check "cert/$cc_name: and the console offers nothing to approve" "" "$cc_pending"
+}
+
+# The bundle's own certificate is in its window by construction (mkrelease.py writes a window
+# relative to the moment the fixtures are made), and that is checked here because the suite used
+# to hardcode 2026-01-01: a fixture with an absolute window turns this whole file into a date
+# bomb that goes off as an unexplained TLS failure.
+check "cert: the default host certificate is inside its own window" "valid" \
+    "$(cert_state "$REL/server-cert.pem")"
+
+cert_case valid valid
+cert_case expired expired
+cert_case future future
+
+# Back on the bundle's own material for every section below, with the mode file unchanged. The host
+# that was serving the last fixture is retired with it: an instance pinning a CA its host no longer
+# presents would make every later refusal ambiguous between "the device is wrong" and "the harness
+# is", and the ambiguity would land on sections whose subject is not certificates at all. REL_CA is
+# then cleared, so §7 onward takes exactly the default the earlier sections used -- the same code
+# path as before this section existed -- rather than a bundle PEM reached by a different route.
+# (serve_with_cert retires $RELEASE_TAG itself, which is why the tag is tracked: guessing "the
+#  last one started" is how a host stays holding $GPORT and the next case fails for a reason
+#  that has nothing to do with what it tests.)
+serve_with_cert bundle "$REL"
+REL_CA=""
 
 # ---------------------------------------------------------------------------
 # 7. durability: kill -9 at every step that writes

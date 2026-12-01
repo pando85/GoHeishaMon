@@ -106,12 +106,18 @@ def load_or_create_key(out):
     return key
 
 
-def write_server_cert(out):
-    """A self-signed certificate for the host the manager is willing to talk to. The suite pins it
-    as its CA, which is what a device does with the real bundle, and it is how certificate
-    verification, SNI and the hostname check get exercised without the internet. The validity
-    window starts in the past: a chain whose dates are wrong is the failure a board with no
-    real-time clock hits most often."""
+def utcnow():
+    """Naive UTC, which is the clock `not_valid_before`/`not_valid_after` are read against."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def tls_material(where, start, end):
+    """Writes one key and one self-signed certificate, valid for [start, end), into `where`.
+
+    Every certificate this file writes has the same subject, the same SAN set, the same key type
+    and the same extensions. The only thing the variants below vary is the validity window, so a
+    refusal can be attributed to the dates and to nothing else. Returns the window it wrote.
+    """
     host = "github.com"
     # The other names the manager will talk to at all. A release download is a redirect from the
     # first to the second, so a certificate that only names github.com would make the legal hop
@@ -122,12 +128,8 @@ def write_server_cert(out):
         "release-assets.githubusercontent.com",
         "raw.githubusercontent.com",
     ]
-    path = os.path.join(out, "server-cert.pem")
-    if os.path.exists(path):
-        return
     k = generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, host)])
-    start = datetime.datetime(2026, 1, 1)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -135,17 +137,67 @@ def write_server_cert(out):
         .public_key(k.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(start)
-        .not_valid_after(start + datetime.timedelta(days=365))
+        .not_valid_after(end)
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in sans]), critical=False)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(k, hashes.SHA256())
     )
-    open(os.path.join(out, "server-key.pem"), "wb").write(
+    os.makedirs(where, exist_ok=True)
+    open(os.path.join(where, "server-key.pem"), "wb").write(
         k.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
     )
     pem = cert.public_bytes(Encoding.PEM)
-    open(path, "wb").write(pem)
-    open(os.path.join(out, "ca-bundle.pem"), "wb").write(pem)
+    open(os.path.join(where, "server-cert.pem"), "wb").write(pem)
+    # The certificate is its own trust anchor here, which is the shape of a pinned bundle: the
+    # manager is configured with this PEM as its CA, exactly as it is with a real release host.
+    open(os.path.join(where, "ca-bundle.pem"), "wb").write(pem)
+    return {"not_before": start.isoformat(timespec="seconds"),
+            "not_after": end.isoformat(timespec="seconds")}
+
+
+def write_server_cert(out):
+    """A self-signed certificate for the host the manager is willing to talk to. The suite pins it
+    as its CA, which is what a device does with the real bundle, and it is how certificate
+    verification, SNI and the hostname check get exercised without the internet. The window is
+    relative to the moment the fixtures are written: a hardcoded window turns this suite into a
+    date bomb, and a suite that fails because the calendar moved says nothing about the device."""
+    path = os.path.join(out, "server-cert.pem")
+    if os.path.exists(path):
+        return
+    now = utcnow()
+    tls_material(out, now - datetime.timedelta(days=30), now + datetime.timedelta(days=335))
+
+
+# Certificate validity variants, in days relative to "now" (start, end). Each one is a separate
+# key and a separate self-signed certificate, so each is pinnable as its own CA and the manager's
+# answer for one says nothing about the others.
+CERT_VARIANTS = {
+    # Spans the present: the shape a correct release host has. This is the control -- if the
+    # harness refused this one too, the two below would prove nothing about dates.
+    "valid": (-30, 335),
+    # notAfter in the past. MBEDTLS_X509_BADCERT_EXPIRED, and -- this is the regression -- the
+    # handshake used to succeed on it, because Mbed TLS sets that flag only when
+    # MBEDTLS_HAVE_TIME_DATE is defined (see config/mbedtls_manager_config.h).
+    "expired": (-400, -30),
+    # notBefore in the future: MBEDTLS_X509_BADCERT_FUTURE. This is what a device whose clock is
+    # behind sees from a perfectly valid host, which is why the refusal and the clock problem are
+    # documented as separate facts (docs/m4-ota.md §5, §12).
+    "future": (30, 365),
+}
+
+
+def write_cert_variants(out):
+    """Writes CERT_VARIANTS under out/certs/<name>/ and returns their windows."""
+    root = os.path.join(out, "certs")
+    now = utcnow()
+    windows = {}
+    for name, (first, last) in sorted(CERT_VARIANTS.items()):
+        windows[name] = tls_material(
+            os.path.join(root, name),
+            now + datetime.timedelta(days=first),
+            now + datetime.timedelta(days=last),
+        )
+    return {"root": root, "windows": windows}
 
 
 def publish(out, prefix, name, doc, blob):
@@ -199,6 +251,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     key = load_or_create_key(out)
     write_server_cert(out)
+    certs = write_cert_variants(out)
 
     blob = artifact_bytes(a.size)
     digest = hashlib.sha256(blob).hexdigest()
@@ -341,6 +394,8 @@ def main():
         "anchor": os.path.join(out, "anchor.pub"),
         "ca": os.path.join(out, "ca-bundle.pem"),
         "cert": os.path.join(out, "server-cert.pem"),
+        "cert_variants": certs,
+        "now": utcnow().isoformat(timespec="seconds"),
         "key": os.path.join(out, "server-key.pem"),
         "newer_digest": newer["sha256"],
         "newer_version": newer["version"],
