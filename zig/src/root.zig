@@ -10,3 +10,6 @@ pub const topics = @import("topics.zig");
 pub const commands = @import("commands.zig");
 pub const policy = @import("policy.zig");
 pub const queue = @import("queue.zig");
+
+// Service layer (P3)
+pub const clock = @import("clock.zig");
