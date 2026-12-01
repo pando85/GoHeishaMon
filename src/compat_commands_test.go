@@ -275,8 +275,16 @@ func TestCompatSendRawValue(t *testing.T) {
 		}
 		// Re-write with computed outputs.
 		dir := compatFixturesDir()
-		os.MkdirAll(dir, 0o755)
-		b, _ := json.MarshalIndent(cases, "", "  ")
-		os.WriteFile(filepath.Join(dir, "raw_values.json"), append(b, '\n'), 0o644)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir testdata: %v", err)
+		}
+		b, err := json.MarshalIndent(cases, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal raw_values: %v", err)
+		}
+		path := filepath.Join(dir, "raw_values.json")
+		if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
 	}
 }
