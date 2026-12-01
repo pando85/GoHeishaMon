@@ -4,6 +4,8 @@
 /// every scenario is deterministic and needs no network.
 
 const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
 const dns = @import("net").dns;
 
 const testing = std.testing;
@@ -926,7 +928,10 @@ test "Addr.fillSockaddr fills sockaddr_in byte layout" {
     var buf: [16]u8 = undefined;
     const len = a.fillSockaddr(&buf, 5354).?;
     try testing.expectEqual(@as(usize, 16), len);
-    try testing.expectEqual(@as(u8, 2), buf[0]); // AF_INET
+    // The family is a `u16` at offset 0, so it is read back as the target's own
+    // integer: asserting on `buf[0]` alone would pass only on a little-endian CPU.
+    const family = @as(*align(1) const u16, @ptrCast(&buf)).*;
+    try testing.expectEqual(@as(u16, linux.AF.INET), family);
     try testing.expectEqual(@as(u8, 5354 >> 8), buf[2]);
     try testing.expectEqual(@as(u8, 5354 & 0xFF), buf[3]);
     try testing.expectEqual(@as(u8, 10), buf[4]);
@@ -940,7 +945,8 @@ test "Addr.fillSockaddr fills sockaddr_in6 byte layout" {
     var buf: [28]u8 = undefined;
     const len = a.fillSockaddr(&buf, 1883).?;
     try testing.expectEqual(@as(usize, 28), len);
-    try testing.expectEqual(@as(u8, 10), buf[0]); // AF_INET6
+    const family6 = @as(*align(1) const u16, @ptrCast(&buf)).*;
+    try testing.expectEqual(@as(u16, linux.AF.INET6), family6);
     try testing.expectEqual(@as(u8, 1883 >> 8), buf[2]);
     try testing.expectEqual(@as(u8, 0x01), buf[23]); // last byte of v6
 }

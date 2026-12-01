@@ -20,6 +20,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const tr = @import("transport.zig");
+const dns = @import("dns.zig");
 
 const State = tr.State;
 const Error = tr.Error;
@@ -125,7 +126,12 @@ pub const Tcp = struct {
 
         if (self.opts.nodelay) self.applyNoDelay();
 
-        const addr = self.sockaddr();
+        var sa_buf: [28]u8 = undefined;
+        const addr = self.writeSockaddr(&sa_buf) orelse {
+            self.st = .failed;
+            self.why = .io;
+            return false;
+        };
         const connect_rc = linux.connect(fd, addr.ptr, addr.len);
         switch (linux.errno(connect_rc)) {
             .SUCCESS => self.st = .ready,
@@ -141,27 +147,27 @@ pub const Tcp = struct {
         return true;
     }
 
-    const Sockaddr = struct { ptr: *const anyopaque, len: posix.socklen_t };
+    const Sockaddr = struct {
+        /// Valid only while `buf` lives, which is why the caller owns it: a pointer
+        /// to a struct built inside a helper is dangling by the time `connect` sees
+        /// it, and the kernel reads whatever the stack happened to hold there.
+        ptr: *const anyopaque,
+        len: posix.socklen_t,
 
-    fn sockaddr(self: *const Tcp) Sockaddr {
-        return switch (self.endpoint) {
-            .v4 => |v4| blk: {
-                var sa: linux.sockaddr.in = .{
-                    .port = @byteSwap(v4.port),
-                    .addr = std.mem.readInt(u32, &v4.ip, .big),
-                };
-                break :blk .{ .ptr = @ptrCast(&sa), .len = @sizeOf(linux.sockaddr.in) };
-            },
-            .v6 => |v6| blk: {
-                var sa: linux.sockaddr.in6 = .{
-                    .port = @byteSwap(v6.port),
-                    .flowinfo = 0,
-                    .addr = v6.ip,
-                    .scope_id = 0,
-                };
-                break :blk .{ .ptr = @ptrCast(&sa), .len = @sizeOf(linux.sockaddr.in6) };
-            },
+        fn fromBytes(bytes: []const u8) Sockaddr {
+            return .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
+        }
+    };
+
+    /// Writes the endpoint as sockaddr bytes into `out`, which must be at least 28
+    /// bytes for v6 and 16 for v4. Null when `out` is too small.
+    pub fn writeSockaddr(self: *const Tcp, out: []u8) ?Sockaddr {
+        const len: ?usize = switch (self.endpoint) {
+                        .v4 => |v4| (dns.Addr{ .v4 = v4.ip }).fillSockaddr(out, v4.port),
+                        .v6 => |v6| (dns.Addr{ .v6 = v6.ip }).fillSockaddr(out, v6.port),
         };
+        const n = len orelse return null;
+        return Sockaddr.fromBytes(out[0..n]);
     }
 
     fn applyNoDelay(self: *Tcp) void {

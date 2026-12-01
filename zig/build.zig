@@ -8,11 +8,16 @@ pub fn build(b: *std.Build) void {
     // do faithfully: cross runs go through qemu-user, and qemu passes the ioctl
     // structs to the host driver without translating the target's termios
     // layout, so termios programming there proves nothing about the device.
-    const pty_tests = b.option(bool, "pty-tests", "Run the pseudo-terminal tests") orelse
-        (target.result.cpu.arch == b.graph.host.result.cpu.arch and
-            target.result.os.tag == b.graph.host.result.os.tag);
+    const native_run = target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        target.result.os.tag == b.graph.host.result.os.tag;
+    const pty_tests = b.option(bool, "pty-tests", "Run the pseudo-terminal tests") orelse native_run;
     const cfg = b.addOptions();
     cfg.addOption(bool, "pty_tests", pty_tests);
+    // Cross runs go through qemu-user, which forwards the host kernel's socket
+    // errors untranslated when they arrive in a buffer rather than as an errno —
+    // `SO_ERROR` is one of them. Tests that assert a specific connection failure are
+    // therefore host-only, while everything else still runs under the emulator.
+    cfg.addOption(bool, "native_run", native_run);
     const test_cfg = cfg.createModule();
 
     // Core protocol library module

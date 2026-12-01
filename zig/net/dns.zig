@@ -18,6 +18,41 @@ const std = @import("std");
 // Address type
 // ---------------------------------------------------------------------------
 
+/// AF_INET and AF_INET6 as the kernel spells them. The values are the same on every
+/// Linux architecture; it is the width of `sa_family_t` that varies with the CPU,
+/// which is why the family goes in through the struct below and not as a byte.
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+
+/// `struct sockaddr_in`, with the fields typed so the encoding cannot depend on the
+/// host's byte order: the family is a `u16` (as `sa_family_t` is on Linux), the port
+/// is its two octets in network order, and the address is the four octets in order.
+const SockAddrV4 = extern struct {
+    family: u16,
+    port: [2]u8,
+    addr: [4]u8,
+    zero: [8]u8,
+};
+
+/// `struct sockaddr_in6`: family, port, flow info, then the sixteen address octets
+/// and the scope id.
+const SockAddrV6 = extern struct {
+    family: u16,
+    port: [2]u8,
+    flowinfo: u32,
+    addr: [16]u8,
+    scope_id: u32,
+};
+
+comptime {
+    // The sizes and offsets the kernel expects. If `extern` ever stopped meaning
+    // what is needed here, the build would fail instead of writing a short sockaddr.
+    if (@sizeOf(SockAddrV4) != 16) @compileError("sockaddr_in must be 16 bytes");
+    if (@sizeOf(SockAddrV6) != 28) @compileError("sockaddr_in6 must be 28 bytes");
+    if (@offsetOf(SockAddrV6, "addr") != 8) @compileError("in6_addr must follow flowinfo");
+    if (@offsetOf(SockAddrV4, "addr") != 4) @compileError("in_addr must follow the port");
+}
+
 /// A resolved IP address.
 pub const Addr = union(enum) {
     v4: [4]u8,
@@ -48,29 +83,40 @@ pub const Addr = union(enum) {
         }
     }
 
-    /// Fill a sockaddr_in (IPv4) or sockaddr_in6 (IPv6) in byte layout only.
-    /// No libc calls. Returns the number of bytes written.
+    /// Encodes this address and port as `sockaddr` bytes, in the layout the kernel
+    /// uses. Returns the number of bytes written, or null when `out` is too small.
+    ///
+    /// The fields are byte-typed on purpose. Spelling the family as `out[0] = 2`
+    /// breaks on a big-endian CPU, where the kernel reads a `u16` there, sees 512 and
+    /// answers EAFNOSUPPORT; spelling the address as a host-order `u32`, which is what
+    /// `std`'s `sockaddr.in.addr` is, breaks on a little-endian CPU, where the value
+    /// has to be byte-reversed for the octets to land in order. Each mistake looks
+    /// correct in a test written for the other architecture, and this one only showed
+    /// up when the suite ran under MIPS emulation.
     pub fn fillSockaddr(self: Addr, out: []u8, port: u16) ?usize {
         switch (self) {
             .v4 => |b| {
-                if (out.len < 16) return null;
-                @memset(out[0..16], 0);
-                out[0] = 2; // AF_INET (little-endian on MIPS)
-                out[1] = 0;
-                out[2] = @intCast(port >> 8);
-                out[3] = @intCast(port & 0xFF);
-                @memcpy(out[4..8], &b);
-                return 16;
+                if (out.len < @sizeOf(SockAddrV4)) return null;
+                var sa: SockAddrV4 = .{
+                    .family = AF_INET,
+                    .port = .{ @intCast(port >> 8), @intCast(port & 0xFF) },
+                    .addr = b,
+                    .zero = [_]u8{0} ** 8,
+                };
+                @memcpy(out[0..@sizeOf(SockAddrV4)], std.mem.asBytes(&sa));
+                return @sizeOf(SockAddrV4);
             },
             .v6 => |b| {
-                if (out.len < 28) return null;
-                @memset(out[0..28], 0);
-                out[0] = 10; // AF_INET6
-                out[1] = 0;
-                out[2] = @intCast(port >> 8);
-                out[3] = @intCast(port & 0xFF);
-                @memcpy(out[8..24], &b);
-                return 28;
+                if (out.len < @sizeOf(SockAddrV6)) return null;
+                var sa: SockAddrV6 = .{
+                    .family = AF_INET6,
+                    .port = .{ @intCast(port >> 8), @intCast(port & 0xFF) },
+                    .flowinfo = 0,
+                    .addr = b,
+                    .scope_id = 0,
+                };
+                @memcpy(out[0..@sizeOf(SockAddrV6)], std.mem.asBytes(&sa));
+                return @sizeOf(SockAddrV6);
             },
         }
     }

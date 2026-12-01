@@ -19,4 +19,5 @@ comptime {
     _ = @import("errno_test.zig");
     _ = @import("dns_test.zig");
     _ = @import("udp_test.zig");
+    _ = @import("socket_test.zig");
 }
