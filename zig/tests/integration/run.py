@@ -367,16 +367,19 @@ def scenario_serial_faults(report, binary, runner):
         # Noise then a good frame: the framing must find the sync byte and decode.
         s.sim.junk(9)
         s.sim.resume({"Main_Inlet_Temp": 160, "Main_Outlet_Temp": 153})
+        resync = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, lambda p: p == "32", 30) is not None
         s.check(
             "resynchronises past junk bytes",
-            s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, lambda p: p == "32", 30) is not None,
+            resync,
+            "" if resync else "daemon: " + tail(d.log()),
         )
         s.check("availability comes back", s.sub.wait_for(BASE + "/Status", lambda p: p == "online", 20) is not None)
 
         # A bad checksum is a discarded frame, not a decoded one.
         s.sim.garble(3)
         good_before = s.sim.frames_sent
-        s.check("keeps running through bad checksums", s.wait(lambda: s.sim.frames_sent > good_before + 3, 20))
+        keeps = s.wait(lambda: s.sim.frames_sent > good_before + 3, 20)
+        s.check("keeps running through bad checksums", keeps, "" if keeps else "daemon: " + tail(d.log()))
         s.check("and keeps polling", d.alive())
 
         # Half a frame must not be mistaken for telemetry.
@@ -439,6 +442,13 @@ def subprocess_run(argv, log, runner):
 def _read(proc, wd, name):
     with open(os.path.join(wd, "%s.out" % name), "r", errors="replace") as fh:
         return fh.read()
+
+
+def tail(text, limit=320):
+    """The last lines of a log, folded onto one line. When a serial assertion fails the
+    reason is in what the daemon said about the port, and the job output is where a
+    failure on someone else's machine gets read."""
+    return " ".join(text.strip().splitlines()[-6:])[-limit:]
 
 
 def _record(report, group, label, passed, detail=""):
