@@ -11,6 +11,26 @@ const c = @cImport({
     @cInclude("mbedtls/error.h");
 });
 
+// Custom entropy callback that reads from /dev/urandom (for Linux 3.14 compatibility)
+export fn custom_entropy_func(data: ?*anyopaque, output: [*c]u8, len: usize, olen: [*c]usize) c_int {
+    _ = data;
+    const fd = linux.openat(
+        std.posix.AT.FDCWD,
+        "/dev/urandom",
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    const fd_int: i32 = @intCast(@as(u32, @bitCast(fd)));
+    if (fd_int < 0) return -1;
+    
+    const ret = linux.read(@intCast(fd_int), output, len);
+    _ = linux.close(@intCast(fd_int));
+    
+    if (ret < 0) return -1;
+    olen.* = @intCast(ret);
+    return 0;
+}
+
 pub fn main() !void {
     const stdout_fd: i32 = 1;
     
@@ -26,6 +46,14 @@ pub fn main() !void {
     
     c.mbedtls_entropy_init(&entropy);
     c.mbedtls_ctr_drbg_init(&ctr_drbg);
+    
+    // Register custom entropy source (urandom reader for Linux 3.14)
+    const ret_add = c.mbedtls_entropy_add_source(&entropy, custom_entropy_func, null, 32, c.MBEDTLS_ENTROPY_SOURCE_STRONG);
+    if (ret_add != 0) {
+        const err_msg = "ERROR: entropy_add_source failed\n";
+        _ = linux.write(stdout_fd, err_msg.ptr, err_msg.len);
+        return;
+    }
     
     const pers = "tls_demo";
     const ret = c.mbedtls_ctr_drbg_seed(&ctr_drbg, c.mbedtls_entropy_func, &entropy, pers.ptr, pers.len);

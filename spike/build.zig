@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(random_test);
 
-    // TLS demo (links Mbed TLS)
+    // TLS demo (links Mbed TLS) — with custom entropy source
     const tls_demo = b.addExecutable(.{
         .name = "tls_demo",
         .root_module = b.createModule(.{
@@ -53,4 +53,21 @@ pub fn build(b: *std.Build) void {
     tls_demo.root_module.addObjectFile(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/build-mips-minimal/library/libmbedx509.a" });
     tls_demo.root_module.addObjectFile(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/build-mips-minimal/library/libmbedcrypto.a" });
     b.installArtifact(tls_demo);
+
+    // TLS demo (no-source) — fail-closed demonstration
+    const tls_demo_nosource = b.addExecutable(.{
+        .name = "tls_demo_nosource",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tls_demo_nosource.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    tls_demo_nosource.root_module.addIncludePath(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/include" });
+    tls_demo_nosource.root_module.addCMacro("MBEDTLS_CONFIG_FILE", "\"/tmp/opencode/mbedtls-3.6.2/build-mips/mbedtls_minimal_config.h\"");
+    tls_demo_nosource.root_module.addObjectFile(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/build-mips-minimal/library/libmbedtls.a" });
+    tls_demo_nosource.root_module.addObjectFile(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/build-mips-minimal/library/libmbedx509.a" });
+    tls_demo_nosource.root_module.addObjectFile(.{ .cwd_relative = "/tmp/opencode/mbedtls-3.6.2/build-mips-minimal/library/libmbedcrypto.a" });
+    b.installArtifact(tls_demo_nosource);
 }
