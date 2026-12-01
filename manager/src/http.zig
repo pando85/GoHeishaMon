@@ -216,6 +216,11 @@ pub const QueryField = struct {
 pub const FieldSink = struct {
     buf: []u8,
     used: usize = 0,
+    /// Pairs that could not be decoded (over-long name or value, no room left,
+    /// or the field cap reached). A handler that requires a field must treat this
+    /// as a refusal: acting on a silently shortened field list is how an oversized
+    /// upload becomes a change that skipped its confirmation.
+    dropped: usize = 0,
 
     pub fn init(buf: []u8) FieldSink {
         return .{ .buf = buf };
@@ -230,13 +235,25 @@ pub const FieldSink = struct {
             const amp = std.mem.indexOfScalar(u8, rest, '&') orelse rest.len;
             const pair = rest[0..amp];
             if (pair.len > 0) {
-                if (out.len >= dst.len) break;
+                if (out.len >= dst.len) {
+                    self.dropped += 1;
+                    break;
+                }
                 const eq = std.mem.indexOfScalar(u8, pair, '=');
                 const raw_name = if (eq) |e| pair[0..e] else pair;
                 const raw_val = if (eq) |e| pair[e + 1 ..] else "";
-                if (raw_name.len > app.max_field_name or raw_val.len > app.max_field_value) return out;
-                const name = self.take(raw_name) orelse return out;
-                const value = self.take(raw_val) orelse return out;
+                if (raw_name.len > app.max_field_name or raw_val.len > app.max_field_value) {
+                    self.dropped += 1;
+                    return out;
+                }
+                const name = self.take(raw_name) orelse {
+                    self.dropped += 1;
+                    return out;
+                };
+                const value = self.take(raw_val) orelse {
+                    self.dropped += 1;
+                    return out;
+                };
                 out.len += 1;
                 out[out.len - 1] = .{ .name = name, .value = value };
             }
@@ -458,6 +475,36 @@ test "form parsing decodes and bounds" {
     const r2 = sink_ok.decodeAll(&out, "x=ab%20cd&y=1");
     try std.testing.expectEqual(@as(usize, 2), r2.len);
     try std.testing.expectEqualStrings("ab cd", r2[0].value);
+}
+
+// The documented worst case for a form body: an MQTT apply that moves all three
+// certificate files at once alongside its ordinary fields. If this stops fitting, the
+// request fails as field-too-large and an operator cannot install a client certificate
+// at all, so the bound is asserted here instead of trusted from arithmetic in a comment.
+test "three maximum-size uploads fit the field buffer" {
+    var fields: [app.max_fields]QueryField = undefined;
+    var buf: [app.max_field_storage]u8 = undefined;
+    var sink = FieldSink.init(&buf);
+    // Exactly max_pem_field_bytes long: 28 + body + 29.
+    const pem = "-----BEGIN CERTIFICATE-----\n" ++
+        ("A" ** (app.max_pem_field_bytes - 57)) ++ "\n-----END CERTIFICATE-----\n";
+    const body = "ca_pem=" ++ pem ++ "&cert_pem=" ++ pem ++ "&key_pem=" ++ pem ++
+        "&host=192.168.1.9&port=8883&tls=true&readonly=false";
+    const got = sink.decodeAll(&fields, body);
+    try std.testing.expectEqual(@as(usize, 0), sink.dropped);
+    try std.testing.expectEqual(@as(usize, 7), got.len);
+    try std.testing.expectEqualStrings("192.168.1.9", got[3].value);
+    try std.testing.expectEqualStrings("false", got[6].value);
+}
+
+test "an over-long field value is counted, never truncated" {
+    var fields: [app.max_fields]QueryField = undefined;
+    var buf: [app.max_field_storage]u8 = undefined;
+    var sink = FieldSink.init(&buf);
+    const huge = "x=" ++ ("a" ** (app.max_field_value + 1)) ++ "&y=1";
+    const got = sink.decodeAll(&fields, huge);
+    try std.testing.expectEqual(@as(usize, 0), got.len);
+    try std.testing.expectEqual(@as(usize, 1), sink.dropped);
 }
 
 test "urlDecode strictness" {

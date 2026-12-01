@@ -27,6 +27,18 @@ pub const Op = enum {
     install_keys,
     start_ssh,
     stop_ssh,
+    // M3: the configuration and recovery operations. Every one of them is still
+    // exactly "run this fixed script with this fixed argument": the candidate
+    // file, the rollback file and the report path are compile-time constants the
+    // script knows about, never request data.
+    snapshot_network,
+    apply_network,
+    restore_network,
+    apply_mqtt,
+    restore_mqtt,
+    ap_start,
+    ap_stop,
+    factory_reset,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -35,9 +47,41 @@ pub const Op = enum {
             .install_keys => "install-ssh-keys",
             .start_ssh => "start-ssh",
             .stop_ssh => "stop-ssh",
+            .snapshot_network => "snapshot-network",
+            .apply_network => "apply-network",
+            .restore_network => "restore-network",
+            .apply_mqtt => "apply-mqtt",
+            .restore_mqtt => "restore-mqtt",
+            .ap_start => "ap-start",
+            .ap_stop => "ap-stop",
+            .factory_reset => "factory-reset",
+        };
+    }
+
+    /// Operations whose effect can take longer than a status update: they run the
+    /// whole uci/netifd cycle, so they get the longer runtime limit.
+    pub fn isScripted(self: Op) bool {
+        return switch (self) {
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset => true,
+            else => false,
         };
     }
 };
+
+/// How long this operation may take inside the helper. Not a policy field: the client
+/// has to compute the same number without being able to see the helper's configuration,
+/// and a reply wait shorter than the run limit turns a slow success into a reported
+/// failure — which for an applied network change means rolling back work the device is
+/// still doing. One source, no override.
+pub fn runtimeMs(op: Op) u64 {
+    return if (op.isScripted()) app.scripted_runtime_ms else app.helper_max_runtime_ms;
+}
+
+/// What a client waits for the reply: the operation's own limit plus slack for the
+/// helper to reap the child and write the line.
+pub fn replyWaitMs(op: Op) u64 {
+    return runtimeMs(op) + app.helper_reply_slack_ms;
+}
 
 pub fn parseOp(text: []const u8) ?Op {
     for (std.enums.values(Op)) |op| {
@@ -56,38 +100,92 @@ pub const Paths = struct {
     copy: [*:0]const u8 = app.default_copy_program,
     key_source: [*:0]const u8 = app.ssh_key_source_path,
     key_dest: [*:0]const u8 = app.ssh_key_dest_path,
+    settings: [*:0]const u8 = app.default_settings_program,
+    ap: [*:0]const u8 = app.default_ap_program,
+    reset: [*:0]const u8 = app.default_reset_program,
 };
 
-/// Maximum argv slots: program, two arguments, NUL terminator.
+/// Maximum argv slots: program, two arguments, NUL terminator. M3 needs no more
+/// than M2 did, which is the point: a scripted operation is a subcommand, never
+/// a path or a value taken from a request.
 pub const Argv = [4]?[*:0]const u8;
 
 pub const Exec = struct {
     argv: Argv,
     label: []const u8,
+    op: Op,
 };
 
 /// Build the fixed argv for an operation. Null for anything unknown.
 pub fn plan(paths: Paths, op: Op) ?Exec {
+    // One table, one shape: program then subcommand, all of it from
+    // compile-time constants. An operation is never given a path, a value or a
+    // device name, so there is nothing here a request could influence.
     return switch (op) {
         .restart_app => Exec{
             .argv = .{ paths.app_init, "restart", null, null },
             .label = "restart-app",
+            .op = .restart_app,
         },
         .reboot_module => Exec{
             .argv = .{ paths.reboot, null, null, null },
             .label = "reboot-module",
+            .op = .reboot_module,
         },
         .install_keys => Exec{
             .argv = .{ paths.copy, paths.key_source, paths.key_dest, null },
             .label = "install-ssh-keys",
+            .op = .install_keys,
         },
         .start_ssh => Exec{
             .argv = .{ paths.ssh_init, "start", null, null },
             .label = "start-ssh",
+            .op = .start_ssh,
         },
         .stop_ssh => Exec{
             .argv = .{ paths.ssh_init, "stop", null, null },
             .label = "stop-ssh",
+            .op = .stop_ssh,
+        },
+        .snapshot_network => Exec{
+            .argv = .{ paths.settings, "snapshot-network", null, null },
+            .label = "snapshot-network",
+            .op = .snapshot_network,
+        },
+        .apply_network => Exec{
+            .argv = .{ paths.settings, "apply-network", null, null },
+            .label = "apply-network",
+            .op = .apply_network,
+        },
+        .restore_network => Exec{
+            .argv = .{ paths.settings, "restore-network", null, null },
+            .label = "restore-network",
+            .op = .restore_network,
+        },
+        .apply_mqtt => Exec{
+            .argv = .{ paths.settings, "apply-mqtt", null, null },
+            .label = "apply-mqtt",
+            .op = .apply_mqtt,
+        },
+        .restore_mqtt => Exec{
+            .argv = .{ paths.settings, "restore-mqtt", null, null },
+            .label = "restore-mqtt",
+            .op = .restore_mqtt,
+        },
+        .ap_start => Exec{
+            .argv = .{ paths.ap, "start", null, null },
+            .label = "ap-start",
+            .op = .ap_start,
+        },
+        .ap_stop => Exec{
+            .argv = .{ paths.ap, "stop", null, null },
+            .label = "ap-stop",
+            .op = .ap_stop,
+        },
+        .factory_reset => Exec{
+            .argv = .{ paths.reset, "run", null, null },
+            .label = "factory-reset",
+            .op = .factory_reset,
         },
     };
 }
@@ -99,7 +197,6 @@ pub const Policy = struct {
     require_exe: [*:0]const u8 = "",
     dry_run: bool = false,
     paths: Paths = .{},
-    max_runtime_ms: u64 = 20_000,
 
     pub fn allowsUid(self: *const Policy, uid: u32) bool {
         if (self.allow_count == 0) return false;
@@ -191,7 +288,7 @@ fn handle(client: sys.Fd, policy: Policy) void {
         return;
     };
     var buf: [65]u8 = undefined;
-    const got = readLine(client, &buf) catch {
+    const got = readLine(client, &buf, app.helper_request_read_ms) catch {
         sys.logMsg("helper", "request-too-large");
         reply(client, .denied, "request-too-large");
         return;
@@ -212,7 +309,7 @@ fn handle(client: sys.Fd, policy: Policy) void {
             sys.logMsg("helper", exec.label);
             const argv: [*:null]const ?[*:0]const u8 = @ptrCast(&exec.argv);
             sys.logExec(argv);
-            const status = sys.runFixed(argv, policy.max_runtime_ms);
+            const status = sys.runFixed(argv, runtimeMs(exec.op));
             if (status == null) {
                 reply(client, .failed, "timeout");
                 return;
@@ -237,8 +334,12 @@ fn reply(client: sys.Fd, kind: ReplyKind, reason: []const u8) void {
 
 /// One line, at most dst.len-1 bytes, with a deadline. A longer line is an
 /// error: the request is refused, never truncated and interpreted.
-fn readLine(fd: sys.Fd, dst: []u8) ![]const u8 {
-    const deadline = sys.monotonicMs() + 5_000;
+/// One line, at most dst.len-1 bytes, with a deadline. `request` reads use the short
+/// figure (a client that has not sent anything is not worth waiting for); the reply
+/// read uses the operation's own runtime so a slow script is never mistaken for a
+/// broken helper.
+fn readLine(fd: sys.Fd, dst: []u8, timeout_ms: u64) ![]const u8 {
+    const deadline = sys.monotonicMs() + timeout_ms;
     var n: usize = 0;
     while (true) {
         var one: [1]u8 = undefined;
@@ -309,7 +410,9 @@ pub fn call(socket_path: []const u8, op: Op) CallResult {
     _ = cc.shutdown(fd, 1); // SHUT_WR: the helper reads until end of line
 
     var reply_buf: [64]u8 = undefined;
-    const got = readLine(fd, &reply_buf) catch return .{ .failed = "no-reply" };
+    const got = readLine(fd, &reply_buf, replyWaitMs(op)) catch {
+        return .{ .failed = "no-reply" };
+    };
     if (std.mem.startsWith(u8, got, "ok")) return .ok;
     if (std.mem.startsWith(u8, got, "denied ")) {
         // Only the helper's own fixed reason strings are accepted; anything else
@@ -361,6 +464,18 @@ test "op parsing is exact" {
     try std.testing.expectEqual(@as(?Op, null), parseOp("restart app"));
     try std.testing.expectEqual(@as(?Op, null), parseOp(""));
     try std.testing.expectEqual(@as(?Op, null), parseOp("reboot"));
+}
+
+test "the reply wait always outlasts the operation" {
+    for (std.enums.values(Op)) |op| {
+        try std.testing.expect(replyWaitMs(op) > runtimeMs(op));
+        if (op.isScripted()) {
+            // The scripted ones run uci/netifd or hostapd: seconds on this hardware.
+            try std.testing.expect(runtimeMs(op) > app.helper_max_runtime_ms);
+        } else {
+            try std.testing.expectEqual(app.helper_max_runtime_ms, runtimeMs(op));
+        }
+    }
 }
 
 test "plan uses fixed absolute argv only" {

@@ -182,6 +182,22 @@ pub fn regularFile(path: []const u8, dst: []u8) bool {
     return n > 0;
 }
 
+/// Take ownership of parsed text in `dst`.
+///
+/// Every record parser in this program is handed the same static buffer its caller
+/// read the file into — the parsed fields point into it, which is the whole reason a
+/// 4 MiB device can read a settings file without allocating. Copying that text onto
+/// itself is an aliasing violation: `@memcpy` notices in Debug and aborts the
+/// process, so a file that exists would crash the manager instead of being parsed or
+/// refused. This is the one place the rule lives.
+pub fn own(dst: []u8, text: []const u8) []const u8 {
+    const inside = @intFromPtr(text.ptr) >= @intFromPtr(dst.ptr) and
+        @intFromPtr(text.ptr) + text.len <= @intFromPtr(dst.ptr) + dst.len;
+    if (inside) return text;
+    @memcpy(dst[0..text.len], text);
+    return dst[0..text.len];
+}
+
 /// Create/replace with mode 0644 — only for deliberately public output (the
 /// exported device certificate), never for keys, state or logs.
 pub fn openWritePublic(path: []const u8) !Fd {
@@ -641,6 +657,19 @@ pub fn accept(fd: Fd, timeout_ms: u64) AcceptError!Fd {
         }
         return client;
     }
+}
+
+/// The local address an accepted connection arrived at. This is what makes
+/// "confirm only from the new access path" checkable: it comes from the kernel, so
+/// a client cannot claim a different address than the one it connected to.
+pub fn localIpv4(fd: Fd) ?[4]u8 {
+    var addr = SockAddrIn{ .family = 0, .port = [2]u8{ 0, 0 }, .addr = [4]u8{ 0, 0, 0, 0 }, .zero = [_]u8{0} ** 8 };
+    var len: c.socklen_t = @sizeOf(SockAddrIn);
+    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return null;
+    if (addr.family != c.AF_INET) return null;
+    // sin_addr is already network byte order, and [4]u8 in that order is exactly
+    // what parseIpv4/formatIpv4 use elsewhere here.
+    return addr.addr;
 }
 
 pub fn peerCred(fd: Fd) ?Cred {

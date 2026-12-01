@@ -78,3 +78,22 @@ code { font-family: ui-monospace, monospace; font-size: .82rem; background: #0c1
 footer { color: var(--dim); font-size: .78rem; padding: 0 1rem 1.5rem; max-width: 62rem; margin: 0 auto; }
 a { color: var(--accent); }
 [hidden] { display: none !important; }
+
+/* Read-only views are definition lists: label in the left column, value in a mono
+   font on the right, because an address or a fingerprint is not prose. One column on
+   a narrow screen — recovery is read on a phone, from the sofa. */
+dl.kv {
+  display: grid; grid-template-columns: max-content 1fr; gap: .25rem .9rem;
+  margin: .25rem 0 .5rem; font-size: .9rem;
+}
+dl.kv dt { color: var(--dim); }
+dl.kv dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; }
+@media (max-width: 34rem) {
+  dl.kv { grid-template-columns: 1fr; }
+  dl.kv dd { margin: 0 0 .35rem; }
+}
+fieldset { border: 1px solid var(--line); border-radius: .4rem; padding: .6rem .7rem; margin: .75rem 0; display: grid; gap: .35rem; }
+legend { color: var(--dim); font-size: .82rem; padding: 0 .3rem; }
+label.row { align-items: center; }
+/* The pending card is the only thing on the page that will change by itself. */
+#pending-card { border-color: var(--warn); }

@@ -53,9 +53,7 @@ pub const State = struct {
 /// Parse an already-read buffer. `store` must outlive the returned State: all
 /// slices point into it.
 pub fn parse(store: []u8, text: []const u8) Error!State {
-    if (text.len > store.len) return error.TooLarge;
-    @memcpy(store[0..text.len], text);
-    const owned = store[0..text.len];
+    const owned = sys.own(store, text);
 
     var st = State{};
     var lines = std.mem.splitScalar(u8, owned, '\n');

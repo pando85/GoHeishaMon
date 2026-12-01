@@ -1,0 +1,225 @@
+#!/bin/ash
+# gh_factory_reset.sh — the privileged half of a secure factory reset.
+#
+#   gh_factory_reset.sh run
+#
+# Started only by `goheishamon-manager helper` (fixed argv: this path plus "run"),
+# after the manager has already verified the operator — an authenticated session plus
+# a typed ERASE plus the password again, or a button witness plus a physically present
+# USB bundle for the owner who has nothing left to authenticate with.
+#
+# What it destroys (the owner's half of the device):
+#
+#   /etc/dropbear/authorized_keys     the keys the manager installed for SSH
+#   the SSH server                    stopped, so a reset device offers no shell
+#   /etc/config/wireless              the Wi-Fi passphrase, in the copy root keeps
+#   /etc/config/network               the static address block, in the copy root keeps
+#   /etc/config/system                the hostname the owner chose
+#   /etc/goheishamon.toml             broker host, credentials, certificate paths
+#   /tmp/gh-recovery-*                the AP, its configuration, the witness, the reports
+#
+# What it does NOT touch (and this is the difference between a reset and a brick):
+#
+#   the stock kernel/rootfs partitions, the bootloader, fw_env — no partition is
+#   written and `firstboot`/`jffs2reset` are never called from here;
+#   the verified collector binary and its init script, so the device still runs the
+#   application it was updated to;
+#   /etc/gh/identity — the device key and certificate are the device's identity, not
+#   an owner's credential. Enrollment reuses them, so the pinned certificate the
+#   operator already accepted keeps meaning something after a reset;
+#   /etc/gh/manager/state, which belongs to the manager itself (it wipes that file
+#   before asking for this one, and a reset must not be able to undo an enrollment
+#   that happened after it started).
+#
+# The device comes back as "needs enrollment": DHCP client on the wired port, no
+# Wi-Fi configuration, no credentials, no secrets in any root-owned file. It is never
+# returned to an unmanaged vendor firmware, and it is never left on an open network.
+
+# Every path below is a packaged constant: nothing in this file is taken from an
+# argument beyond the single subcommand, and nothing is taken from the environment.
+# The host-side test suite (manager/tests/test_scripts.sh) reads this file with `.`
+# and reassigns the ones it must not touch, which is how the whole script can be
+# driven without root and without touching a live device.
+COLLECTOR_CONFIG="/etc/goheishamon.toml"
+DROPBEAR_KEYS="/etc/dropbear/authorized_keys"
+REPORT_FILE="/tmp/gh-op-report"
+RECOVERY_AP_SCRIPT=/usr/bin/gh_recovery_ap.sh
+# The scratch files the recovery paths leave on tmpfs. They are named here for the
+# same reason the others are: one place to look at, and a test can point them at a
+# directory it owns instead of the real /tmp.
+AP_TMP_DIR=/tmp/gh-recovery-ap
+AP_HOSTAPD_CONF=/tmp/gh-recovery-hostapd.conf
+AP_DHCP_CONF=/tmp/gh-recovery-udhcpd.conf
+WITNESS_FILE=/tmp/gh-recovery-witness
+EFFECTIVE_FILE=/tmp/gh-effective-network
+REPORT_SEQ_FILE=/tmp/gh-op-report.seq
+UPLOAD_TMP_DIR=/tmp
+RUN_WPA_CONF=/var/run/wpa_supplicant-wlan0.conf
+
+MANAGED_KEYS='^[[:space:]]*\(MqttServer\|MqttPort\|MqttLogin\|MqttPass\|MqttClientID\|MqttKeepalive\|MqttUseTLS\|MqttTLSInsecure\|MqttCaCertFile\|MqttClientCertFile\|MqttClientKeyFile\|Mqtt_topic_base\|Mqtt_set_base\|Readonly\|EnableCommand\)[[:space:]]*='
+
+log() {
+    logger -t gh_factory_reset "$1" 2>/dev/null
+}
+
+report() {
+    _result="$1"
+    _detail="$2"
+    printf 'ghm-report v=1\nop=factory-reset\nresult=%s\ndetail=%s\nsequence=1\n' \
+        "$_result" "$_detail" >"$REPORT_FILE"
+    chmod 644 "$REPORT_FILE" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
+
+stop_recovery_ap() {
+    # The access point is the one service on this device whose secret is about to
+    # stop existing. Stopping it first means there is never a window where a running
+    # network advertises a passphrase that no longer unlocks anything.
+    if [ -x "$RECOVERY_AP_SCRIPT" ]; then
+        "$RECOVERY_AP_SCRIPT" stop confirmed >/dev/null 2>&1
+    fi
+    rm -f "$AP_HOSTAPD_CONF" "$AP_DHCP_CONF"
+    rm -rf "$AP_TMP_DIR"
+}
+
+wipe_ssh() {
+    # Truncate, do not delete: dropbear holds the path open, and a missing file can
+    # make the init script recreate it with whatever the vendor default was. The mode
+    # is restored to what dropbear expects.
+    if [ -f "$DROPBEAR_KEYS" ]; then
+        : >"$DROPBEAR_KEYS" 2>/dev/null || return 1
+        chmod 600 "$DROPBEAR_KEYS" 2>/dev/null
+    fi
+    for _init in /etc/init.d/dropbear /etc/init.d/sshd; do
+        if [ -x "$_init" ]; then
+            "$_init" stop >/dev/null 2>&1
+        fi
+    done
+    return 0
+}
+
+# Back to the physical configuration: the wired interface takes its address from the
+# network it is plugged into, wireless is off, and the hostname is the documented
+# default. This is the same state a device is in on the bench with a cable attached,
+# which is exactly what the next owner is expected to have.
+reset_network_config() {
+    if ! command -v uci >/dev/null 2>&1; then
+        return 1
+    fi
+    uci set network.lan.proto=dhcp
+    uci delete network.lan.ipaddr 2>/dev/null
+    uci delete network.lan.netmask 2>/dev/null
+    uci delete network.lan.gateway 2>/dev/null
+    uci delete network.lan.dns 2>/dev/null
+    uci set wireless.wlan.disabled=1 2>/dev/null || uci set "wireless.@wifi-iface[0].disabled=1" 2>/dev/null
+    uci delete wireless.wlan.ssid 2>/dev/null
+    uci delete wireless.wlan.key 2>/dev/null
+    uci delete wireless.wlan.encryption 2>/dev/null
+    uci delete wireless.wlan.psk 2>/dev/null
+    uci set system.@system[0].hostname=goheishamon
+    uci commit network || return 1
+    uci commit wireless 2>/dev/null
+    uci commit system 2>/dev/null
+    # The supplicant's runtime copy holds the passphrase in plaintext; the vendor
+    # scripts put it there and nothing else removes it.
+    rm -f "$RUN_WPA_CONF"
+    return 0
+}
+
+# The collector's TOML: the keys this manager owns are reset to their unconfigured
+# values, everything else (device path, log level, intervals, Home Assistant
+# discovery) stays exactly as it is, because those are not credentials and a reset
+# that lost an operator's topic layout would be a worse device.
+reset_collector_config() {
+    if [ ! -f "$COLLECTOR_CONFIG" ]; then
+        return 0
+    fi
+    _tmp="$COLLECTOR_CONFIG.reset"
+    # Exit 1 from grep -v just means the file held nothing but managed keys.
+    grep -v "$MANAGED_KEYS" "$COLLECTOR_CONFIG" >"$_tmp" 2>/dev/null
+    _rc=$?
+    [ "$_rc" -le 1 ] || return 1
+    {
+        printf 'MqttServer = ""\n'
+        printf 'MqttTLSInsecure = false\n'
+        printf 'MqttCaCertFile = ""\n'
+        printf 'MqttClientCertFile = ""\n'
+        printf 'MqttClientKeyFile = ""\n'
+    } >>"$_tmp"
+    chmod 600 "$_tmp" 2>/dev/null
+    mv "$_tmp" "$COLLECTOR_CONFIG" || return 1
+    return 0
+}
+
+wipe_uploads() {
+    # The uploaded certificate material lives in the manager's own directory and the
+    # manager removes it. Anything that escaped into a world-readable path goes here.
+    for _n in upload-ca.pem upload-client.pem upload-client-key.pem \
+        goheishamon-recovery.txt ghm-recovery-handout.txt; do
+        rm -f "$UPLOAD_TMP_DIR/$_n"
+    done
+    return 0
+}
+
+do_reset() {
+    stop_recovery_ap
+    _net_rc=0
+    reset_network_config || _net_rc=$?
+    _ssh_rc=0
+    wipe_ssh || _ssh_rc=$?
+    _toml_rc=0
+    reset_collector_config || _toml_rc=$?
+    wipe_uploads
+    # The witness is removed with the network it unlocked: after a reset, the next
+    # destructive operation has to be a new physical gesture, not one left over from
+    # the previous owner's visit.
+    rm -f "$WITNESS_FILE" "$EFFECTIVE_FILE" "$REPORT_SEQ_FILE"
+    # A failed reload is still a destroyed device: the credentials are gone whether or
+    # not UCI took the rollback. Reporting that honestly matters more than reporting
+    # success, so the operator learns which half to look at.
+    if [ "$_net_rc" -ne 0 ]; then
+        report failed uci-validation-failed
+        log "reset destroyed the credentials; the network configuration was not rewritable (rc $_net_rc)"
+        return 0
+    fi
+    if [ "$_ssh_rc" -ne 0 ] || [ "$_toml_rc" -ne 0 ]; then
+        report failed file-missing
+        log "reset destroyed the credentials; ssh_rc=$_ssh_rc toml_rc=$_toml_rc"
+        return 0
+    fi
+    report ok none
+    log "factory reset complete: device needs enrollment"
+    return 0
+}
+
+main() {
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+
+    if [ "$(id -u)" != "0" ]; then
+        echo "gh_factory_reset.sh must run as root" >&2
+        return 4
+    fi
+
+    case "$1" in
+        run) do_reset ;;
+        *)
+            echo "usage: gh_factory_reset.sh run" >&2
+            return 2
+            ;;
+    esac
+}
+# Executed, not read. When this file is run, `$0` is this script's own path and the
+# main routine below is what happens; when manager/tests/test_scripts.sh reads it with
+# `.` to drive the individual functions with stubs, `$0` is the test's path, the names
+# differ, and nothing here runs on its own. The hook can only skip work, never point
+# this file at a different path, and the executed case is covered by its own check in
+# that suite (a wrong subcommand must still print usage).
+case "${0##*/}" in
+    gh_factory_reset.sh)
+        main "$@"
+        exit $?
+        ;;
+esac
+

@@ -1,0 +1,779 @@
+#!/bin/ash
+# gh_settings.sh — the privileged half of an M3 settings change.
+#
+# This is the only program on the device that writes the network stack or the
+# collector configuration, and it is started only by `goheishamon-manager helper`
+# (fixed argv: this path plus exactly one subcommand). Nothing here is a path, an
+# interface or a value taken from a request: every input is a file the manager
+# validated first, in a directory only root and the manager can read.
+#
+#   gh_settings.sh snapshot-network   re-read the live network into the report
+#   gh_settings.sh apply-network      make /etc/gh/manager/candidate-network live
+#   gh_settings.sh restore-network    put /etc/gh/manager/rollback-network back
+#   gh_settings.sh apply-mqtt         make /etc/gh/manager/candidate-mqtt live
+#   gh_settings.sh restore-mqtt       put /etc/gh/manager/rollback-mqtt back
+#
+# Contract with the manager (docs/m3-config-recovery.md):
+#
+#   in   $STATE_DIR/candidate-<kind>   ghm-net v=1 / ghm-mqtt v=1, validated
+#   in   $STATE_DIR/rollback-<kind>    the same format, written by the manager
+#   out  /tmp/gh-effective-network     what the stack actually holds now
+#   out  /tmp/gh-op-report             ghm-report v=1, allowlisted tokens only
+#
+# Both output files use values this script derived from its own configuration or
+# from the device: no text from a request is ever echoed into them, and no secret
+# is ever written outside $STATE_DIR or logged anywhere.
+#
+# Failure model: a non-zero exit means "the change did not happen". The manager
+# treats that as a failed apply and starts the rollback, so this script must not
+# report success for partial work. UCI changes are staged with `uci set` and only
+# made durable by `uci commit`; the reload happens after the commit succeeds, and
+# if the reload fails the configuration is still consistent (it is what the
+# operator asked for, just not yet live) — which is reported as `failed` with
+# detail=reload-failed so the manager rolls it back rather than leaving a
+# half-effective change behind.
+
+# Every path below is a packaged constant: nothing in this file is taken from an
+# argument beyond the single subcommand, and nothing is taken from the environment.
+# The host-side test suite (manager/tests/test_scripts.sh) reads this file with `.`
+# and reassigns the ones it must not touch, which is how the whole script can be
+# driven without root and without touching a live device.
+STATE_DIR="/etc/gh/manager"
+COLLECTOR_CONFIG="/etc/goheishamon.toml"
+HOSTNAME_PROC="/proc/sys/kernel/hostname"
+UPTIME_PROC="/proc/uptime"
+SYS_CLASS_NET="/sys/class/net"
+IWINFO_BIN="/usr/bin/iwinfo"
+EFFECTIVE_FILE="/tmp/gh-effective-network"
+REPORT_FILE="/tmp/gh-op-report"
+
+# The interfaces this device owns: lan is the wired management port, wlan the
+# client station. Fixed names, never taken from input.
+LAN_NET="lan"
+WLAN_IFACE="wlan0"
+WLAN_NET="wlan"
+
+REPORT_SEQ_FILE="/tmp/gh-op-report.seq"
+
+log() {
+    logger -t gh_settings "$1" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
+# reporting
+# --------------------------------------------------------------------------
+
+# The report is the only thing the manager reads back from this script, and it is
+# parsed against an allowlist: op must be one of the helper's operation names,
+# result one of four words, detail one of eight. Anything else is discarded, which
+# is why nothing below ever interpolates a configuration value into it.
+report() {
+    _op="$1"
+    _result="$2"
+    _detail="$3"
+    _seq=0
+    if [ -f "$REPORT_SEQ_FILE" ]; then
+        _seq=$(head -n 1 "$REPORT_SEQ_FILE" 2>/dev/null)
+        case "$_seq" in
+            ''|*[!0-9]*) _seq=0 ;;
+        esac
+    fi
+    _seq=$((_seq + 1))
+    printf '%s\n' "$_seq" >"$REPORT_SEQ_FILE" 2>/dev/null
+    printf 'ghm-report v=1\nop=%s\nresult=%s\ndetail=%s\nsequence=%s\n' \
+        "$_op" "$_result" "$_detail" "$_seq" >"$REPORT_FILE"
+    chmod 644 "$REPORT_FILE" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
+# candidate parsing
+# --------------------------------------------------------------------------
+
+# Reads key=value out of a settings file into CFG_* variables. The manager wrote
+# this file from a validated candidate, so the keys are known; an unknown key means
+# the two halves disagree about the format, and continuing would apply a partial
+# configuration. That is a hard stop, not a warning.
+#
+# Values are read with the whole line after the first '=', never with cut -d: a
+# passphrase may contain any printable character including spaces.
+read_candidate() {
+    _file="$1"
+    if [ ! -f "$_file" ]; then
+        return 1
+    fi
+    _hdr=""
+    CR=$(printf '\r')
+    # The loop below assigns the CFG_* variables; they are declared by reset_cfg.
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            # LF only: this manager never writes CRLF, so a CR here means the file
+            # was not written by the manager at all.
+            *"$CR"*) return 2 ;;
+        esac
+        case "$_line" in
+            '') continue ;;
+            'ghm-net v=1') _hdr="net"; continue ;;
+            'ghm-mqtt v=1') _hdr="mqtt"; continue ;;
+        esac
+        case "$_line" in
+            *=*) ;;
+            *) return 2 ;;
+        esac
+        if [ -z "$_hdr" ]; then
+            return 2
+        fi
+        _key="${_line%%=*}"
+        _val="${_line#*=}"
+        case "$_key" in
+            # Network keys.
+            protocol) CFG_PROTOCOL="$_val" ;;
+            ssid) CFG_SSID="$_val" ;;
+            psk) CFG_PSK="$_val" ;;
+            ip) CFG_IP="$_val" ;;
+            netmask) CFG_NETMASK="$_val" ;;
+            gateway) CFG_GATEWAY="$_val" ;;
+            dns) CFG_DNS="$_val" ;;
+            hostname) CFG_HOSTNAME="$_val" ;;
+            # MQTT keys this manager owns. Anything else in a ghm-mqtt file is a
+            # collector key carried through verbatim (see apply_mqtt).
+            host) CFG_HOST="$_val" ;;
+            port) CFG_PORT="$_val" ;;
+            topic_base) CFG_TOPIC="$_val" ;;
+            set_base) CFG_SET_BASE="$_val" ;;
+            client_id) CFG_CLIENT_ID="$_val" ;;
+            username) CFG_USER="$_val" ;;
+            password) CFG_PASS="$_val" ;;
+            tls) CFG_TLS="$_val" ;;
+            readonly) CFG_READONLY="$_val" ;;
+            keepalive) CFG_KEEPALIVE="$_val" ;;
+            ca) CFG_CA="$_val" ;;
+            client_cert) CFG_CLIENT_CERT="$_val" ;;
+            client_key) CFG_CLIENT_KEY="$_val" ;;
+            # Unknown in this file's format: refuse rather than guess.
+            *)
+                if [ "$_hdr" = "net" ]; then
+                    return 3
+                fi
+                # ghm-mqtt carries the collector's own keys through unchanged, so
+                # they are collected, not rejected.
+                CFG_EXTRA="${CFG_EXTRA}${_line}
+"
+                ;;
+        esac
+    done <"$_file"
+    return 0
+}
+
+reset_cfg() {
+    CFG_PROTOCOL=""
+    CFG_SSID=""
+    CFG_PSK=""
+    CFG_IP=""
+    CFG_NETMASK=""
+    CFG_GATEWAY=""
+    CFG_DNS=""
+    CFG_HOSTNAME=""
+    CFG_HOST=""
+    CFG_PORT=""
+    CFG_TOPIC=""
+    CFG_SET_BASE=""
+    CFG_CLIENT_ID=""
+    CFG_USER=""
+    CFG_PASS=""
+    CFG_TLS=""
+    CFG_READONLY=""
+    CFG_KEEPALIVE=""
+    CFG_CA=""
+    CFG_CLIENT_CERT=""
+    CFG_CLIENT_KEY=""
+    CFG_EXTRA=""
+}
+
+# --------------------------------------------------------------------------
+# validation the script repeats for itself
+# --------------------------------------------------------------------------
+#
+# The manager validates before it writes a candidate, so a file that fails these
+# checks means something else put it there (or the two halves disagree). Either way
+# the answer is to refuse: this script is the last place where a bad address could
+# be stopped before it takes the device away from its owner.
+
+valid_ipv4() {
+    _o1=$(printf '%s' "$1" | cut -d. -f1)
+    _o2=$(printf '%s' "$1" | cut -d. -f2)
+    _o3=$(printf '%s' "$1" | cut -d. -f3)
+    _o4=$(printf '%s' "$1" | cut -d. -f4)
+    _dots=$(printf '%s' "$1" | tr -cd '.' | wc -c)
+    [ "$_dots" = "3" ] || return 1
+    for _octet in "$_o1" "$_o2" "$_o3" "$_o4"; do
+        case "$_octet" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "$_octet" -le 255 ] || return 1
+    done
+    return 0
+}
+
+valid_hostname() {
+    case "$1" in
+        ''|*[!A-Za-z0-9.-]*) return 1 ;;
+        -*|*-) return 1 ;;
+    esac
+    [ "${#1}" -le 63 ] || return 1
+    return 0
+}
+
+valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+valid_keyword() {
+    # On/off/true/false only: used for the boolean-ish candidate fields.
+    case "$1" in
+        on|off|true|false|1|0) return 0 ;;
+    esac
+    return 1
+}
+
+# --------------------------------------------------------------------------
+# the effective report
+# --------------------------------------------------------------------------
+
+# CLOCK_MONOTONIC milliseconds, the only clock this device has (no RTC, and the
+# system time can be anywhere after an NTP-less boot). The manager compares it with
+# its own monotonic reading, so both are the same quantity: seconds since boot.
+uptime_ms() {
+    _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
+    case "$_up" in
+        ''|*[!0-9.]*|*.*.*) printf '0'; return ;;
+    esac
+    _sec="${_up%%.*}"
+    _frac="${_up#*.}"
+    if [ "$_frac" = "$_up" ]; then
+        _frac=""
+    fi
+    _frac="${_frac}000"
+    _frac=$(printf '%s' "$_frac" | cut -c1-3)
+    printf '%s%s' "$_sec" "$_frac"
+}
+
+# Writes what the network stack actually has, read back from the kernel rather than
+# from UCI: after a change the operator's next attempt is against this address, and
+# a value that came from the config file rather than from the interface would be a
+# guess. The manager parses this against a fixed key list and refuses the file
+# entirely if anything else is in it.
+write_effective() {
+    _iface=""
+    _addr=""
+    _state="down"
+    _carrier="0"
+    if [ -d "$SYS_CLASS_NET/$LAN_IFACE_NAME" ]; then
+        _iface="$LAN_IFACE_NAME"
+        _state=$(cat "$SYS_CLASS_NET/$_iface/operstate" 2>/dev/null)
+        _carrier=$(cat "$SYS_CLASS_NET/$_iface/carrier" 2>/dev/null)
+        _addr=$(ip -4 -o addr show dev "$_iface" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+    fi
+    if [ -z "$_iface" ] && [ -d "$SYS_CLASS_NET/$WLAN_IFACE" ]; then
+        _iface="$WLAN_IFACE"
+        _state=$(cat "$SYS_CLASS_NET/$_iface/operstate" 2>/dev/null)
+        _carrier=$(cat "$SYS_CLASS_NET/$_iface/carrier" 2>/dev/null)
+        _addr=$(ip -4 -o addr show dev "$_iface" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+    fi
+    case "$_state" in
+        up|down) ;;
+        *) _state="unknown" ;;
+    esac
+    case "$_carrier" in
+        0|1) ;;
+        *) _carrier="0" ;;
+    esac
+    # An address is only reportable if it is an address: this value becomes a
+    # reconnect hint in a browser, so it is validated here and not trusted because
+    # `ip` produced it.
+    if [ -n "$_addr" ] && ! valid_ipv4 "$_addr"; then
+        _addr=""
+    fi
+    _host=$(cat "$HOSTNAME_PROC" 2>/dev/null)
+    if ! valid_hostname "$_host"; then
+        _host="goheishamon"
+    fi
+    _link=""
+    if [ -n "$_iface" ] && [ -x "$IWINFO_BIN" ]; then
+        _link=$("$IWINFO_BIN" "$_iface" info 2>/dev/null |
+            awk 'tolower($0) ~ /quality/ {
+                if (match($0, /[0-9]+\/[0-9]+/)) { print substr($0, RSTART, RLENGTH); exit }
+            }')
+    fi
+    {
+        printf '# ghm-effective v=1\n'
+        printf 'interface=%s\n' "${_iface:-none}"
+        printf 'address=%s\n' "${_addr:-none}"
+        printf 'state=%s\n' "$_state"
+        printf 'carrier=%s\n' "$_carrier"
+        printf 'hostname=%s\n' "$_host"
+        printf 'link=%s\n' "${_link:-none}"
+        printf 'uptime_ms=%s\n' "$(uptime_ms)"
+    } >"$EFFECTIVE_FILE"
+    chmod 644 "$EFFECTIVE_FILE" 2>/dev/null
+}
+
+# The wired interface name is read from the bridge the vendor image builds, with a
+# fixed fallback: it is never taken from a request.
+lan_interface() {
+    for _cand in eth0.2 eth0; do
+        if [ -d "$SYS_CLASS_NET/$_cand" ]; then
+            printf '%s' "$_cand"
+            return 0
+        fi
+    done
+    _br=$(uci -q get network."$LAN_NET".ifname 2>/dev/null)
+    if [ "$_br" = "br-lan" ]; then
+        _port=$(find "$SYS_CLASS_NET/br-lan" -maxdepth 1 -name 'lower-*' 2>/dev/null | head -n 1)
+        _port="${_port##*/lower-}"
+        if [ -n "$_port" ]; then
+            printf '%s' "$_port"
+            return 0
+        fi
+    fi
+    printf 'lo'
+}
+
+# --------------------------------------------------------------------------
+# network
+# --------------------------------------------------------------------------
+
+apply_network_uci() {
+    # Addressing. dhcp drops the static block entirely: a stale address on a dhcp
+    # interface is a broken configuration, not a preserved preference.
+    case "$CFG_PROTOCOL" in
+        dhcp)
+            uci set "network.$LAN_NET.proto=dhcp" || return 1
+            uci delete "network.$LAN_NET.ipaddr" 2>/dev/null
+            uci delete "network.$LAN_NET.netmask" 2>/dev/null
+            uci delete "network.$LAN_NET.gateway" 2>/dev/null
+            uci delete "network.$LAN_NET.dns" 2>/dev/null
+            ;;
+        static)
+            # The address pair cannot be removed: a static interface without an
+            # address is not a configuration, it is a device that answers to nobody.
+            # The operator switches the protocol to dhcp instead, which is the branch
+            # above. The optional addresses may be cleared, and `clear` is the manager's
+            # explicit token for that, never a value that could be stored.
+            case "$CFG_IP" in clear) return 2 ;; esac
+            case "$CFG_NETMASK" in clear) return 2 ;; esac
+            valid_ipv4 "$CFG_IP" || return 2
+            valid_ipv4 "$CFG_NETMASK" || return 2
+            if [ -n "$CFG_GATEWAY" ] && [ "$CFG_GATEWAY" != "clear" ] &&
+                ! valid_ipv4 "$CFG_GATEWAY"; then
+                return 2
+            fi
+            if [ -n "$CFG_DNS" ] && [ "$CFG_DNS" != "clear" ] &&
+                ! valid_ipv4 "$CFG_DNS"; then
+                return 2
+            fi
+            uci set "network.$LAN_NET.proto=static" || return 1
+            uci set "network.$LAN_NET.ipaddr=$CFG_IP" || return 1
+            uci set "network.$LAN_NET.netmask=$CFG_NETMASK" || return 1
+            if [ -n "$CFG_GATEWAY" ] && [ "$CFG_GATEWAY" != "clear" ]; then
+                uci set "network.$LAN_NET.gateway=$CFG_GATEWAY" || return 1
+            else
+                uci delete "network.$LAN_NET.gateway" 2>/dev/null
+            fi
+            uci delete "network.$LAN_NET.dns" 2>/dev/null
+            if [ -n "$CFG_DNS" ] && [ "$CFG_DNS" != "clear" ]; then
+                uci add_list "network.$LAN_NET.dns=$CFG_DNS" || return 1
+            fi
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+
+    # Wi-Fi. No SSID, or the explicit removal token, means "management stays wired":
+    # the station configuration is removed rather than left connected to a network the
+    # operator has just abandoned. An SSID that is not `clear` always arrives with its
+    # passphrase (the manager refuses an open network), so `encryption=psk2` is never a
+    # lie — and if that invariant is ever broken, this refuses rather than writing an
+    # open access point of its own.
+    if [ -n "$CFG_SSID" ] && [ "$CFG_SSID" != "clear" ]; then
+        if [ -z "$CFG_PSK" ] || [ "$CFG_PSK" = "clear" ]; then
+            return 2
+        fi
+        uci set "wireless.$WLAN_NET.ssid=$CFG_SSID" || return 1
+        uci set "wireless.$WLAN_NET.key=$CFG_PSK" || return 1
+        uci set "wireless.$WLAN_NET.encryption=psk2" || return 1
+        uci set "wireless.$WLAN_NET.mode=sta" || return 1
+        uci set "wireless.$WLAN_NET.disabled=0" || return 1
+        uci set "network.$WLAN_NET=interface" 2>/dev/null
+        uci set "network.$WLAN_NET.proto=dhcp" || return 1
+    else
+        uci set "wireless.$WLAN_NET.disabled=1" || return 1
+        uci delete "wireless.$WLAN_NET.key" 2>/dev/null
+        uci delete "wireless.$WLAN_NET.ssid" 2>/dev/null
+        uci delete "wireless.$WLAN_NET.encryption" 2>/dev/null
+    fi
+
+    if [ -n "$CFG_HOSTNAME" ]; then
+        valid_hostname "$CFG_HOSTNAME" || return 2
+        uci set "system.@system[0].hostname=$CFG_HOSTNAME" || return 1
+    fi
+    return 0
+}
+
+# Commits and makes it live. `network restart` reloads wireless and renews the
+# wired lease; it is the same path the vendor scripts use.
+# The two calls that touch a live system are each in one named function, and they are
+# the only absolute service paths in this file. That is a test hook, not a feature:
+# manager/tests/test_scripts.sh reads this file with `.` and replaces the function with
+# one that records what it was asked to do, so the whole script can be driven on a
+# development host without restarting anybody's network. Executed normally, these are
+# the vendor init scripts, exactly as the shell would call them by hand.
+reload_network() {
+    if [ -x /etc/init.d/network ]; then
+        /etc/init.d/network restart >/dev/null 2>&1 || return 1
+    elif command -v wifi >/dev/null 2>&1; then
+        wifi reload >/dev/null 2>&1 || return 1
+    else
+        # No way to make netifd re-read the configuration: the committed file is
+        # correct and the running stack is not, which is a failure, not a success.
+        return 1
+    fi
+    return 0
+}
+
+# The name has to change now, not at the next boot: the manager's reconnect hints and
+# the certificate's subject are derived from it, and a device that answers to the old
+# name while reporting the new one is worse than one that simply fails. There is no
+# `hostname` applet in this image, so the kernel value is written directly; the vendor
+# init script (when it exists) is what makes it survive a reboot.
+apply_hostname() {
+    if [ -n "$CFG_HOSTNAME" ]; then
+        printf '%s\n' "$CFG_HOSTNAME" >"$HOSTNAME_PROC" 2>/dev/null
+    fi
+    if [ -x /etc/init.d/system ]; then
+        /etc/init.d/system start >/dev/null 2>&1
+    fi
+    return 0
+}
+
+commit_network() {
+    uci commit network || return 1
+    uci commit wireless || return 1
+    uci commit system || return 1
+    apply_hostname
+    sync
+    reload_network || return 1
+    sleep 2
+    return 0
+}
+
+do_network() {
+    _source="$1"
+    _op="$2"
+    LAN_IFACE_NAME=$(lan_interface)
+    reset_cfg
+    read_candidate "$STATE_DIR/$_source"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        case "$_rc" in
+            1) report "$_op" failed file-missing ;;
+            *) report "$_op" invalid uci-validation-failed ;;
+        esac
+        log "$_op: cannot use $_source (rc $_rc)"
+        return 1
+    fi
+    if [ "$_op" = "restore-network" ] && [ -z "$CFG_PROTOCOL" ]; then
+        # An empty rollback file would mean "restore nothing", which is how a
+        # device ends up on a configuration nobody chose.
+        report "$_op" failed rollback-missing
+        log "$_op: rollback record carries no protocol"
+        return 1
+    fi
+    apply_network_uci
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        report "$_op" invalid uci-validation-failed
+        log "$_op: candidate refused before any write (rc $_rc)"
+        return 1
+    fi
+    commit_network
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        report "$_op" failed reload-failed
+        log "$_op: committed but the network service did not come back"
+        write_effective
+        return 1
+    fi
+    write_effective
+    if [ "$_op" = "restore-network" ]; then
+        report "$_op" restored none
+    else
+        report "$_op" ok none
+    fi
+    # Never log the SSID either: it can be a person's home network name.
+    log "$_op: applied protocol=$CFG_PROTOCOL wifi=$([ -n "$CFG_SSID" ] && printf on || printf off)"
+    return 0
+}
+
+# --------------------------------------------------------------------------
+# collector configuration (MQTT)
+# --------------------------------------------------------------------------
+
+# The keys this manager owns, in the collector's own names. Everything else in the
+# file belongs to the collector and is copied through untouched.
+MANAGED_KEYS='^[[:space:]]*\(MqttServer\|MqttPort\|MqttLogin\|MqttPass\|MqttClientID\|MqttKeepalive\|MqttUseTLS\|MqttTLSInsecure\|MqttCaCertFile\|MqttClientCertFile\|MqttClientKeyFile\|Mqtt_topic_base\|Mqtt_set_base\|Readonly\|EnableCommand\)[[:space:]]*='
+
+strip_managed_keys() {
+    grep -v "$MANAGED_KEYS" "$1" >"$2"
+    _rc=$?
+    [ "$_rc" -le 1 ] || return 1
+    return 0
+}
+
+# The collector reads one TOML file. Two rules make this safe to automate:
+#
+#   - keys this manager does not own are copied through verbatim, so a newer
+#     collector's options survive a manager that has never heard of them;
+#   - the file is written to a temporary name and moved into place, so a failure
+#     halfway cannot leave the collector without a configuration at all.
+#
+# Certificate material is referenced by path: the manager has already written the
+# uploaded files into $STATE_DIR with 0600, and this script only decides whether the
+# collector should use them. The key itself is never copied anywhere else.
+apply_mqtt_toml() {
+    _tmp="$COLLECTOR_CONFIG.new"
+    if [ ! -f "$COLLECTOR_CONFIG" ]; then
+        : >"$_tmp" || return 1
+    else
+        # `grep -v` exits 1 when nothing is left, which is a perfectly good file (one
+        # that held nothing but keys this manager owns). Treating that as an error
+        # would refuse the first apply on a freshly configured device.
+        strip_managed_keys "$COLLECTOR_CONFIG" "$_tmp" || return 1
+    fi
+
+    {
+        if [ -n "$CFG_HOST" ]; then
+            printf 'MqttServer = "%s"\n' "$CFG_HOST"
+            printf 'MqttPort = "%s"\n' "$CFG_PORT"
+        else
+            printf 'MqttServer = ""\n'
+        fi
+        if [ -n "$CFG_USER" ]; then
+            printf 'MqttLogin = "%s"\n' "$CFG_USER"
+        fi
+        if [ -n "$CFG_PASS" ]; then
+            printf 'MqttPass = "%s"\n' "$CFG_PASS"
+        fi
+        if [ -n "$CFG_CLIENT_ID" ]; then
+            printf 'MqttClientID = "%s"\n' "$CFG_CLIENT_ID"
+        fi
+        if [ -n "$CFG_KEEPALIVE" ]; then
+            printf 'MqttKeepalive = %s\n' "$CFG_KEEPALIVE"
+        fi
+        if [ -n "$CFG_TOPIC" ]; then
+            printf 'Mqtt_topic_base = "%s"\n' "$CFG_TOPIC"
+        fi
+        if [ -n "$CFG_SET_BASE" ]; then
+            printf 'Mqtt_set_base = "%s"\n' "$CFG_SET_BASE"
+        fi
+        case "$CFG_READONLY" in
+            true|on|1) printf 'Readonly = true\n' ;;
+            *) printf 'Readonly = false\n' ;;
+        esac
+        case "$CFG_READONLY" in
+            true|on|1) printf 'EnableCommand = false\n' ;;
+            *) printf 'EnableCommand = true\n' ;;
+        esac
+        case "$CFG_TLS" in
+            on|true|1)
+                printf 'MqttUseTLS = true\n'
+                # Never true, whatever a candidate says: this manager will not
+                # configure a TLS connection that does not verify the broker.
+                printf 'MqttTLSInsecure = false\n'
+                ;;
+            *)
+                printf 'MqttUseTLS = false\n'
+                printf 'MqttTLSInsecure = false\n'
+                ;;
+        esac
+        case "$CFG_CA" in
+            uploaded) printf 'MqttCaCertFile = "%s/%s"\n' "$STATE_DIR" "upload-ca.pem" ;;
+            clear) printf 'MqttCaCertFile = ""\n' ;;
+            *)
+                if [ -f "$STATE_DIR/upload-ca.pem" ]; then
+                    printf 'MqttCaCertFile = "%s/%s"\n' "$STATE_DIR" "upload-ca.pem"
+                fi
+                ;;
+        esac
+        case "$CFG_CLIENT_CERT" in
+            uploaded) printf 'MqttClientCertFile = "%s/%s"\n' "$STATE_DIR" "upload-client.pem" ;;
+            clear) printf 'MqttClientCertFile = ""\n' ;;
+            *)
+                if [ -f "$STATE_DIR/upload-client.pem" ]; then
+                    printf 'MqttClientCertFile = "%s/%s"\n' "$STATE_DIR" "upload-client.pem"
+                fi
+                ;;
+        esac
+        case "$CFG_CLIENT_KEY" in
+            uploaded) printf 'MqttClientKeyFile = "%s/%s"\n' "$STATE_DIR" "upload-client-key.pem" ;;
+            clear) printf 'MqttClientKeyFile = ""\n' ;;
+            *)
+                if [ -f "$STATE_DIR/upload-client-key.pem" ]; then
+                    printf 'MqttClientKeyFile = "%s/%s"\n' "$STATE_DIR" "upload-client-key.pem"
+                fi
+                ;;
+        esac
+        # Keys this manager does not own, preserved exactly as stored.
+        printf '%s' "$CFG_EXTRA"
+    } >>"$_tmp" || return 1
+    chmod 600 "$_tmp" 2>/dev/null
+    mv "$_tmp" "$COLLECTOR_CONFIG" || return 1
+    return 0
+}
+
+validate_mqtt_cfg() {
+    if [ -n "$CFG_HOST" ]; then
+        case "$CFG_HOST" in
+            ''|*[!A-Za-z0-9.:-]*) return 2 ;;
+        esac
+        valid_port "$CFG_PORT" || return 2
+    fi
+    if [ -n "$CFG_KEEPALIVE" ] && ! valid_port "$CFG_KEEPALIVE"; then
+        return 2
+    fi
+    if [ -n "$CFG_TLS" ] && ! valid_keyword "$CFG_TLS"; then
+        return 2
+    fi
+    if [ -n "$CFG_READONLY" ] && ! valid_keyword "$CFG_READONLY"; then
+        return 2
+    fi
+    # A TLS connection with no trust anchor verifies nothing; the manager refuses it
+    # too, and this is the second gate, not the only one.
+    case "$CFG_TLS" in
+        on|true|1)
+            case "$CFG_CA" in
+                uploaded) ;;
+                keep)
+                    if [ ! -f "$STATE_DIR/upload-ca.pem" ]; then
+                        return 2
+                    fi
+                    ;;
+                *) return 2 ;;
+            esac
+            ;;
+    esac
+    return 0
+}
+
+# The collector has to be told to re-read its file. Absent init script means the
+# collector is not managed here at all (a development host), which is not a failure.
+restart_collector() {
+    if [ -x /etc/init.d/goheishamon ]; then
+        /etc/init.d/goheishamon restart >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+do_mqtt() {
+    _source="$1"
+    _op="$2"
+    LAN_IFACE_NAME=$(lan_interface)
+    reset_cfg
+    read_candidate "$STATE_DIR/$_source"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        case "$_rc" in
+            1) report "$_op" failed file-missing ;;
+            *) report "$_op" invalid uci-validation-failed ;;
+        esac
+        log "$_op: cannot use $_source (rc $_rc)"
+        return 1
+    fi
+    validate_mqtt_cfg
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        report "$_op" invalid uci-validation-failed
+        log "$_op: MQTT candidate refused before any write"
+        return 1
+    fi
+    apply_mqtt_toml
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        report "$_op" failed reload-failed
+        log "$_op: could not write $COLLECTOR_CONFIG"
+        return 1
+    fi
+    # The collector has to be told to re-read the file. This is the same restart the
+    # Status page button performs, and it is deliberately the last step: a restart
+    # before the file exists would publish nothing new.
+    restart_collector || {
+        report "$_op" failed app-restart-failed
+        log "$_op: configuration written but the collector did not restart"
+        return 1
+    }
+    if [ "$_op" = "restore-mqtt" ]; then
+        report "$_op" restored none
+    else
+        report "$_op" ok none
+    fi
+    # The broker host is not a secret; the credentials are, and they are never logged.
+    log "$_op: applied host=$CFG_HOST port=$CFG_PORT tls=$CFG_TLS"
+    return 0
+}
+
+do_snapshot() {
+    LAN_IFACE_NAME=$(lan_interface)
+    write_effective
+    report "snapshot-network" ok none
+    log "snapshot-network: reported the live interface"
+    return 0
+}
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+LAN_IFACE_NAME=""
+
+main() {
+    # Fixed search path, set before any command runs: this file executes as root, so
+    # it resolves its applets from the packaged directories rather than from whatever
+    # environment it inherited.
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+
+    if [ "$(id -u)" != "0" ]; then
+        # Nothing here works without root, and failing loudly is better than writing a
+        # half configuration through a permission error.
+        echo "gh_settings.sh must run as root" >&2
+        return 4
+    fi
+
+    case "$1" in
+        snapshot-network) do_snapshot ;;
+        apply-network) do_network candidate-network apply-network ;;
+        restore-network) do_network rollback-network restore-network ;;
+        apply-mqtt) do_mqtt candidate-mqtt apply-mqtt ;;
+        restore-mqtt) do_mqtt rollback-mqtt restore-mqtt ;;
+        *)
+            echo "usage: gh_settings.sh snapshot-network|apply-network|restore-network|apply-mqtt|restore-mqtt" >&2
+            return 2
+            ;;
+    esac
+}
+
+# Executed, not read. When this file is run, `$0` is this script's own path and the
+# main routine below is what happens; when manager/tests/test_scripts.sh reads it with
+# `.` to drive the individual functions with stubs, `$0` is the test's path, the names
+# differ, and nothing here runs on its own. The hook can only skip work, never point
+# this file at a different path, and the executed case is covered by its own check in
+# that suite (a wrong subcommand must still print usage).
+case "${0##*/}" in
+    gh_settings.sh)
+        main "$@"
+        exit $?
+        ;;
+esac

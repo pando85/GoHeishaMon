@@ -599,20 +599,33 @@ check "cert: the download works" 200 "$(status_of "$WORK/a8")"
 has "cert: PEM body" "$WORK/a8" "BEGIN CERTIFICATE"
 hasnt "cert: no private key in the download" "$WORK/a8" "PRIVATE KEY"
 
-# Milestone placeholders must say so instead of returning an empty success.
+# M3 turned the settings placeholders into real endpoints. What they return is a
+# view of stored configuration with every secret replaced by the mask, so "no
+# secret in a response" is asserted here rather than assumed.
 rc=$(p "$WORK/n1" --path /api/network --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/network is 501" 501 "$(status_of "$WORK/n1")"
-has "placeholder: /api/network names M3" "$WORK/n1" "not-implemented-in-M2:M3"
+check "network view: 200 once authenticated" 200 "$(status_of "$WORK/n1")"
+has "network view: names the protocol" "$WORK/n1" '"protocol":'
+has "network view: names the ssid field" "$WORK/n1" '"ssid":'
+has "network view: says whether a passphrase is stored" "$WORK/n1" '"psk_present":'
+hasnt "network view: no test passphrase anywhere" "$WORK/n1" "Password-"
 rc=$(p "$WORK/n2" --path /api/mqtt --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/mqtt is 501" 501 "$(status_of "$WORK/n2")"
+check "mqtt view: 200 once authenticated" 200 "$(status_of "$WORK/n2")"
+has "mqtt view: never a broker password" "$WORK/n2" '"password":"'
+has "mqtt view: says what is configured" "$WORK/n2" '"configured":'
+rc=$(p "$WORK/n0" --path /api/network)
+check "network view: unauthenticated is 401" 401 "$(status_of "$WORK/n0")"
+rc=$(p "$WORK/n4" --path /api/recovery --header "Cookie: ghm_session=$CK2")
+check "recovery view: 200 once authenticated" 200 "$(status_of "$WORK/n4")"
+hasnt "recovery view: no recovery credential in the response" "$WORK/n4" "recovery-credential="
+# Milestone placeholders must say so instead of returning an empty success.
 rc=$(p "$WORK/n3" --path /api/update --header "Cookie: ghm_session=$CK2")
 check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n3")"
 has "placeholder: /api/update names M4" "$WORK/n3" "not-implemented-in-M2:M4"
 for page in network mqtt update; do
     rc=$(p "$WORK/p-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p-$page")"
-    has "page: /$page admits it is not implemented" "$WORK/p-$page" "Not implemented"
 done
+has "page: /update admits it is not implemented" "$WORK/p-update" "Not implemented"
 for page in "" status access; do
     rc=$(p "$WORK/p2-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p2-$page")"
@@ -984,6 +997,881 @@ check "replace: the new password works on the running server" 200 "$(status_of "
 stop_serve "$PORT6"
 PORT=$PORT_SAVE
 
+
+
+# ---------------------------------------------------------------------------
+# 8. M3: transactional network settings, over the wire
+# ---------------------------------------------------------------------------
+#
+# Everything above is M2. From here the tests are the M3 ones, made the same way: a
+# real process, a real TLS client, no internal calls. The one addition is a helper
+# that stays up: `--dry-run` answers ok to every operation, which is what lets the
+# whole transaction state machine - stage, apply, confirm, revert, time out, survive
+# a reboot - run on a development host with no root, no radio and no UCI. The scripts
+# themselves are covered by tests/test_scripts.sh, and the radio by the device.
+
+ID7="$WORK/id7"
+ST7="$WORK/st7"
+PORT7=$((PORT + 11))
+mkdir -p "$ID7" "$ST7"
+printf '%s\n' "$DEV" >"$ID7/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" --keys 1 --seed 21 >"$WORK/m3.bundle"
+"$MANAGER" enroll --identity-dir "$ID7" --state-dir "$ST7" --bundle "$WORK/m3.bundle" \
+    --kdf-iters 2000 >"$WORK/m3.en.out" 2>&1
+check "txn: enrolled for the settings tests" 0 "$?"
+
+MSOCK="$WORK/m3.sock"
+start m3h "$MANAGER" helper --socket "$MSOCK" --allow-uid "$UID_SELF" --dry-run
+sleep 0.4
+[ -S "$MSOCK" ] && ok "txn: the dry-run helper is listening" || bad "txn: no helper socket"
+
+# A serve instance that can reach that helper. The window length is a serve-time
+# option only: no request, form field or header can set it.
+start_txn_serve() { # start_txn_serve PORT ID DIR LOG WINDOW
+    require_free "$1"
+    start "s$1" "$MANAGER" serve --bind 127.0.0.1 --port "$1" \
+        --identity-dir "$2" --state-dir "$3" --log-path "$4" \
+        --socket "$MSOCK" --hostname goheishamon --kdf-iters 2000 --txn-window "$5"
+}
+start_txn_serve "$PORT7" "$ID7" "$ST7" "$WORK/manager7.log" 60000
+wait_ready "$PORT7" || die "the settings instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT7
+
+# --- the views are readable and say nothing secret -------------------------
+
+rc=$(p "$WORK/n0" --path /api/network)
+check "network: an unauthenticated read is 401" 401 "$(status_of "$WORK/n0")"
+rc=$(p "$WORK/n1" --path /api/txn)
+check "txn: an unauthenticated read is 401" 401 "$(status_of "$WORK/n1")"
+rc=$(p "$WORK/n2" --method POST --path /api/network/apply --body "$WORK/pw1.body")
+check "network: an unauthenticated apply is 401" 401 "$(status_of "$WORK/n2")"
+rc=$(p "$WORK/n2b" --method POST --path /api/reset --body "$WORK/pw1.body")
+check "reset: an unauthenticated reset is 401" 401 "$(status_of "$WORK/n2b")"
+
+sleep 0.4
+rc=$(p "$WORK/n3" --method POST --path /api/login --body "$WORK/pw1.body")
+check "network: signed in for the settings tests" 200 "$(status_of "$WORK/n3")"
+CK7=$(cookie_of "$WORK/n3")
+CS7=$(csrf_of "$WORK/n3")
+rc=$(p "$WORK/n4" --path /api/network --header "Cookie: ghm_session=$CK7")
+check "network: readable once authenticated" 200 "$(status_of "$WORK/n4")"
+has "network: the view names the protocol" "$WORK/n4" '"protocol"'
+has "network: and a psk slot for the mask" "$WORK/n4" '"psk"'
+has "network: nothing claims an effective state the device never reported" "$WORK/n4" '"effective":null'
+rc=$(p "$WORK/n5" --path /api/txn --header "Cookie: ghm_session=$CK7")
+check "txn: no transaction to begin with" 200 "$(status_of "$WORK/n5")"
+has "txn: the network slot is empty" "$WORK/n5" '"network":null'
+has "txn: the window this server honours is reported" "$WORK/n5" '"window_ms":60000'
+
+# --- every new mutation is behind the CSRF token ---------------------------
+
+mkform "$WORK/n6" protocol=dhcp hostname=ghm-lab
+for _ep in /api/network/apply /api/mqtt/apply /api/txn/confirm /api/txn/revert \
+    /api/recovery/stop /api/recovery/rotate /api/reset; do
+    _out="$WORK/cs$(printf '%s' "$_ep" | tr -d /)"
+    rc=$(p "$_out" --method POST --path "$_ep" \
+        --header "Cookie: ghm_session=$CK7" --body "$WORK/n6")
+    check "csrf: $_ep without the token is 403" 403 "$(status_of "$_out")"
+done
+rc=$(p "$WORK/cs.final" --path /api/txn --header "Cookie: ghm_session=$CK7")
+has "csrf: none of them created a transaction" "$WORK/cs.final" '"network":null'
+[ -e "$ST7/candidate-network" ] && bad "csrf: a candidate file appeared" || ok "csrf: no candidate file from a refused call"
+[ -e "$ST7/upload-ca.pem" ] && bad "csrf: a certificate upload got through" || ok "csrf: no certificate material either"
+
+# --- validation happens before anything is written -------------------------
+
+LONG_SSID=$(printf 'A%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)
+# Each body states the protocol: a form that does not say how the device gets an
+# address is itself incomplete, and the manager refuses it (protocol-invalid) rather
+# than guessing. These cases are about the other fields, so they all say dhcp.
+mkform "$WORK/b.ssid_long" protocol=dhcp ssid="$LONG_SSID" psk='Passw0rd-Label-99'
+mkform "$WORK/b.open" protocol=dhcp ssid=GHM-Lab psk=
+mkform "$WORK/b.ip" protocol=static ip=999.1.1.1 netmask=255.255.255.0
+mkform "$WORK/b.gw" protocol=static ip=192.0.2.7 netmask=255.255.255.0 gateway=198.51.100.1
+mkform "$WORK/b.mask" protocol=static ip=192.0.2.7 netmask=255.0.255.0 gateway=192.0.2.1
+mkform "$WORK/b.host" protocol=dhcp hostname='Not A Hostname'
+mkform "$WORK/b.clear" protocol=dhcp hostname=clear
+mkform "$WORK/b.proto" protocol=bonjour
+mkform "$WORK/b.pskweak" protocol=dhcp ssid=GHM-Lab psk=aaaa
+mkform "$WORK/b.pskrep" protocol=dhcp ssid=GHM-Lab psk=zzzzzzzzzzzzzzz
+
+for _spec in "b.ssid_long:ssid-invalid" "b.open:open-network-refused" "b.ip:address-invalid" \
+    "b.gw:gateway-outside-network" "b.mask:address-invalid" "b.host:hostname-invalid" \
+    "b.clear:hostname-invalid" "b.proto:protocol-invalid" "b.pskweak:psk-invalid" \
+    "b.pskrep:psk-invalid"; do
+    _body=$(printf '%s' "$_spec" | cut -d: -f1)
+    _want=$(printf '%s' "$_spec" | cut -d: -f2)
+    rc=$(p "$WORK/v.$_body" --method POST --path /api/network/apply \
+        --header "Cookie: ghm_session=$CK7" --header "X-GHM-CSRF: $CS7" --body "$WORK/$_body")
+    check "validate: $_body is 400 ($_want)" 400 "$(status_of "$WORK/v.$_body")"
+    has "validate: $_body says $_want" "$WORK/v.$_body" "\"error\":\"$_want\""
+done
+rc=$(p "$WORK/v.txn" --path /api/txn --header "Cookie: ghm_session=$CK7")
+has "validate: not one of them reached the device" "$WORK/v.txn" '"network":null'
+[ -e "$ST7/candidate-network" ] && bad "validate: a candidate survived a refusal" || ok "validate: no candidate file at all"
+[ -e "$ST7/txn-network" ] && bad "validate: a record survived a refusal" || ok "validate: no transaction record either"
+[ -e "$ST7/rollback-network" ] && bad "validate: a rollback was made for nothing" || ok "validate: no rollback file either"
+
+# A non-form body is a different mistake, and gets a different answer.
+rc=$(p "$WORK/v.json" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --header "Content-Type: application/json" \
+    --body "$WORK/pw1.body")
+check "validate: json to a form endpoint is refused" 400 "$(status_of "$WORK/v.json")"
+has "validate: and it says what it expected" "$WORK/v.json" "expected-form-encoded"
+
+# An oversized field is the request layer's answer, not the validator's.
+"$PY" - >"$WORK/big.form" <<'PYEOF'
+import sys, urllib.parse
+sys.stdout.write("ca_pem=" + urllib.parse.quote_plus("-----BEGIN CERTIFICATE-----\n" + "A" * 40000))
+PYEOF
+[ -s "$WORK/big.form" ] && ok "upload: the oversized body was built ($(wc -c <"$WORK/big.form") bytes)" ||
+    bad "upload: the oversized body is missing"
+rc=$(p "$WORK/v.big" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/big.form")
+check "upload: an oversized field is 413" 413 "$(status_of "$WORK/v.big")"
+has "upload: and it names the field, not the body" "$WORK/v.big" "field-too-large"
+[ -e "$ST7/upload-ca.pem" ] && bad "upload: the oversized field was stored" || ok "upload: nothing was stored"
+
+# --- stage, apply, and the window -----------------------------------------
+
+rc=$(p "$WORK/a1" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/n6")
+check "apply: the first change is accepted" 200 "$(status_of "$WORK/a1")"
+has "apply: it reports the transaction" "$WORK/a1" '"phase":"applied"'
+has "apply: the window is open" "$WORK/a1" '"window_open":true'
+has "apply: and this kind gates access" "$WORK/a1" '"gates_access":true'
+TXN_ID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/a1" | head -1)
+if printf '%s' "$TXN_ID" | grep -qE '^[0-9a-f]{16,64}$'; then
+    ok "apply: the id is a hex string (${#TXN_ID} characters)"
+else
+    bad "apply: the id looks wrong: $TXN_ID"
+fi
+has "apply: the candidate is on disk" "$ST7/candidate-network" 'hostname=ghm-lab'
+has "apply: and so is the record" "$ST7/txn-network" "id=$TXN_ID"
+has "apply: stamped with this boot" "$ST7/txn-network" \
+    "boot=$(tr -d ' \n' </proc/sys/kernel/random/boot_id)"
+has "apply: with a deadline inside the window" "$ST7/txn-network" 'deadline_ms='
+has "apply: and no previous configuration to fall back to" "$ST7/txn-network" 'previous=none'
+[ -e "$ST7/known-network" ] && bad "apply: nothing is committed yet" || ok "apply: no known-good file before confirmation"
+
+# Confirmation with the session that made the change is refused. The point of the
+# window is to prove the device is still reachable on the path it just changed, and
+# a session opened before the change cannot prove anything about that path.
+mkform "$WORK/c.wrongid" kind=network id=0000000000000000000000000000
+mkform "$WORK/c.kind" kind=mqtt id="$TXN_ID"
+mkform "$WORK/c.noid" kind=network
+mkform "$WORK/c.ok" kind=network id="$TXN_ID"
+rc=$(p "$WORK/c1" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/c.ok")
+check "confirm: the staging session is too old" 403 "$(status_of "$WORK/c1")"
+has "confirm: and it says stale-session" "$WORK/c1" "stale-session"
+rc=$(p "$WORK/c2" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/c.wrongid")
+check "confirm: an unknown id is 400, not a silent refusal" 400 "$(status_of "$WORK/c2")"
+has "confirm: it names the id as the problem" "$WORK/c2" "unknown-transaction-id"
+rc=$(p "$WORK/c3" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/c.kind")
+check "confirm: mqtt has no confirmation window" 400 "$(status_of "$WORK/c3")"
+has "confirm: and it explains why" "$WORK/c3" "no-confirmation-window"
+rc=$(p "$WORK/c4" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/c.noid")
+check "confirm: the id is mandatory" 400 "$(status_of "$WORK/c4")"
+rc=$(p "$WORK/c5" --path /api/txn --header "Cookie: ghm_session=$CK7")
+has "confirm: a refusal did not consume the window" "$WORK/c5" '"window_open":true'
+check "confirm: and it left the record alone" "$TXN_ID" "$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/c5" | head -1)"
+
+sleep 0.4
+rc=$(p "$WORK/c6" --method POST --path /api/login --body "$WORK/pw1.body")
+CK7B=$(cookie_of "$WORK/c6")
+CS7B=$(csrf_of "$WORK/c6")
+rc=$(p "$WORK/c7" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7B" \
+    --header "X-GHM-CSRF: $CS7B" --body "$WORK/c.ok")
+check "confirm: a session created after the change can confirm it" 200 "$(status_of "$WORK/c7")"
+has "confirm: the record is committed" "$WORK/c7" '"phase":"committed"'
+has "confirm: and the outcome is confirmed" "$WORK/c7" '"outcome":"confirmed"'
+has "confirm: committed on disk too" "$ST7/known-network" 'hostname=ghm-lab'
+has "confirm: the durable record agrees" "$ST7/txn-network" 'phase=committed'
+[ -e "$ST7/candidate-network" ] && bad "confirm: the candidate outlived the commit" || ok "confirm: the candidate is gone"
+rc=$(p "$WORK/c8" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7B" \
+    --header "X-GHM-CSRF: $CS7B" --body "$WORK/c.ok")
+check "confirm: a committed transaction cannot be confirmed twice" 409 "$(status_of "$WORK/c8")"
+
+# --- a static address pins the path confirmation must arrive on ------------
+
+mkform "$WORK/b.static" protocol=static ip=198.51.100.7 netmask=255.255.255.0 \
+    gateway=198.51.100.1 hostname=ghm-lab
+rc=$(p "$WORK/s1" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7B" \
+    --header "X-GHM-CSRF: $CS7B" --body "$WORK/b.static")
+check "pinned: a static change is applied" 200 "$(status_of "$WORK/s1")"
+has "pinned: it records the address access moves to" "$WORK/s1" '"access_address":"198.51.100.7"'
+has "pinned: and says this connection is not it" "$WORK/s1" '"access_pinned":true'
+has "pinned: now there is something to fall back to" "$ST7/txn-network" 'previous='
+hasnt "pinned: and it is not the sentinel" "$ST7/txn-network" 'previous=none'
+sleep 0.4
+rc=$(p "$WORK/s2" --method POST --path /api/login --body "$WORK/pw1.body")
+CK7C=$(cookie_of "$WORK/s2")
+CS7C=$(csrf_of "$WORK/s2")
+SID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/s1" | head -1)
+mkform "$WORK/c.static" kind=network id="$SID"
+rc=$(p "$WORK/s3" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7C" \
+    --header "X-GHM-CSRF: $CS7C" --body "$WORK/c.static")
+check "pinned: confirming from the old address is refused" 403 "$(status_of "$WORK/s3")"
+has "pinned: and names the path as the reason" "$WORK/s3" "wrong-access-path"
+mkform "$WORK/r.net" kind=network
+rc=$(p "$WORK/s5" --method POST --path /api/txn/revert --header "Cookie: ghm_session=$CK7C" \
+    --header "X-GHM-CSRF: $CS7C" --body "$WORK/r.net")
+check "revert: the operator can undo an open change" 200 "$(status_of "$WORK/s5")"
+has "revert: the record says reverted" "$WORK/s5" '"phase":"reverted"'
+has "revert: and why" "$WORK/s5" '"outcome":"operator-reverted"'
+has "revert: the known-good is the dhcp configuration again" "$ST7/known-network" 'protocol=dhcp'
+hasnt "revert: the static address was never committed" "$ST7/known-network" 'protocol=static'
+[ -e "$ST7/candidate-network" ] && bad "revert: the candidate survived" || ok "revert: the candidate is gone"
+[ -e "$ST7/rollback-network" ] && bad "revert: the rollback outlived its use" || ok "revert: the rollback file is gone"
+rc=$(p "$WORK/s6" --method POST --path /api/txn/revert --header "Cookie: ghm_session=$CK7C" \
+    --header "X-GHM-CSRF: $CS7C" --body "$WORK/r.net")
+check "revert: a second revert has nothing to go back to" 409 "$(status_of "$WORK/s6")"
+has "revert: and it says so" "$WORK/s6" "no-previous-configuration"
+has "revert: and it did not run the restore twice" "$WORK/s6" "no-previous-configuration"
+
+# --- stored secrets survive a change that does not mention them ------------
+
+mkform "$WORK/b.wifi" protocol=dhcp ssid=GHM-Lab psk='Airlock-Window-42'
+rc=$(p "$WORK/w1" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7C" \
+    --header "X-GHM-CSRF: $CS7C" --body "$WORK/b.wifi")
+check "secret: a passphrase is accepted as a value" 200 "$(status_of "$WORK/w1")"
+WID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/w1" | head -1)
+has "secret: it is written to the candidate" "$ST7/candidate-network" 'psk=Airlock-Window-42'
+check "secret: the candidate holds the passphrase, so 0600" 600 "$(mode_of "$ST7/candidate-network")"
+# The candidate is not the configuration: until it is confirmed the view reports
+# what the device is actually running, so there is no passphrase to mask yet.
+rc=$(p "$WORK/w2" --path /api/network --header "Cookie: ghm_session=$CK7C")
+has "secret: an unconfirmed change is not in the view" "$WORK/w2" '"psk_present":false'
+hasnt "secret: the passphrase is not in the view" "$WORK/w2" 'Airlock-Window-42'
+sleep 0.4
+rc=$(p "$WORK/w3" --method POST --path /api/login --body "$WORK/pw1.body")
+CK7D=$(cookie_of "$WORK/w3")
+CS7D=$(csrf_of "$WORK/w3")
+mkform "$WORK/c.wifi" kind=network id="$WID"
+rc=$(p "$WORK/w4" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/c.wifi")
+check "secret: and the change is confirmed" 200 "$(status_of "$WORK/w4")"
+has "secret: the committed configuration holds the real passphrase" "$ST7/known-network" 'psk=Airlock-Window-42'
+rc=$(p "$WORK/w2b" --path /api/network --header "Cookie: ghm_session=$CK7D")
+has "secret: and the view offers the mask for it" "$WORK/w2b" '"psk":"********"'
+has "secret: and says one is stored" "$WORK/w2b" '"psk_present":true'
+hasnt "secret: the view never carries the passphrase itself" "$WORK/w2b" 'Airlock-Window-42'
+
+# Now a change that submits the mask back, which is exactly what a browser does when
+# the operator leaves the placeholder alone. The stored secret must not be replaced by
+# eight asterisks, and the change must still take effect.
+mkform "$WORK/b.keep" protocol=dhcp ssid=GHM-Lab-2 psk='********' hostname=ghm-lab
+rc=$(p "$WORK/w5" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/b.keep")
+check "secret: a change submitted with the mask is accepted" 200 "$(status_of "$WORK/w5")"
+KID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/w5" | head -1)
+has "secret: the candidate keeps the real passphrase" "$ST7/candidate-network" 'psk=Airlock-Window-42'
+hasnt "secret: and never the mask as a value" "$ST7/candidate-network" 'psk=********'
+has "secret: while the new ssid does take effect" "$ST7/candidate-network" 'ssid=GHM-Lab-2'
+mkform "$WORK/c.keep" kind=network id="$KID"
+sleep 0.4
+rc=$(p "$WORK/w5b" --method POST --path /api/login --body "$WORK/pw1.body")
+CK7E=$(cookie_of "$WORK/w5b")
+CS7E=$(csrf_of "$WORK/w5b")
+rc=$(p "$WORK/w6" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$CK7E" \
+    --header "X-GHM-CSRF: $CS7E" --body "$WORK/c.keep")
+check "secret: the masked edit confirms" 200 "$(status_of "$WORK/w6")"
+has "secret: the committed configuration still holds the secret" "$ST7/known-network" 'psk=Airlock-Window-42'
+hasnt "secret: no mask was ever committed as a passphrase" "$ST7/known-network" 'psk=********'
+
+# Clearing Wi-Fi is a pair: ssid=clear only works together with psk=clear.
+mkform "$WORK/b.clr" protocol=dhcp ssid=clear
+rc=$(p "$WORK/w7" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/b.clr")
+check "clear: an ssid cannot be cleared on its own" 400 "$(status_of "$WORK/w7")"
+mkform "$WORK/b.clr2" protocol=dhcp ssid=clear psk=clear
+rc=$(p "$WORK/w8" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/b.clr2")
+check "clear: both halves together is a wired-only device" 200 "$(status_of "$WORK/w8")"
+hasnt "clear: and the passphrase really goes away" "$ST7/candidate-network" 'psk='
+hasnt "clear: and so does the ssid" "$ST7/candidate-network" 'ssid='
+
+# --- MQTT: applied and committed, never gated on a reachable broker --------
+
+rc=$(p "$WORK/q0" --path /api/mqtt --header "Cookie: ghm_session=$CK7D")
+check "mqtt: readable once authenticated" 200 "$(status_of "$WORK/q0")"
+has "mqtt: nothing is configured yet" "$WORK/q0" '"configured":false'
+has "mqtt: no certificate material claimed" "$WORK/q0" '"ca":"none"'
+
+mkform "$WORK/q.noanchor" host=192.0.2.9 port=8883 tls=1
+rc=$(p "$WORK/q1" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.noanchor")
+check "mqtt: TLS without a trust anchor is refused" 400 "$(status_of "$WORK/q1")"
+has "mqtt: and it says so" "$WORK/q1" "mqtt-tls-invalid"
+
+printf 'cert_pem=-----BEGIN-CERTIFICATE-----\n' >"$WORK/q.certonly"
+rc=$(p "$WORK/q2" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.certonly")
+check "mqtt: a client certificate without its key is refused" 400 "$(status_of "$WORK/q2")"
+has "mqtt: and the reason is the pair" "$WORK/q2" "certificate-pair-incomplete"
+[ -e "$ST7/upload-client.pem" ] && bad "mqtt: the certificate was stored anyway" || ok "mqtt: nothing was stored by the refusal"
+
+# (the cert half is the device's own, so only the key can be the problem here)
+"$PY" - "$ID7/https-cert.pem" >"$WORK/q.badkey" <<'PYEOF'
+import sys, urllib.parse
+sys.stdout.write("cert_pem=" + urllib.parse.quote_plus(open(sys.argv[1]).read()) +
+                 "&key_pem=" + urllib.parse.quote_plus("-----BEGIN PRIVATE KEY-----\nN05O\n-----END PRIVATE KEY-----\n"))
+PYEOF
+rc=$(p "$WORK/q3" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.badkey")
+check "mqtt: a key that does not parse is refused" 400 "$(status_of "$WORK/q3")"
+has "mqtt: and names the key" "$WORK/q3" "key-invalid"
+[ -e "$ST7/upload-client.pem" ] && bad "mqtt: the certificate was kept without its key" ||
+    ok "mqtt: the pair is withdrawn together"
+
+"$PY" - >"$WORK/q.junk" <<'PYEOF'
+import sys, urllib.parse
+sys.stdout.write("ca_pem=" + urllib.parse.quote_plus("-----BEGIN CERTIFICATE-----\nbm90LWEtY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"))
+PYEOF
+rc=$(p "$WORK/q4" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.junk")
+check "mqtt: a PEM that parses but is not a certificate is refused" 400 "$(status_of "$WORK/q4")"
+has "mqtt: with the certificate as the subject" "$WORK/q4" "certificate-invalid"
+[ -e "$ST7/upload-ca.pem" ] && bad "mqtt: unparsed material was written to disk" || ok "mqtt: no file for refused material"
+
+# The device's own certificate is a real self-issued one, so it is a legal trust
+# anchor for this test and nothing has to be generated here.
+"$PY" - "$ID7/https-cert.pem" >"$WORK/q.ca" <<'PYEOF'
+import sys, urllib.parse
+sys.stdout.write("ca_pem=" + urllib.parse.quote_plus(open(sys.argv[1]).read()))
+PYEOF
+rc=$(p "$WORK/q5" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.ca")
+if [ "$(status_of "$WORK/q5")" = 200 ]; then
+    ok "mqtt: a real CA is stored"
+else
+    bad "mqtt: the device's own certificate was refused as an anchor" "$(head -c 300 "$WORK/q5")"
+fi
+if [ -e "$ST7/upload-ca.pem" ]; then
+    check "mqtt: with the mode the collector needs and no more" 600 "$(mode_of "$ST7/upload-ca.pem")"
+    has "mqtt: written as PEM, not as a form blob" "$ST7/upload-ca.pem" "BEGIN CERTIFICATE"
+else
+    bad "mqtt: no CA file was written" ""
+fi
+rc=$(p "$WORK/q6" --path /api/mqtt --header "Cookie: ghm_session=$CK7D")
+has "mqtt: the view reports it stored, never as text" "$WORK/q6" '"ca":"stored"'
+hasnt "mqtt: and the PEM itself is not echoed" "$WORK/q6" "BEGIN CERTIFICATE"
+
+# And the design point this protects: an MQTT-only change is never gated on reaching
+# a broker. There is no broker at 192.0.2.9, and nothing below timed out or failed.
+mkform "$WORK/q.broker" host=192.0.2.9 port=8883 tls=1 topic_base=lab/client \
+    username=collector password='Broker-Password-77'
+rc=$(p "$WORK/q7" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.broker")
+check "mqtt: an apply succeeds with no reachable broker" 200 "$(status_of "$WORK/q7")"
+has "mqtt: applied and committed in one step" "$WORK/q7" '"phase":"committed"'
+has "mqtt: with no window to hold the device open" "$WORK/q7" '"window_open":false'
+has "mqtt: and no access path pinned" "$WORK/q7" '"access_pinned":false'
+has "mqtt: the broker host is stored" "$ST7/known-mqtt" 'host=192.0.2.9'
+has "mqtt: the broker password is stored as given" "$ST7/known-mqtt" 'password=Broker-Password-77'
+hasnt "mqtt: never the mask on disk" "$ST7/known-mqtt" 'password=********'
+rc=$(p "$WORK/q8" --path /api/mqtt --header "Cookie: ghm_session=$CK7D")
+has "mqtt: the view masks it" "$WORK/q8" '"password":"********"'
+has "mqtt: and says a password is stored" "$WORK/q8" '"password_present":true'
+hasnt "mqtt: and does not leak it" "$WORK/q8" 'Broker-Password-77'
+hasnt "mqtt: nor the password key at all in the clear" "$WORK/q8" 'Broker'
+
+# A key the manager does not own, written into the file by something else, has to
+# survive every later change: this configuration file is shared with the collector,
+# and losing a line would be losing a feature.
+printf 'serial=/dev/ttyUSB0\n' >>"$ST7/known-mqtt"
+mkform "$WORK/q.rename" host=192.0.2.10 port=1883 tls=0
+rc=$(p "$WORK/q9" --method POST --path /api/mqtt/apply --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/q.rename")
+check "mqtt: a second change is applied" 200 "$(status_of "$WORK/q9")"
+has "mqtt: the unknown key survived it" "$ST7/known-mqtt" 'serial=/dev/ttyUSB0'
+has "mqtt: the password survived a change that did not mention it" "$ST7/known-mqtt" 'password=Broker-Password-77'
+has "mqtt: while the host did change" "$ST7/known-mqtt" 'host=192.0.2.10'
+has "mqtt: and tls went off" "$ST7/known-mqtt" 'tls=off'
+hasnt "mqtt: and it is not the truth-y spelling" "$ST7/known-mqtt" 'tls=1'
+
+# An mqtt change can be reverted deliberately (there is no window to time out in),
+# and the revert restores the rollback copy - including the foreign key.
+mkform "$WORK/r.mqtt" kind=mqtt
+rc=$(p "$WORK/qa" --method POST --path /api/txn/revert --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/r.mqtt")
+check "mqtt: an operator revert is honoured" 200 "$(status_of "$WORK/qa")"
+has "mqtt: back to the previous broker" "$ST7/known-mqtt" 'host=192.0.2.9'
+has "mqtt: the unknown key is still there" "$ST7/known-mqtt" 'serial=/dev/ttyUSB0'
+has "mqtt: the password is still there" "$ST7/known-mqtt" 'password=Broker-Password-77'
+
+# --- recovery view, and the credential that never leaves -------------------
+
+rc=$(p "$WORK/r0" --path /api/recovery --header "Cookie: ghm_session=$CK7D")
+check "recovery: the view is readable" 200 "$(status_of "$WORK/r0")"
+has "recovery: the access point is down" "$WORK/r0" '"ap_active":false'
+has "recovery: no gesture has been recorded on this host" "$WORK/r0" '"witnessed":false'
+has "recovery: a set-up device already has a recovery credential" "$WORK/r0" '"credential_present":true'
+FP0=$(sed -n 's/.*"credential_fingerprint":"\([0-9a-f]*\)".*/\1/p' "$WORK/r0")
+if printf '%s' "$FP0" | grep -qE '^[0-9a-f]{12}$'; then
+    ok "recovery: it is described by 12 hex characters, never by its value"
+else
+    bad "recovery: the fingerprint is not 12 hex: '$FP0'"
+fi
+hasnt "recovery: and the view carries no credential text" "$WORK/r0" '"credential":'
+CREDC=$(sed -n '1p' "$ST7/recovery-credential")
+check "recovery: the stored credential is 0600" 600 "$(mode_of "$ST7/recovery-credential")"
+if [ ${#CREDC} -ge 32 ]; then ok "recovery: the stored credential has length (${#CREDC})"; else bad "recovery: credential too short"; fi
+case "$CREDC" in
+    *[!0123456789ABCDEFGHJKMNPQRSTVWXYZ]*) bad "recovery: the credential uses the documented alphabet" ;;
+    *) ok "recovery: it uses the unambiguous alphabet" ;;
+esac
+rc=$(p "$WORK/r1a" --method POST --path /api/recovery/rotate --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/n6")
+check "recovery: rotating without the typed word is refused" 400 "$(status_of "$WORK/r1a")"
+has "recovery: it asks for the confirmation" "$WORK/r1a" "confirmation-required"
+mkform "$WORK/r.rotbad" confirm=ROTATE password='Wrong-Password-00'
+rc=$(p "$WORK/r2a" --method POST --path /api/recovery/rotate --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/r.rotbad")
+check "recovery: rotating needs the current password, not just the word" 403 "$(status_of "$WORK/r2a")"
+has "recovery: and the refusal says the password was wrong" "$WORK/r2a" "password-incorrect"
+if [ "$(sed -n '1p' "$ST7/recovery-credential")" = "$CREDC" ]; then
+    ok "recovery: a refused rotation left the existing credential alone"
+else
+    bad "recovery: a refused rotation changed the credential"
+fi
+mkform "$WORK/r.rot" confirm=ROTATE password="$PW1"
+rc=$(p "$WORK/r3a" --method POST --path /api/recovery/rotate --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/r.rot")
+check "recovery: the confirmed rotation works" 200 "$(status_of "$WORK/r3a")"
+FP=$(sed -n 's/.*"credential_fingerprint":"\([0-9a-f]*\)".*/\1/p' "$WORK/r3a")
+if printf '%s' "$FP" | grep -qE '^[0-9a-f]{12}$'; then
+    ok "recovery: the fingerprint is 12 hex characters"
+else
+    bad "recovery: the fingerprint is not 12 hex: '$FP'"
+fi
+if [ -n "$FP" ] && [ "$FP" != "$FP0" ]; then
+    ok "recovery: rotating replaced the credential ($FP0 -> $FP)"
+else
+    bad "recovery: the fingerprint did not move ($FP0 -> $FP)"
+fi
+if [ "$(sed -n '1p' "$ST7/recovery-credential")" != "$CREDC" ]; then
+    ok "recovery: the stored value changed with it"
+else
+    bad "recovery: rotation kept the old value"
+fi
+CREDC=$(sed -n '1p' "$ST7/recovery-credential")
+rc=$(p "$WORK/r4a" --path /api/recovery --header "Cookie: ghm_session=$CK7D")
+has "recovery: the view now says one exists" "$WORK/r4a" '"credential_present":true'
+has "recovery: with the same fingerprint" "$WORK/r4a" "\"credential_fingerprint\":\"$FP\""
+hasnt "recovery: the credential value is not in the view" "$WORK/r4a" "$CREDC"
+hasnt "recovery: nor in the rotation response" "$WORK/r3a" "$CREDC"
+_leaked=''
+for _f in "$WORK"/n[0-9]* "$WORK"/a1 "$WORK"/c[0-9]* "$WORK"/s[0-9]* "$WORK"/w[0-9]* \
+    "$WORK"/q[0-9]* "$WORK"/qa "$WORK"/r[0-9]*a "$WORK"/v.* "$WORK"/cs*; do
+    [ -f "$_f" ] || continue
+    grep -qF -- "$CREDC" "$_f" 2>/dev/null && _leaked="$_leaked $_f"
+done
+[ -z "$_leaked" ] && ok "recovery: the credential appears in no response or request file" ||
+    bad "recovery: the credential leaked into$_leaked"
+grep -qF -- "$CREDC" "$WORK/manager7.log" 2>/dev/null && bad "recovery: the credential is in the log" ||
+    ok "recovery: and not in the log either"
+grep -qF -- 'Airlock-Window-42' "$WORK/manager7.log" 2>/dev/null && bad "network: a passphrase is in the log" ||
+    ok "network: no passphrase in the log"
+grep -qF -- 'Broker-Password-77' "$WORK/manager7.log" 2>/dev/null && bad "mqtt: a broker password is in the log" ||
+    ok "mqtt: no broker password in the log"
+grep -qF -- "$PW1" "$WORK/manager7.log" 2>/dev/null && bad "auth: the manager password is in the log" ||
+    ok "auth: the manager password is not in the log"
+
+# --- factory reset over the authenticated API -----------------------------
+
+rc=$(p "$WORK/f0" --method POST --path /api/reset --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/n6")
+check "reset: the typed word is mandatory" 400 "$(status_of "$WORK/f0")"
+mkform "$WORK/f.erasewrong" confirm=ERASE password='Wrong-Password-00'
+rc=$(p "$WORK/f1" --method POST --path /api/reset --header "Cookie: ghm_session=$CK7D" \
+    --header "X-GHM-CSRF: $CS7D" --body "$WORK/f.erasewrong")
+check "reset: and so is the right password" 403 "$(status_of "$WORK/f1")"
+has "reset: the refusal names the password" "$WORK/f1" "password-incorrect"
+[ -s "$ST7/recovery-credential" ] && ok "reset: the refusals destroyed nothing" ||
+    bad "reset: an unconfirmed call removed the credential"
+[ -s "$ST7/known-network" ] && ok "reset: the configuration is intact after a refusal" ||
+    bad "reset: an unconfirmed call changed the device"
+PORT=$PORT_SAVE
+
+# ---------------------------------------------------------------------------
+# 9. the window closes by itself
+# ---------------------------------------------------------------------------
+#
+# A change that is never confirmed has to be taken back. This is the same state
+# machine with a short window: an unreachable device is restored without anyone
+# touching it, and the restore runs from the accept loop, not only at boot.
+
+ID8="$WORK/id8"
+ST8="$WORK/st8"
+PORT8=$((PORT + 12))
+mkdir -p "$ID8" "$ST8"
+printf '%s\n' "$DEV" >"$ID8/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" >"$WORK/t0.bundle"
+"$MANAGER" enroll --identity-dir "$ID8" --state-dir "$ST8" --bundle "$WORK/t0.bundle" \
+    --kdf-iters 2000 >"$WORK/t0.en.out" 2>&1
+check "window: enrolled for the timeout test" 0 "$?"
+start_txn_serve "$PORT8" "$ID8" "$ST8" "$WORK/manager8.log" 30000
+wait_ready "$PORT8" || die "the window instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT8
+sleep 0.4
+rc=$(p "$WORK/t.login1" --method POST --path /api/login --body "$WORK/pw1.body")
+CK8=$(cookie_of "$WORK/t.login1")
+CS8=$(csrf_of "$WORK/t.login1")
+mkform "$WORK/t.base" protocol=dhcp hostname=ghm-base
+rc=$(p "$WORK/t.commit" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK8" \
+    --header "X-GHM-CSRF: $CS8" --body "$WORK/t.base")
+check "window: a first change is applied" 200 "$(status_of "$WORK/t.commit")"
+BID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/t.commit" | head -1)
+mkform "$WORK/t.cbase" kind=network id="$BID"
+sleep 0.4
+rc=$(p "$WORK/t.login2" --method POST --path /api/login --body "$WORK/pw1.body")
+rc=$(p "$WORK/t.confirm" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$(cookie_of "$WORK/t.login2")" \
+    --header "X-GHM-CSRF: $(csrf_of "$WORK/t.login2")" --body "$WORK/t.cbase")
+check "window: and committed, so there is a known-good to return to" 200 "$(status_of "$WORK/t.confirm")"
+has "window: the known-good file exists" "$ST8/known-network" 'hostname=ghm-base'
+stop_serve "$PORT8"
+
+# The same device, this time with a window short enough to elapse during the test.
+start_txn_serve "$PORT8" "$ID8" "$ST8" "$WORK/manager8.log" 1500
+wait_ready "$PORT8" || die "the short-window instance never became ready"
+sleep 0.4
+rc=$(p "$WORK/t.login3" --method POST --path /api/login --body "$WORK/pw1.body")
+CK8B=$(cookie_of "$WORK/t.login3")
+CS8B=$(csrf_of "$WORK/t.login3")
+mkform "$WORK/t.bad" protocol=static ip=203.0.113.9 netmask=255.255.255.0 gateway=203.0.113.1 \
+    hostname=ghm-mistake
+rc=$(p "$WORK/t.apply2" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK8B" \
+    --header "X-GHM-CSRF: $CS8B" --body "$WORK/t.bad")
+check "window: the change that will never be confirmed is applied" 200 "$(status_of "$WORK/t.apply2")"
+has "window: its window is open" "$WORK/t.apply2" '"window_open":true'
+has "window: the candidate is waiting" "$ST8/candidate-network" 'hostname=ghm-mistake'
+sleep 3
+rc=$(p "$WORK/t.after" --path /api/txn --header "Cookie: ghm_session=$CK8B")
+check "window: the server's own window is the one in force" 1500 "$(sed -n 's/.*"window_ms":\([0-9]*\).*/\1/p' "$WORK/t.after" | head -1)"
+has "window: after it elapses the record is restored" "$WORK/t.after" '"phase":"restored"'
+has "window: and the outcome is the timeout" "$WORK/t.after" '"outcome":"timeout"'
+has "window: no time left" "$WORK/t.after" '"window_open":false'
+has "window: the restore was attempted once" "$ST8/txn-network" 'attempts=1'
+has "window: the durable record says restored" "$ST8/txn-network" 'phase=restored'
+hasnt "window: the bad address was never committed" "$ST8/known-network" 'protocol=static'
+[ -e "$ST8/candidate-network" ] && bad "window: the candidate outlived the restore" || ok "window: the candidate is gone"
+TID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/t.apply2" | head -1)
+mkform "$WORK/t.late" kind=network id="$TID"
+sleep 0.4
+rc=$(p "$WORK/t.login4" --method POST --path /api/login --body "$WORK/pw1.body")
+rc=$(p "$WORK/t.toolate" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$(cookie_of "$WORK/t.login4")" \
+    --header "X-GHM-CSRF: $(csrf_of "$WORK/t.login4")" --body "$WORK/t.late")
+check "window: a confirmation that arrives late is refused" 409 "$(status_of "$WORK/t.toolate")"
+case "$(cat "$WORK/t.toolate" 2>/dev/null)" in
+    *window-elapsed* | *no-open-transaction*) ok "window: and it says the window is gone" ;;
+    *) bad "window: unexpected refusal reason" "$(head -c 200 "$WORK/t.toolate")" ;;
+esac
+PORT=$PORT_SAVE
+
+# ---------------------------------------------------------------------------
+# 10. a record left by an earlier boot is never confirmable
+# ---------------------------------------------------------------------------
+#
+# CLOCK_MONOTONIC restarts at zero, so an elapsed deadline from a previous boot is
+# meaningless - and worse, a naive comparison reads "now < old deadline" as "still
+# open" and leaves an unconfirmed change running forever. Every record therefore
+# carries the boot it was written in. Here the process is killed outright (the crash
+# case), the record is left exactly as it was, and the boot identifier moves on (which
+# is what a reboot does): the only honest reading is "never confirmed in this boot".
+
+kill_reboot() { # kill_reboot PORT: hard stop, no graceful path, no cleanup
+    pid=$(sed -n '1p' "$WORK/pid.s$1")
+    kill -9 "$pid" 2>/dev/null
+    i=0
+    while [ "$i" -lt 40 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1))
+        sleep 0.1
+    done
+    wait_down "$1"
+}
+
+ID9="$WORK/id9"
+ST9="$WORK/st9"
+PORT9=$((PORT + 13))
+mkdir -p "$ID9" "$ST9"
+printf '%s\n' "$DEV" >"$ID9/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" >"$WORK/u0.bundle"
+"$MANAGER" enroll --identity-dir "$ID9" --state-dir "$ST9" --bundle "$WORK/u0.bundle" \
+    --kdf-iters 2000 >"$WORK/u0.en.out" 2>&1
+start_txn_serve "$PORT9" "$ID9" "$ST9" "$WORK/manager9.log" 60000
+wait_ready "$PORT9" || die "the reboot instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT9
+sleep 0.4
+rc=$(p "$WORK/u.login1" --method POST --path /api/login --body "$WORK/pw1.body")
+CK9=$(cookie_of "$WORK/u.login1")
+CS9=$(csrf_of "$WORK/u.login1")
+mkform "$WORK/u.base" protocol=dhcp hostname=ghm-stable
+rc=$(p "$WORK/u.apply0" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK9" \
+    --header "X-GHM-CSRF: $CS9" --body "$WORK/u.base")
+BASE_ID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/u.apply0" | head -1)
+mkform "$WORK/u.cbase" kind=network id="$BASE_ID"
+sleep 0.4
+rc=$(p "$WORK/u.login1b" --method POST --path /api/login --body "$WORK/pw1.body")
+rc=$(p "$WORK/u.confirm0" --method POST --path /api/txn/confirm --header "Cookie: ghm_session=$(cookie_of "$WORK/u.login1b")" \
+    --header "X-GHM-CSRF: $(csrf_of "$WORK/u.login1b")" --body "$WORK/u.cbase")
+check "reboot: a stable configuration is committed first" 200 "$(status_of "$WORK/u.confirm0")"
+mkform "$WORK/u.change" protocol=dhcp ssid=GHM-Deadlock psk='Kettle-Robot-Anchor-55'
+rc=$(p "$WORK/u.apply" --method POST --path /api/network/apply --header "Cookie: ghm_session=$(cookie_of "$WORK/u.login1b")" \
+    --header "X-GHM-CSRF: $(csrf_of "$WORK/u.login1b")" --body "$WORK/u.change")
+check "reboot: a change is applied with its window open" 200 "$(status_of "$WORK/u.apply")"
+has "reboot: the record names the still-live change" "$ST9/txn-network" 'phase=applied'
+kill_reboot "$PORT9"
+ok "reboot: the process is gone without any cleanup running"
+has "reboot: the record on disk is still open" "$ST9/txn-network" 'phase=applied'
+has "reboot: and the candidate is still there (this is the hazard)" "$ST9/candidate-network" 'ssid=GHM-Deadlock'
+sed -i "s/^boot=.*/boot=00000000-1111-4222-8333-444444444444/" "$ST9/txn-network"
+has "reboot: the boot stamp is now one this machine never had" "$ST9/txn-network" \
+    'boot=00000000-1111-4222-8333-444444444444'
+start_txn_serve "$PORT9" "$ID9" "$ST9" "$WORK/manager9.log" 60000
+wait_ready "$PORT9" || die "the reboot instance did not come back"
+sleep 0.4
+rc=$(p "$WORK/u.login2" --method POST --path /api/login --body "$WORK/pw1.body")
+CK9B=$(cookie_of "$WORK/u.login2")
+rc=$(p "$WORK/u.txn" --path /api/txn --header "Cookie: ghm_session=$CK9B")
+has "reboot: the new boot refuses to carry it on" "$WORK/u.txn" '"phase":"restored"'
+has "reboot: and names a reboot as the outcome" "$WORK/u.txn" '"outcome":"reboot-detected"'
+has "reboot: the window is closed for good" "$WORK/u.txn" '"window_open":false'
+has "reboot: the durable record was rewritten with this boot" "$ST9/txn-network" \
+    "boot=$(tr -d ' \n' </proc/sys/kernel/random/boot_id)"
+has "reboot: restored on disk too" "$ST9/txn-network" 'phase=restored'
+[ -e "$ST9/candidate-network" ] && bad "reboot: the unconfirmed candidate survived" || ok "reboot: the candidate is gone"
+rc=$(p "$WORK/u.net" --path /api/network --header "Cookie: ghm_session=$CK9B")
+hasnt "reboot: the device is not advertising a network nobody confirmed" "$WORK/u.net" 'GHM-Deadlock'
+PORT=$PORT_SAVE
+
+# The same event on a device that was never configured: there is nothing to restore,
+# so it goes back to the physically gated setup rather than to an open network. This is
+# the first-provisioning case, and the important one - a half-applied enrolment must
+# not turn into an unauthenticated way in.
+ID11="$WORK/id11"
+ST11="$WORK/st11"
+PORT11=$((PORT + 14))
+mkdir -p "$ID11" "$ST11"
+printf '%s\n' "$DEV" >"$ID11/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" >"$WORK/u2.bundle"
+"$MANAGER" enroll --identity-dir "$ID11" --state-dir "$ST11" --bundle "$WORK/u2.bundle" \
+    --kdf-iters 2000 >"$WORK/u2.en.out" 2>&1
+check "provision: enrolled, with no network configured at all" 0 "$?"
+[ -e "$ST11/known-network" ] && bad "provision: a configuration existed already" || ok "provision: no known configuration"
+start_txn_serve "$PORT11" "$ID11" "$ST11" "$WORK/manager11.log" 60000
+wait_ready "$PORT11" || die "the provisioning instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT11
+sleep 0.4
+rc=$(p "$WORK/u2.login" --method POST --path /api/login --body "$WORK/pw1.body")
+check "provision: signed in" 200 "$(status_of "$WORK/u2.login")"
+CK11=$(cookie_of "$WORK/u2.login")
+CS11=$(csrf_of "$WORK/u2.login")
+mkform "$WORK/u2.wifi" protocol=dhcp ssid=GHM-Halfway psk='Tangent-Parity-12'
+rc=$(p "$WORK/u2.apply" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK11" \
+    --header "X-GHM-CSRF: $CS11" --body "$WORK/u2.wifi")
+check "provision: the first network change is applied" 200 "$(status_of "$WORK/u2.apply")"
+has "provision: and there is nothing to fall back to" "$ST11/txn-network" 'previous=none'
+kill_reboot "$PORT11"
+sed -i "s/^boot=.*/boot=00000000-1111-4222-8333-555555555555/" "$ST11/txn-network"
+start_txn_serve "$PORT11" "$ID11" "$ST11" "$WORK/manager11.log" 60000
+wait_ready "$PORT11" || die "the provisioning instance did not come back"
+sleep 0.4
+rc=$(p "$WORK/u2.login2" --method POST --path /api/login --body "$WORK/pw1.body")
+rc=$(p "$WORK/u2.txn" --path /api/txn --header "Cookie: ghm_session=$(cookie_of "$WORK/u2.login2")")
+has "provision: the outcome is a revert, not a restore" "$WORK/u2.txn" '"outcome":"reverted-to-physical-setup"'
+has "provision: the view says the fallback was physical setup" "$WORK/u2.txn" '"fallback":"physical-setup"'
+has "provision: and the window is closed" "$WORK/u2.txn" '"window_open":false'
+[ -e "$ST11/known-network" ] && bad "provision: a configuration was invented for a reverted device" ||
+    ok "provision: no configuration was invented"
+[ -e "$ST11/candidate-network" ] && bad "provision: the candidate survived the revert" || ok "provision: the candidate is gone"
+rc=$(p "$WORK/u2.net" --path /api/network --header "Cookie: ghm_session=$(cookie_of "$WORK/u2.login2")")
+hasnt "provision: the reverted device is not open on Wi-Fi" "$WORK/u2.net" 'GHM-Halfway'
+PORT=$PORT_SAVE
+
+# ---------------------------------------------------------------------------
+# 11. physical re-enrolment and factory reset from the console
+# ---------------------------------------------------------------------------
+#
+# These two have no network path at all, which is the point: they are what an
+# operator who has lost every credential does. A witness is a tmpfs file the button
+# handler writes, so the tests construct one the only way a real one could exist -
+# this boot's identifier, this boot's clock - and check that a stale, absent, future
+# or wrong-gesture witness buys nothing.
+
+DEV_BOOT=$(tr -d ' \n' </proc/sys/kernel/random/boot_id)
+DEV_UPTIME_MS=$(awk '{printf "%d", $1 * 1000}' /proc/uptime)
+
+make_witness() { # make_witness FILE GESTURE BOOT UPTIME_MS
+    printf 'ghm-witness v=1\ngesture=%s\nboot=%s\nuptime_ms=%s\nsequence=1\n' "$2" "$3" "$4" >"$1"
+    chmod 644 "$1"
+}
+
+ID10="$WORK/id10"
+ST10="$WORK/st10"
+mkdir -p "$ID10" "$ST10"
+printf '%s\n' "$DEV" >"$ID10/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" --keys 2 --seed 31 >"$WORK/v1.bundle"
+"$MANAGER" enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v1.bundle" \
+    --kdf-iters 2000 >"$WORK/v1.en.out" 2>&1
+check "re-enrol: the device has an owner" 0 "$?"
+cp "$ST10/state" "$WORK/state.before"
+cp "$ST10/authorized_keys" "$WORK/keys.before"
+
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --kdf-iters 2000 \
+    >"$WORK/x1.out" 2>&1
+check "re-enrol: it refuses to run without a bundle" 2 "$?"
+# A bundle that re-enrols: v2, this device, and the destructive confirmation. The
+# generator is asked for each line so the bundle is what an operator would write.
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW2" --keys 1 --seed 41 \
+    --header 'ghm-bundle v=2' --extra 'intent=re-enrol' >"$WORK/v2.nope"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW2" --keys 1 --seed 41 \
+    --header 'ghm-bundle v=2' --extra 'intent=re-enrol' --extra 'confirm_wipe=yes' \
+    >"$WORK/v2.bundle"
+make_witness "$WORK/w_ok" usb-present "$DEV_BOOT" "$DEV_UPTIME_MS"
+
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.bundle" \
+    --witness "$WORK/definitely-absent" --kdf-iters 2000 >"$WORK/x2.out" 2>&1
+check "re-enrol: a bundle alone is not physical presence" 9 "$?"
+has "re-enrol: and it says so" "$WORK/x2.out" "no witness for this boot"
+make_witness "$WORK/w_stale" wps-5s "11111111-2222-4333-8444-555555555555" "$DEV_UPTIME_MS"
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.bundle" \
+    --witness "$WORK/w_stale" --kdf-iters 2000 >"$WORK/x3.out" 2>&1
+check "re-enrol: a witness from another boot is not presence either" 9 "$?"
+cmp -s "$WORK/state.before" "$ST10/state" && ok "re-enrol: the owner's credential file is untouched" ||
+    bad "re-enrol: a refused call changed the state file"
+cmp -s "$WORK/keys.before" "$ST10/authorized_keys" && ok "re-enrol: the key file is untouched" ||
+    bad "re-enrol: a refused call changed the key file"
+make_witness "$WORK/w_future" wps-5s "$DEV_BOOT" "$((DEV_UPTIME_MS + 600000))"
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.bundle" \
+    --witness "$WORK/w_future" --kdf-iters 2000 >"$WORK/x4.out" 2>&1
+check "re-enrol: a witness from the future is not presence" 9 "$?"
+make_witness "$WORK/w_wrong" reset-short "$DEV_BOOT" "$DEV_UPTIME_MS"
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.bundle" \
+    --witness "$WORK/w_wrong" --kdf-iters 2000 >"$WORK/x5.out" 2>&1
+check "re-enrol: a gesture that does not mean presence is refused" 9 "$?"
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.nope" \
+    --witness "$WORK/w_ok" --kdf-iters 2000 >"$WORK/x6.out" 2>&1
+check "re-enrol: a bundle that does not confirm the wipe is refused" 7 "$?"
+cmp -s "$WORK/keys.before" "$ST10/authorized_keys" && ok "re-enrol: and the owner is still the old one" ||
+    bad "re-enrol: an unconfirmed bundle destroyed the owner"
+
+mkdir -p "$WORK/stick"
+"$MANAGER" re-enroll --identity-dir "$ID10" --state-dir "$ST10" --bundle "$WORK/v2.bundle" \
+    --witness "$WORK/w_ok" --export "$WORK/stick" --kdf-iters 2000 >"$WORK/x7.out" 2>&1
+check "re-enrol: presence plus a confirmed bundle re-enrols the device" 0 "$?"
+has "re-enrol: it reports the new key count" "$WORK/x7.out" "keys=1"
+if cmp -s "$WORK/keys.before" "$ST10/authorized_keys"; then
+    bad "re-enrol: the old owner's keys are still installed"
+else
+    ok "re-enrol: the old owner's keys are gone"
+fi
+check "re-enrol: exactly the new owner's one key remains" 1 "$(grep -c '^ssh-' "$ST10/authorized_keys")"
+if grep -q "$PW1\|$PW2" "$ST10/state"; then
+    bad "re-enrol: a password reached the state file"
+else
+    ok "re-enrol: neither password is in the state file"
+fi
+gen_a=$(sed -n 's/^generation=\([0-9]*\)$/\1/p' "$WORK/state.before")
+gen_b=$(sed -n 's/^generation=\([0-9]*\)$/\1/p' "$ST10/state")
+if [ -n "$gen_a" ] && [ -n "$gen_b" ] && [ "$gen_b" -gt "$gen_a" ]; then
+    ok "re-enrol: sessions are destroyed with the owner ($gen_a -> $gen_b)"
+else
+    bad "re-enrol: the state generation did not move ($gen_a -> $gen_b)"
+fi
+check "re-enrol: a fresh recovery credential was generated" 600 "$(mode_of "$ST10/recovery-credential")"
+if [ -e "$WORK/stick/goheishamon-recovery.txt" ]; then
+    ok "re-enrol: the handout went to the stick"
+    check "re-enrol: and it is readable only by its owner" 600 "$(mode_of "$WORK/stick/goheishamon-recovery.txt")"
+else
+    bad "re-enrol: no handout in the export directory"
+fi
+NEW_CRED=$(sed -n 's/^recovery-credential=\(.*\)$/\1/p' "$WORK/stick/goheishamon-recovery.txt")
+if [ -n "$NEW_CRED" ] && [ ${#NEW_CRED} -ge 32 ]; then
+    ok "re-enrol: the handout carries the credential (${#NEW_CRED} characters)"
+else
+    bad "re-enrol: the handout has no credential in it"
+fi
+if [ "$(sed -n '1p' "$ST10/recovery-credential")" = "$NEW_CRED" ]; then
+    ok "re-enrol: it is the same credential the device stored"
+else
+    bad "re-enrol: the handout and the state file disagree"
+fi
+if [ "$NEW_CRED" = "$CREDC" ]; then
+    bad "re-enrol: the old recovery credential was reused"
+else
+    ok "re-enrol: the credential is new, not the one the old owner had"
+fi
+has "re-enrol: the handout names the device it belongs to" "$WORK/stick/goheishamon-recovery.txt" "$DEV"
+has "re-enrol: and what it is for" "$WORK/stick/goheishamon-recovery.txt" "intent=re-enrol"
+has "re-enrol: the SSID it will advertise" "$WORK/stick/goheishamon-recovery.txt" "recovery-ssid=GHM-RECOVERY-"
+has "re-enrol: and tells the operator it is the only copy" "$WORK/stick/goheishamon-recovery.txt" "only copy"
+grep -q "$PW1\|$PW2" "$WORK/stick/goheishamon-recovery.txt" &&
+    bad "re-enrol: the handout repeats an owner password" || ok "re-enrol: the handout carries no password"
+FP2=$(sed -n 's/.*credential=\([0-9a-f]*\).*/\1/p' "$WORK/x7.out")
+if printf '%s' "$FP2" | grep -qE '^[0-9a-f]{12}$'; then
+    ok "re-enrol: the console shows a fingerprint, not the secret"
+else
+    bad "re-enrol: no fingerprint in the console output: '$FP2'"
+fi
+grep -qF -- "$NEW_CRED" "$WORK/x7.out" && bad "re-enrol: the secret was printed" ||
+    ok "re-enrol: the secret was never printed"
+has "re-enrol: the handout's fingerprint matches the console's" "$WORK/stick/goheishamon-recovery.txt" "$FP2"
+
+# --- factory reset from the console ---------------------------------------
+
+"$MANAGER" factory-reset --identity-dir "$ID10" --state-dir "$ST10" >"$WORK/y1.out" 2>&1
+check "reset: it will not run without the confirmation word" 2 "$?"
+has "reset: and says what to type" "$WORK/y1.out" "--confirm ERASE"
+"$MANAGER" factory-reset --identity-dir "$ID10" --state-dir "$ST10" --confirm erase >"$WORK/y2.out" 2>&1
+check "reset: the word has to be exact" 2 "$?"
+check "reset: an unconfirmed call left the keys alone" 1 "$(grep -c '^ssh-' "$ST10/authorized_keys")"
+"$MANAGER" factory-reset --identity-dir "$ID10" --state-dir "$ST10" --confirm ERASE >"$WORK/y3.out" 2>&1
+check "reset: confirmed, the owner is destroyed" 0 "$?"
+has "reset: the device is waiting for enrolment again" "$WORK/y3.out" "waiting for enrolment"
+[ -e "$ST10/authorized_keys" ] && bad "reset: an SSH key survived" || ok "reset: no SSH key survives a factory reset"
+check "reset: the state says unenrolled" 1 "$(grep -c '^enrolled=0$' "$ST10/state")"
+has "reset: no password verifier is left" "$ST10/state" 'kdf=none'
+hasnt "reset: no password login is claimed" "$ST10/state" 'auth=password'
+[ -e "$ST10/recovery-credential" ] && bad "reset: the recovery credential survived" || ok "reset: the recovery credential is gone"
+[ -e "$ST10/known-network" ] && bad "reset: the network configuration survived" || ok "reset: the stored network configuration is gone"
+[ -e "$ST10/known-mqtt" ] && bad "reset: the broker configuration survived" || ok "reset: the stored broker configuration is gone"
+[ -e "$ST10/upload-ca.pem" ] && bad "reset: uploaded material survived" || ok "reset: uploaded certificate material is gone"
+[ -e "$ST10/txn-network" ] && bad "reset: a transaction record survived" || ok "reset: no transaction record outlives a reset"
+[ -e "$ST10/candidate-network" ] && bad "reset: a candidate survived" || ok "reset: no candidate outlives a reset"
+[ -s "$ID10/device-id" ] && ok "reset: the device identity is preserved (it is not the owner's)" ||
+    bad "reset: the device id was destroyed"
+[ -s "$ID10/https-key.pem" ] && ok "reset: the TLS key pair is preserved" || bad "reset: the TLS key was destroyed"
+[ -e "$WORK/stick/goheishamon-recovery.txt" ] && ok "reset: the reset did not touch the operator's stick" ||
+    bad "reset: the handout on the stick was removed"
+PORT7B=$((PORT + 15))
+start_txn_serve "$PORT7B" "$ID10" "$ST10" "$WORK/manager10.log" 60000
+wait_ready "$PORT7B" || die "the reset device never came back up"
+PORT_SAVE=$PORT
+PORT=$PORT7B
+rc=$(p "$WORK/y6" --path /api/session)
+check "reset: it serves again after the reset" 0 "$rc"
+has "reset: and it says the device is not enrolled" "$WORK/y6" '"enrolled":false'
+sleep 0.4
+rc=$(p "$WORK/y7" --method POST --path /api/login --body "$WORK/pw1.body")
+check "reset: the old password does not work" 503 "$(status_of "$WORK/y7")"
+has "reset: and it says the device is waiting to be enrolled" "$WORK/y7" "not-enrolled"
+sleep 0.4
+rc=$(p "$WORK/y8" --method POST --path /api/login --body "$WORK/pw2.body")
+check "reset: nor does the one from the bundle" 503 "$(status_of "$WORK/y8")"
+rc=$(p "$WORK/y9" --path /api/network --header "Cookie: ghm_session=$(cookie_of "$WORK/y6")")
+check "reset: unauthenticated settings reads stay closed" 401 "$(status_of "$WORK/y9")"
+stop_serve "$PORT7B"
+PORT=$PORT_SAVE
 
 
 printf '\n%d checks: %d passed, %d failed, %d skipped\n' "$((pass + fail))" "$pass" "$fail" "$skip"

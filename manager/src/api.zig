@@ -26,6 +26,10 @@ const runtime = @import("runtime.zig");
 const status = @import("status.zig");
 const identity = @import("identity.zig");
 const helper = @import("helper.zig");
+const config = @import("config.zig");
+const settings = @import("settings.zig");
+const txn = @import("txn.zig");
+const recovery = @import("recovery.zig");
 const web = @import("web_assets");
 
 pub const Scratch = struct {
@@ -33,10 +37,21 @@ pub const Scratch = struct {
     body: [app.max_json_body_bytes]u8 = undefined,
     fields: [app.max_fields]http.QueryField =
         [_]http.QueryField{.{ .name = "", .value = "" }} ** app.max_fields,
-    field_buf: [app.max_field_value * 2]u8 = undefined,
+    field_buf: [app.max_field_storage]u8 = undefined,
     path_buf: [512]u8 = [_]u8{0} ** 512,
     status_scratch: status.Scratch = undefined,
     head_only: bool = false,
+    /// The body is decoded once per request and cached here: M3 handlers need the
+    /// whole field list (to merge onto the stored configuration) and they need to
+    /// know whether a field was dropped for being oversized, which is a refusal and
+    /// not a missing value.
+    form: []const http.QueryField = &.{},
+    form_dropped: usize = 0,
+    /// Identity of the body `form` was decoded from, not a boolean. The scratch
+    /// outlives a request (one server instance, many connections), so a flag alone
+    /// would let a later request see an earlier one's field slices — which point
+    /// into a buffer that has since been overwritten.
+    form_key: u64 = 0,
 };
 
 /// Content-Length from a partially read head, for the server's bound check.
@@ -131,7 +146,15 @@ const Json = struct {
     }
 
     fn key(self: *Json, k: []const u8) void {
-        if (self.n > 1) self.raw(",");
+        // The separator belongs between members, not after an opening brace or
+        // bracket. This writer keeps no nesting stack on purpose (it is a fixed
+        // buffer with no allocator), so the last byte written is what says whether
+        // this key opens an object: `{,"k":1}` is not JSON, and a browser reading it
+        // would show an operator nothing at all.
+        if (self.n > 1) {
+            const prev = self.buf[self.n - 1];
+            if (prev != '{' and prev != '[') self.raw(",");
+        }
         self.raw("\"");
         self.raw(k);
         self.raw("\":");
@@ -226,8 +249,14 @@ fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token
 
 fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
     var j = Json{ .buf = &scratch.body };
+    // An error is an object like every other response. Without the braces the body is
+    // not JSON, and a client that parses the body to read the code falls back to the
+    // status alone - which turns "password-incorrect" into a message that cannot be
+    // acted on. retryAfter has always wrapped; this did not.
+    j.raw("{");
     j.key("error");
     j.str(msg);
+    j.raw("}");
     return json(scratch, code, &j, .none, "");
 }
 
@@ -235,15 +264,23 @@ fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
 // dispatch
 // ---------------------------------------------------------------------------
 
+/// The request entry point. `local_ip` is the address the connection arrived at
+/// (from the kernel, not from the request), which is what the transaction
+/// confirmation gate checks against.
 pub fn handle(
     scratch: *Scratch,
     rt: *runtime.Runtime,
     head: []const u8,
     body: []const u8,
     now: u64,
+    local_ip: ?[4]u8,
 ) []const u8 {
     const req = http.parseHead(head, body) catch return err(scratch, 400, "malformed-request");
     scratch.head_only = req.method == .head;
+    // Nothing decoded from a previous request may survive into this one.
+    scratch.form = &.{};
+    scratch.form_dropped = 0;
+    scratch.form_key = 0;
 
     // Strict Host: no wildcards, no suffix matching.
     const policy = hostcheck.Policy{ .hostname = rt.cfg.hostname };
@@ -281,9 +318,15 @@ pub fn handle(
         if (p(req.path, "/api/keys")) return apiKeys(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
         if (p(req.path, "/api/config")) return err(scratch, 501, "not-implemented-before-M4");
-        // Honest milestones: the placeholder pages ask for these and must be told
-        // the truth rather than receiving an empty 200.
-        if (p(req.path, "/api/network") or p(req.path, "/api/mqtt")) return err(scratch, 501, "not-implemented-in-M2:M3");
+        // M3: settings views. Both are readable once authenticated and neither
+        // contains a secret: passphrases and broker passwords come back as the mask,
+        // and certificate material only ever as "stored" or "none".
+        if (p(req.path, "/api/network")) return apiNetwork(scratch, rt, auth_idx, now);
+        if (p(req.path, "/api/mqtt")) return apiMqtt(scratch, rt, auth_idx, now);
+        if (p(req.path, "/api/recovery")) return apiRecovery(scratch, rt, auth_idx, now);
+        if (p(req.path, "/api/txn")) return apiTxn(scratch, rt, auth_idx, local_ip, now);
+        // Honest milestones: the placeholder page asks for this and must be told the
+        // truth rather than receive an empty 200.
         if (p(req.path, "/api/update")) return err(scratch, 501, "not-implemented-in-M2:M4");
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
@@ -311,6 +354,16 @@ pub fn handle(
     if (p(req.path, "/api/ssh/stop")) return apiHelper(scratch, rt, .stop_ssh);
     if (p(req.path, "/api/restart-app")) return apiHelper(scratch, rt, .restart_app);
     if (p(req.path, "/api/reboot")) return apiHelper(scratch, rt, .reboot_module);
+    // M3 mutations. All of them are behind the same cookie + CSRF + Origin + Host
+    // gates as the M2 ones; none of them takes a path, program name or device name
+    // from the request.
+    if (p(req.path, "/api/network/apply")) return apiNetworkApply(scratch, rt, &req, now);
+    if (p(req.path, "/api/mqtt/apply")) return apiMqttApply(scratch, rt, &req, now);
+    if (p(req.path, "/api/txn/confirm")) return apiTxnConfirm(scratch, rt, &req, auth_idx, local_ip, now);
+    if (p(req.path, "/api/txn/revert")) return apiTxnRevert(scratch, rt, &req, now);
+    if (p(req.path, "/api/recovery/stop")) return apiHelper(scratch, rt, .ap_stop);
+    if (p(req.path, "/api/recovery/rotate")) return apiRecoveryRotate(scratch, rt, &req);
+    if (p(req.path, "/api/reset")) return apiReset(scratch, rt, &req, now);
     return err(scratch, 404, "no-such-endpoint");
 }
 
@@ -329,11 +382,24 @@ fn csrfOk(rt: *runtime.Runtime, index: ?usize, req: *const http.Request) bool {
 }
 
 /// First form field named `want`, value decoded into the scratch buffer.
-fn formValue(scratch: *Scratch, req: *const http.Request, want: []const u8) ?[]const u8 {
+fn bodyKey(req: *const http.Request) u64 {
+    return @as(u64, @intFromPtr(req.body.ptr)) ^ (@as(u64, req.body.len) << 8);
+}
+
+fn decodeForm(scratch: *Scratch, req: *const http.Request) ?[]const http.QueryField {
     const ctype = req.header("content-type") orelse return null;
     if (!std.ascii.startsWithIgnoreCase(ctype, "application/x-www-form-urlencoded")) return null;
+    const key = bodyKey(req);
+    if (scratch.form_key == key) return scratch.form;
     var sink = http.FieldSink.init(&scratch.field_buf);
-    const fields = sink.decodeAll(&scratch.fields, req.body);
+    scratch.form = sink.decodeAll(&scratch.fields, req.body);
+    scratch.form_dropped = sink.dropped;
+    scratch.form_key = key;
+    return scratch.form;
+}
+
+fn formValue(scratch: *Scratch, req: *const http.Request, want: []const u8) ?[]const u8 {
+    const fields = decodeForm(scratch, req) orelse return null;
     for (fields) |f| {
         if (std.mem.eql(u8, f.name, want)) return f.value;
     }
@@ -579,11 +645,419 @@ fn apiHelper(scratch: *Scratch, rt: *runtime.Runtime, op: helper.Op) []const u8 
 }
 
 // ---------------------------------------------------------------------------
+// M3: settings views, configuration transactions, recovery, factory reset
+// ---------------------------------------------------------------------------
+
+/// A transaction record, as the operator sees it. Never the candidate bytes and
+/// never a secret: the record's digests are hashes of configuration the device
+/// already holds, and the id is the only value the confirmation call has to echo.
+fn txnJson(j: *Json, rec: ?txn.Record, boot: []const u8, now: u64) void {
+    const r = rec orelse {
+        j.raw("null");
+        return;
+    };
+    j.raw("{");
+    j.keyStr("kind", r.kind.name());
+    j.keyStr("id", r.idText());
+    j.keyStr("phase", r.phase.name());
+    j.keyStr("outcome", r.outcome.name());
+    j.keyBool("gates_access", r.kind.gatesAccess());
+    j.keyBool("window_open", r.windowOpen(now, boot));
+    j.keyNum("remaining_ms", @as(?u64, r.remainingMs(now, boot)));
+    j.keyStr("fallback", if (r.previous_known_good) "known-good" else "physical-setup");
+    j.keyNum("attempts", if (r.attempts == 0) null else @as(?u64, r.attempts));
+    var addr: [16]u8 = undefined;
+    if (r.access_pinned) {
+        j.keyBool("access_pinned", true);
+        j.keyStr("access_address", sys.formatIpv4(&addr, r.access_ip) orelse "unknown");
+    } else {
+        j.keyBool("access_pinned", false);
+        j.keyStr("access_address", "");
+    }
+    j.raw("}");
+}
+
+/// Validation failures are the operator's (400); the device's own problems are not
+/// (500 storage, 503 entropy), and an oversized candidate is 413, matching the
+/// request-body limits elsewhere.
+fn settingsStatus(reason: []const u8) u16 {
+    if (std.mem.eql(u8, reason, "storage-error") or std.mem.eql(u8, reason, "digest-failed")) return 500;
+    if (std.mem.eql(u8, reason, "entropy-unavailable")) return 503;
+    if (std.mem.eql(u8, reason, "settings-too-large") or std.mem.eql(u8, reason, "certificate-too-large")) return 413;
+    return 400;
+}
+
+fn pendingJson(rt: *runtime.Runtime, j: *Json, now: u64) void {
+    var e = rt.engine();
+    const pv = config.pendingView(&e, now, rt.cfg.hostname);
+    j.key("pending");
+    if (!pv.active) {
+        j.raw("null");
+        return;
+    }
+    j.raw("{");
+    j.keyStr("kind", pv.kind);
+    j.keyStr("id", pv.id);
+    j.keyNum("remaining_ms", @as(?u64, pv.remaining_ms));
+    j.keyBool("address_pinned", pv.pinned);
+    // The reconnect instructions the operator gets are the address the candidate
+    // pins, spelled out in full: a wrong host here is a wasted minute of their
+    // time, and it is the one value in this response that has to be exact.
+    var url: [64]u8 = undefined;
+    if (pv.pinned and pv.address.len > 0) {
+        j.keyStr("address", pv.address);
+        const u = std.fmt.bufPrint(&url, "https://{s}:{d}/", .{ pv.address, app.default_port }) catch "";
+        j.keyStr("url", u);
+    } else {
+        j.keyStr("address", "");
+        const u = std.fmt.bufPrint(&url, "https://{s}:{d}/", .{ pv.hostname, app.default_port }) catch "";
+        j.keyStr("url", u);
+    }
+    j.raw("}");
+}
+
+fn apiNetwork(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var e = rt.engine();
+    const v = config.networkView(&e);
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("configured", v.configured);
+    j.keyStr("protocol", v.protocol);
+    j.keyStr("ssid", v.ssid);
+    // The stored passphrase is never returned. "present" plus the mask lets the
+    // form show a placeholder the operator can leave alone or overwrite.
+    j.keyBool("psk_present", v.psk_present);
+    j.keyStr("psk", if (v.psk_present) app.secret_mask else "");
+    j.keyStr("ip", v.ip);
+    j.keyStr("netmask", v.netmask);
+    j.keyStr("gateway", v.gateway);
+    j.keyStr("dns", v.dns);
+    j.keyStr("hostname", v.hostname);
+    if (v.effective) |eff| {
+        j.key("effective");
+        j.raw("{");
+        j.keyStr("interface", eff.interfaceText());
+        j.keyStr("address", eff.addressText());
+        j.keyStr("state", eff.stateText());
+        j.keyStr("carrier", eff.carrierText());
+        j.keyStr("hostname", eff.hostnameText());
+        j.keyStr("link_quality", eff.qualityText());
+        j.keyNum("written_ms", @as(?u64, eff.written_ms));
+        j.raw("}");
+    } else {
+        j.key("effective");
+        j.raw("null");
+    }
+    // An empty object would be a lie about the record: no transaction, no key.
+    j.key("txn");
+    txnJson(&j, v.txn, e.boot, now);
+    pendingJson(rt, &j, now);
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn apiMqtt(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var e = rt.engine();
+    const v = config.mqttView(&e);
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("configured", v.configured);
+    j.keyStr("host", v.host);
+    j.keyNum("port", v.port);
+    j.keyStr("topic_base", v.topic_base);
+    j.keyStr("set_base", v.set_base);
+    j.keyStr("client_id", v.client_id);
+    j.keyStr("username", v.username);
+    j.keyBool("password_present", v.password_present);
+    j.keyStr("password", if (v.password_present) app.secret_mask else "");
+    j.keyBool("tls", v.tls);
+    j.keyBool("readonly", v.readonly);
+    j.keyNum("keepalive", v.keepalive);
+    j.keyStr("ca", v.ca);
+    j.keyStr("client_cert", v.client_cert);
+    j.keyStr("client_key", v.client_key);
+    j.key("txn");
+    txnJson(&j, v.txn, e.boot, now);
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn apiTxn(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, local_ip: ?[4]u8, now: u64) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    var e = rt.engine();
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.key("network");
+    txnJson(&j, e.record(.network), e.boot, now);
+    j.key("mqtt");
+    txnJson(&j, e.record(.mqtt), e.boot, now);
+    j.keyNum("window_ms", @as(?u64, rt.window_ms));
+    // What this connection would be told if it tried to confirm right now. The
+    // answer only ever describes the caller's own session, so it cannot be used to
+    // probe anything about another one.
+    if (local_ip) |ip| {
+        var probe: [16]u8 = undefined;
+        j.keyStr("this_address", sys.formatIpv4(&probe, ip) orelse "unknown");
+    } else j.keyStr("this_address", "unknown");
+    pendingJson(rt, &j, now);
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn apiRecovery(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    const v = rt.recoveryView(now);
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ap_active", v.ap_active);
+    j.keyStr("ap_state", v.ap_state);
+    j.keyStr("ap_reason", v.ap_reason);
+    j.keyStr("ssid", v.ssid);
+    j.keyStr("iface", v.iface);
+    j.keyNum("remaining_ms", @as(?u64, v.remaining_ms));
+    // The physical gate: a witness written by the button handler for this boot.
+    j.keyBool("witnessed", v.witnessed);
+    j.keyBool("boot_matches", v.boot_matches);
+    j.keyStr("gesture", v.gesture);
+    j.keyBool("credential_present", v.credential_present);
+    // A 12-hex fingerprint identifies which credential is stored; the credential
+    // itself is only ever written to physically present USB media.
+    j.keyStr("credential_fingerprint", v.fingerprint);
+    j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn apiNetworkApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    const fields = decodeForm(scratch, req) orelse return err(scratch, 400, "expected-form-encoded");
+    if (scratch.form_dropped != 0) return err(scratch, 413, "field-too-large");
+    var e = rt.engine();
+    const st = e.stage(.network, fields, now);
+    const action = st.action orelse return err(scratch, settingsStatus(st.reason), st.reason);
+
+    // The candidate is on disk and recorded before the device is touched, so a
+    // crash in the next few seconds still leaves something for boot-time
+    // reconciliation to restore.
+    const applied = rt.callHelper(action) == .ok;
+    const done = e.finishApply(&st, rt.actor(), applied, now);
+
+    // While the window is open the new name is part of the access policy, in RAM
+    // only: if it is never confirmed, the restore has to be able to take it back.
+    if (done.ok and st.host_len > 0) {
+        const candidate_host = st.hostnameText();
+        if (!std.mem.eql(u8, candidate_host, rt.cfg.hostname)) {
+            rt.adoptPendingHostname(candidate_host);
+            rt.tls_dirty = true;
+        }
+    }
+
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", done.ok);
+    j.keyStr("reason", done.reason);
+    j.key("txn");
+    txnJson(&j, done.rec, e.boot, now);
+    pendingJson(rt, &j, now);
+    if (done.ok and st.host_len > 0) j.keyStr("candidate_hostname", st.hostnameText());
+    j.raw("}");
+    if (!done.ok) {
+        // The configuration the operator asked for did not become live (or could
+        // not be recorded). Report the device's own status code with the body.
+        const code: u16 = if (std.mem.eql(u8, done.reason, "storage-error")) 500 else 503;
+        return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", null);
+    }
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn apiMqttApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    const fields = decodeForm(scratch, req) orelse return err(scratch, 400, "expected-form-encoded");
+    if (scratch.form_dropped != 0) return err(scratch, 413, "field-too-large");
+    var e = rt.engine();
+
+    // Certificate material first: the merge checks TLS against what is actually on
+    // the device, so the files have to be in place (or gone) before it runs. An
+    // upload is parsed before it is written, and a refusal here changes nothing.
+    //
+    // Values: PEM text = replace, the literal "clear" = remove, the mask or empty =
+    // keep. The client certificate and its key always move together — a certificate
+    // without its key is not a usable pair, and mergeMqtt refuses the combination.
+    const ca = config.find(fields, "ca_pem");
+    const cert = config.find(fields, "cert_pem");
+    const key = config.find(fields, "key_pem");
+    if (ca) |v| {
+        const r = pemField(e.dir, e.sc, .ca, v);
+        if (r != null) return err(scratch, settingsStatus(r.?), r.?);
+    }
+    const pair_bad = (cert != null) != (key != null) or
+        (cert != null and key != null and !sameIntent(cert.?, key.?));
+    if (pair_bad) return err(scratch, 400, "certificate-pair-incomplete");
+    if (cert) |v| {
+        const r = pemField(e.dir, e.sc, .client_cert, v);
+        if (r != null) return err(scratch, settingsStatus(r.?), r.?);
+    }
+    if (key) |v| {
+        const r = pemField(e.dir, e.sc, .client_key, v);
+        if (r != null) {
+            // The certificate is already stored; without its key it is useless, so
+            // the pair is withdrawn together and the operator sees one reason.
+            config.dropPem(e.dir, e.sc, .client_cert);
+            return err(scratch, settingsStatus(r.?), r.?);
+        }
+    }
+
+    const st = e.stage(.mqtt, fields, now);
+    const action = st.action orelse return err(scratch, settingsStatus(st.reason), st.reason);
+    const applied = rt.callHelper(action) == .ok;
+    const done = e.finishApply(&st, rt.actor(), applied, now);
+
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", done.ok);
+    j.keyStr("reason", done.reason);
+    j.key("txn");
+    txnJson(&j, done.rec, e.boot, now);
+    j.raw("}");
+    if (!done.ok) {
+        const code: u16 = if (std.mem.eql(u8, done.reason, "storage-error")) 500 else 503;
+        return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", null);
+    }
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn kindField(scratch: *Scratch, req: *const http.Request) ?txn.Kind {
+    const v = formValue(scratch, req, "kind") orelse return null;
+    if (std.mem.eql(u8, v, "network")) return .network;
+    if (std.mem.eql(u8, v, "mqtt")) return .mqtt;
+    return null;
+}
+
+/// True for the two halves of a client pair that want the same thing: both removed,
+/// or both supplied. "clear" is a value the merge understands, and anything that is
+/// not a real body (the mask, empty) means keep.
+fn sameIntent(cert: []const u8, key: []const u8) bool {
+    return std.mem.eql(u8, cert, "clear") == std.mem.eql(u8, key, "clear");
+}
+
+/// Store, remove or ignore one uploaded PEM field. Null means "nothing to report".
+fn pemField(dir: []const u8, sc: *config.Scratch, kind: config.PemKind, value: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, value, "clear")) {
+        config.dropPem(dir, sc, kind);
+        return null;
+    }
+    if (settings.keepSubmitted(value)) return null;
+    const r = config.storePem(dir, sc, kind, value);
+    if (std.mem.eql(u8, r, "stored")) return null;
+    return r;
+}
+
+fn apiTxnConfirm(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, auth_idx: ?usize, local_ip: ?[4]u8, now: u64) []const u8 {
+    const kind = kindField(scratch, req) orelse return err(scratch, 400, "missing-kind");
+    if (kind != .network) return err(scratch, 400, "no-confirmation-window");
+    const id = formValue(scratch, req, "id") orelse return err(scratch, 400, "missing-transaction-id");
+    // Everything the gate reads comes from the live connection, not the body: no
+    // field in a request can name another session or another address.
+    const idx = auth_idx orelse return err(scratch, 401, "unauthenticated");
+    const authed_ms = rt.store.slots[idx].created_ms;
+    var e = rt.engine();
+    const res = e.confirm(kind, id, authed_ms, local_ip, now);
+    if (res.allowed) {
+        // The change stays and becomes the committed configuration: adopt the
+        // hostname durably and re-issue the certificate for its new names.
+        var e2 = rt.engine();
+        if (e2.knownNetwork()) |n| {
+            const h = n.hostnameText();
+            if (h.len > 0) rt.commitHostname(h) else rt.releasePendingHostname();
+        } else rt.releasePendingHostname();
+    }
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", res.allowed);
+    j.keyStr("reason", res.reason);
+    j.keyStr("decision", res.decision.name());
+    j.key("txn");
+    txnJson(&j, res.rec, e.boot, now);
+    j.raw("}");
+    const code: u16 = switch (res.decision) {
+        .ok => 200,
+        .stale_session => 403,
+        .wrong_path => 403,
+        .wrong_id => 400,
+        .expired => 409,
+        .no_transaction => 409,
+    };
+    if (res.allowed) return json(scratch, 200, &j, .none, "");
+    return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", null);
+}
+
+fn apiTxnRevert(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    const kind = kindField(scratch, req) orelse return err(scratch, 400, "missing-kind");
+    var e = rt.engine();
+    const res = e.revert(kind, rt.actor());
+    if (res.ok and kind == .network) {
+        rt.releasePendingHostname();
+        rt.tls_dirty = true;
+    }
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", res.ok);
+    j.keyStr("reason", res.reason);
+    j.key("txn");
+    txnJson(&j, res.rec, e.boot, now);
+    j.raw("}");
+    const code: u16 = if (res.ok) 200 else if (std.mem.eql(u8, res.reason, "no-transaction") or
+        std.mem.eql(u8, res.reason, "no-previous-configuration")) 409 else 503;
+    return respond(scratch, code, "application/json", scratch.body[0..j.n], .none, "", null);
+}
+
+/// Rotate the recovery AP credential. This invalidates whatever the operator was
+/// given, so it has to be deliberate: a typed confirmation plus the current
+/// password, exactly like a factory reset. The new value goes only to the 0600
+/// state file and to a physical export; it is never in an API response.
+fn apiRecoveryRotate(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
+    const confirm = formValue(scratch, req, "confirm") orelse return err(scratch, 400, "confirmation-required");
+    if (!std.mem.eql(u8, confirm, "ROTATE")) return err(scratch, 400, "confirmation-required");
+    const pw = formValue(scratch, req, "password") orelse return err(scratch, 400, "missing-password");
+    if (!rt.verifyPassword(pw)) return err(scratch, 403, "password-incorrect");
+    // Stop the access point first: a running AP is advertising the old passphrase.
+    _ = rt.callHelper(.ap_stop);
+    const res = rt.rotateCredential();
+    var j = Json{ .buf = &scratch.body };
+    j.raw("{");
+    j.keyBool("ok", res.ok);
+    j.keyStr("reason", res.reason);
+    j.keyStr("credential_fingerprint", res.fingerprint());
+    j.keyStr("next_step", "export-recovery-bundle-over-usb");
+    j.raw("}");
+    return respond(scratch, if (res.ok) 200 else 503, "application/json", scratch.body[0..j.n], .none, "", null);
+}
+
+/// Secure factory reset over an authenticated session. The physically gated path
+/// (button witness plus USB re-enrolment) is `goheishamon re-enroll`, because a
+/// device whose owner lost their password cannot authenticate to prove it.
+fn apiReset(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
+    _ = now;
+    const confirm = formValue(scratch, req, "confirm") orelse return err(scratch, 400, "confirmation-required");
+    if (!std.mem.eql(u8, confirm, "ERASE")) return err(scratch, 400, "confirmation-required");
+    const pw = formValue(scratch, req, "password") orelse return err(scratch, 400, "missing-password");
+    if (!rt.verifyPassword(pw)) return err(scratch, 403, "password-incorrect");
+    // Stop the recovery radio before destroying its credential, so no interface is
+    // left advertising a passphrase that no longer exists.
+    _ = rt.callHelper(.ap_stop);
+    switch (rt.factoryReset(false)) {
+        .ok => return respond(scratch, 200, "application/json", "{\"ok\":true,\"reason\":\"reset\",\"reauth_required\":true}", .expire, "", null),
+        .refused => |r| return err(scratch, 403, r),
+        .failed => |r| return err(scratch, 500, r),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // tests (no socket: routing, headers, escaping, CSRF, lockout codes)
 // ---------------------------------------------------------------------------
 
 var test_scratch: Scratch = undefined;
 var test_rt: runtime.Runtime = undefined;
+var test_head: [512]u8 = undefined;
 
 /// Routing mints real session tokens, which needs the DRBG. Seeded here because
 /// the unit-test binary has no start-up path; a host without a usable
@@ -605,7 +1079,7 @@ fn setup(host: []const u8) *runtime.Runtime {
 test "pages are static, safe-headed and never echo the target" {
     if (!sessionsReady()) return;
     const rt = setup("goheishamon");
-    const rsp = handle(&test_scratch, rt, "GET /status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1_000);
+    const rsp = handle(&test_scratch, rt, "GET /status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1_000, null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, "HTTP/1.1 200") != null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, "Content-Security-Policy: default-src 'none'") != null);
     // First visit mints a session cookie; it must carry every protection flag.
@@ -615,7 +1089,7 @@ test "pages are static, safe-headed and never echo the target" {
     try std.testing.expect(std.mem.indexOf(u8, rsp, "Status") != null);
 
     const unknown = "GET /cgi-bin/x HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n";
-    const r404 = handle(&test_scratch, rt, unknown, "", 1_000);
+    const r404 = handle(&test_scratch, rt, unknown, "", 1_000, null);
     try std.testing.expect(std.mem.indexOf(u8, r404, " 404 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, r404, "cgi-bin") == null);
     try std.testing.expect(std.mem.indexOf(u8, r404, "x HTTP") == null);
@@ -624,15 +1098,15 @@ test "pages are static, safe-headed and never echo the target" {
 test "foreign or absent Host is refused before anything else" {
     if (!sessionsReady()) return;
     const rt = setup("goheishamon");
-    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", "", 1), " 421 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\n\r\n", "", 1), " 400 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1), " 200 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example/evil\r\n\r\n", "", 1), " 421 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", "", 1, null), " 421 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\n\r\n", "", 1, null), " 400 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null), " 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example/evil\r\n\r\n", "", 1, null), " 421 ") != null);
 }
 
 test "cross-origin mutation is refused" {
     const rt = setup("goheishamon");
-    const rsp = handle(&test_scratch, rt, "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n", "", 1);
+    const rsp = handle(&test_scratch, rt, "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, " 403 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, "origin-not-allowed") != null);
 }
@@ -640,18 +1114,18 @@ test "cross-origin mutation is refused" {
 test "unauthenticated status and key access is refused, login is not enrolled" {
     if (!sessionsReady()) return;
     const rt = setup("goheishamon");
-    const rsp = handle(&test_scratch, rt, "GET /api/status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    const rsp = handle(&test_scratch, rt, "GET /api/status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, " 401 ") != null);
-    const keys = handle(&test_scratch, rt, "GET /api/keys HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    const keys = handle(&test_scratch, rt, "GET /api/keys HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, keys, " 401 ") != null);
-    const cert = handle(&test_scratch, rt, "GET /api/cert HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    const cert = handle(&test_scratch, rt, "GET /api/cert HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, cert, " 401 ") != null);
-    const future = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1);
+    const future = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, future, " 501 ") != null);
 
     const body = "password=whatever-not-stored";
     const head = "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 25\r\n\r\n";
-    const login = handle(&test_scratch, rt, head, body, 1);
+    const login = handle(&test_scratch, rt, head, body, 1, null);
     try std.testing.expect(std.mem.indexOf(u8, login, "not-enrolled") != null);
     // The submitted password must never appear anywhere in the reply.
     try std.testing.expect(std.mem.indexOf(u8, login, "whatever") == null);
@@ -662,7 +1136,7 @@ test "mutations without CSRF are refused even with a plausible session" {
     const rt = setup("goheishamon");
     const head = "POST /api/password HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: ghm_session=" ++
         ("a" ** 64) ++ "\r\nContent-Length: 0\r\n\r\n";
-    const rsp = handle(&test_scratch, rt, head, "", 1);
+    const rsp = handle(&test_scratch, rt, head, "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, " 401 ") != null);
 }
 
@@ -690,6 +1164,183 @@ test "json writer escapes control characters and quotes" {
     j.raw("}");
     try std.testing.expect(!j.failed);
     try std.testing.expectEqualStrings("{\"k\":\"a\\\"b\\\\c\\nd\\u0001\"}", buf[0..j.n]);
+}
+
+// The M3 views nest objects inside objects (`"txn":{…}`), and that is the shape the
+// writer's separator rule gets wrong: `{,"k":1}` parses as nothing, so the settings
+// page would show an operator an empty panel with no error anywhere. A flat-only test
+// cannot see this, so the nested shape is built here with every key populated.
+test "a nested object is separated from its opening brace by nothing" {
+    var buf: [1024]u8 = undefined;
+    var j = Json{ .buf = &buf };
+    var rec = txn.Record{ .kind = .network, .phase = .applied };
+    @memcpy(rec.id[0..8], "deadbeef");
+    rec.id_len = 8;
+    rec.created_ms = 1_000;
+    rec.applied_ms = 1_001;
+    rec.deadline_ms = 61_001;
+    txn.setBoot(&rec, "boot-1");
+    rec.access_pinned = true;
+    rec.attempts = 2;
+    rec.previous_known_good = true;
+    rec.prev_len = 0;
+
+    j.raw("{");
+    j.key("network");
+    txnJson(&j, rec, "boot-1", 2_000);
+    j.key("mqtt");
+    txnJson(&j, null, "boot-1", 2_000);
+    j.key("effective");
+    j.raw("{");
+    j.keyStr("interface", "eth0");
+    j.keyNum("written_ms", 5);
+    j.raw("}");
+    j.key("gestures");
+    j.raw("[");
+    j.raw("{\"gesture\":\"wps-5s\"}");
+    j.raw(",");
+    j.raw("{\"gesture\":\"usb-present\"}");
+    j.raw("]");
+    j.raw("}");
+    try std.testing.expect(!j.failed);
+    try std.testing.expect(isJson(buf[0..j.n]));
+    // Explicitly, because isJson would also accept a document that merely happens to
+    // parse: no member may begin with a separator.
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..j.n], "{,") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..j.n], "[,") == null);
+}
+
+// Every response this server sends is an object, refusals included: a client that
+// parses the body to find out what went wrong must not have to special-case errors.
+test "a refusal is a JSON object, not a bare member" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const rsp = handle(&test_scratch, rt, "GET /api/network HTTP/1.1\r\nHost: goheishamon\r\n\r\n", "", 1_001, null);
+    const text = rspBody(rsp);
+    try std.testing.expect(isJson(text));
+    try std.testing.expectEqualStrings("{\"error\":\"unauthenticated\"}", text);
+}
+
+/// The M3 views are assembled by hand, so "is this JSON?" is a property worth
+/// asserting rather than trusting: a missing key or comma is exactly the kind of
+/// error that a browser notices and a log does not.
+const JsonCheck = struct {
+    t: []const u8,
+    i: usize = 0,
+
+    fn ws(self: *JsonCheck) void {
+        while (self.i < self.t.len and (self.t[self.i] == ' ' or self.t[self.i] == '\t')) self.i += 1;
+    }
+
+    fn eat(self: *JsonCheck, c: u8) bool {
+        self.ws();
+        if (self.i >= self.t.len or self.t[self.i] != c) return false;
+        self.i += 1;
+        return true;
+    }
+
+    fn string(self: *JsonCheck) bool {
+        self.ws();
+        if (!self.eat('"')) return false;
+        while (self.i < self.t.len) {
+            const ch = self.t[self.i];
+            self.i += 1;
+            if (ch == '\\') {
+                if (self.i >= self.t.len) return false;
+                self.i += 1;
+            } else if (ch == '"') return true;
+        }
+        return false;
+    }
+
+    fn scalar(self: *JsonCheck) bool {
+        self.ws();
+        const start = self.i;
+        while (self.i < self.t.len) : (self.i += 1) {
+            const ch = self.t[self.i];
+            if (ch == ',' or ch == '}' or ch == ']') break;
+        }
+        const tok = std.mem.trim(u8, self.t[start..self.i], " \t\r\n");
+        if (tok.len == 0) return false;
+        if (std.mem.eql(u8, tok, "true") or std.mem.eql(u8, tok, "false") or std.mem.eql(u8, tok, "null")) return true;
+        for (tok) |ch| {
+            if (ch != '-' and ch != '.' and ch != 'e' and ch != 'E' and !(ch >= '0' and ch <= '9')) return false;
+        }
+        return true;
+    }
+
+    fn value(self: *JsonCheck) bool {
+        self.ws();
+        if (self.i >= self.t.len) return false;
+        switch (self.t[self.i]) {
+            '{' => return self.object(),
+            '[' => return self.array(),
+            '"' => return self.string(),
+            else => return self.scalar(),
+        }
+    }
+
+    fn object(self: *JsonCheck) bool {
+        if (!self.eat('{')) return false;
+        if (self.eat('}')) return true;
+        while (true) {
+            if (!self.string()) return false;
+            if (!self.eat(':')) return false;
+            if (!self.value()) return false;
+            if (self.eat(',')) continue;
+            return self.eat('}');
+        }
+    }
+
+    fn array(self: *JsonCheck) bool {
+        if (!self.eat('[')) return false;
+        if (self.eat(']')) return true;
+        while (true) {
+            if (!self.value()) return false;
+            if (self.eat(',')) continue;
+            return self.eat(']');
+        }
+    }
+};
+
+fn isJson(text: []const u8) bool {
+    var c = JsonCheck{ .t = text };
+    if (!c.value()) return false;
+    c.ws();
+    return c.i == c.t.len;
+}
+
+/// Everything after the header block.
+fn rspBody(rsp: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, rsp, "\r\n\r\n") orelse return "";
+    return rsp[sep + 4 ..];
+}
+
+test "the settings views are valid JSON and never carry a secret" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    // Sign in is impossible here (no enrolled state), so authenticate the way the
+    // handlers do: a session that the store itself minted.
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    for ([_][]const u8{ "/api/network", "/api/mqtt", "/api/txn", "/api/recovery" }) |path| {
+        const req = std.fmt.bufPrint(
+            &test_head,
+            "GET {s} HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+            .{ path, app.session_cookie_name, tok[0..] },
+        ) catch continue;
+        const rsp = handle(&test_scratch, rt, req, "", 1_001, null);
+        if (std.mem.indexOf(u8, rsp, " 200 ") == null) {
+            std.debug.print("status for {s}: {s}\n", .{ path, rsp[0..@min(rsp.len, 40)] });
+            return error.TestUnexpectedResult;
+        }
+        const text = rspBody(rsp);
+        if (!isJson(text)) {
+            std.debug.print("not json: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+        // None of these views may name a secret, present or otherwise.
+        try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
+    }
 }
 
 test "key comment extraction is bounded" {
