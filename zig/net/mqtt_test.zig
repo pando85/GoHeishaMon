@@ -354,6 +354,33 @@ test "connect, subscribe and come online" {
     try expectEqual(mqtt.Step.idle, h.session.step);
 }
 
+test "a subscribe carrying every filter the daemon asks for still fits" {
+    // The daemon subscribes to fourteen commands plus the compatibility wildcard, each
+    // of them up to `MAX_TOPIC` bytes, in one packet. Sized from the largest publish,
+    // `tx` is too small for that, and the failure is not a truncated filter: it is
+    // `fail(.io)` in the middle of coming online, so the session retries forever and
+    // the log says I/O about a buffer bound.
+    var h = Harness{};
+    try h.attach(.{
+        .client_id = "heisha-test",
+        .keepalive_s = 60,
+        .will_topic = "Aquarea/Status",
+        .will_payload = "offline",
+    });
+    var names: [mqtt.MAX_SUBSCRIPTIONS][mqtt.MAX_TOPIC]u8 = undefined;
+    var filters: [mqtt.MAX_SUBSCRIPTIONS][]const u8 = undefined;
+    for (0..mqtt.MAX_SUBSCRIPTIONS) |i| {
+        @memset(&names[i], 'a');
+        names[i][0] = 'x';
+        filters[i] = names[i][0..];
+        try expect(h.session.subscribe(filters[i], .exactly_once));
+    }
+    try h.shakeHands(60);
+    try expectEqual(@as(u64, 1), h.session.stats.subscribes);
+    try expectEqual(@as(u64, 0), h.session.stats.reconnects);
+    try expectEqual(mqtt.Step.idle, h.session.step);
+}
+
 test "the connect packet carries the will the go client sets" {
     var h = Harness{};
     var opts = mqtt.Options{ .client_id = "heisha-test", .keepalive_s = 60 };

@@ -51,6 +51,14 @@ pub const MAX_PACKET: usize = 5 + 2 + MAX_TOPIC + MAX_PAYLOAD;
 /// Received bytes held at once: one maximum packet plus slack, so a partial
 /// read always completes rather than stalling the parser.
 pub const MAX_RX: usize = MAX_PACKET + 64;
+
+/// Outgoing buffer bound. A publish is the biggest thing the session writes
+/// one-at-a-time, but a SUBSCRIBE carries every filter in one packet: this daemon
+/// asks for fifteen of them, each with a two-byte length and up to `MAX_TOPIC`
+/// bytes, plus one return-code byte apiece. Sizing `tx` from the publish alone
+/// would make the subscribe fail and the session never come online.
+pub const MAX_TX: usize = MAX_PACKET +
+    MAX_SUBSCRIPTIONS * (2 + MAX_TOPIC + 1) + MAX_SUBSCRIPTIONS + 8;
 /// Queued publishes. When it fills, `publish` returns `error.NoRoom` and the
 /// loop retries with the next frame.
 pub const OUTBOX_LEN: usize = 48;
@@ -255,9 +263,14 @@ pub const Session = struct {
     next_packet_id: u16 = 1,
     /// Slot whose QoS 1 publish is waiting for a PUBACK.
     awaiting: ?usize = null,
+    /// Whether DISCONNECT has gone out during the goodbye hand. Sent once: a broker
+    /// that does not close the socket after it is not going to, and rewriting it
+    /// every iteration would fill the socket buffer with a packet that is already
+    /// on the wire.
+    disconnect_sent: bool = false,
 
     /// Packet being written. `tx[tx_off..tx_len]` is still owed to the socket.
-    tx: [MAX_PACKET]u8 = [_]u8{0} ** MAX_PACKET,
+    tx: [MAX_TX]u8 = [_]u8{0} ** MAX_TX,
     tx_len: usize = 0,
     tx_off: usize = 0,
     staged: Staged = .none,
@@ -322,6 +335,7 @@ pub const Session = struct {
         self.staged = .none;
         self.staged_slot = null;
         self.awaiting = null;
+        self.disconnect_sent = false;
         self.rx_len = 0;
         self.why = .none;
         self.ping_awaiting = false;
@@ -353,6 +367,19 @@ pub const Session = struct {
         self.state = .stopping;
         self.step = .draining;
         self.deadline_ms = now_ms +| FLUSH_BUDGET_MS;
+    }
+
+    /// The priority an unwritten queued message for `topic` carries, or null when
+    /// nothing for that topic is waiting. A written message is no longer the
+    /// daemon's to reorder.
+    pub fn queuedPriority(self: *const Session, topic: []const u8) ?u8 {
+        for (&self.outbox) |*slot| {
+            if (slot.phase != .queued) continue;
+            if (slot.topic_len != topic.len) continue;
+            if (!std.mem.eql(u8, slot.topic[0..topic.len], topic)) continue;
+            return slot.priority;
+        }
+        return null;
     }
 
     pub fn isOnline(self: *const Session) bool {
@@ -448,8 +475,16 @@ pub const Session = struct {
         return switch (self.state) {
             .closed => std.math.maxInt(i64),
             .backoff => self.next_retry_ms,
-            .connecting => self.deadline_ms,
-            .stopping => self.deadline_ms,
+            .connecting => self.connectWake(now_ms),
+            .stopping => blk: {
+                // The goodbye hand is a sequence too: bytes still on the socket, or
+                // queued messages the broker has not seen, must not wait for the
+                // flush budget to expire.
+                if (self.tx_len > self.tx_off or self.staged != .none or self.pending() > 0) {
+                    break :blk now_ms;
+                }
+                break :blk self.deadline_ms;
+            },
             .online => blk: {
                 var best: i64 = std.math.maxInt(i64);
                 if (self.tx_len > self.tx_off or self.pending() > 0) best = now_ms;
@@ -507,6 +542,21 @@ pub const Session = struct {
 
     /// One move of the connection sequence. Every branch either advances `step`
     /// or ends the attempt; none of them can repeat work already done.
+    /// When the connection machine can act without waiting for anything.
+    ///
+    /// One step of the handshake runs per `service` call, so a step that is ready
+    /// to write must not sit until the handshake budget: on the device that would
+    /// add a whole poll interval (3 s by default) to CONNECT and again to
+    /// SUBSCRIBE, and the availability topic would go online seconds after the
+    /// broker did.
+    fn connectWake(self: *const Session, now_ms: i64) i64 {
+        if (self.tx_len > self.tx_off or self.staged != .none) return now_ms;
+        return switch (self.step) {
+            .send_connect, .send_subscribe => now_ms,
+            else => self.deadline_ms,
+        };
+    }
+
     fn serviceStep(self: *Session, now_ms: i64) void {
         switch (self.step) {
             .dial => {
@@ -559,6 +609,17 @@ pub const Session = struct {
             self.finishStop();
             return;
         }
+        if (self.disconnect_sent) {
+            // The goodbye is on the wire. Wait for the last byte the socket may
+            // still owe, then be done: there is nothing left to flush that the
+            // broker has not already been given.
+            if (self.tx_len == self.tx_off and self.staged == .none) {
+                self.finishStop();
+                return;
+            }
+            if (now_ms >= self.deadline_ms) self.finishStop();
+            return;
+        }
         if (self.pending() > 0) {
             self.sendQueued(now_ms);
             if (self.tx_len > self.tx_off) return;
@@ -568,6 +629,7 @@ pub const Session = struct {
             return;
         }
         self.sendDisconnect(now_ms);
+        self.disconnect_sent = true;
     }
 
     fn finishStop(self: *Session) void {
@@ -1147,6 +1209,17 @@ pub const Session = struct {
     /// send it after the reconnect), and back off before trying again.
     fn fail(self: *Session, now_ms: i64, why: Reason) void {
         if (self.state == .closed) return;
+
+        if (self.state == .stopping) {
+            // Goodbye is not a connection to re-establish. Once the daemon has been
+            // asked to stop, a transport failure ends the session: the broker's last
+            // will is what announces the device, and re-dialling would hold the
+            // process open for another handshake it was told not to start.
+            self.stats.connect_failures += 1;
+            self.tp.close(self.tp.ptr);
+            self.finishStop();
+            return;
+        }
 
         if (why != .none) self.why = why;
         switch (self.state) {
