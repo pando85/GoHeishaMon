@@ -10,7 +10,7 @@
 | 15         | Output                   | Red Mid LED      |
 | 16         | Input                    | Check Button     |
 
-The v2 factory image uses a separate `procd`-supervised watcher (`/usr/bin/check_buttons.sh`), not the Zig collector, to read the buttons and drive the middle and bottom indicators. See the [README](../README.md#v2-buttons-and-leds) for the operator-facing gestures and meanings. Stock Panasonic firmware has its own button behavior.
+The v2 development factory image uses a standalone Zig watcher (`/usr/bin/goheishamon-buttons`), supervised by `procd` independently of the collector and HTTPS manager. It reads the buttons and CN-CNT GPIO10 from one debugfs snapshot and drives the middle and bottom indicators. The top LED is untouched. See the [README](../README.md#v2-buttons-and-leds) for the operator patterns; stock firmware and the published `preview1` do not use this watcher.
 
 ## LEDs
 

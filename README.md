@@ -25,15 +25,17 @@ Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button
 
 ### v2: buttons and LEDs
 
-A separate OpenWrt `procd` service runs the GPIO watcher after v2 boots. It takes one GPIO snapshot per tick, roughly once a second, and acts only once all buttons are released. Staggered releases do not turn a recognized combination into a different action; an unreadable GPIO sample cancels the gesture. This is v2 development-branch behavior, not a guide to buttons on stock Panasonic firmware or a hardware qualification result.
+The factory image runs a standalone Zig GPIO watcher under OpenWrt `procd`, independently of HTTPS and the collector. It samples roughly once a second and acts only when all buttons are released. A brief **blue flash** on a recognized long hold means **release now**, not success. An unreadable GPIO sample cancels the gesture. This describes the v2 development build, not stock firmware or the published `preview1`.
 
-| Button gesture | Intended result in the v2 development build |
+| Button gesture | Action on release |
 | --- | --- |
-| **Reset only**, 2–4 sampled ticks | Restarts the collector through its service, not the whole module. Middle LED: three yellow blinks when the restart command succeeds; red on failure. |
-| **WPS + Reset**, at least 10 ticks | Runs USB validation. Middle LED: steady green while working; three yellow blinks if nothing was applied, red on refusal/failure. Three green blinks are reserved for a successful import; valid enrollment bundles deliberately refuse in this build. |
-| **WPS only**, at least 5 ticks | Recovery AP request. No AP is available in this image (`hostapd` is absent). The intended indication is blue while attempting, then red blinks on failure. |
-| **All three**, at least 10 ticks | Side-switch request is refused (five red blinks); no flash or reboot. |
+| **Reset only**, 2–4 sampled ticks | Requests a collector restart, not a module reboot. Two green blinks acknowledge the restart command, not collector readiness. |
+| **WPS + Reset**, at least 10 ticks | Checks the USB stick. Import and network-only repair are not available in this build. |
+| **WPS only**, at least 5 ticks | Recovery AP unavailable: long red pulse, no Wi-Fi change. |
+| **All three**, at least 10 ticks | Side switching unavailable: long red pulse, no flash or reboot. |
 | **Check only** | No standalone action. |
+
+**Middle LED:** steady **amber** while working → **2 short green blinks** for success, **3 short amber blinks** if USB validation applied nothing, or **1 long red pulse** for refusal/failure. USB green is reserved for an actual import. Short blinks are 300 ms; the red pulse is 2 s. Physical colors and timing have not been verified on the board.
 
 Outside gestures, the watcher lights the middle LED white only when the collector PID file identifies a process running the installed collector executable; the manager alone does not count. White is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
 

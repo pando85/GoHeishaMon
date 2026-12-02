@@ -1,11 +1,8 @@
 #!/bin/sh /etc/rc.common
-# /etc/init.d/goheishamon-buttons — M1 supervised button handler (P4a).
+# /etc/init.d/goheishamon-buttons — v2 factory button watcher (P4a cutover).
 #
-# ENABLED via rc.d link S24goheishamon-buttons. The base image starts
-# check_buttons.sh unsupervised from rc.local (invoked at S95done, after this
-# script and after the manager init); the factory overlay removes that line,
-# and this procd-supervised service takes its place so there is exactly one
-# watcher and it gets respawned on crash.
+# ENABLED via rc.d link S24goheishamon-buttons. Replaces the legacy
+# check_buttons.sh handler with the standalone goheishamon-buttons binary.
 #
 # Boot order this script assumes:
 #   S22goheishamon    (collector, drops to goheishamon:goheishamon via SSD)
@@ -14,11 +11,16 @@
 #   S24goheishamon-buttons (this script, runs as root)
 #   S95done           (rc.local: watchdog, nextboot.sh; no button handler here)
 #
-# The button handler runs as root because it needs GPIO (/sys/class/gpio),
-# USB mount, and /tmp/gh-recovery-witness. It has no dependency on the
-# manager's identity state, and it must keep working if the manager or
-# collector is absent or has failed: that is the whole point of a physical
-# recovery path.
+# The button watcher runs as root because it needs GPIO (/sys/class/gpio) and
+# USB mount delegation. It has no dependency on the manager's identity state,
+# and it must keep working if the manager or collector is absent or has failed:
+# that is the whole point of a physical recovery path.
+#
+# v2 gesture table (no AP, no fwupdate):
+#   Reset short          → /etc/init.d/goheishamon restart
+#   WPS long             → refused (no action, no witness)
+#   WPS+Reset long       → /usr/bin/usb_recovery.sh (USB recovery)
+#   All three long       → refused (no fwupdate action)
 #
 # USB re-enrollment is gated (see usb_recovery.sh apply_bundle): this build
 # refuses to run the manager as root against a ghmmanager-owned state tree,
@@ -29,7 +31,7 @@
 USE_PROCD=1
 START=24
 
-BUTTONS=/usr/bin/check_buttons.sh
+BUTTONS=/usr/bin/goheishamon-buttons
 
 start_service() {
 	[ -x "$BUTTONS" ] || { logger -t goheishamon-buttons "ERROR: $BUTTONS missing"; return 1; }
@@ -37,7 +39,6 @@ start_service() {
 	procd_open_instance
 
 	procd_set_param command "$BUTTONS"
-	procd_set_param env GHM_COLLECTOR_PID_FILE=/var/run/goheishamon/collector.pid
 	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
 	procd_set_param stdout 1
 	procd_set_param stderr 1

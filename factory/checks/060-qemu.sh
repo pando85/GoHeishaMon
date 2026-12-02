@@ -37,6 +37,15 @@ else
 	exit 1
 fi
 
+# --- buttons --self-test: diagnostics only, no GPIO writes or scripts --------
+# The v2 buttons watcher supports --self-test for factory qualification: it prints
+# "goheishamon-buttons self-test ok" to stderr and exits 0. No GPIO writes, no
+# script invocations, no witness files. Safe under qemu-user.
+if ! qemu-mips-static -L "$QSCRATCH/rootfs" "$BUTTONS_BIN" --self-test 2>&1 | grep -q "goheishamon-buttons self-test ok"; then
+	echo "buttons --self-test did not report 'goheishamon-buttons self-test ok' under qemu"
+	exit 1
+fi
+
 # --- start-stop-daemon exec-replacement, through the image's /sbin path ------
 # The factory init scripts invoke /sbin/start-stop-daemon. This probe runs the
 # same target shape — a sysroot whose /sbin/start-stop-daemon is a relative
@@ -88,4 +97,4 @@ rm -f "$PIDF"
 	exit 1
 }
 
-echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink"
+echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, buttons self-test ok, SSD exec-replacement via /sbin symlink"

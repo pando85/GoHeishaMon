@@ -139,6 +139,7 @@ export_repo() {
 	git -C "$REPO" archive HEAD | tar -x -C "$SRC"
 	[ -f "$SRC/zig/build.zig" ] || die "HEAD does not contain zig/build.zig"
 	[ -f "$SRC/manager/build.zig" ] || die "HEAD does not contain manager/build.zig"
+	[ -f "$SRC/buttons/src/main.zig" ] || die "HEAD does not contain buttons/src/main.zig"
 	[ -d "$SRC/OS/RootFS" ] || die "HEAD does not contain OS/RootFS"
 	[ -f "$SRC/factory/overlay/etc/init.d/goheishamon" ] || die "HEAD does not contain the factory overlay"
 	# The kernel artifact is the one committed in the repository; it is copied
@@ -193,6 +194,26 @@ build_daemon() {
 		-p "$SCRATCH/daemon"
 	[ -f "$SCRATCH/daemon/bin/goheishamon-zig" ] || die "zig build produced no daemon"
 	cp "$SCRATCH/daemon/bin/goheishamon-zig" "$ART/goheishamon.raw"
+}
+
+# The buttons watcher is a standalone Zig binary compiled with zig build-exe
+# directly (no build.zig). It replaces check_buttons.sh in the v2 factory
+# image: no AP action, no fwupdate, USB delegated to usb_recovery.sh, Reset
+# delegates to /etc/init.d/goheishamon restart. Supports --self-test for
+# factory check 060 (diagnostics only, no GPIO writes, no scripts).
+build_buttons() {
+	RUN "zig build-exe: buttons watcher ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
+	mkdir -p "$SCRATCH/zg-cache-btn" "$SCRATCH/zg-local-btn"
+	cd "$SRC/buttons"
+	zig build-exe src/main.zig src/file_identity.c \
+		-lc -static \
+		-target "$FACTORY_MIPS_TARGET" \
+		-mcpu="$FACTORY_MIPS_CPU" \
+		-O ReleaseSmall \
+		--global-cache-dir "$SCRATCH/zg-cache-btn" \
+		--cache-dir "$SCRATCH/zg-local-btn" \
+		-femit-bin="$ART/goheishamon-buttons.raw"
+	[ -f "$ART/goheishamon-buttons.raw" ] || die "buttons artifact not produced"
 }
 
 # The manager build graph resolves both target and host-test libraries. Build
@@ -351,8 +372,15 @@ stage() {
 	# XZ already compresses the immutable image; ship plain ELFs without a loader.
 	cp "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
 	cp "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
-	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN"
+	cp "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
+	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN" "$STAGE/$BUTTONS_BIN"
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
+
+	# -- remove legacy check_buttons.sh from the v2 staged image. The source file
+	# in OS/RootFS/usr/bin/check_buttons.sh and the legacy stock tree are untouched;
+	# only the v2 factory image drops it. The v2 binary goheishamon-buttons replaces
+	# it at the same S24 procd service slot (checks/020 and /030 assert the removal).
+	rm -f "$STAGE/usr/bin/check_buttons.sh"
 }
 
 # --- 6. pack ---------------------------------------------------------------------
@@ -407,6 +435,7 @@ manifest() {
 	CMT=$(tree_digest "$DEPS/coreMQTT-$COREMQTT_VERSION")
 	dsha=$(sha256sum "$ART/goheishamon.raw" | cut -d' ' -f1)
 	mbt_sha=$(sha256sum "$ART/goheishamon-manager.raw" | cut -d' ' -f1)
+	btn_sha=$(sha256sum "$ART/goheishamon-buttons.raw" | cut -d' ' -f1)
 	img=$(sha256sum "$OUT/rootfs-squashfs.bin" | cut -d' ' -f1)
 	kern=$(sha256sum "$OUT/kernel.bin" | cut -d' ' -f1)
 
@@ -431,6 +460,8 @@ manifest() {
 		echo "daemon_raw_bytes=$(wc -c < "$ART/goheishamon.raw")"
 		echo "manager_raw_sha256=$mbt_sha"
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
+		echo "buttons_raw_sha256=$btn_sha"
+		echo "buttons_raw_bytes=$(wc -c < "$ART/goheishamon-buttons.raw")"
 		echo "rootfs_image_sha256=$img"
 		echo "rootfs_image_bytes=$rootfs_size"
 		echo "kernel_sha256=$kern"
@@ -450,7 +481,8 @@ manifest() {
 	(
 		cd "$OUT" &&
 			sha256sum rootfs-squashfs.bin kernel.bin \
-				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw
+				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw \
+				artifacts/goheishamon-buttons.raw
 	) > "$OUT/sha256sums.txt"
 	cp "$STAGE/etc/passwd" "$ART/staged-passwd"
 	cp "$STAGE/etc/group" "$ART/staged-group"
@@ -482,6 +514,7 @@ fi
 
 build_daemon
 build_manager
+build_buttons
 stage
 pack
 budgets

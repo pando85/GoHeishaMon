@@ -29,6 +29,9 @@ jobs:
       - name: Verify Zig version
         run: zig version
 
+      - name: Test v2 buttons and LED patterns
+        run: zig test buttons/src/main.zig buttons/src/file_identity.c -lc
+
       # Two C libraries the repo does not carry. Pinned by digest, because the
       # build's feature set is `zig/lib-config/ghm_mbedtls_config.h` applied to
       # their sources, and a moved tag would change the binary without changing

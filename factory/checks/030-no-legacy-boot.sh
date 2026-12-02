@@ -65,11 +65,16 @@ grep -q 'goheishamon-manager-start' etc/init.d/goheishamon-manager || {
 }
 
 # --- firmware side switch disabled -------------------------------------------
-# check_buttons.sh gates the all-three-buttons gesture on FIRMWARE_SIDE_SWITCH_VALIDATED=0.
-# The factory image ships the script byte-identical to the repo (check 020),
-# so this constant is present and set to 0.
-if ! grep -q 'FIRMWARE_SIDE_SWITCH_VALIDATED=0' usr/bin/check_buttons.sh; then
-	echo "FIRMWARE_SIDE_SWITCH_VALIDATED is not 0 in check_buttons.sh"
+# In v1 the gate was FIRMWARE_SIDE_SWITCH_VALIDATED=0 in check_buttons.sh. In v2
+# the goheishamon-buttons binary replaces it: the watcher contains no fwupdate
+# action and no recovery AP action. Assert the binary and init script carry no
+# fwupdate or hostapd references.
+if strings -a "$BUTTONS_BIN" | grep -qE 'fwupdate|hostapd'; then
+	echo "goheishamon-buttons binary contains fwupdate or hostapd references (v2 has no AP or side-switch action)"
+	exit 1
+fi
+if sed 's/#.*$//' etc/init.d/goheishamon-buttons | grep -qE 'fwupdate|hostapd|gh_recovery_ap'; then
+	echo "goheishamon-buttons init script references fwupdate, hostapd or recovery AP"
 	exit 1
 fi
 
@@ -106,4 +111,4 @@ for marker in 'GoHeishaMonConfig.new' 'GoHeishaMonPassword.new' '/root/pass.sh';
 	fi
 done
 
-echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers, manager/buttons enabled via rc.d"
+echo "no HTTP startup, no fwupdate/AP in buttons binary, config pins present, no Go poller markers, manager/buttons enabled via rc.d"

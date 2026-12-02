@@ -401,12 +401,12 @@ active_text etc/rc.local | grep -q 'device_identity.sh' && { echo "rc.local stil
 [ ! -e etc/gh/identity ] || { echo "the image ships etc/gh/identity; the boot path must create it"; exit 1; }
 [ ! -e etc/gh/manager ] || { echo "the image ships etc/gh/manager; the boot path must create it"; exit 1; }
 
-# The button service needs only check_buttons.sh: no collector, no manager, no
+# The button service needs only goheishamon-buttons: no collector, no manager, no
 # identity. That is the point of a physical recovery path.
 active_text etc/init.d/goheishamon-buttons | grep -q 'procd_set_param command "\$BUTTONS"' || {
-	echo "the button service does not run the button handler directly"; exit 1; }
-if active_text etc/init.d/goheishamon-buttons | grep -qE '/usr/bin/goheishamon|/etc/gh/identity|/etc/gh/manager|goheishamon-manager-start'; then
-	echo "the button service now depends on the collector or the manager"
+	echo "the button service does not run the button watcher binary"; exit 1; }
+if active_text etc/init.d/goheishamon-buttons | grep -qE '/usr/bin/goheishamon([^-]|$)|/usr/bin/check_buttons|/etc/gh/identity|/etc/gh/manager|goheishamon-manager-start'; then
+	echo "the button service now depends on the collector, the legacy script, or the manager"
 	exit 1
 fi
 

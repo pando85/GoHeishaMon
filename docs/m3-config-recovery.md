@@ -435,6 +435,9 @@ port, waits for enrolment, and refuses both passwords it used to know.
 
 ## 9. LED and gesture map
 
+This table records the M3 shell handler. For the standalone Zig watcher and its newer
+LED patterns, see the [v2 operator table](../README.md#v2-buttons-and-leds).
+
 Colours below are the ones `check_buttons.sh` produces on **CZ-TAW1B**, where the
 GPIO→channel mapping was measured in M1. The mapping for **CZ-TAW1** (non-B) is
 unverified — same script, different board revision; see the hardware gates table in

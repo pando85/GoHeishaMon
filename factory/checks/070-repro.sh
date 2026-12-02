@@ -17,7 +17,7 @@ FACTORY_OUT="$OUT2" FACTORY_SCRATCH="$SCRATCH2" sh "$REPO/factory/build.sh" >/de
 
 # --- compare artifacts -------------------------------------------------------
 for f in rootfs-squashfs.bin kernel.bin \
-	artifacts/goheishamon.raw artifacts/goheishamon-manager.raw; do
+	artifacts/goheishamon.raw artifacts/goheishamon-manager.raw artifacts/goheishamon-buttons.raw; do
 	a=$(sha256sum "$OUT/$f" | cut -d' ' -f1)
 	b=$(sha256sum "$OUT2/$f" | cut -d' ' -f1)
 	if [ "$a" != "$b" ]; then

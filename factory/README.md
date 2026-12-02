@@ -22,7 +22,7 @@ artifacts), and unsigned (no signing keys, no deployment path).
 The image ships:
 - The Zig collector daemon at `/usr/bin/goheishamon` (canonical name, plain static ELF)
 - The manager binary at `/usr/bin/goheishamon-manager` (plain static ELF, enabled via S23 rc.d link)
-- The button handler at `/usr/bin/check_buttons.sh` (enabled via S24 rc.d link)
+- The button handler at `/usr/bin/goheishamon-buttons` (v2 standalone binary, enabled via S24 rc.d link)
 - Pinned factory configuration (Readonly=true, EnableCommand=false, no credentials)
 - Locked root password, key-only SSH (no shared default credentials)
 - Vendor HTTP disabled at boot (uhttpd rc.d link removed)
@@ -36,6 +36,7 @@ The image does **not** ship:
 - Any shared default credentials or password hashes
 - Any embedded TLS material (manager generates its own on first boot)
 - Any unsupervised button handler (legacy rc.local entry removed, replaced by procd-supervised service)
+- The legacy `check_buttons.sh` script (replaced by the `goheishamon-buttons` binary in v2)
 
 ## Boot permission model
 
@@ -51,7 +52,7 @@ the service from starting, rather than silently falling back to a weaker posture
 | Collector (`goheishamon`) | 422:422 | none | `goheishamon:goheishamon` | Reads config, talks serial+MQTT; no filesystem writes beyond its PID file |
 | Manager helper | 0 + egid 421 | none (initgroups rebuilds from /etc/group) | `root:ghmsock` via SSD | Runs privileged scripts (settings, reset, AP); gated by SO_PEERCRED on the Unix socket |
 | Manager serve | 423:423 | ghmsock (421) | `ghmmanager:ghmmanager` via `goheishamon-manager-start` | Network-facing HTTPS; reads identity and state, talks to helper over the socket. Started through the wrapper so the identity is in place before it binds |
-| Button handler | 0 | n/a | root | GPIO, USB mount, witness writes; physical recovery path that must work when nothing else does |
+| Button handler | 0 | n/a | root | GPIO, USB mount delegation; physical recovery path that must work when nothing else does |
 
 ### Filesystem ownership
 
@@ -71,7 +72,7 @@ use them. Nothing on the boot path ever changes ownership afterwards.
 | `/etc/gh/manager/known-*` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
 | `/var/run/goheishamon-manager/` | `root:ghmsock` | 0750 | manager init script (every boot, tmpfs) | helper, serve |
 | `/var/run/goheishamon-manager/helper.sock` | `root:ghmsock` | 0660 | helper (bind, egid=ghmsock) | serve (member of ghmsock) |
-| `/tmp/gh-recovery-witness` | root | 0644 | check_buttons.sh, usb_recovery.sh | manager serve |
+| `/tmp/gh-recovery-witness` | root | 0644 | usb_recovery.sh (on gated USB recovery path) | manager serve |
 
 ### Identity: created by the reader, not by root
 
@@ -159,8 +160,8 @@ an internal rc.d walk. `/etc/init.d/done` is `START=95`; its `boot()` runs
    then registers two procd instances: the helper (`root:ghmsock`) and serve
    (`ghmmanager:ghmmanager`, through the startup wrapper that generates the identity
    first).
-3. **S24goheishamon-buttons** — the button handler, as root, supervised, respawned. It
-   needs only `check_buttons.sh`: no collector, no manager, no identity. A dead
+3. **S24goheishamon-buttons** — the button watcher binary, as root, supervised, respawned. It
+   needs only `/usr/bin/goheishamon-buttons`: no collector, no manager, no identity. A dead
    collector still leaves a physical way in.
 4. **S95done** — runs `/etc/rc.local`, then sets the LEDs.
 
@@ -176,9 +177,9 @@ against `OS/RootFS`), so nothing here demonstrates that the platform reaches the
 links. Check 090 proves the launcher's logic and the packaged wiring; the rc.d
 invocation is a board question and is listed under integration blockers.
 
-The button handler can run independently of the manager and collector: it writes
-witnesses to tmpfs and calls recovery scripts directly, so a failed collector or
-manager does not prevent physical recovery.
+The button watcher can run independently of the manager and collector: it calls
+recovery scripts directly, so a failed collector or manager does not prevent
+physical recovery.
 
 ## Usage
 
@@ -223,6 +224,7 @@ so ignored or untracked files cannot leak into the image.
   artifacts/
     goheishamon.raw           collector ELF, identical to the one in rootfs
     goheishamon-manager.raw   manager ELF, identical to the one in rootfs
+    goheishamon-buttons.raw   button watcher ELF, identical to the one in rootfs
 ```
 
 See `manifest.env` for exact current size and nominal partition headroom.
@@ -237,12 +239,12 @@ lines total; `FACTORY_NEG=0` skips the negative suite):
 
 | Check | What it proves |
 | --- | --- |
-| 010-mips-elf | Both extracted binaries match the raw static big-endian MIPS32r2/O32 soft-float ELF artifacts; no Go markers |
-| 020-tree | Canonical paths exist (including the startup wrapper), single service, vendor HTTP disabled, recovery scripts and factory overlay files byte-identical to HEAD, init-script command targets resolve inside the image, neither private leaf ships in the image, all files root-owned |
-| 030-no-legacy-boot | No HTTP startup, side switch disabled, config pins present, no Go poller markers, no second watcher and no root-side identity in rc.local |
+| 010-mips-elf | All three extracted binaries match the raw static big-endian MIPS32r2/O32 soft-float ELF artifacts; no Go markers |
+| 020-tree | Canonical paths exist (including the startup wrapper and buttons binary), single service, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts and factory overlay files byte-identical to HEAD, init-script command targets resolve inside the image, neither private leaf ships in the image, all files root-owned |
+| 030-no-legacy-boot | No HTTP startup, no fwupdate/AP in buttons binary, config pins present, no Go poller markers, no second watcher and no root-side identity in rc.local |
 | 040-credentials | No secrets: root locked, no banned hash, no embedded keys/certs, no MQTT credentials |
 | 050-size | Flash budget: image fits within nominal partitions, overlay unmeasured |
-| 060-qemu | Daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink |
+| 060-qemu | Daemon startup, manager entropy-probe, helper refusal, buttons "self-test ok", SSD exec-replacement via /sbin symlink |
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
 | 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
 | 090-boot-wiring | Executes the staged launcher under the image's own BusyBox ash: leaf checks refuse, identity precedes serve, retry is bounded, gate closes USB, rc.d order and ids hold, every tool the path invokes exists |
@@ -294,7 +296,7 @@ that was broken. A check nobody has seen fail is not evidence.
    the factory config pins Readonly=true and EnableCommand=false.
 
 6. **The boot wiring is correct, and it was executed rather than read.** The manager
-   and the button handler are enabled as `S23goheishamon-manager` and
+   and the button watcher are enabled as `S23goheishamon-manager` and
    `S24goheishamon-buttons`; `/etc/init.d/done` (S95) is what runs `/etc/rc.local`,
    so rc.local is the last thing on the path, not the first. rc.local starts no
    button watcher. The manager's serve instance is started through
@@ -311,12 +313,14 @@ that was broken. A check nobody has seen fail is not evidence.
    guarantees one at a time on a throwaway copy and requires check 090 to fail
    naming the property it broke.
 
-7. **The recovery scripts ship from the repository at HEAD.** The six recovery
-   scripts (check_buttons.sh, usb_recovery.sh, gh_factory_reset.sh,
-   gh_settings.sh, gh_recovery_ap.sh, device_identity.sh) ship with the
+7. **The recovery scripts ship from the repository at HEAD.** The five recovery
+   scripts (usb_recovery.sh, gh_factory_reset.sh, gh_settings.sh,
+   gh_recovery_ap.sh, device_identity.sh) ship with the
    same sha256 as the repository at the built commit, and so do the five files the
    factory overlay owns (rc.local, the three init scripts, the startup wrapper). The
-   image's boot path is the repository's boot path, with no third copy.
+   image's boot path is the repository's boot path, with no third copy. The legacy
+   `check_buttons.sh` is removed from the v2 image; the `goheishamon-buttons` binary
+   replaces it.
 
 8. **The binaries are functional under qemu-user.** The daemon starts,
    logs the entropy gate opening, retries the serial port, and does not
@@ -419,13 +423,14 @@ about whether the designed behavior matches the hardware's actual behavior.
    entropy at cold boot (before the network is up) and that the TLS
    handshake succeeds without blocking.
 
-4. **Persistent recovery.** The recovery scripts (check_buttons.sh,
-   usb_recovery.sh, gh_factory_reset.sh, gh_settings.sh,
-   gh_recovery_ap.sh, device_identity.sh) are byte-identical to the
-   repository at #28, but the board must confirm that the GPIO/LED
-   gestures work, the USB stick is enumerated within the probe bound
-   (USB_PROBE_TRIES=8 × USB_PROBE_DELAY=1), and the factory reset
-   actually reverts the device to a known-good state.
+4. **Persistent recovery.** The recovery scripts (usb_recovery.sh,
+   gh_factory_reset.sh, gh_settings.sh, gh_recovery_ap.sh, device_identity.sh)
+   are byte-identical to the repository at #28, but the board must confirm that
+   the GPIO/LED gestures work, the USB stick is enumerated within the probe bound
+   (USB_PROBE_TRIES=8 × USB_PROBE_DELAY=1), and the factory reset actually reverts
+   the device to a known-good state. The v2 `goheishamon-buttons` binary replaces
+   the legacy `check_buttons.sh` and its gesture recognition on the board is a
+   board-only measurement.
 
 5. **Recovery AP.** hostapd is not in the image (OS/RootFS/usr/sbin/ has
    udhcpd and wpa_supplicant, not hostapd). The recovery AP gesture is
@@ -498,16 +503,16 @@ docs/m3-config-recovery.md §14 and are not resolved by this PR.
 
 ```
 factory/
-  build.sh                  orchestrator: preflight, export, extract, build, stage, pack, manifest
+  build.sh                  orchestrator: preflight, export, extract, build (daemon, manager, buttons via zig build-exe -femit-bin), stage, pack, manifest
   qualify.sh                qualification suite driver
   factory.env               single source of truth: identities, paths, modes, boot tools, budgets, versions, digests
   checks/
-    010-mips-elf.sh         binary provenance
-    020-tree.sh             extracted tree invariants + startup wrapper + init-script command resolution + rc.d links
-    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, one watcher, no root-side identity in rc.local
+    010-mips-elf.sh         binary provenance (all three: daemon, manager, buttons)
+    020-tree.sh             extracted tree invariants + startup wrapper + init-script command resolution + rc.d links + legacy check_buttons.sh removed
+    030-no-legacy-boot.sh   no Go/vendor HTTP startup, no fwupdate/AP in buttons binary, config pins, one watcher, no root-side identity in rc.local
     040-credentials.sh      no secrets
     050-size.sh             flash budget
-    060-qemu.sh             qemu-user probes (via /sbin symlink layout)
+    060-qemu.sh             qemu-user probes (daemon, manager, buttons "self-test ok", via /sbin symlink layout)
     070-repro.sh            reproducibility
     080-inputs.sh           input model acceptance (archive-only, digest-verified, HEAD-only)
     090-boot-wiring.sh      executes the staged launcher and init functions under the image's own ash
@@ -518,7 +523,7 @@ factory/
       init.d/
         goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
         goheishamon-manager creates and verifies the private leaves, registers helper (root:ghmsock) and serve (ghmmanager)
-        goheishamon-buttons button handler (S24, runs as root, needs no collector and no identity)
+        goheishamon-buttons button watcher service (S24, runs /usr/bin/goheishamon-buttons as root, no collector or identity dependency)
       config/
         goheishamon.toml    factory defaults (pinned)
         dropbear            key-only SSH
@@ -533,8 +538,8 @@ factory/
 The factory image is derived from OS/RootFS at commit ede90b9 (#28 merged).
 The changes are:
 
-- **Added:** goheishamon (Zig daemon) and goheishamon-manager (both plain ELFs),
-  goheishamon-manager init script (enabled via S23 rc.d link),
+- **Added:** goheishamon (Zig daemon), goheishamon-manager, and goheishamon-buttons
+  (all plain ELFs), goheishamon-manager init script (enabled via S23 rc.d link),
   goheishamon-manager-start (serve's launcher, run as `ghmmanager`, creates the
   device identity before the daemon binds), goheishamon-buttons init script
   (enabled via S24 rc.d link), factory config, locked shadow, service identities
@@ -542,7 +547,8 @@ The changes are:
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear
   (would re-enable PasswordAuth on first boot), legacy unsupervised button
-  handler from rc.local. Neither private directory under /etc/gh ships in the image;
+  handler from rc.local, legacy check_buttons.sh (replaced by goheishamon-buttons
+  binary). Neither private directory under /etc/gh ships in the image;
   the boot path creates them.
 - **Replaced:** init.d/goheishamon (Zig daemon with privilege drop via SSD at /sbin/start-stop-daemon),
   config/goheishamon.toml (factory defaults, pinned), config/dropbear
@@ -550,13 +556,15 @@ The changes are:
   device_identity.sh call, both of which S95done ran after the manager had started).
 - **Derived:** passwd, group, shadow (appended service identities, locked root).
 
-The M1–M3 recovery scripts (check_buttons.sh, usb_recovery.sh,
-gh_factory_reset.sh, gh_settings.sh, gh_recovery_ap.sh, device_identity.sh)
-ship byte-identical to the repository at the built commit. `usb_recovery.sh`
-is the one this branch edits: the ownership fixup the previous revision added
-after enrollment is removed, and in its place `apply_bundle` refuses to import
-while the privilege gate stands. The bundle validation, the witness check and
-the destructive confirmation are unchanged.
+The M1–M3 recovery scripts (usb_recovery.sh, gh_factory_reset.sh,
+gh_settings.sh, gh_recovery_ap.sh, device_identity.sh) ship byte-identical
+to the repository at the built commit. The legacy `check_buttons.sh` is removed
+from the v2 image (replaced by the `goheishamon-buttons` binary); its source in
+`OS/RootFS` is untouched. `usb_recovery.sh` is the one this branch edits: the
+ownership fixup the previous revision added after enrollment is removed, and in
+its place `apply_bundle` refuses to import while the privilege gate stands. The
+bundle validation, the witness check and the destructive confirmation are
+unchanged.
 
 ## What is not changed
 
@@ -564,7 +572,9 @@ The factory image does not edit:
 - The legacy Makefile install target (out of scope)
 - The Go daemon's source (replaced, not edited)
 - The manager's source or tests (PR #27 still in flight)
-- The recovery scripts, apart from the `usb_recovery.sh` gate above
+- The recovery scripts, apart from the `usb_recovery.sh` gate above. The legacy
+  `check_buttons.sh` source in `OS/RootFS` is untouched; the v2 image drops it
+  in favour of the `goheishamon-buttons` binary.
 - The CI files (out of scope)
 - `device_identity.sh`. Its hardcoded `/etc/gh/identity` and 0700 are exactly what
   the boot path prepares for it, so the wrapper calls it unmodified; it runs as

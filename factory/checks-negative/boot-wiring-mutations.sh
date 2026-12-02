@@ -124,6 +124,19 @@ case_run "rc.local: duplicate button watcher" \
 	'logger "Start watchdog"
 (/usr/bin/check_buttons.sh > /dev/null 2>&1) &'
 
+# The watcher must stay independent: pointing it at the collector binary (or the
+# legacy script) breaks the physical-recovery guarantee that buttons work when
+# the collector is dead.
+case_run "buttons: watcher points at collector" \
+	"depends on the collector" etc/init.d/goheishamon-buttons \
+	'BUTTONS=/usr/bin/goheishamon-buttons' \
+	'BUTTONS=/usr/bin/goheishamon'
+
+case_run "buttons: watcher points at legacy script" \
+	"depends on the collector" etc/init.d/goheishamon-buttons \
+	'BUTTONS=/usr/bin/goheishamon-buttons' \
+	'BUTTONS=/usr/bin/check_buttons.sh'
+
 case_run "init: START no longer 23" \
 	"the manager is not START=23" etc/init.d/goheishamon-manager \
 	'START=23' 'START=25'

@@ -12,6 +12,7 @@ cd "$QSCRATCH/rootfs"
 for f in \
 	"$DAEMON_BIN" \
 	"$MANAGER_BIN" \
+	"$BUTTONS_BIN" \
 	"$MANAGER_START" \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
@@ -56,6 +57,12 @@ target=$(readlink etc/rc.d/S24goheishamon-buttons 2>/dev/null)
 [ ! -f usr/bin/goheishamon-zig ] || { echo "usr/bin/goheishamon-zig is present (must not ship)"; exit 1; }
 [ ! -f etc/init.d/goheishamon-zig ] || { echo "etc/init.d/goheishamon-zig is present (must not ship)"; exit 1; }
 
+# --- legacy check_buttons.sh removed from v2 image ---------------------------
+# The v2 factory image replaces check_buttons.sh with the goheishamon-buttons
+# binary. The source in OS/RootFS and the legacy stock tree are untouched; only
+# the v2 image drops it.
+[ ! -f usr/bin/check_buttons.sh ] || { echo "usr/bin/check_buttons.sh is present (removed in v2; replaced by goheishamon-buttons)"; exit 1; }
+
 # --- vendor HTTP disabled at boot --------------------------------------------
 [ ! -f etc/rc.d/S50uhttpd ] || { echo "S50uhttpd is still enabled at boot"; exit 1; }
 [ ! -f etc/uci-defaults/dropbear ] || { echo "uci-defaults/dropbear still present (would re-enable PasswordAuth)"; exit 1; }
@@ -70,7 +77,6 @@ size=$(wc -c < etc/gh/nextboot.sh)
 # bytes), not the working tree, so a worktime edit cannot anchor the check to
 # itself. A future edit changes the commit, and this check catches drift.
 for f in \
-	usr/bin/check_buttons.sh \
 	usr/bin/usb_recovery.sh \
 	usr/bin/gh_factory_reset.sh \
 	usr/bin/gh_settings.sh \
@@ -181,4 +187,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths, boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths (including goheishamon-buttons), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"
