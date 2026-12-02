@@ -49,22 +49,25 @@ fi
 
 printf '## %s\n\n' "$version"
 
-count=0
 # --no-merges drops merge commits (their subjects duplicate the branch commits).
 # --reverse lists oldest first so the changelog reads chronologically.
-git log --no-merges --reverse --format='%s' "$range" | while IFS= read -r subj; do
-    [ -n "$subj" ] || continue
-    # Strip a conventional-commit prefix like "fix(release): " or "feat!: ".
-    clean=$(printf '%s' "$subj" | sed -E 's/^[a-zA-Z]+(\([^)]*\))?!?:[[:space:]]*//')
-    [ -n "$clean" ] || clean="$subj"
-    # Capitalize the first character to match the existing CHANGELOG style.
-    first=$(printf '%s' "$clean" | cut -c1 | tr '[:lower:]' '[:upper:]')
-    rest=$(printf '%s' "$clean" | cut -c2-)
-    printf -- '- %s%s\n' "$first" "$rest"
-    count=$((count + 1))
-done
+# Skip release bookkeeping: the auto-tag "docs: changelog ..." commits and their
+# reverts are meta-noise, not user-facing changes.
+subjects=$(git log --no-merges --reverse --format='%s' "$range" \
+    | grep -vE '^docs: changelog and release notes for v|^Revert "docs: changelog and release notes for v' \
+    || true)
 
-# The while-loop runs in a subshell (pipe), so re-check emptiness here.
-if [ -z "$(git log --no-merges --format='%s' "$range")" ]; then
+if [ -z "$subjects" ]; then
     printf -- '- No code changes since %s\n' "${since:-the beginning}"
+else
+    printf '%s\n' "$subjects" | while IFS= read -r subj; do
+        [ -n "$subj" ] || continue
+        # Strip a conventional-commit prefix like "fix(release): " or "feat!: ".
+        clean=$(printf '%s' "$subj" | sed -E 's/^[a-zA-Z]+(\([^)]*\))?!?:[[:space:]]*//')
+        [ -n "$clean" ] || clean="$subj"
+        # Capitalize the first character to match the existing CHANGELOG style.
+        first=$(printf '%s' "$clean" | cut -c1 | tr '[:lower:]' '[:upper:]')
+        rest=$(printf '%s' "$clean" | cut -c2-)
+        printf -- '- %s%s\n' "$first" "$rest"
+    done
 fi
