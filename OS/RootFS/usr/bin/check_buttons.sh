@@ -7,7 +7,7 @@
 #
 #   Gesture              | Hold   | Action
 #   ---------------------+--------+-------------------------------------------
-#   Reset short          | <1s    | Supervisor restart (/etc/init.d/goheishamon restart)
+#   Reset short          | 2–4 ticks | Supervisor restart (/etc/init.d/goheishamon restart)
 #   WPS long             | >=5s   | Recovery AP (M3): witness + gh_recovery_ap.sh
 #   WPS+Reset long       | >=10s  | USB recovery (mount + validate); the LED answers
 #                        |        | "did the device change?" — green only for an import,
@@ -25,9 +25,9 @@
 #   Check (gpio16): press=lo
 #
 # LED mapping (measured):
-#   gpio2  = red channel
+#   gpio2  = blue channel
 #   gpio13 = green channel
-#   gpio15 = blue channel
+#   gpio15 = red channel
 #   gpio3  = CNCNT link indicator
 #
 # Durations are provisional constants pending board validation.
@@ -70,23 +70,30 @@ FIRMWARE_SIDE_SWITCH_VALIDATED=0
 
 # --- GPIO helpers -----------------------------------------------------------
 
+GPIO_DEBUG_PATH=/sys/kernel/debug/gpio
+
 read_gpio_state() {
     # Read GPIO state from debugfs. Returns "hi", "lo", or "unknown".
     _gpio_num=$1
     _press_polarity=$2  # "hi" or "lo"
-    _raw=$(awk -v gpio="gpio-${_gpio_num} " '$0 ~ gpio {print $5}' /sys/kernel/debug/gpio 2>/dev/null)
+    _raw=$(awk -v gpio="gpio-${_gpio_num} " '$0 ~ gpio {print $5}' "$GPIO_DEBUG_PATH" 2>/dev/null)
     case "$_raw" in
         hi|lo) printf '%s' "$_raw" ;;
         *)     printf 'unknown' ;;
     esac
 }
 
-is_pressed() {
-    # Returns 0 (true) if the button is pressed according to its polarity.
-    _gpio=$1
-    _polarity=$2
-    _state=$(read_gpio_state "$_gpio" "$_polarity")
-    [ "$_state" = "$_polarity" ]
+read_buttons() {
+    # One snapshot per tick, instead of three separate debugfs reads.
+    awk '
+        $0 ~ /gpio-0 /  { reset = $5 }
+        $0 ~ /gpio-1 /  { wps = $5 }
+        $0 ~ /gpio-16 / { check = $5 }
+        function bit(level, pressed) {
+            return level == pressed ? "1" : (level == "hi" || level == "lo" ? "0" : "?")
+        }
+        END { printf "%s%s%s", bit(reset,"hi"), bit(wps,"hi"), bit(check,"lo") }
+    ' "$GPIO_DEBUG_PATH" 2>/dev/null
 }
 
 # --- LED helpers ------------------------------------------------------------
@@ -109,7 +116,7 @@ led_white() {
 }
 
 led_yellow() {
-    # Green + Blue = yellow (supervisor restart active)
+    # Green + red = yellow (restart or USB validation-only)
     echo low > /sys/class/gpio/gpio2/direction 2>/dev/null
     echo high > /sys/class/gpio/gpio13/direction 2>/dev/null
     echo high > /sys/class/gpio/gpio15/direction 2>/dev/null
@@ -156,13 +163,18 @@ led_blink() {
 # The state machine tracks button press durations and recognizes gestures.
 # States: idle, buttons_down, acting
 #
-# This logic is extracted into a testable form in
-# tests/gesture_state_machine_test.sh for host-side unit testing.
+# tests/gesture_state_machine_test.sh feeds samples into these same functions.
 
-# Track how long each button has been held (in ticks)
+# Track consecutive pressed ticks and latch the highest recognized gesture.
 reset_ticks=0
 wps_ticks=0
 check_ticks=0
+gesture_armed=0
+gesture_seen_other=0
+gesture_seen_combo=0
+gesture_seen_check=0
+gesture_latched=
+gesture_event=
 
 # CNCNT link GPIO
 CNCNT_GPIO=10
@@ -186,78 +198,70 @@ init_gpios() {
     done
 }
 
-# Read all button states and update tick counters
-sample_buttons() {
-    # Reset: gpio0, press=hi
-    if is_pressed 0 hi; then
-        reset_ticks=$((reset_ticks + 1))
-    else
-        reset_ticks=0
-    fi
-
-    # WPS: gpio1, press=hi
-    if is_pressed 1 hi; then
-        wps_ticks=$((wps_ticks + 1))
-    else
-        wps_ticks=0
-    fi
-
-    # Check: gpio16, press=lo
-    if is_pressed 16 lo; then
-        check_ticks=$((check_ticks + 1))
-    else
-        check_ticks=0
-    fi
+# Feed one complete sample into the gesture logic. GPIO read errors are not
+# releases. Require a clean idle sample at startup and after an invalid read.
+button_tick() {
+    gesture_event=
+    case "$1" in
+        000)
+            if [ "$gesture_armed" -eq 1 ]; then
+                gesture_event=$gesture_latched
+                if [ -z "$gesture_event" ] && [ "$gesture_seen_other" -eq 0 ] &&
+                    [ "$reset_ticks" -ge "$DEBOUNCE_TICKS" ] && [ "$reset_ticks" -lt "$WPS_LONG_TICKS" ]; then
+                    gesture_event=supervisor_restart
+                fi
+            fi
+            gesture_armed=1
+            ;;
+        001|010|011|100|101|110|111)
+            [ "$gesture_armed" -eq 1 ] || return 0
+            reset_pressed=${1%??}
+            wps_pressed=${1#?}; wps_pressed=${wps_pressed%?}
+            check_pressed=${1#??}
+            # Remember overlaps even if release is staggered. A combo must not
+            # turn into a short Reset, nor WPS alone when a combo falls apart.
+            if [ "$wps_pressed$check_pressed" != 00 ]; then gesture_seen_other=1; fi
+            if [ "$reset_pressed$check_pressed" != 00 ]; then
+                gesture_seen_combo=1
+                if [ "$gesture_latched" = recovery_ap ]; then gesture_latched=; fi
+            fi
+            reset_ticks=$(( (reset_ticks + 1) * reset_pressed ))
+            wps_ticks=$(( (wps_ticks + 1) * wps_pressed ))
+            check_ticks=$(( (check_ticks + 1) * check_pressed ))
+            if [ "$check_ticks" -ge "$DEBOUNCE_TICKS" ]; then
+                gesture_seen_check=1
+                if [ "$gesture_latched" = usb_recovery ]; then gesture_latched=; fi
+            fi
+            recognize_gesture
+            case "$_recognized:$gesture_latched" in
+                side_switch:*|usb_recovery:|recovery_ap:) gesture_latched=$_recognized ;;
+            esac
+            return 0
+            ;;
+        *) gesture_armed=0 ;;
+    esac
+    reset_ticks=0
+    wps_ticks=0
+    check_ticks=0
+    gesture_seen_other=0
+    gesture_seen_combo=0
+    gesture_latched=
 }
 
-# Determine which gesture (if any) is recognized.
-# Returns gesture name via stdout. Empty = no gesture yet.
-# Priority: all-three > WPS+Reset > WPS-long > Reset-short
-# Combinations take priority. No shorter destructive action during longer hold.
+# Priority: all-three > WPS+Reset > WPS-long. Reset-short is decided on release.
 recognize_gesture() {
-    # All three held >= COMBO_LONG_TICKS => firmware side switch
-    if [ "$reset_ticks" -ge "$COMBO_LONG_TICKS" ] && \
-       [ "$wps_ticks" -ge "$COMBO_LONG_TICKS" ] && \
+    _recognized=
+    if [ "$reset_ticks" -ge "$COMBO_LONG_TICKS" ] &&
+       [ "$wps_ticks" -ge "$COMBO_LONG_TICKS" ] &&
        [ "$check_ticks" -ge "$COMBO_LONG_TICKS" ]; then
-        printf 'side_switch'
-        return
+        _recognized=side_switch
+    elif [ "$reset_ticks" -ge "$COMBO_LONG_TICKS" ] &&
+         [ "$wps_ticks" -ge "$COMBO_LONG_TICKS" ] &&
+         [ "$gesture_seen_check" -eq 0 ]; then
+        _recognized=usb_recovery
+    elif [ "$wps_ticks" -ge "$WPS_LONG_TICKS" ] && [ "$gesture_seen_combo" -eq 0 ]; then
+        _recognized=recovery_ap
     fi
-
-    # WPS+Reset held >= COMBO_LONG_TICKS (Check not pressed) => USB recovery
-    if [ "$reset_ticks" -ge "$COMBO_LONG_TICKS" ] && \
-       [ "$wps_ticks" -ge "$COMBO_LONG_TICKS" ] && \
-       [ "$check_ticks" -lt "$DEBOUNCE_TICKS" ]; then
-        printf 'usb_recovery'
-        return
-    fi
-
-    # WPS alone held >= WPS_LONG_TICKS => recovery AP (placeholder)
-    if [ "$wps_ticks" -ge "$WPS_LONG_TICKS" ] && \
-       [ "$reset_ticks" -lt "$DEBOUNCE_TICKS" ] && \
-       [ "$check_ticks" -lt "$DEBOUNCE_TICKS" ]; then
-        printf 'recovery_ap'
-        return
-    fi
-
-    # No gesture recognized yet while buttons are down
-    printf ''
-}
-
-# Check if all buttons have been released
-all_released() {
-    [ "$reset_ticks" -lt "$DEBOUNCE_TICKS" ] && \
-    [ "$wps_ticks" -lt "$DEBOUNCE_TICKS" ] && \
-    [ "$check_ticks" -lt "$DEBOUNCE_TICKS" ]
-}
-
-# Check if Reset was a short press (pressed then released quickly)
-reset_was_short() {
-    # Reset was pressed for at least DEBOUNCE_TICKS but less than WPS_LONG_TICKS,
-    # and the others were not pressed. We detect this on release.
-    [ "$_prev_reset_ticks" -ge "$DEBOUNCE_TICKS" ] && \
-    [ "$_prev_reset_ticks" -lt "$WPS_LONG_TICKS" ] && \
-    [ "$_prev_wps_ticks" -lt "$DEBOUNCE_TICKS" ] && \
-    [ "$_prev_check_ticks" -lt "$DEBOUNCE_TICKS" ]
 }
 
 # --- Actions ----------------------------------------------------------------
@@ -479,8 +483,28 @@ update_cncnt_led() {
 
 # --- Daemon status LED ------------------------------------------------------
 
+collector_present() {
+    if [ -z "${GHM_COLLECTOR_PID_FILE:-}" ]; then
+        # Legacy Go service, which does not write a collector PID file.
+        pgrep -f '/usr/bin/goheishamon' >/dev/null 2>&1
+        return $?
+    fi
+    pidfile_matches_executable "$GHM_COLLECTOR_PID_FILE" /usr/bin/goheishamon
+}
+
+pidfile_matches_executable() {
+    IFS= read -r _collector_pid 2>/dev/null < "$1" || return 1
+    case "$_collector_pid" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    # The factory supervisor records the PID before exec. Match the executable
+    # inode, not command-line text (which also matched the manager). This is
+    # process presence only, never evidence of readiness or successful OTA.
+    [ "/proc/$_collector_pid/exe" -ef "$2" ]
+}
+
 update_daemon_led() {
-    if pgrep -f '/usr/bin/goheishamon' >/dev/null 2>&1; then
+    if collector_present; then
         led_white
     else
         led_off
@@ -496,47 +520,20 @@ update_daemon_led() {
 main_loop() {
     init_gpios
 
-    # Previous tick values for release detection
-    _prev_reset_ticks=0
-    _prev_wps_ticks=0
-    _prev_check_ticks=0
-    _last_gesture=""
-
     logger -t check_buttons "M1 button handler started"
 
     while true; do
-        sample_buttons
+        _buttons=$(read_buttons) || _buttons=
+        button_tick "$_buttons"
+        case "$gesture_event" in
+            side_switch) action_side_switch ;;
+            usb_recovery) action_usb_recovery ;;
+            recovery_ap) action_recovery_ap ;;
+            supervisor_restart) action_supervisor_restart ;;
+        esac
 
-        # Detect gesture while buttons are held
-        _current_gesture=$(recognize_gesture)
-
-        # On button release: act on the recognized gesture
-        if all_released; then
-            if [ -n "$_last_gesture" ]; then
-                case "$_last_gesture" in
-                    side_switch)  action_side_switch ;;
-                    usb_recovery) action_usb_recovery ;;
-                    recovery_ap)  action_recovery_ap ;;
-                    *)            ;; # unknown, ignore
-                esac
-                _last_gesture=""
-            elif reset_was_short; then
-                action_supervisor_restart
-            fi
-        else
-            # Buttons are down — track the highest-priority gesture seen
-            if [ -n "$_current_gesture" ]; then
-                _last_gesture="$_current_gesture"
-            fi
-        fi
-
-        # Save previous tick counts for release detection
-        _prev_reset_ticks=$reset_ticks
-        _prev_wps_ticks=$wps_ticks
-        _prev_check_ticks=$check_ticks
-
-        # Update status indicators only when no gesture is active
-        if all_released && [ -z "$_last_gesture" ]; then
+        # Update status indicators only when all buttons are confirmed released.
+        if [ "$_buttons" = 000 ]; then
             update_daemon_led
             update_cncnt_led
         fi

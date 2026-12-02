@@ -1,9 +1,7 @@
 #!/bin/sh
 # gesture_state_machine_test.sh — Host-side unit tests for the gesture logic
 #
-# Tests the gesture recognition state machine extracted from check_buttons.sh.
-# Runs on the development host (no GPIO needed). Uses awk to simulate the
-# state machine logic with synthetic button-press sequences.
+# Feeds simulated GPIO samples to the actual handler, without touching GPIO.
 #
 # Usage: sh tests/gesture_state_machine_test.sh
 # Exit 0 on success, non-zero on failure.
@@ -47,88 +45,18 @@ assert_contains() {
     esac
 }
 
-# --- Gesture state machine (awk) -------------------------------------------
-#
-# This awk program implements the same gesture recognition logic as
-# check_buttons.sh, but takes a sequence of button states as input and
-# outputs the recognized gesture. This is the testable extraction.
-#
-# Input format: one line per tick, "reset wps check" where each is 0 or 1.
-# Output: the gesture name recognized on release, or "none".
+# Source without running main_loop. Each subshell gets independent state.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=/dev/null
+. "$ROOT/OS/RootFS/usr/bin/check_buttons.sh"
 
-GESTURE_AWK='
-BEGIN {
-    DEBOUNCE_TICKS = 2
-    WPS_LONG_TICKS = 5
-    COMBO_LONG_TICKS = 10
-    RESET_SHORT_MAX_TICKS = 1
-
-    reset_ticks = 0
-    wps_ticks = 0
-    check_ticks = 0
-    last_gesture = ""
-    prev_reset_ticks = 0
-    prev_wps_ticks = 0
-    prev_check_ticks = 0
-}
-
-function recognize() {
-    # All three >= COMBO_LONG_TICKS => side_switch
-    if (reset_ticks >= COMBO_LONG_TICKS && wps_ticks >= COMBO_LONG_TICKS && check_ticks >= COMBO_LONG_TICKS)
-        return "side_switch"
-
-    # WPS+Reset >= COMBO_LONG_TICKS, Check not pressed => usb_recovery
-    if (reset_ticks >= COMBO_LONG_TICKS && wps_ticks >= COMBO_LONG_TICKS && check_ticks < DEBOUNCE_TICKS)
-        return "usb_recovery"
-
-    # WPS alone >= WPS_LONG_TICKS => recovery_ap
-    if (wps_ticks >= WPS_LONG_TICKS && reset_ticks < DEBOUNCE_TICKS && check_ticks < DEBOUNCE_TICKS)
-        return "recovery_ap"
-
-    return ""
-}
-
-function all_released() {
-    return (reset_ticks < DEBOUNCE_TICKS && wps_ticks < DEBOUNCE_TICKS && check_ticks < DEBOUNCE_TICKS)
-}
-
-function reset_was_short() {
-    return (prev_reset_ticks >= DEBOUNCE_TICKS && prev_reset_ticks < WPS_LONG_TICKS && prev_wps_ticks < DEBOUNCE_TICKS && prev_check_ticks < DEBOUNCE_TICKS)
-}
-
-{
-    r = $1; w = $2; c = $3
-
-    if (r == 1) reset_ticks++; else reset_ticks = 0
-    if (w == 1) wps_ticks++; else wps_ticks = 0
-    if (c == 1) check_ticks++; else check_ticks = 0
-
-    gesture = recognize()
-
-    if (all_released()) {
-        if (last_gesture != "") {
-            print last_gesture
-            last_gesture = ""
-        } else if (reset_was_short()) {
-            print "supervisor_restart"
-        }
-    } else {
-        if (gesture != "") {
-            last_gesture = gesture
-        }
-    }
-
-    prev_reset_ticks = reset_ticks
-    prev_wps_ticks = wps_ticks
-    prev_check_ticks = check_ticks
-}
-'
-
-# Run a button sequence through the state machine and return the output
-run_sequence() {
-    _input=$1
-    printf '%s\n' "$_input" | awk "$GESTURE_AWK"
-}
+run_sequence() (
+    button_tick 000
+    printf '%s\n' "$1" | while IFS=' ' read -r r w c; do
+        button_tick "$r$w$c"
+        if [ -n "$gesture_event" ]; then printf '%s\n' "$gesture_event"; fi
+    done
+)
 
 # Helper: generate N ticks of a button state
 # Args: reset wps check count
@@ -219,6 +147,72 @@ printf '\nTest 12: WPS+Reset below threshold => none\n'
 _seq=$(gen_ticks 1 1 0 5; gen_ticks 0 0 0 1)
 _result=$(run_sequence "$_seq")
 assert_eq "WPS+Reset below threshold" "" "$_result"
+
+# A staggered release must not replace the recognized all-three with USB.
+_seq=$(gen_ticks 1 1 1 11; gen_ticks 1 1 0 2; gen_ticks 0 0 0 1)
+assert_eq "all-three stays latched when Check is released first" "side_switch" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 1 1 0 11; gen_ticks 0 1 0 2; gen_ticks 0 0 0 1)
+assert_eq "USB stays latched when Reset is released first" "usb_recovery" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 1 1 0 11; gen_ticks 1 1 1 3; gen_ticks 1 1 0 2; gen_ticks 0 0 0 1)
+assert_eq "adding Check cancels USB unless all-three reaches its threshold" "" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 1 1 0 6; gen_ticks 0 1 0 6; gen_ticks 0 0 0 1)
+assert_eq "incomplete USB does not turn into WPS alone" "" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 0 1 0 6; gen_ticks 1 1 0 2; gen_ticks 0 0 0 1)
+assert_eq "adding Reset cancels lone WPS before USB threshold" "" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 1 1 0 2; gen_ticks 1 0 0 2; gen_ticks 0 0 0 1)
+assert_eq "incomplete USB does not turn into short Reset" "" "$(run_sequence "$_seq")"
+
+_seq=$(gen_ticks 1 1 0 11; printf '? ? ?\n'; gen_ticks 1 1 0 11; gen_ticks 0 0 0 1)
+assert_eq "invalid GPIO sample cancels a held gesture" "" "$(run_sequence "$_seq")"
+
+_result=$(
+    for _i in 1 2 3 4 5 6 7 8 9 10 11; do button_tick 110; done
+    button_tick 000
+    printf '%s' "$gesture_event"
+)
+assert_eq "buttons held at startup do not trigger recovery" "" "$_result"
+
+_result=$(
+    button_tick 000
+    button_tick 110
+    button_tick 110
+    button_tick 0?0
+    button_tick 000
+    button_tick 100
+    button_tick 100
+    button_tick 000
+    printf '%s' "$gesture_event"
+)
+assert_eq "valid idle sample re-arms after GPIO error" "supervisor_restart" "$_result"
+
+_result=$(
+    export GPIO_DEBUG_PATH=/dev/stdin
+    printf '%s\n' 'gpio-0 ( Reset ) hi' 'gpio-1 ( WPS ) lo' 'gpio-16 ( Check ) lo' | read_buttons
+)
+assert_eq "GPIO snapshot honors mixed button polarities" "101" "$_result"
+
+_result=$(
+    export GPIO_DEBUG_PATH=/dev/stdin
+    printf '%s\n' 'gpio-0 ( Reset ) lo' 'gpio-1 ( WPS ) lo' | read_buttons
+)
+assert_eq "missing Check GPIO is unknown, not released" "00?" "$_result"
+
+_result=$(
+    pidfile=$(mktemp "${TMPDIR:-/tmp}/ghm-button-pid.XXXXXX")
+    trap 'rm -f "$pidfile"' EXIT
+    printf '%s\n' "$$" >"$pidfile"
+    if pidfile_matches_executable "$pidfile" "/proc/$$/exe"; then printf 'present '; fi
+    if ! pidfile_matches_executable "$pidfile" /dev/null; then printf 'wrong-exe-rejected '; fi
+    printf '%s\n' invalid >"$pidfile"
+    if ! pidfile_matches_executable "$pidfile" "/proc/$$/exe"; then printf 'bad-pid-rejected '; fi
+    if ! pidfile_matches_executable "$pidfile.absent" "/proc/$$/exe"; then printf 'missing-pid-rejected'; fi
+)
+assert_eq "presence LED checks PID and executable" "present wrong-exe-rejected bad-pid-rejected missing-pid-rejected" "$_result"
 
 # --- Summary ----------------------------------------------------------------
 

@@ -10,6 +10,8 @@
 | 15         | Output                   | Red Mid LED      |
 | 16         | Input                    | Check Button     |
 
+The v2 factory image uses a separate `procd`-supervised watcher (`/usr/bin/check_buttons.sh`), not the Zig collector, to read the buttons and drive the middle and bottom indicators. See the [README](../README.md#v2-buttons-and-leds) for the operator-facing gestures and meanings. Stock Panasonic firmware has its own button behavior.
+
 ## LEDs
 
 ### white

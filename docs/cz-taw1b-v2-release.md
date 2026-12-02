@@ -23,20 +23,21 @@ For **standalone OTA**, the collector was **857,140 B plain vs. 215,444 B packed
 
 ## 2. Factory install and Wi-Fi recovery: operator flows
 
-These are the target instructions for an installable release, not commands to run against the preview. Stock Panasonic and existing GoHeishaMon installations need separately documented entry points into the same known-side flash procedure. Do not copy the legacy installer commands or guess the side.
+These are the target instructions for an installable release, not commands to run against the preview. The primary install starts with **stock Panasonic firmware on a CZ-TAW1B**. There is no prerequisite to install GoHeishaMon 1.x. Do not copy legacy installer commands, assume the stock firmware accepts the new image over USB, or guess the target slot.
 
-**Factory install (once):**
+**Fresh install from stock Panasonic (once):**
 
 ```text
-Confirm CZ-TAW1B and starting firmware → verify release files
-  → Existing Go installation? Back up compatible settings off-device
-  → Prepare FAT32 media and a private, locally generated setup bundle
-  → Flash only the identified GoHeishaMon side; preserve Panasonic and calibration
+Confirm stock Panasonic on CZ-TAW1B → verify model-scoped release files
+  → Use the qualified stock entry point to identify the v2 target slot
+  → Install v2 there, preserving a bootable Panasonic slot and calibration
   → Boot → provision the owner and network physically → open trusted HTTPS
   → Verify network and MQTT/Home Assistant → keep the recovery instructions
 ```
 
-The initial flash recreates the writable overlay: it does not preserve settings automatically. Restore compatible Wi-Fi, MQTT/TLS, and Home Assistant identifiers from the backup; never copy legacy root passwords or `OSCommand`. The installation guide must give exact filenames, USB layout, button sequence for each entry point, LED indications, expected waits, and the stop/rollback step. First setup must establish browser trust from material verified locally; use the router's DHCP lease to find the unit if needed, not as proof of identity. After this one flash, routine signed collector updates should not replace configuration.
+The stock entry point is not yet qualified. Before publishing installable assets, document exact files, media layout, any stock install gesture, LED indications, expected waits, and when to stop or roll back. The stock install gesture, if supported, is separate from the v2 USB recovery gesture. Do not assume stock Wi-Fi carries over. Establish browser trust from locally verified material; DHCP leases help find the device but do not prove its identity.
+
+**Already running GoHeishaMon 1.x?** Follow a separate migration guide when available. Back up compatible Wi-Fi, MQTT/TLS, and Home Assistant settings off-device before the one-time flash recreates the overlay. Restore compatible settings, not legacy root passwords or `OSCommand`. Routine signed v2 collector updates are designed not to replace settings.
 
 **Wi-Fi recovery (no flash, no reset):**
 

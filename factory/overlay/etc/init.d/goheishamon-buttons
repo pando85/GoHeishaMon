@@ -37,6 +37,7 @@ start_service() {
 	procd_open_instance
 
 	procd_set_param command "$BUTTONS"
+	procd_set_param env GHM_COLLECTOR_PID_FILE=/var/run/goheishamon/collector.pid
 	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
 	procd_set_param stdout 1
 	procd_set_param stderr 1

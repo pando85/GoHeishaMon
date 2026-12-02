@@ -12,11 +12,12 @@ Aquarea Cloud.
 
 ### v2: factory installation and routine updates
 
-These are the planned workflows, not install commands for the preview:
+**Start with a stock Panasonic CZ-TAW1B. You do not need to install GoHeishaMon 1.x first.** These are the planned workflows, not install commands for the preview:
 
 | Task | Operator flow |
 | --- | --- |
-| **First installation** | Verify the CZ-TAW1B model and release files → back up existing settings off-device → flash only the identified GoHeishaMon side → set up the owner and network physically → open the trusted HTTPS manager → verify MQTT/Home Assistant. The one-time flash recreates the writable settings partition. Restore compatible settings from backup and leave the Panasonic side intact. |
+| **Fresh install from Panasonic firmware** | Verify the CZ-TAW1B model and release files → use the documented stock-firmware procedure to install v2 into the identified target slot, leaving a bootable Panasonic slot and calibration intact → use the physical setup bundle to enroll and connect → open trusted HTTPS and verify MQTT/Home Assistant. Stock Wi-Fi is not assumed to transfer. **The stock-to-v2 procedure is not yet qualified.** |
+| **Migrating an existing 1.x device** | Separate path: back up settings off-device, use the qualified migration procedure when available, then restore compatible settings. The one-time flash recreates the writable settings partition. |
 | **Later collector update** | In the HTTPS manager, open **Updates** → upload the signed manifest, detached signature and matching collector binary → approve activation → check the final result. This replaces only the app and is designed to preserve Wi-Fi, MQTT, credentials and device identity. A failed trial must return to a verified app. This path is not yet qualified. |
 | **Wi-Fi changed** | If HTTPS still works, use **Network → Apply**, reconnect at the new address and confirm. Without confirmation the manager attempts to restore prior verified settings. If you're already offline, check DHCP leases or temporarily restore the old Wi-Fi if practical. **USB network-only repair is planned, not implemented.** A Wi-Fi change should not require wiping credentials or reflashing. |
 
@@ -24,9 +25,9 @@ Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button
 
 ### v2: buttons and LEDs
 
-A separate OpenWrt `procd` service runs the GPIO watcher once the modified side boots. The Zig collector does not own the buttons. The watcher samples about once per second and acts on release; the thresholds and physical patterns below describe the code, not a hardware qualification result.
+A separate OpenWrt `procd` service runs the GPIO watcher after v2 boots. It takes one GPIO snapshot per tick, roughly once a second, and acts only once all buttons are released. Staggered releases do not turn a recognized combination into a different action; an unreadable GPIO sample cancels the gesture. This is v2 development-branch behavior, not a guide to buttons on stock Panasonic firmware or a hardware qualification result.
 
-| Button gesture | Intended result in the preview build |
+| Button gesture | Intended result in the v2 development build |
 | --- | --- |
 | **Reset only**, 2–4 sampled ticks | Restarts the collector through its service, not the whole module. Middle LED: three yellow blinks when the restart command succeeds; red on failure. |
 | **WPS + Reset**, at least 10 ticks | Runs USB validation. Middle LED: steady green while working; three yellow blinks if nothing was applied, red on refusal/failure. Three green blinks are reserved for a successful import; valid enrollment bundles deliberately refuse in this build. |
@@ -34,7 +35,7 @@ A separate OpenWrt `procd` service runs the GPIO watcher once the modified side 
 | **All three**, at least 10 ticks | Side-switch request is refused (five red blinks); no flash or reboot. |
 | **Check only** | No standalone action. |
 
-Outside gestures, the watcher sets the middle LED to white when its process check matches; this is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
+Outside gestures, the watcher lights the middle LED white only when the collector PID file identifies a process running the installed collector executable; the manager alone does not count. White is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
 
 ## Legacy Go firmware reference (1.x only)
 
