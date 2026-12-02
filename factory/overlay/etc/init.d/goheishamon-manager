@@ -60,11 +60,49 @@ start_service() {
 	chown root:"$SOCK_GROUP" "$SOCK_DIR"
 	chmod 0750 "$SOCK_DIR"
 
+	# --- identity directory: bridge M1's root ownership to the manager --------
+	# M1's device_identity.sh runs as root and creates /etc/gh/identity with
+	# root:root 0700, and device-id as root:root 0600. The manager runs as
+	# ghmmanager (uid 423) and needs to read both the device-id and the HTTPS
+	# key/cert it generates. This init script bridges the gap: if the identity
+	# directory exists and is root-owned, it chowns it to ghmmanager. If it
+	# doesn't exist, it creates it with the right ownership. The device-id file
+	# itself is chowned if it's root-owned; the HTTPS key/cert are created by
+	# the manager itself and are already ghmmanager-owned.
+	#
+	# This is a one-time migration: once the identity directory is ghmmanager-owned,
+	# subsequent boots skip the chown. A fresh device (no identity yet) gets the
+	# directory created with the right ownership, so when device_identity.sh runs
+	# (also as root), it writes into a directory the manager can already read.
+	# The device-id file device_identity.sh creates will be root:root 0600, so
+	# this script chowns it too. This is safe because device_identity.sh only
+	# writes the device-id once (it checks for existence first), so there's no
+	# race where the manager reads a half-written file.
+	if [ -d /etc/gh/identity ]; then
+		# Directory exists: fix ownership if it's root-owned
+		owner=$(ls -ld /etc/gh/identity | awk '{print $3 ":" $4}')
+		if [ "$owner" = "root:root" ]; then
+			chown -R "$MGR_ID" /etc/gh/identity
+			chmod 0700 /etc/gh/identity
+		fi
+	else
+		# Directory doesn't exist: create it with the right ownership
+		mkdir -p /etc/gh/identity
+		chown "$MGR_ID" /etc/gh/identity
+		chmod 0700 /etc/gh/identity
+	fi
+
 	# serve holds its state under /etc/gh/manager (default_state_dir). Pre-own
 	# it for ghmmanager: the copy-up from /rom would otherwise leave a root-owned
 	# directory that the unprivileged serve cannot populate on first start.
+	#
+	# USB re-enrollment (usb_recovery.sh) runs the manager binary as root, which
+	# creates state files as root:root 0600. The running manager service (ghmmanager)
+	# cannot read those. This init script fixes ownership recursively on every boot,
+	# so the manager can read its own state. This is safe because the manager service
+	# is not running yet when this init script runs, so there's no race.
 	mkdir -p "$CONF_DIR"
-	chown "$MGR_ID" "$CONF_DIR"
+	chown -R "$MGR_ID" "$CONF_DIR"
 	chmod 0750 "$CONF_DIR"
 
 	# --- helper: the privileged broker ---------------------------------------

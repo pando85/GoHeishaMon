@@ -237,6 +237,7 @@ EOF
 		"mbedcrypto:mbedtls_ecp_gen_key" \
 		"mbedx509:mbedtls_x509write_crt_pem" \
 		"mbedx509:mbedtls_x509write_crt_set_subject_alternative_name" \
+		"mbedx509:mbedtls_x509_time_gmtime" \
 		"mbedtls:mbedtls_ssl_handshake"; do
 		lib=${pair%%:*}
 		sym=${pair#*:}
@@ -252,6 +253,7 @@ EOF
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSmall \
+		-Dmbedtls-dir="$DEPS/mbedtls-$MBEDTLS_VERSION" \
 		-Dmbedtls-build="$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager" \
 		--global-cache-dir "$SCRATCH/zg-cache-mgr" --cache-dir "$SCRATCH/zg-local-mgr" \
 		-p "$SCRATCH/manager"
@@ -332,7 +334,8 @@ stage() {
 	# -- overlay files
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-manager"
-	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager"
+	cp "$SRC/factory/overlay/etc/init.d/goheishamon-buttons" "$STAGE/etc/init.d/goheishamon-buttons"
+	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-buttons"
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)

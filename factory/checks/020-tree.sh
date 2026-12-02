@@ -14,6 +14,7 @@ for f in \
 	"$MANAGER_BIN" \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
+	"$BUTTONS_INIT" \
 	etc/config/goheishamon.toml \
 	etc/config/dropbear \
 	etc/passwd \
@@ -96,7 +97,7 @@ resolve_in_image() {
 # /usr/bin|/usr/sbin token the command arguments consume (--settings-script
 # and friends).
 missing=0
-for init in "$DAEMON_INIT" "$MANAGER_INIT"; do
+for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT"; do
 	[ -f "$init" ] || { echo "missing $init"; missing=1; continue; }
 	body=$(sed 's/#.*$//' "$init")
 	targets=$(printf '%s\n' "$body" |

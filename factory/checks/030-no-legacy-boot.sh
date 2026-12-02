@@ -21,6 +21,21 @@ if ls etc/rc.d/S*telnet 2>/dev/null | grep -q .; then
 	exit 1
 fi
 
+# --- manager and buttons are packaged but not enabled ------------------------
+# The manager and button handler init scripts are staged (build.sh overlay), but
+# there are no rc.d links for them. Enablement is a board-validated step. The
+# collector (S22goheishamon) has an rc.d link and starts at boot; the manager
+# (START=23) and buttons (START=24) do not. This check ensures a future change
+# doesn't accidentally enable them.
+if ls etc/rc.d/S*goheishamon-manager 2>/dev/null | grep -q .; then
+	echo "goheishamon-manager is enabled at boot (must be packaged but not enabled)"
+	exit 1
+fi
+if ls etc/rc.d/S*goheishamon-buttons 2>/dev/null | grep -q .; then
+	echo "goheishamon-buttons is enabled at boot (must be packaged but not enabled)"
+	exit 1
+fi
+
 # --- firmware side switch disabled -------------------------------------------
 # check_buttons.sh gates the all-three-buttons gesture on FIRMWARE_SIDE_SWITCH_VALIDATED=0.
 # The factory image ships the script byte-identical to the repo (check 020),

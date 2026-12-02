@@ -16,6 +16,7 @@ artifacts), and unsigned (no signing keys, no deployment path).
 The image ships:
 - The Zig collector daemon at `/usr/bin/goheishamon` (canonical name, packed)
 - The manager binary at `/usr/bin/goheishamon-manager` (packed, not enabled)
+- The button handler at `/usr/bin/check_buttons.sh` (packaged as a service, not enabled)
 - Pinned factory configuration (Readonly=true, EnableCommand=false, no credentials)
 - Locked root password, key-only SSH (no shared default credentials)
 - Vendor HTTP disabled at boot (uhttpd rc.d link removed)
@@ -28,6 +29,92 @@ The image does **not** ship:
 - Any shared default credentials or password hashes
 - Any embedded TLS material (manager generates its own on first boot)
 - Any enabled manager service (packaged but not enabled at boot)
+- Any enabled button handler service (packaged but not enabled at boot)
+
+## Boot permission model
+
+The factory image's boot services follow a strict privilege separation model. Every
+service runs at the minimum privilege it needs, and every file it reads or writes
+has an owner that matches. The model is fail-closed: a permission error prevents
+the service from starting, rather than silently falling back to a weaker posture.
+
+### Service identities
+
+| Service | uid:gid | Supplementary | Runs as | Why |
+| --- | --- | --- | --- | --- |
+| Collector (`goheishamon`) | 422:422 | none | `goheishamon:goheishamon` | Reads config, talks serial+MQTT; no filesystem writes beyond its PID file |
+| Manager helper | 0 + egid 421 | none (initgroups rebuilds from /etc/group) | `root:ghmsock` via SSD | Runs privileged scripts (settings, reset, AP); gated by SO_PEERCRED on the Unix socket |
+| Manager serve | 423:423 | ghmsock (421) | `ghmmanager:ghmmanager` | Network-facing HTTPS; reads identity and state, talks to helper over the socket |
+| Button handler | 0 | n/a | root | GPIO, USB mount, witness writes; physical recovery path that must work when nothing else does |
+
+### Filesystem ownership
+
+| Path | Owner | Mode | Who writes | Who reads |
+| --- | --- | --- | --- | --- |
+| `/etc/gh/identity/` | `ghmmanager:ghmmanager` | 0700 | device_identity.sh (root, bridged by manager init), identity.zig (manager) | manager serve |
+| `/etc/gh/identity/device-id` | `ghmmanager:ghmmanager` | 0600 | device_identity.sh (root) | manager serve |
+| `/etc/gh/identity/https-key.pem` | `ghmmanager:ghmmanager` | 0600 | identity.zig (manager) | manager serve |
+| `/etc/gh/identity/https-cert.pem` | `ghmmanager:ghmmanager` | 0600 | identity.zig (manager) | manager serve (also exported to USB as public) |
+| `/etc/gh/manager/` | `ghmmanager:ghmmanager` | 0750 | manager serve | manager serve |
+| `/etc/gh/manager/state` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
+| `/etc/gh/manager/known-*` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
+| `/var/run/goheishamon/` | `root:ghmsock` | 0750 | manager init script (every boot, tmpfs) | helper, serve |
+| `/var/run/goheishamon/helper.sock` | `root:ghmsock` | 0660 | helper (bind, egid=ghmsock) | serve (member of ghmsock) |
+| `/tmp/gh-recovery-witness` | root | 0644 | check_buttons.sh, usb_recovery.sh | manager serve |
+
+### Identity directory bridge
+
+M1's `device_identity.sh` runs as root and creates `/etc/gh/identity` with
+root:root 0700 and `device-id` with root:root 0600. The manager runs as
+`ghmmanager` (uid 423) and needs to read both the device-id and the HTTPS
+key/cert. The manager init script bridges this gap:
+
+1. If `/etc/gh/identity` exists and is root-owned, the init script chowns it
+   (recursively) to `ghmmanager:ghmmanager`.
+2. If it doesn't exist, the init script creates it with `ghmmanager` ownership,
+   so `device_identity.sh` writes into a directory the manager can already read.
+3. The state directory `/etc/gh/manager` is chowned recursively on every boot,
+   because USB re-enrollment (`usb_recovery.sh`) runs the manager binary as root,
+   which creates state files as root:root 0600.
+
+This is a one-time migration for existing devices, and a no-op for fresh ones.
+The init script runs before the manager service starts, so there is no race.
+
+### USB re-enrollment ownership
+
+`usb_recovery.sh` runs as root and invokes `$MANAGER_BIN re-enroll` directly.
+The manager writes state files (known-network, known-mqtt, rollback, etc.) as
+root. The next boot's manager init script chowns `/etc/gh/manager` recursively
+to `ghmmanager`, so the running manager can read its own state. The identity
+directory is chowned the same way, in case a future re-enrollment path writes
+there.
+
+### Helper socket
+
+The helper binds its Unix socket at `/var/run/goheishamon/helper.sock`. The
+directory is created 0750 root:ghmsock by the init script before the helper
+starts. The helper runs via `start-stop-daemon -c root:ghmsock`, so its egid at
+bind() time is ghmsock. `manager/src/sys.zig`'s `listenUnix()` chmods the socket
+0660 but never chowns it, so the socket inode's group is the binding process'
+egid: root:ghmsock 0660. Reachability requires membership in ghmsock — `serve`
+has it (factory.env: `ghmsock:x:421:ghmmanager`), the collector (422, no
+supplementary groups) does not.
+
+SO_PEERCRED is the real check: `--allow-uid 423` only, so even a ghmsock member
+running as a different uid is refused. `--require-exe` pins the peer to the same
+binary.
+
+### What is not enabled at boot
+
+The manager and button handler are packaged but not enabled. There are no rc.d
+links for `goheishamon-manager` or `goheishamon-buttons` in the factory image.
+Enablement is a board-validated step. The collector (`goheishamon`, START=22)
+has an rc.d link (S22goheishamon) and starts at boot; the manager (START=23) and
+buttons (START=24) do not.
+
+The button handler can run independently of the manager and collector: it writes
+witnesses to tmpfs and calls recovery scripts directly, so a failed collector or
+absent manager does not prevent physical recovery.
 
 ## Usage
 
@@ -145,12 +232,13 @@ archive-derived digests.
    and the power-loss resilience are all unmeasured. These are board-only
    measurements.
 
-2. **The manager is not enabled at boot.** The manager binary is packaged
-   and the init script is shipped, but there is no rc.d link. The manager
-   cannot run without board validation of the identity directory ownership
-   (M1's device_identity.sh writes /etc/gh/identity as root:root 0600;
-   the manager runs as ghmmanager uid 423 and cannot read it). This is an
-   integration blocker documented in docs/m3-config-recovery.md §14.1.
+2. **The manager and button handler are not enabled at boot.** The init
+   scripts are packaged and the binaries are shipped, but there are no rc.d
+   links. Enablement requires board validation of the identity directory
+   ownership bridge (the manager init script chowns `/etc/gh/identity` from
+   root to ghmmanager on every boot; the board must confirm this works
+   correctly with the actual JFFS2 overlay and the actual device_identity.sh
+   execution order). This is a wiring item, not a code change.
 
 3. **The helper socket permission model is designed but not board-validated.**
    The socket lives under /var/run/goheishamon (tmpfs), owned root:ghmsock
@@ -201,24 +289,24 @@ about whether the designed behavior matches the hardware's actual behavior.
    3.14 kernel, and that the helper socket's group ownership (inherited
    from the helper's egid at bind time) lands correctly.
 
-2. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
+2. **Identity directory bridge.** The manager init script chowns
+   `/etc/gh/identity` from root to ghmmanager on every boot. The board must
+   confirm this works correctly with the actual JFFS2 overlay, the actual
+   device_identity.sh execution order, and the actual USB re-enrollment
+   flow (which runs the manager as root and creates state files as root).
+
+3. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
    but the board must confirm that /dev/urandom provides sufficient
    entropy at cold boot (before the network is up) and that the TLS
    handshake succeeds without blocking.
 
-3. **Persistent recovery.** The recovery scripts (check_buttons.sh,
+4. **Persistent recovery.** The recovery scripts (check_buttons.sh,
    usb_recovery.sh, gh_factory_reset.sh, gh_settings.sh,
    gh_recovery_ap.sh, device_identity.sh) are byte-identical to the
    repository at #28, but the board must confirm that the GPIO/LED
    gestures work, the USB stick is enumerated within the probe bound
    (USB_PROBE_TRIES=8 × USB_PROBE_DELAY=1), and the factory reset
    actually reverts the device to a known-good state.
-
-4. **Credential permissions.** The manager runs as ghmmanager (uid 423),
-   but M1's device_identity.sh writes /etc/gh/identity as root:root
-   0600. The manager cannot read it. The board must confirm whether this
-   is a blocker (the manager needs the identity to function) or whether
-   the identity directory should be owned by ghmmanager.
 
 5. **Recovery AP.** hostapd is not in the image (OS/RootFS/usr/sbin/ has
    udhcpd and wpa_supplicant, not hostapd). The recovery AP gesture is
@@ -240,11 +328,13 @@ about whether the designed behavior matches the hardware's actual behavior.
 The following are documented in docs/m3-config-recovery.md §14 and are not
 resolved by this PR:
 
-1. **The manager and helper are not enabled at boot.** The init script is
-   packaged but not linked into rc.d. Enabling requires board validation
-   of the identity directory ownership (M1's device_identity.sh writes
-   /etc/gh/identity as root:root 0600; the manager runs as ghmmanager uid
-   423 and cannot read it). This is a wiring item, not a code change.
+1. **The manager and button handler are not enabled at boot.** The init
+   scripts are packaged but not linked into rc.d. Enabling requires board
+   validation of the identity directory ownership bridge (the manager init
+   script chowns `/etc/gh/identity` from root to ghmmanager on every boot;
+   the board must confirm this works with the actual JFFS2 overlay and the
+   actual device_identity.sh execution order). This is a wiring item, not
+   a code change.
 
 2. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
@@ -271,7 +361,7 @@ factory/
   checks/
     010-mips-elf.sh         binary provenance
     020-tree.sh             extracted tree invariants + init-script command resolution
-    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins
+    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, manager/buttons not enabled
     040-credentials.sh      no secrets
     050-size.sh             flash budget
     060-qemu.sh             qemu-user probes (via /sbin symlink layout)
@@ -281,7 +371,8 @@ factory/
     etc/
       init.d/
         goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
-        goheishamon-manager manager + helper (packaged, not enabled)
+        goheishamon-manager manager + helper (packaged, not enabled; bridges identity dir ownership)
+        goheishamon-buttons button handler (packaged, not enabled; runs as root, independent of collector)
       config/
         goheishamon.toml    factory defaults (pinned)
         dropbear            key-only SSH
@@ -294,8 +385,9 @@ The factory image is derived from OS/RootFS at commit ede90b9 (#28 merged).
 The changes are:
 
 - **Added:** goheishamon (Zig daemon, packed), goheishamon-manager (packed),
-  goheishamon-manager init script, factory config, locked shadow, service
-  identities (goheishamon uid 422, ghmmanager uid 423, ghmsock gid 421).
+  goheishamon-manager init script, goheishamon-buttons init script, factory
+  config, locked shadow, service identities (goheishamon uid 422, ghmmanager
+  uid 423, ghmsock gid 421).
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear
   (would re-enable PasswordAuth on first boot).
