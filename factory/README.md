@@ -3,9 +3,9 @@
 Status: **draft, structure verified, board validation absent**. This is the
 first factory image for the CZ-TAW1B Zig cutover. It is unsigned, **not approved to
 flash**, and has never been booted on a board. It is a structure: the build, the
-staging, the qualification, and the integration blockers. Two of those blockers are
-hard: no `rcS` file exists to walk the rc.d links, and USB re-enrollment is refused by
-a gate in this build. They are listed under integration blockers.
+staging, the qualification, and the integration blockers. The packaged startup
+sequence still needs to be observed on the board, and USB enrollment and
+re-enrollment deliberately refuse in this build.
 
 The boot path is the P4b work in this branch: an unprivileged manager, an identity
 created by the process that reads it, a supervised button service, and a qualification
@@ -147,11 +147,11 @@ binary.
 
 ### What runs at boot, in what order
 
-The order below is read off the packaged image, not assumed. `/etc/inittab` is
-`::sysinit:/etc/init.d/rcS S boot`, and the rc.d walk is carried by the shipped
-`/sbin/procd` (it contains `/etc/rc.d`, the `running %s/%s%s %s` call and "valid format
-is rcS <S|K> <param>"). `/etc/init.d/done` is `START=95`, and its `boot()` at lines 9-10
-is what runs `sh /etc/rc.local`:
+The order below comes from the packaged links. `/etc/inittab` contains
+`::sysinit:/etc/init.d/rcS S boot`. The shipped `/sbin/procd` contains `/etc/rc.d`,
+`running %s/%s%s %s`, and `valid format is rcS <S|K> <param>`, consistent with
+an internal rc.d walk. `/etc/init.d/done` is `START=95`; its `boot()` runs
+`sh /etc/rc.local`:
 
 1. **S22goheishamon** — the collector, as `goheishamon:goheishamon` via
    start-stop-daemon. Already enabled in the base image.
@@ -452,12 +452,11 @@ Two of these are blockers on *this* branch: the image is a qualification artifac
 is not approved to flash while they stand. The rest are documented in
 docs/m3-config-recovery.md §14 and are not resolved by this PR.
 
-1. **The rc.d walk is not present as a file.** `/etc/inittab` invokes
-   `/etc/init.d/rcS`, which is where the `S??` links would be read, and no `rcS` exists
-   in the packaged rootfs or in the vendor squashfs. Either the shipped `procd`
-   implements it (its strings say it does) or the links are never walked and the
-   manager, the button service and rc.local all fail to start. This has to be settled
-   on a board before this image is flashed anywhere.
+1. **The rc.d walk is not yet demonstrated on hardware.** The `rcS S boot`
+   inittab action is consistent with the shipped procd handling it internally;
+   the absence of an `/etc/init.d/rcS` file is not proof of failure. On an
+   approved spare, observe the actual boot and verify the manager, button
+   service and `rc.local` run in the packaged order before considering production.
 
 2. **USB re-enrollment is refused by design.** `usb_recovery.sh` runs as root, so a
    manager it invokes writes state the running `ghmmanager` service cannot read; the
