@@ -197,62 +197,25 @@ build_daemon() {
 	cp "$SCRATCH/daemon/bin/goheishamon-zig" "$ART/goheishamon.raw"
 }
 
-# The manager links a cmake-built Mbed TLS tree; build it directly with
-# ENABLE_PROGRAMS=Off (the demo programs segfault when cross-compiled for MIPS
-# on the host, and we only need the libraries). The repository's build_mbedtls.sh
-# does configure/build/symbol-check, but we override the cmake invocation to
-# skip the programs.
+# The manager build graph resolves both target and host-test libraries. Build
+# both from the same verified extraction with the shared config-digest and
+# symbol checks. Only the target manager ends up in the image.
 build_manager() {
 	RUN "zig build: manager ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
 	mkdir -p "$SCRATCH/tools"
-	# Build Mbed TLS directly (not via build_mbedtls.sh) to disable programs
+	# Do not let the shared builder fetch sources if the extraction step was skipped.
+	[ -d "$DEPS/mbedtls-$MBEDTLS_VERSION/include/mbedtls" ] || die "verified Mbed TLS extraction is missing"
 	MBEDTLS_DIR="$DEPS" \
 		MBEDTLS_TARBALL="$MBEDTLS_TARBALL" \
 		ZIG_CC="$SCRATCH/tools/zig-cc" \
 		JOBS="$FACTORY_JOBS" \
-		SRC="$SRC" \
-		MBEDTLS_VERSION="$MBEDTLS_VERSION" \
-		sh -c '
-			cat > "$ZIG_CC" <<EOF
-#!/bin/sh
-exec zig cc -target mips-linux-musleabi -mcpu=mips32r2 -static "\$@"
-EOF
-			chmod +x "$ZIG_CC"
-			cd "$MBEDTLS_DIR/mbedtls-$MBEDTLS_VERSION"
-			cmake -S . -B build-mips-manager -DCMAKE_BUILD_TYPE=Release \
-				-DMBEDTLS_CONFIG_FILE="$SRC/manager/config/mbedtls_manager_config.h" \
-				-DMBEDTLS_FATAL_WARNINGS=Off \
-				-DUSE_STATIC_MBEDTLS_LIBRARY=On \
-				-DUSE_SHARED_MBEDTLS_LIBRARY=Off \
-				-DENABLE_TESTING=Off \
-				-DENABLE_PROGRAMS=Off \
-				-DGEN_FILES=Off \
-				-DCMAKE_SYSTEM_NAME=Generic \
-				-DCMAKE_C_COMPILER="$ZIG_CC" >/dev/null
-			make -C build-mips-manager -j"$JOBS" >/dev/null
-		'
-	# Symbol check (from build_mbedtls.sh)
-	for pair in "mbedcrypto:mbedtls_pkcs5_pbkdf2_hmac_ext" \
-		"mbedcrypto:mbedtls_ctr_drbg_seed" \
-		"mbedcrypto:mbedtls_ecp_gen_key" \
-		"mbedx509:mbedtls_x509write_crt_pem" \
-		"mbedx509:mbedtls_x509write_crt_set_subject_alternative_name" \
-		"mbedtls:mbedtls_ssl_handshake"; do
-		lib=${pair%%:*}
-		sym=${pair#*:}
-		ar="$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager/library/lib$lib.a"
-		[ -f "$ar" ] || die "$ar is missing"
-		if ! nm -g "$ar" 2>/dev/null | grep -q " $sym\$"; then
-			die "$ar does not export $sym (wrong config header?)"
-		fi
-	done
-	RUN "symbol check ok: build-mips-manager"
+		sh "$SRC/manager/scripts/build_mbedtls.sh" all
 
 	cd "$SRC/manager"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSmall \
-		-Dmbedtls-build="$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager" \
+		-Dmbedtls-dir="$DEPS/mbedtls-$MBEDTLS_VERSION" \
 		--global-cache-dir "$SCRATCH/zg-cache-mgr" --cache-dir "$SCRATCH/zg-local-mgr" \
 		-p "$SCRATCH/manager"
 	[ -f "$SCRATCH/manager/bin/goheishamon-manager" ] || die "zig build produced no manager"
@@ -332,7 +295,25 @@ stage() {
 	# -- overlay files
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-manager"
-	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager"
+	cp "$SRC/factory/overlay/etc/init.d/goheishamon-buttons" "$STAGE/etc/init.d/goheishamon-buttons"
+	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-buttons"
+	cp "$SRC/factory/overlay/etc/rc.local" "$STAGE/etc/rc.local"
+	chmod 0755 "$STAGE/etc/rc.local"
+	# The manager startup wrapper runs as ghmmanager under procd: it checks the
+	# private directories the init script created, runs device_identity.sh as
+	# that uid with a bounded retry, then exec's serve. Identity therefore never
+	# comes from a root script writing into a manager-owned tree. It is staged
+	# from the overlay, not from OS/RootFS, because it is a factory boot-path
+	# component (checks/090 executes the real staged launcher).
+	mkdir -p "$STAGE/usr/bin"
+	cp "$SRC/factory/overlay/usr/bin/goheishamon-manager-start" "$STAGE/usr/bin/goheishamon-manager-start"
+	chmod 0755 "$STAGE/usr/bin/goheishamon-manager-start"
+	# /etc/gh is the root-owned parent (0755) shipped by the base image; its
+	# identity and manager leaves are created at boot by the init script and are
+	# deliberately absent here, so no pre-existing content can confuse ownership
+	# (checks/090 asserts neither leaf ships in the image).
+	[ ! -e "$STAGE/etc/gh/identity" ] || die "base image ships /etc/gh/identity; the boot path must create it"
+	[ ! -e "$STAGE/etc/gh/manager" ] || die "base image ships /etc/gh/manager; the boot path must create it"
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
@@ -350,6 +331,21 @@ stage() {
 	# because /etc/gh/nextboot.sh ships empty and rc.local clears it. checks/030
 	# asserts exactly this and nothing stronger.)
 	rm -f "$STAGE/etc/rc.d/S50uhttpd" "$STAGE/etc/rc.d/K50uhttpd"
+
+	# -- enable manager and buttons via rc.d links (factory-only, not in base image)
+	# Order, taken from the packaged image rather than assumed: /etc/init.d/rcS
+	# runs etc/rc.d/S* in name order, and /etc/init.d/done (S95done) is the thing
+	# that executes /etc/rc.local. So the real sequence is
+	#   S22goheishamon (collector, already enabled in the base image)
+	#   S23goheishamon-manager (this link)
+	#   S24goheishamon-buttons (this link)
+	#   S95done -> /etc/rc.local
+	# Manager (START=23) and buttons (START=24) are factory additions and both run
+	# before rc.local, which is why identity setup lives in the manager startup
+	# wrapper instead of in rc.local: rc.local happens too late to seed anything a
+	# service started at S23 needs.
+	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
+	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"
 
 	# -- uci-defaults run on first boot and would undo the staged config:
 	# this one rewrites dropbear PasswordAuth back to 'on'.

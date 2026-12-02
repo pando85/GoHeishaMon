@@ -21,6 +21,49 @@ if ls etc/rc.d/S*telnet 2>/dev/null | grep -q .; then
 	exit 1
 fi
 
+# --- manager and buttons are enabled via rc.d links --------------------------
+# The factory image enables the manager and button handler via rc.d links.
+# The base image starts an unsupervised button handler from rc.local; the factory
+# replaces rc.local to remove that, and adds supervised procd services instead.
+# This check ensures the rc.d links exist and the legacy rc.local entry is gone.
+if ! ls etc/rc.d/S23goheishamon-manager 2>/dev/null | grep -q .; then
+	echo "goheishamon-manager is not enabled at boot (missing S23 rc.d link)"
+	exit 1
+fi
+if ! ls etc/rc.d/S24goheishamon-buttons 2>/dev/null | grep -q .; then
+	echo "goheishamon-buttons is not enabled at boot (missing S24 rc.d link)"
+	exit 1
+fi
+
+# --- legacy rc.local must not start unsupervised button handler --------------
+# The base image's rc.local starts check_buttons.sh as a background process. The
+# factory replaces rc.local so that line is gone and there is one watcher, under
+# procd. The comparison is against rc.local with its comments stripped: the overlay
+# file documents the removal by naming what was removed, and matching that would be
+# matching prose. (020 applies the same trimming when it extracts command targets.)
+if sed 's/#.*$//' etc/rc.local | grep -q "check_buttons.sh"; then
+	echo "rc.local still starts check_buttons.sh (duplicate watcher)"
+	exit 1
+fi
+
+# --- identity is not generated from rc.local -----------------------------------
+# /etc/init.d/done runs rc.local as S95done, after S23 has already started the
+# manager. Identity created there arrives too late to be read, and it would be
+# created by root inside a tree the unprivileged manager owns. The startup wrapper
+# generates it as ghmmanager instead.
+if sed 's/#.*$//' etc/rc.local | grep -q "device_identity.sh"; then
+	echo "rc.local generates the device identity as root, after the manager has started"
+	exit 1
+fi
+if ! ls etc/init.d/goheishamon-manager >/dev/null 2>&1; then
+	echo "the manager init script is missing"
+	exit 1
+fi
+grep -q 'goheishamon-manager-start' etc/init.d/goheishamon-manager || {
+	echo "the manager init script no longer starts serve through the startup wrapper"
+	exit 1
+}
+
 # --- firmware side switch disabled -------------------------------------------
 # check_buttons.sh gates the all-three-buttons gesture on FIRMWARE_SIDE_SWITCH_VALIDATED=0.
 # The factory image ships the script byte-identical to the repo (check 020),
@@ -63,4 +106,4 @@ for marker in 'GoHeishaMonConfig.new' 'GoHeishaMonPassword.new' '/root/pass.sh';
 	fi
 done
 
-echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers"
+echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers, manager/buttons enabled via rc.d"

@@ -12,17 +12,45 @@ cd "$QSCRATCH/rootfs"
 for f in \
 	"$DAEMON_BIN" \
 	"$MANAGER_BIN" \
+	"$MANAGER_START" \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
+	"$BUTTONS_INIT" \
 	etc/config/goheishamon.toml \
 	etc/config/dropbear \
 	etc/passwd \
 	etc/group \
 	etc/shadow \
 	etc/gh/nextboot.sh \
-	etc/rc.local; do
-	[ -f "$f" ] || { echo "missing $f"; exit 1; }
+	etc/rc.local \
+	etc/rc.d/S23goheishamon-manager \
+	etc/rc.d/S24goheishamon-buttons; do
+	[ -f "$f" ] || [ -L "$f" ] || { echo "missing $f"; exit 1; }
 done
+
+# The startup wrapper is the ordering boundary between procd and serve: it is the
+# process that puts the device identity in place as ghmmanager before the daemon
+# binds. Executable, or the boot path stops at "Permission denied" on a device.
+[ -x "$MANAGER_START" ] || { echo "$MANAGER_START is not executable"; exit 1; }
+head -1 "$MANAGER_START" | grep -q '^#!/bin/ash' || { echo "$MANAGER_START: unexpected interpreter"; exit 1; }
+# Neither private leaf ships in the image. They are created at boot by the init
+# script with the manager's ownership; a shipped copy would be root-owned and the
+# manager could not write identity or state into it.
+[ ! -e etc/gh/identity ] || { echo "etc/gh/identity must not ship: the boot path creates it as ghmmanager's"; exit 1; }
+[ ! -e etc/gh/manager ] || { echo "etc/gh/manager must not ship: the boot path creates it as ghmmanager's"; exit 1; }
+
+# --- rc.d links resolve to their init scripts --------------------------------
+# The factory adds S23 and S24 links; verify they point to the right targets.
+target=$(readlink etc/rc.d/S23goheishamon-manager 2>/dev/null)
+[ "$target" = "../init.d/goheishamon-manager" ] || {
+	echo "S23goheishamon-manager link target is $target (expected ../init.d/goheishamon-manager)"
+	exit 1
+}
+target=$(readlink etc/rc.d/S24goheishamon-buttons 2>/dev/null)
+[ "$target" = "../init.d/goheishamon-buttons" ] || {
+	echo "S24goheishamon-buttons link target is $target (expected ../init.d/goheishamon-buttons)"
+	exit 1
+}
 
 # --- single service, single name ---------------------------------------------
 [ ! -f usr/bin/goheishamon-zig ] || { echo "usr/bin/goheishamon-zig is present (must not ship)"; exit 1; }
@@ -53,6 +81,24 @@ for f in \
 	image_hash=$(sha256sum "$f" | cut -d' ' -f1)
 	[ "$repo_hash" = "$image_hash" ] || {
 		echo "$f: image hash $image_hash != HEAD hash $repo_hash"
+		exit 1
+	}
+done
+
+# --- factory overlay files byte-identical to the repo at HEAD -----------------
+# Same rule for the files this build owns rather than inherited: the boot path in
+# the image is the boot path in the repository, with no third copy.
+for f in \
+	etc/rc.local \
+	etc/init.d/goheishamon \
+	etc/init.d/goheishamon-manager \
+	etc/init.d/goheishamon-buttons \
+	usr/bin/goheishamon-manager-start; do
+	[ -f "$f" ] || { echo "missing $f"; exit 1; }
+	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)
+	image_hash=$(sha256sum "$f" | cut -d' ' -f1)
+	[ "$repo_hash" = "$image_hash" ] || {
+		echo "$f: image hash $image_hash != HEAD:factory/overlay hash $repo_hash"
 		exit 1
 	}
 done
@@ -96,7 +142,7 @@ resolve_in_image() {
 # /usr/bin|/usr/sbin token the command arguments consume (--settings-script
 # and friends).
 missing=0
-for init in "$DAEMON_INIT" "$MANAGER_INIT"; do
+for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT"; do
 	[ -f "$init" ] || { echo "missing $init"; missing=1; continue; }
 	body=$(sed 's/#.*$//' "$init")
 	targets=$(printf '%s\n' "$body" |
@@ -135,4 +181,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths, single service, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths, boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"

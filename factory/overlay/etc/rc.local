@@ -1,0 +1,28 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+#
+# Factory overlay changes (this file is staged by factory/build.sh):
+#
+# * The legacy background `(/usr/bin/check_buttons.sh > /dev/null 2>&1) &`
+#   is removed. S24goheishamon-buttons runs the same program under procd
+#   supervision with respawn, and starting both would give two watchers
+#   fighting over the same GPIO state and the same witness sequence file.
+# * The `device_identity.sh` call is moved into the manager startup wrapper
+#   (/usr/bin/goheishamon-manager-start) and runs as ghmmanager, not root.
+#   This file is invoked by S95done (see /etc/init.d/done), which runs AFTER
+#   S23, so identity generated here would arrive after the manager has
+#   already tried to read it. The wrapper is the ordering boundary.
+# * Everything else (watchdog, nextboot.sh execution and clearing) is kept.
+
+logger "Start watchdog"
+echo 300 > /proc/sys/kernel/panic
+echo 0 > /proc/sys/kernel/panic_on_oops
+
+logger -t rc.local "Execute nextboot.sh"
+/etc/gh/nextboot.sh
+
+logger -t rc.local "Clean nextboot.sh"
+echo "" > /etc/gh/nextboot.sh
+
+#/usr/bin/a2wmain > /dev/ttyS0
+#exit 0
