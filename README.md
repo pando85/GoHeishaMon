@@ -3,7 +3,44 @@
 This project is to modify Panasonic CZ-TAW1 Firmware to send data from heat pump to MQTT instead to
 Aquarea Cloud.
 
-## This Project Contains
+## Start here: choose your version
+
+| Version | Installation and updates |
+| --- | --- |
+| **[1.2.0 (Go)](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0)** | Latest stable firmware. Use the README from that tag for legacy instructions. |
+| **[2.0.0-preview1 (Zig)](docs/releases/2.0.0-preview1.md)** | **CZ-TAW1B source preview only. Do not flash or use it to update 1.2.0.** No supported installer, signed app update, or working USB import is provided. |
+
+### v2: factory installation and routine updates
+
+These are the planned workflows, not install commands for the preview:
+
+| Task | Operator flow |
+| --- | --- |
+| **First installation** | Verify the CZ-TAW1B model and release files → back up existing settings off-device → flash only the identified GoHeishaMon side → set up the owner and network physically → open the trusted HTTPS manager → verify MQTT/Home Assistant. The one-time flash recreates the writable settings partition. Restore compatible settings from backup and leave the Panasonic side intact. |
+| **Later collector update** | In the HTTPS manager, open **Updates** → upload the signed manifest, detached signature and matching collector binary → approve activation → check the final result. This replaces only the app and is designed to preserve Wi-Fi, MQTT, credentials and device identity. A failed trial must return to a verified app. This path is not yet qualified. |
+| **Wi-Fi changed** | If HTTPS still works, use **Network → Apply**, reconnect at the new address and confirm. Without confirmation the manager attempts to restore prior verified settings. If you're already offline, check DHCP leases or temporarily restore the old Wi-Fi if practical. **USB network-only repair is planned, not implemented.** A Wi-Fi change should not require wiping credentials or reflashing. |
+
+Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button instructions below for a v2 installer. The [release plan](docs/cz-taw1b-v2-release.md) covers backup, first setup, recovery and release status. The [factory build guide](factory/README.md) is for offline development, not deployment.
+
+### v2: buttons and LEDs
+
+A separate OpenWrt `procd` service runs the GPIO watcher once the modified side boots. The Zig collector does not own the buttons. The watcher samples about once per second and acts on release; the thresholds and physical patterns below describe the code, not a hardware qualification result.
+
+| Button gesture | Intended result in the preview build |
+| --- | --- |
+| **Reset only**, 2–4 sampled ticks | Restarts the collector through its service, not the whole module. Middle LED: three yellow blinks when the restart command succeeds; red on failure. |
+| **WPS + Reset**, at least 10 ticks | Runs USB validation. Middle LED: steady green while working; three yellow blinks if nothing was applied, red on refusal/failure. Three green blinks are reserved for a successful import; valid enrollment bundles deliberately refuse in this build. |
+| **WPS only**, at least 5 ticks | Recovery AP request. No AP is available in this image (`hostapd` is absent). The intended indication is blue while attempting, then red blinks on failure. |
+| **All three**, at least 10 ticks | Side-switch request is refused (five red blinks); no flash or reboot. |
+| **Check only** | No standalone action. |
+
+Outside gestures, the watcher sets the middle LED to white when its process check matches; this is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
+
+## Legacy Go firmware reference (1.x only)
+
+The remaining instructions below describe the legacy Go firmware. They are **not** instructions for v2.
+
+### This Project Contains
 
 - Main software (called GoHeishaMon) responsible for parsing data from Heat Pump - it's golang
   implementation of project https://github.com/Egyras/HeishaMon All MQTT topics are compatible with

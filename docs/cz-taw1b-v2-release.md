@@ -77,17 +77,17 @@ The following are stable/cutover targets, not prerequisites for a source/build p
 | Hardware and migration | Owner authorizes spare flash; implementer verifies | Capture private encrypted backup; verify restoring Wi-Fi, MQTT/TLS, Home Assistant identifiers and approved operator keys on the spare. Prove the flash preserves Panasonic firmware and calibration and the independent fallback works. Validate actual permissions, browser trust, cold-boot entropy/time, and real JFFS2 headroom. Keep recovery AP, side-switch and GitHub fetching off unless each is independently qualified. |
 | Packaging and runtime | Implementer | Clean-build twice and compare factory kernel/SquashFS and chosen unsigned OTA bytes. Record toolchain/dependency digests, SBOM, artifact format and hashes. On spare compare startup-to-ready, peak and steady RSS/CPU, helper invocation cost and free flash using the exact candidate; repeat under serial/network disturbance. Complete a representative 168-hour hardware soak with zero unexpected restarts and no sustained memory growth. |
 
-## 5. GitHub release preflight
+## 5. Publish a source preview through CI
 
-The owner completes browser authorization for the release account. Git over SSH is not proof of GitHub API access. If the stored credential is invalid, reauthenticate from the publishing shell:
-
-```sh
-gh auth login --hostname github.com --web --git-protocol ssh --skip-ssh-key
-gh api --hostname github.com user --jq .login
-gh api --hostname github.com repos/pando85/GoHeishaMon --jq .permissions.push
+```text
+Test the exact source → commit its versioned notes → push the explicit preview tag
+  → GitHub Actions checks the tag, notes and recovery scripts
+  → separate publish job creates a source-only prerelease, never Latest
 ```
 
-Expect the intended publishing account and `true` for repository push permission; if either check fails, stop before creating tags or releases. If `GH_TOKEN` or `GITHUB_TOKEN` is configured, it may override the saved login: check which credential the publishing shell uses without printing it. The source preview does not require the device release signing key.
+Use an explicit `2.0.0-previewN` tag on the reviewed preview commit with matching notes at `docs/releases/<tag>.md`. Pushing the tag is the publication trigger. The workflow runs only in the upstream repository. The test job has read-only access; the publishing job uses the short-lived repository `GITHUB_TOKEN` with `contents: write`. It uploads no files, leaves existing releases untouched, and does not use a personal API token or either signing key. Git SSH access is sufficient to push the tag; the local `gh` login is not required for this path. If repository policy denies the write, inspect the Actions run; do not broaden permissions or add a PAT as a workaround without review.
+
+The existing unsigned app-bundle workflow is separate. Stable publication and owner-local device signing are not triggered by a preview tag.
 
 ## 6. Publish the stable release and install only after acceptance
 
