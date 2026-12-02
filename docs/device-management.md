@@ -110,7 +110,7 @@ flowchart TD
 
 Use same-filesystem atomic activation where supported, fsync data and relevant directories, durable transaction metadata and boot-time reconciliation. No implicit writes to the other firmware side; no routine fwupdate or whole-device reboot. At any pre-activation interruption the installed version remains usable; after activation recovery is local and independent of browser, VPN, network, GitHub or MQTT. Explicitly test process kill and power loss at each durable transition.
 
-Health means local daemon readiness, configuration validity, event-loop progress and absence of unexpected exit/hang during a bounded probation interval. It does not require broker availability or a physically attached heat pump. Report those separately. Rollback must preserve compatible configuration, identity, network, credentials and recovery policy. Record final outcome and redacted reason, accessible after reconnect. Do not persist high-rate progress events to flash.
+Health means local daemon readiness, configuration validity, event-loop progress and absence of unexpected exit/hang during a bounded probation interval. It does not require broker availability or a physically attached heat pump. Report those separately. Rollback must preserve compatible configuration, identity, network, credentials and recovery policy. Record final outcome and redacted reason, accessible after reconnect. Do not persist high-rate progress events to flash: the readiness record is a runtime file on a volatile filesystem, verified from the kernel rather than from the path, and a location that is not volatile is refused outright instead of being written slowly (see `p4-daemon-progress.md`).
 
 ### Flash strategy
 
