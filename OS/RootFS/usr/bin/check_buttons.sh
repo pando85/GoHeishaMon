@@ -98,7 +98,7 @@ read_buttons() {
 
 # --- LED helpers ------------------------------------------------------------
 
-# LED GPIOs: 2=red, 13=green, 15=blue
+# LED GPIOs: 2=blue, 13=green, 15=red
 # Writing "high"/"low" to direction controls the LED (active-low on this board,
 # but the existing scripts use the same convention so we follow it).
 
@@ -245,6 +245,7 @@ button_tick() {
     check_ticks=0
     gesture_seen_other=0
     gesture_seen_combo=0
+    gesture_seen_check=0
     gesture_latched=
 }
 

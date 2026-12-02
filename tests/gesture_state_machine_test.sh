@@ -158,6 +158,9 @@ assert_eq "USB stays latched when Reset is released first" "usb_recovery" "$(run
 _seq=$(gen_ticks 1 1 0 11; gen_ticks 1 1 1 3; gen_ticks 1 1 0 2; gen_ticks 0 0 0 1)
 assert_eq "adding Check cancels USB unless all-three reaches its threshold" "" "$(run_sequence "$_seq")"
 
+_seq=$(gen_ticks 1 1 1 11; gen_ticks 0 0 0 1; gen_ticks 1 1 0 11; gen_ticks 0 0 0 1)
+assert_eq "a later independent USB hold works after an all-three hold" "$(printf 'side_switch\nusb_recovery')" "$(run_sequence "$_seq")"
+
 _seq=$(gen_ticks 1 1 0 6; gen_ticks 0 1 0 6; gen_ticks 0 0 0 1)
 assert_eq "incomplete USB does not turn into WPS alone" "" "$(run_sequence "$_seq")"
 
