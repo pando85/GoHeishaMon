@@ -68,6 +68,15 @@ checks. Its SquashFS was 4,894,720 bytes (75 nominal blocks), SHA-256
 This baseline does not include exact-candidate OTA probation and is not an
 image to flash.
 
+The probation branch at `ced058b` is not integrated. Independent testing
+passed 189 manager unit tests but failed 4 of 740 script checks. In addition,
+the packaged BusyBox lacks `stat`, which that branch uses for collector
+startup and update activation. Before integration, the privileged helper must
+verify the signed manifest and install only the verified bytes, bind health
+samples to the supervisor's process identity, and safely read a bounded
+progress record. Host inode-hash checks on a packed binary are useful
+component evidence, not proof of those properties.
+
 ## 3. Authorization and production window
 
 Before requesting approval, prepare an owner-controlled encrypted backup and verify that
