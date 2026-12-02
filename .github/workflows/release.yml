@@ -66,8 +66,11 @@ jobs:
       - name: Verify Zig version
         run: zig version
 
-      - name: Install shellcheck and UPX
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck upx
+      - name: Install bundle verification dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck upx qemu-user-static
+          qemu-mips-static --version
 
       - name: Lint release scripts
         run: |
