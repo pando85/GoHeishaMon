@@ -20,8 +20,8 @@ fetches), reproducible (two independent builds produce byte-identical
 artifacts), and unsigned (no signing keys, no deployment path).
 
 The image ships:
-- The Zig collector daemon at `/usr/bin/goheishamon` (canonical name, packed)
-- The manager binary at `/usr/bin/goheishamon-manager` (packed, enabled via S23 rc.d link)
+- The Zig collector daemon at `/usr/bin/goheishamon` (canonical name, plain static ELF)
+- The manager binary at `/usr/bin/goheishamon-manager` (plain static ELF, enabled via S23 rc.d link)
 - The button handler at `/usr/bin/check_buttons.sh` (enabled via S24 rc.d link)
 - Pinned factory configuration (Readonly=true, EnableCommand=false, no credentials)
 - Locked root password, key-only SSH (no shared default credentials)
@@ -202,7 +202,6 @@ negative suite needs write access to its scratch copy and nothing else.
 
 The build requires:
 - Zig 0.16.0 (pinned)
-- UPX 4.x (pinned major version)
 - mksquashfs >= 4.5 (for SOURCE_DATE_EPOCH support)
 - Mbed TLS 3.6.2 release archive (digest verified, no source tree fallback)
 - coreMQTT 2.1.1 release archive (digest verified, no source tree fallback)
@@ -217,22 +216,19 @@ so ignored or untracked files cannot leak into the image.
 
 ```
 /tmp/opencode/factory-out/
-  rootfs-squashfs.bin         4,800,512 bytes (74/101 erase blocks)
-  kernel.bin                  1,245,184 bytes (19/23 erase blocks)
+  rootfs-squashfs.bin         XZ-compressed root filesystem
+  kernel.bin                  unchanged kernel artifact from the donor tree
   manifest.env                build metadata, digests, budgets
   sha256sums.txt              all artifact digests
   artifacts/
-    goheishamon.raw           823,476 bytes
-    goheishamon.packed        207,232 bytes (UPX --lzma)
-    goheishamon-manager.raw   1,126,596 bytes
-    goheishamon-manager.packed 202,020 bytes (UPX --lzma)
+    goheishamon.raw           collector ELF, identical to the one in rootfs
+    goheishamon-manager.raw   manager ELF, identical to the one in rootfs
 ```
 
-The rootfs image is 4,800,512 bytes, within the nominal 6,464 KiB partition
-(1,818,624 bytes tail, 74/101 erase blocks). The kernel is 1,245,184 bytes,
-within the nominal 1,472 KiB partition (262,144 bytes tail, 19/23 blocks).
-The writable overlay is a separate partition whose size can only be measured
-on the device; this build does not claim to have measured it.
+See `manifest.env` for exact current size and nominal partition headroom.
+XZ already compresses the immutable executables; the [UPX measurements and v2
+release plan](../docs/cz-taw1b-v2-release.md) explain why the factory image
+ships plain ELFs. The writable overlay can only be measured on the board.
 
 ## Qualification
 
@@ -241,7 +237,7 @@ lines total; `FACTORY_NEG=0` skips the negative suite):
 
 | Check | What it proves |
 | --- | --- |
-| 010-mips-elf | Both binaries are MIPS32r2/O32/soft-float ELF, not Go, UPX round-trip identical |
+| 010-mips-elf | Both extracted binaries match the raw static big-endian MIPS32r2/O32 soft-float ELF artifacts; no Go markers |
 | 020-tree | Canonical paths exist (including the startup wrapper), single service, vendor HTTP disabled, recovery scripts and factory overlay files byte-identical to HEAD, init-script command targets resolve inside the image, neither private leaf ships in the image, all files root-owned |
 | 030-no-legacy-boot | No HTTP startup, side switch disabled, config pins present, no Go poller markers, no second watcher and no root-side identity in rc.local |
 | 040-credentials | No secrets: root locked, no banned hash, no embedded keys/certs, no MQTT credentials |
@@ -267,7 +263,7 @@ that was broken. A check nobody has seen fail is not evidence.
 ## What it proves
 
 1. **The Zig daemon is the only collector.** The image ships
-   `/usr/bin/goheishamon` (Zig-built, packed), not the Go binary. The
+   `/usr/bin/goheishamon` (Zig-built, plain ELF), not the Go binary. The
    binary is MIPS32r2/O32/soft-float ELF with no Go sections, no Go
    buildversion, and no Go poller markers (GoHeishaMonConfig.new,
    GoHeishaMonPassword.new, /root/pass.sh). The Go daemon's USB import
@@ -537,7 +533,7 @@ factory/
 The factory image is derived from OS/RootFS at commit ede90b9 (#28 merged).
 The changes are:
 
-- **Added:** goheishamon (Zig daemon, packed), goheishamon-manager (packed),
+- **Added:** goheishamon (Zig daemon) and goheishamon-manager (both plain ELFs),
   goheishamon-manager init script (enabled via S23 rc.d link),
   goheishamon-manager-start (serve's launcher, run as `ghmmanager`, creates the
   device identity before the daemon binds), goheishamon-buttons init script

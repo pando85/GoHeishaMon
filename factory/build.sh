@@ -67,7 +67,6 @@ want() {
 preflight() {
 	RUN "preflight"
 	command -v zig >/dev/null || die "zig is required (pinned $FACTORY_ZIG_VERSION)"
-	command -v upx >/dev/null || die "upx is required"
 	command -v mksquashfs >/dev/null || die "mksquashfs is required"
 	command -v unsquashfs >/dev/null || die "unsquashfs is required (qualification unpacks without root)"
 	command -v readelf >/dev/null || die "readelf is required"
@@ -81,9 +80,6 @@ preflight() {
 	zigver=$(zig version)
 	[ "$zigver" = "$FACTORY_ZIG_VERSION" ] ||
 		die "zig $zigver is not the pinned $FACTORY_ZIG_VERSION; the P3 measurements and the daemon ABI assertions belong to that compiler"
-	upxver=$(upx --version | head -1 | sed 's/[^0-9]*\([0-9]\).*/\1/')
-	[ "$upxver" = "$FACTORY_UPX_MAJOR" ] ||
-		die "UPX $FACTORY_UPX_MAJOR.x is required (the kernel of this device cannot run the 3.x self-extractors); got major $upxver"
 	maj=$(mksquashfs -version 2>/dev/null | head -1 | sed 's/[^0-9]*\([0-9]*\)\.\([0-9]*\).*/\1/')
 	min=$(mksquashfs -version 2>/dev/null | head -1 | sed 's/[^0-9]*\([0-9]*\)\.\([0-9]*\).*/\2/')
 	want_maj=${FACTORY_MKSQUASHFS_MIN%.*} want_min=${FACTORY_MKSQUASHFS_MIN#*.}
@@ -128,6 +124,8 @@ preflight() {
 	fi
 
 	mkdir -p "$OUT" "$ART" "$SCRATCH"
+	# Do not leave artifacts from the old UPX factory profile in a reused OUT.
+	rm -f "$ART/goheishamon.packed" "$ART/goheishamon-manager.packed"
 }
 
 # --- 2. committed repository export ------------------------------------------
@@ -220,24 +218,6 @@ build_manager() {
 		-p "$SCRATCH/manager"
 	[ -f "$SCRATCH/manager/bin/goheishamon-manager" ] || die "zig build produced no manager"
 	cp "$SCRATCH/manager/bin/goheishamon-manager" "$ART/goheishamon-manager.raw"
-}
-
-# UPX is what makes the image fit, and the packed bytes are what ships, so the
-# pack is verified by round-trip: `upx -d` of the shipped form must reproduce
-# the raw build exactly (checks/010 runs this on the unpacked image too).
-# --lzma is pinned (not plain -q): on this binary plain gives 255,864 bytes and
-# --lzma gives 207,232, the number docs/p3-service.md measured.
-pack_upx() {
-	RUN "upx --lzma: packing both binaries for the image"
-	rm -f "$ART/goheishamon.packed" "$ART/goheishamon-manager.packed"
-	upx --lzma -q -o "$ART/goheishamon.packed" "$ART/goheishamon.raw"
-	upx --lzma -q -o "$ART/goheishamon-manager.packed" "$ART/goheishamon-manager.raw"
-	upx -t "$ART/goheishamon.packed" >/dev/null
-	upx -t "$ART/goheishamon-manager.packed" >/dev/null
-	for f in goheishamon goheishamon-manager; do
-		upx -d -q -f -o "$SCRATCH/rt-$f" "$ART/$f.packed" >/dev/null
-		cmp "$SCRATCH/rt-$f" "$ART/$f.raw" || die "UPX round-trip differs from the raw $f build"
-	done
 }
 
 # --- 5. staging ----------------------------------------------------------------
@@ -368,9 +348,9 @@ stage() {
 		RUN "staged ${lines} owner SSH key line(s)"
 	fi
 
-	# -- the binaries, in their shipped (packed) form, under the canonical names.
-	cp "$ART/goheishamon.packed" "$STAGE/$DAEMON_BIN"
-	cp "$ART/goheishamon-manager.packed" "$STAGE/$MANAGER_BIN"
+	# XZ already compresses the immutable image; ship plain ELFs without a loader.
+	cp "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
+	cp "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
 	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN"
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
 }
@@ -426,9 +406,7 @@ manifest() {
 	MBT=$(tree_digest "$DEPS/mbedtls-$MBEDTLS_VERSION")
 	CMT=$(tree_digest "$DEPS/coreMQTT-$COREMQTT_VERSION")
 	dsha=$(sha256sum "$ART/goheishamon.raw" | cut -d' ' -f1)
-	dpk=$(sha256sum "$ART/goheishamon.packed" | cut -d' ' -f1)
 	mbt_sha=$(sha256sum "$ART/goheishamon-manager.raw" | cut -d' ' -f1)
-	mbp_sha=$(sha256sum "$ART/goheishamon-manager.packed" | cut -d' ' -f1)
 	img=$(sha256sum "$OUT/rootfs-squashfs.bin" | cut -d' ' -f1)
 	kern=$(sha256sum "$OUT/kernel.bin" | cut -d' ' -f1)
 
@@ -437,7 +415,7 @@ manifest() {
 		echo "commit=$COMMIT"
 		echo "repository_inputs=git-archive-HEAD"
 		echo "toolchain_zig=$(zig version)"
-		echo "toolchain_upx=$(upx --version | head -1 | cut -d' ' -f2)"
+		echo "factory_executable_format=raw-elf"
 		echo "toolchain_mksquashfs=$(mksquashfs -version | head -1)"
 		echo "host=$(uname -sm)"
 		echo "source_date_epoch=$FACTORY_EPOCH"
@@ -451,12 +429,8 @@ manifest() {
 		echo "input_coremqtt_extracted_tree_sha256=$CMT"
 		echo "daemon_raw_sha256=$dsha"
 		echo "daemon_raw_bytes=$(wc -c < "$ART/goheishamon.raw")"
-		echo "daemon_packed_sha256=$dpk"
-		echo "daemon_packed_bytes=$(wc -c < "$ART/goheishamon.packed")"
 		echo "manager_raw_sha256=$mbt_sha"
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
-		echo "manager_packed_sha256=$mbp_sha"
-		echo "manager_packed_bytes=$(wc -c < "$ART/goheishamon-manager.packed")"
 		echo "rootfs_image_sha256=$img"
 		echo "rootfs_image_bytes=$rootfs_size"
 		echo "kernel_sha256=$kern"
@@ -476,8 +450,7 @@ manifest() {
 	(
 		cd "$OUT" &&
 			sha256sum rootfs-squashfs.bin kernel.bin \
-				artifacts/goheishamon.raw artifacts/goheishamon.packed \
-				artifacts/goheishamon-manager.raw artifacts/goheishamon-manager.packed
+				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw
 	) > "$OUT/sha256sums.txt"
 	cp "$STAGE/etc/passwd" "$ART/staged-passwd"
 	cp "$STAGE/etc/group" "$ART/staged-group"
@@ -509,7 +482,6 @@ fi
 
 build_daemon
 build_manager
-pack_upx
 stage
 pack
 budgets

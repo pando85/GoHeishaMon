@@ -350,7 +350,7 @@ case "$channel" in
 esac
 
 # ---------------------------------------------------------------------------
-# the artifact: the Go application, packed for mips exactly as the Makefile does
+# the artifact: the supplied Zig target executable, optionally packed for OTA
 # ---------------------------------------------------------------------------
 
 # One staging path for both sources of the bytes. They used to be two branches, and only the
