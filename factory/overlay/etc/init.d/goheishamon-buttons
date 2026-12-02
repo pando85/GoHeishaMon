@@ -1,34 +1,30 @@
 #!/bin/sh /etc/rc.common
 # /etc/init.d/goheishamon-buttons — M1 supervised button handler (P4a).
 #
+# ENABLED via rc.d link (S24goheishamon-buttons) in the factory image only.
+# The base image starts an unsupervised background watcher from rc.local; the
+# factory replaces rc.local to remove that, and this procd-supervised service
+# takes its place. The legacy rc.local entry is gone (factory/overlay/etc/rc.local).
+#
 # Runs check_buttons.sh as a procd-supervised service. The button handler
 # needs root (GPIO access, USB mount, witness writing) and must survive
 # collector failures: it is the physical recovery path, and its job is to
 # work when nothing else does.
 #
-# PACKAGED, NOT ENABLED. Like the manager, there is no rc.d link in the
-# factory image. Enablement is a board-validated step. The button handler
-# can run independently of the manager and collector: it writes witnesses
-# to tmpfs and calls recovery scripts directly, so a failed collector or
-# absent manager does not prevent physical recovery.
+# Boot sequence:
+#   rc.local (device_identity.sh, no button handler)
+#   S22goheishamon (collector)
+#   S23goheishamon-manager (manager + helper)
+#   S24goheishamon-buttons (this script, supervised)
 #
-# Shared contract (see factory/README.md "Boot permission model"):
-#   - Runs as root (GPIO, mount, witness writing need it)
-#   - Writes /tmp/gh-recovery-witness (tmpfs, 0644, readable by manager)
-#   - Calls /usr/bin/usb_recovery.sh and /usr/bin/gh_recovery_ap.sh
-#   - Respawn on crash (procd default)
-#   - No dependency on collector or manager state
+# The button handler can run independently of the manager and collector: it
+# writes witnesses to tmpfs and calls recovery scripts directly, so a failed
+# collector or absent manager does not prevent physical recovery.
 
 USE_PROCD=1
 START=24
 
 BUTTONS=/usr/bin/check_buttons.sh
-
-boot() {
-	# Not enabled: this never runs from rc.d because the image ships no link.
-	echo "goheishamon-buttons: packaged but not enabled at boot" >&2
-	return 1
-}
 
 start_service() {
 	[ -x "$BUTTONS" ] || { logger -t goheishamon-buttons "ERROR: $BUTTONS missing"; return 1; }

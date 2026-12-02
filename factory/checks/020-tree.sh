@@ -21,9 +21,24 @@ for f in \
 	etc/group \
 	etc/shadow \
 	etc/gh/nextboot.sh \
-	etc/rc.local; do
-	[ -f "$f" ] || { echo "missing $f"; exit 1; }
+	etc/rc.local \
+	etc/rc.d/S23goheishamon-manager \
+	etc/rc.d/S24goheishamon-buttons; do
+	[ -f "$f" ] || [ -L "$f" ] || { echo "missing $f"; exit 1; }
 done
+
+# --- rc.d links resolve to their init scripts --------------------------------
+# The factory adds S23 and S24 links; verify they point to the right targets.
+target=$(readlink etc/rc.d/S23goheishamon-manager 2>/dev/null)
+[ "$target" = "../init.d/goheishamon-manager" ] || {
+	echo "S23goheishamon-manager link target is $target (expected ../init.d/goheishamon-manager)"
+	exit 1
+}
+target=$(readlink etc/rc.d/S24goheishamon-buttons 2>/dev/null)
+[ "$target" = "../init.d/goheishamon-buttons" ] || {
+	echo "S24goheishamon-buttons link target is $target (expected ../init.d/goheishamon-buttons)"
+	exit 1
+}
 
 # --- single service, single name ---------------------------------------------
 [ ! -f usr/bin/goheishamon-zig ] || { echo "usr/bin/goheishamon-zig is present (must not ship)"; exit 1; }
@@ -136,4 +151,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths, single service, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths, boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"

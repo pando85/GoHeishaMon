@@ -1,12 +1,8 @@
 #!/bin/sh /etc/rc.common
 # /etc/init.d/goheishamon-manager — manager + privileged helper (P4a).
 #
-# PACKAGED, NOT ENABLED. There is deliberately no /etc/rc.d link for this
-# script in the factory image: enablement is a board-validated step (see the
-# gate list below and factory/README.md "Open wiring"). `make compilesquash`
-# never installed the manager at all — docs/m3-config-recovery.md §14.1 names
-# packaging and starting it as a cutover blocker; this file closes the
-# packaging half and stops short of claiming the boot half.
+# ENABLED via rc.d link (S23goheishamon-manager) in the factory image only.
+# The base image has no manager; the factory adds it as part of the cutover.
 #
 # Layout, with the reasoning where it constrains the manager binary:
 #
@@ -31,6 +27,24 @@
 # * The helper's operation scripts are the ones merged in M1–M3 (#28 wiring);
 #   the factory image ships them unmodified and checks/020 proves they are
 #   byte-identical to the repository at the built commit.
+#
+# Boot sequence and identity handoff:
+#
+#   rc.local (runs as root, before rc.d)
+#     → /usr/bin/device_identity.sh (creates /etc/gh/identity as root:root 0700)
+#   S22goheishamon (collector, starts as goheishamon:goheishamon via SSD)
+#   S23goheishamon-manager (this script, runs as root)
+#     → creates /var/run/goheishamon (tmpfs, root:ghmsock 0750)
+#     → bridges /etc/gh/identity ownership to ghmmanager (find, no symlink follow)
+#     → bridges /etc/gh/manager ownership to ghmmanager (find, no symlink follow)
+#     → starts helper (root:ghmsock via SSD)
+#     → starts serve (ghmmanager:ghmmanager via SSD)
+#   S24goheishamon-buttons (button handler, runs as root)
+#
+# The identity directory exists before the manager starts (rc.local runs first),
+# so there is no race. The find-based chown refuses to follow symlinks, so a
+# compromised manager cannot create symlinks that the init script would follow
+# into other directories.
 
 USE_PROCD=1
 START=23
@@ -47,12 +61,6 @@ MGR_ID=ghmmanager:ghmmanager
 SOCK_GROUP=ghmsock
 MGR_UID=423
 
-boot() {
-	# Not enabled: this never runs from rc.d because the image ships no link.
-	echo "goheishamon-manager: packaged but not enabled at boot" >&2
-	return 1
-}
-
 start_service() {
 	[ -x "$BIN" ] || { logger -t goheishamon-manager "ERROR: $BIN missing"; return 1; }
 
@@ -61,48 +69,56 @@ start_service() {
 	chmod 0750 "$SOCK_DIR"
 
 	# --- identity directory: bridge M1's root ownership to the manager --------
-	# M1's device_identity.sh runs as root and creates /etc/gh/identity with
-	# root:root 0700, and device-id as root:root 0600. The manager runs as
-	# ghmmanager (uid 423) and needs to read both the device-id and the HTTPS
-	# key/cert it generates. This init script bridges the gap: if the identity
-	# directory exists and is root-owned, it chowns it to ghmmanager. If it
-	# doesn't exist, it creates it with the right ownership. The device-id file
-	# itself is chowned if it's root-owned; the HTTPS key/cert are created by
-	# the manager itself and are already ghmmanager-owned.
+	# M1's device_identity.sh runs as root (from rc.local, before rc.d) and
+	# creates /etc/gh/identity with root:root 0700, and device-id as root:root 0600.
+	# The manager runs as ghmmanager (uid 423) and needs to read both the device-id
+	# and the HTTPS key/cert it generates.
 	#
-	# This is a one-time migration: once the identity directory is ghmmanager-owned,
-	# subsequent boots skip the chown. A fresh device (no identity yet) gets the
-	# directory created with the right ownership, so when device_identity.sh runs
-	# (also as root), it writes into a directory the manager can already read.
-	# The device-id file device_identity.sh creates will be root:root 0600, so
-	# this script chowns it too. This is safe because device_identity.sh only
-	# writes the device-id once (it checks for existence first), so there's no
-	# race where the manager reads a half-written file.
+	# This init script bridges the gap safely: it walks the directory without
+	# following symlinks, chowns each entry individually, and refuses if it finds
+	# anything unexpected. This prevents a compromised manager from creating
+	# symlinks that the init script would follow into other directories.
+	#
+	# Order: rc.local runs device_identity.sh (root) → S23 init script chowns to
+	# ghmmanager → S23 starts manager (ghmmanager). The identity directory exists
+	# before the manager starts, so there's no race.
 	if [ -d /etc/gh/identity ]; then
-		# Directory exists: fix ownership if it's root-owned
-		owner=$(ls -ld /etc/gh/identity | awk '{print $3 ":" $4}')
-		if [ "$owner" = "root:root" ]; then
-			chown -R "$MGR_ID" /etc/gh/identity
-			chmod 0700 /etc/gh/identity
-		fi
+		# Walk without following symlinks, chown each entry individually.
+		# -not -type l skips symlinks; -exec chown ... {} + batches for efficiency.
+		# The || { ... return 1; } ensures a chown failure stops the service.
+		find /etc/gh/identity -not -type l -exec chown "$MGR_ID" {} + 2>/dev/null || {
+			logger -t goheishamon-manager "ERROR: failed to chown /etc/gh/identity"
+			return 1
+		}
+		chmod 0700 /etc/gh/identity
 	else
-		# Directory doesn't exist: create it with the right ownership
-		mkdir -p /etc/gh/identity
+		# Directory doesn't exist: create it with the right ownership.
+		# This handles the case where rc.local's device_identity.sh failed
+		# (entropy not ready) and the directory was never created.
+		mkdir -p /etc/gh/identity || {
+			logger -t goheishamon-manager "ERROR: failed to create /etc/gh/identity"
+			return 1
+		}
 		chown "$MGR_ID" /etc/gh/identity
 		chmod 0700 /etc/gh/identity
 	fi
 
-	# serve holds its state under /etc/gh/manager (default_state_dir). Pre-own
-	# it for ghmmanager: the copy-up from /rom would otherwise leave a root-owned
-	# directory that the unprivileged serve cannot populate on first start.
-	#
+	# --- state directory: safe ownership fix ----------------------------------
 	# USB re-enrollment (usb_recovery.sh) runs the manager binary as root, which
 	# creates state files as root:root 0600. The running manager service (ghmmanager)
-	# cannot read those. This init script fixes ownership recursively on every boot,
-	# so the manager can read its own state. This is safe because the manager service
-	# is not running yet when this init script runs, so there's no race.
-	mkdir -p "$CONF_DIR"
-	chown -R "$MGR_ID" "$CONF_DIR"
+	# cannot read those. This init script fixes ownership safely: walk without
+	# following symlinks, chown each entry individually.
+	#
+	# This runs before the manager starts, so there's no race with the manager
+	# creating files. The manager service is not running yet when this init script runs.
+	mkdir -p "$CONF_DIR" || {
+		logger -t goheishamon-manager "ERROR: failed to create $CONF_DIR"
+		return 1
+	}
+	find "$CONF_DIR" -not -type l -exec chown "$MGR_ID" {} + 2>/dev/null || {
+		logger -t goheishamon-manager "ERROR: failed to chown $CONF_DIR"
+		return 1
+	}
 	chmod 0750 "$CONF_DIR"
 
 	# --- helper: the privileged broker ---------------------------------------

@@ -21,18 +21,25 @@ if ls etc/rc.d/S*telnet 2>/dev/null | grep -q .; then
 	exit 1
 fi
 
-# --- manager and buttons are packaged but not enabled ------------------------
-# The manager and button handler init scripts are staged (build.sh overlay), but
-# there are no rc.d links for them. Enablement is a board-validated step. The
-# collector (S22goheishamon) has an rc.d link and starts at boot; the manager
-# (START=23) and buttons (START=24) do not. This check ensures a future change
-# doesn't accidentally enable them.
-if ls etc/rc.d/S*goheishamon-manager 2>/dev/null | grep -q .; then
-	echo "goheishamon-manager is enabled at boot (must be packaged but not enabled)"
+# --- manager and buttons are enabled via rc.d links --------------------------
+# The factory image enables the manager and button handler via rc.d links.
+# The base image starts an unsupervised button handler from rc.local; the factory
+# replaces rc.local to remove that, and adds supervised procd services instead.
+# This check ensures the rc.d links exist and the legacy rc.local entry is gone.
+if ! ls etc/rc.d/S23goheishamon-manager 2>/dev/null | grep -q .; then
+	echo "goheishamon-manager is not enabled at boot (missing S23 rc.d link)"
 	exit 1
 fi
-if ls etc/rc.d/S*goheishamon-buttons 2>/dev/null | grep -q .; then
-	echo "goheishamon-buttons is enabled at boot (must be packaged but not enabled)"
+if ! ls etc/rc.d/S24goheishamon-buttons 2>/dev/null | grep -q .; then
+	echo "goheishamon-buttons is not enabled at boot (missing S24 rc.d link)"
+	exit 1
+fi
+
+# --- legacy rc.local must not start unsupervised button handler --------------
+# The base image's rc.local starts check_buttons.sh as a background process.
+# The factory replaces rc.local to remove that, so there's no duplicate watcher.
+if grep -q "check_buttons.sh" etc/rc.local 2>/dev/null; then
+	echo "rc.local still starts check_buttons.sh (duplicate watcher)"
 	exit 1
 fi
 
@@ -78,4 +85,4 @@ for marker in 'GoHeishaMonConfig.new' 'GoHeishaMonPassword.new' '/root/pass.sh';
 	fi
 done
 
-echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers"
+echo "no HTTP startup, side switch disabled, config pins present, no Go poller markers, manager/buttons enabled via rc.d"

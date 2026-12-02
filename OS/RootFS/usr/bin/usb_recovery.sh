@@ -574,6 +574,37 @@ prepare_export_dir() {
     return 1
 }
 
+# The manager binary runs as root during USB enrollment/re-enrollment, creating
+# state files as root:root 0600. The running manager service (ghmmanager uid 423)
+# cannot read those. This function fixes ownership at the point of write, not on
+# next boot: after the manager finishes, chown the state directory so the running
+# service can read its own files immediately.
+#
+# Safe ownership: walk without following symlinks, chown each entry individually.
+# This prevents a compromised manager from creating symlinks that this script
+# would follow into other directories.
+#
+# The identity directory is also chowned: the manager may have created HTTPS
+# key/cert during enrollment, and those need to be readable by the running service.
+chown_manager_state() {
+    _mgr_id="ghmmanager:ghmmanager"
+    # State directory: /etc/gh/manager
+    if [ -d /etc/gh/manager ]; then
+        find /etc/gh/manager -not -type l -exec chown "$_mgr_id" {} + 2>/dev/null || {
+            log_msg "WARNING: failed to chown /etc/gh/manager after manager run"
+            return 1
+        }
+    fi
+    # Identity directory: /etc/gh/identity
+    if [ -d /etc/gh/identity ]; then
+        find /etc/gh/identity -not -type l -exec chown "$_mgr_id" {} + 2>/dev/null || {
+            log_msg "WARNING: failed to chown /etc/gh/identity after manager run"
+            return 1
+        }
+    fi
+    return 0
+}
+
 # The destructive half: a bundle that re-enrols is applied here, on the device, as
 # root, because the person holding the stick has no password to authenticate with.
 # The manager refuses to do this over any socket, and the export writes the new
@@ -604,10 +635,21 @@ apply_bundle() {
         log_msg "Physical re-enrolment: the current owner's credentials are about to be destroyed"
         run_manager "$MANAGER_BIN" re-enroll --bundle "$_b" --witness "$WITNESS_FILE" \
             --export "$USB_MOUNT"
-        return $?
+        _rc=$?
+        # Fix ownership at the point of write: the manager ran as root and created
+        # state files as root. Chown them so the running manager service can read them.
+        if [ "$_rc" -eq 0 ]; then
+            chown_manager_state || log_msg "WARNING: state ownership fix failed (non-fatal)"
+        fi
+        return $_rc
     fi
     run_manager "$MANAGER_BIN" enroll --bundle "$_b"
-    return $?
+    _rc=$?
+    # Fix ownership at the point of write: same as re-enrol above.
+    if [ "$_rc" -eq 0 ]; then
+        chown_manager_state || log_msg "WARNING: state ownership fix failed (non-fatal)"
+    fi
+    return $_rc
 }
 
 # Process validated settings.txt (import configuration)

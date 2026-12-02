@@ -15,21 +15,21 @@ artifacts), and unsigned (no signing keys, no deployment path).
 
 The image ships:
 - The Zig collector daemon at `/usr/bin/goheishamon` (canonical name, packed)
-- The manager binary at `/usr/bin/goheishamon-manager` (packed, not enabled)
-- The button handler at `/usr/bin/check_buttons.sh` (packaged as a service, not enabled)
+- The manager binary at `/usr/bin/goheishamon-manager` (packed, enabled via S23 rc.d link)
+- The button handler at `/usr/bin/check_buttons.sh` (enabled via S24 rc.d link)
 - Pinned factory configuration (Readonly=true, EnableCommand=false, no credentials)
 - Locked root password, key-only SSH (no shared default credentials)
 - Vendor HTTP disabled at boot (uhttpd rc.d link removed)
 - Firmware side switch disabled (FIRMWARE_SIDE_SWITCH_VALIDATED=0)
 - All M1–M3 recovery scripts byte-identical to the repository at #28
+- Safe boot sequence: rc.local (identity) → S22 (collector) → S23 (manager) → S24 (buttons)
 
 The image does **not** ship:
 - The Go collector (replaced by Zig)
 - The P3 companion service `goheishamon-zig` (single service, single name)
 - Any shared default credentials or password hashes
 - Any embedded TLS material (manager generates its own on first boot)
-- Any enabled manager service (packaged but not enabled at boot)
-- Any enabled button handler service (packaged but not enabled at boot)
+- Any unsupervised button handler (legacy rc.local entry removed, replaced by procd-supervised service)
 
 ## Boot permission model
 
@@ -84,10 +84,20 @@ The init script runs before the manager service starts, so there is no race.
 
 `usb_recovery.sh` runs as root and invokes `$MANAGER_BIN re-enroll` directly.
 The manager writes state files (known-network, known-mqtt, rollback, etc.) as
-root. The next boot's manager init script chowns `/etc/gh/manager` recursively
-to `ghmmanager`, so the running manager can read its own state. The identity
-directory is chowned the same way, in case a future re-enrollment path writes
-there.
+root. The script fixes ownership at the point of write: after a successful
+manager run, `chown_manager_state` walks `/etc/gh/manager` and `/etc/gh/identity`
+without following symlinks (`find -not -type l -exec chown`) and chowns entries
+to `ghmmanager:ghmmanager`. This makes the running manager service able to read
+its own state immediately, without waiting for the next boot's init script.
+
+The init script also runs the same find-based chown on every boot, as a safety
+net for cases where the USB enrollment fails partway through or the manager is
+reinstalled. This is a secondary fix, not the primary one.
+
+The witness and destructive-confirmation checks in usb_recovery.sh are preserved:
+the physical witness (`/tmp/gh-recovery-witness`) must exist and match this boot,
+and a re-enrolment bundle must carry `intent=re-enrol` with `confirm_wipe=yes`.
+Removing either check would be a security regression.
 
 ### Helper socket
 
@@ -106,15 +116,25 @@ binary.
 
 ### What is not enabled at boot
 
-The manager and button handler are packaged but not enabled. There are no rc.d
-links for `goheishamon-manager` or `goheishamon-buttons` in the factory image.
-Enablement is a board-validated step. The collector (`goheishamon`, START=22)
-has an rc.d link (S22goheishamon) and starts at boot; the manager (START=23) and
-buttons (START=24) do not.
+The collector (S22goheishamon), manager (S23goheishamon-manager), and button
+handler (S24goheishamon-buttons) all start at boot via rc.d links. The boot
+sequence is:
+
+1. **rc.local** (runs as root, before rc.d): runs `device_identity.sh` to
+   create `/etc/gh/identity` with root:root 0700. The legacy unsupervised
+   button handler background start is removed.
+2. **S22goheishamon** (collector): starts as `goheishamon:goheishamon` via
+   start-stop-daemon.
+3. **S23goheishamon-manager** (manager + helper): runs as root, bridges
+   `/etc/gh/identity` and `/etc/gh/manager` ownership to `ghmmanager` using
+   find-based safe chown (no symlink following), then starts the helper
+   (root:ghmsock) and serve (ghmmanager:ghmmanager) via start-stop-daemon.
+4. **S24goheishamon-buttons** (button handler): runs as root, supervised by
+   procd. Can run independently of the manager and collector.
 
 The button handler can run independently of the manager and collector: it writes
 witnesses to tmpfs and calls recovery scripts directly, so a failed collector or
-absent manager does not prevent physical recovery.
+manager does not prevent physical recovery.
 
 ## Usage
 
@@ -159,7 +179,7 @@ on the device; this build does not claim to have measured it.
 
 ## Qualification
 
-The qualification suite (`factory/qualify.sh`) runs 8 checks:
+The qualification suite (`factory/qualify.sh`) runs 9 checks:
 
 | Check | What it proves |
 | --- | --- |
@@ -171,8 +191,9 @@ The qualification suite (`factory/qualify.sh`) runs 8 checks:
 | 060-qemu | Daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink |
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
 | 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
+| 090-boot-wiring | Boot-wiring regression: rc.d links present, boot ordering (S22 < S23 < S24), no duplicate watcher, safe ownership (find-based chown), fail-closed refusals |
 
-All 8 checks pass. The reproducibility check builds twice with separate
+All 9 checks pass. The reproducibility check builds twice with separate
 scratch directories and compares sha256 of every artifact: identical. The
 input model check exercises the refusal paths (no archive, bad digest,
 adjacent poisoned trees) and verifies the manifest digests match the
@@ -211,12 +232,24 @@ archive-derived digests.
    absent, the firmware side switch is gated off (FIRMWARE_SIDE_SWITCH_VALIDATED=0),
    the factory config pins Readonly=true and EnableCommand=false.
 
-6. **The recovery scripts are byte-identical to #28.** The six recovery
+6. **The boot wiring is correct.** The factory image enables the manager and
+   button handler via rc.d links (S23, S24). The legacy unsupervised button
+   handler from rc.local is removed, replaced by a procd-supervised service.
+   The boot sequence runs device_identity.sh (root, from rc.local) before the
+   manager init script (which bridges ownership) before the manager service
+   starts (unprivileged). Ownership fixes use find-based chown (no symlink
+   following). USB re-enrollment fixes state ownership at the point of write,
+   not on next boot. Check 090 proves all of this statically on the extracted
+   image.
+
+7. **The recovery scripts ship from the repository at HEAD.** The six recovery
    scripts (check_buttons.sh, usb_recovery.sh, gh_factory_reset.sh,
    gh_settings.sh, gh_recovery_ap.sh, device_identity.sh) ship with the
-   same sha256 as the repository at the built commit.
+   same sha256 as the repository at the built commit. usb_recovery.sh
+   adds safe ownership fixup after manager enrollment/re-enrollment;
+   the other five are byte-identical to #28.
 
-7. **The binaries are functional under qemu-user.** The daemon starts,
+8. **The binaries are functional under qemu-user.** The daemon starts,
    logs the entropy gate opening, retries the serial port, and does not
    log an EnableCommand warning. The manager's entropy-probe succeeds,
    the helper refuses an empty allowlist, and start-stop-daemon
@@ -232,15 +265,7 @@ archive-derived digests.
    and the power-loss resilience are all unmeasured. These are board-only
    measurements.
 
-2. **The manager and button handler are not enabled at boot.** The init
-   scripts are packaged and the binaries are shipped, but there are no rc.d
-   links. Enablement requires board validation of the identity directory
-   ownership bridge (the manager init script chowns `/etc/gh/identity` from
-   root to ghmmanager on every boot; the board must confirm this works
-   correctly with the actual JFFS2 overlay and the actual device_identity.sh
-   execution order). This is a wiring item, not a code change.
-
-3. **The helper socket permission model is designed but not board-validated.**
+2. **The helper socket permission model is designed but not board-validated.**
    The socket lives under /var/run/goheishamon (tmpfs), owned root:ghmsock
    0660. The helper runs with euid 0 and egid ghmsock, so the socket's
    group is ghmsock (manager/src/sys.zig:631 chmods 0660 without chown).
@@ -250,17 +275,17 @@ archive-derived digests.
    validation of start-stop-daemon's privilege drop (initgroups, setgid,
    setuid) and the socket's actual reachability are open.
 
-4. **The firmware side switch is disabled, not removed.** The gesture is
+3. **The firmware side switch is disabled, not removed.** The gesture is
    recognized and refused (FIRMWARE_SIDE_SWITCH_VALIDATED=0 in
    check_buttons.sh). Enabling it is a board-validation decision, not a
    code change. The image does not claim A/B switching works.
 
-5. **The recovery AP cannot come up.** hostapd is not in the image
+4. **The recovery AP cannot come up.** hostapd is not in the image
    (OS/RootFS/usr/sbin/ has udhcpd and wpa_supplicant, not hostapd). The
    recovery AP gesture is refused. This is documented in
    docs/m3-config-recovery.md §14.7.
 
-6. **The collector's own USB import loop is not gated.** The Go daemon's
+5. **The collector's own USB import loop is not gated.** The Go daemon's
    UpdateConfigLoop (src/taw2mqtt.go:186) imports a config from any USB
    stick and feeds a password to /root/pass.sh. The Zig daemon has no
    such code (CE-023 OSCommand removed, no USB code), but the collector's
@@ -269,7 +294,7 @@ archive-derived digests.
    factory config (EnableCommand=false), but the collector-side boundary
    itself is a Go change needing the owner's approval.
 
-7. **The first change has no rollback baseline.** The transaction records
+6. **The first change has no rollback baseline.** The transaction records
    previous=none on a device's first network change, so the fallback is
    reverted-to-physical-setup and not the configuration the device had.
    This is by design (docs/m3-config-recovery.md §3.1), but a factory
@@ -290,10 +315,11 @@ about whether the designed behavior matches the hardware's actual behavior.
    from the helper's egid at bind time) lands correctly.
 
 2. **Identity directory bridge.** The manager init script chowns
-   `/etc/gh/identity` from root to ghmmanager on every boot. The board must
-   confirm this works correctly with the actual JFFS2 overlay, the actual
-   device_identity.sh execution order, and the actual USB re-enrollment
-   flow (which runs the manager as root and creates state files as root).
+   `/etc/gh/identity` from root to ghmmanager on every boot using find-based
+   safe ownership (no symlink following). The board must confirm this works
+   correctly with the actual JFFS2 overlay, the actual device_identity.sh
+   execution order (rc.local runs before rc.d), and the actual USB
+   re-enrollment flow (which chowns state at the point of write).
 
 3. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
    but the board must confirm that /dev/urandom provides sufficient
@@ -328,26 +354,18 @@ about whether the designed behavior matches the hardware's actual behavior.
 The following are documented in docs/m3-config-recovery.md §14 and are not
 resolved by this PR:
 
-1. **The manager and button handler are not enabled at boot.** The init
-   scripts are packaged but not linked into rc.d. Enabling requires board
-   validation of the identity directory ownership bridge (the manager init
-   script chowns `/etc/gh/identity` from root to ghmmanager on every boot;
-   the board must confirm this works with the actual JFFS2 overlay and the
-   actual device_identity.sh execution order). This is a wiring item, not
-   a code change.
-
-2. **The recovery AP cannot come up.** hostapd is not in the image. The
+1. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
 
-3. **The firmware side switch is disabled, not removed.** The gesture is
+2. **The firmware side switch is disabled, not removed.** The gesture is
    recognized and refused. Enabling it is a board-validation decision.
 
-4. **The collector's own USB import loop is not gated.** The Go daemon's
+3. **The collector's own USB import loop is not gated.** The Go daemon's
    UpdateConfigLoop imports a config from any USB stick. The Zig daemon
    has no such code, but the collector's own boundary is a Go change
    needing the owner's approval.
 
-5. **The first change has no rollback baseline.** The transaction records
+4. **The first change has no rollback baseline.** The transaction records
    previous=none on a device's first network change. Shipping a baseline
    alongside the first boot is a release decision.
 
@@ -360,22 +378,24 @@ factory/
   factory.env               single source of truth: identities, budgets, versions, digests
   checks/
     010-mips-elf.sh         binary provenance
-    020-tree.sh             extracted tree invariants + init-script command resolution
-    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, manager/buttons not enabled
+    020-tree.sh             extracted tree invariants + init-script command resolution + rc.d links
+    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, rc.d links present, no duplicate watcher
     040-credentials.sh      no secrets
     050-size.sh             flash budget
     060-qemu.sh             qemu-user probes (via /sbin symlink layout)
     070-repro.sh            reproducibility
     080-inputs.sh           input model acceptance (archive-only, digest-verified, HEAD-only)
+    090-boot-wiring.sh      boot-wiring regression: rc.d links, ordering, safe ownership, fail-closed
   overlay/
     etc/
       init.d/
         goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
-        goheishamon-manager manager + helper (packaged, not enabled; bridges identity dir ownership)
-        goheishamon-buttons button handler (packaged, not enabled; runs as root, independent of collector)
+        goheishamon-manager manager + helper (enabled via S23 rc.d link; bridges identity dir ownership)
+        goheishamon-buttons button handler (enabled via S24 rc.d link; runs as root, independent of collector)
       config/
         goheishamon.toml    factory defaults (pinned)
         dropbear            key-only SSH
+      rc.local              device_identity.sh, no unsupervised button handler
   README.md                 this file
 ```
 
@@ -385,20 +405,23 @@ The factory image is derived from OS/RootFS at commit ede90b9 (#28 merged).
 The changes are:
 
 - **Added:** goheishamon (Zig daemon, packed), goheishamon-manager (packed),
-  goheishamon-manager init script, goheishamon-buttons init script, factory
+  goheishamon-manager init script (enabled via S23 rc.d link),
+  goheishamon-buttons init script (enabled via S24 rc.d link), factory
   config, locked shadow, service identities (goheishamon uid 422, ghmmanager
   uid 423, ghmsock gid 421).
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear
-  (would re-enable PasswordAuth on first boot).
+  (would re-enable PasswordAuth on first boot), legacy unsupervised button
+  handler from rc.local.
 - **Replaced:** init.d/goheishamon (Zig daemon with privilege drop via SSD at /sbin/start-stop-daemon),
   config/goheishamon.toml (factory defaults, pinned), config/dropbear
-  (key-only).
+  (key-only), rc.local (removed unsupervised button handler, kept device_identity.sh).
 - **Derived:** passwd, group, shadow (appended service identities, locked root).
 
 The M1–M3 recovery scripts (check_buttons.sh, usb_recovery.sh,
 gh_factory_reset.sh, gh_settings.sh, gh_recovery_ap.sh, device_identity.sh)
-ship byte-identical to the repository at the built commit.
+ship byte-identical to the repository at the built commit, except usb_recovery.sh
+which adds safe ownership fixup after USB enrollment/re-enrollment.
 
 ## What is not changed
 

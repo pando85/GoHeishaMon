@@ -250,6 +250,20 @@ EOF
 	RUN "symbol check ok: build-mips-manager"
 
 	cd "$SRC/manager"
+	# Config digest: sha256 of the config header this build compiled against.
+	# Same check build_mbedtls.sh records as config.sha256; we derive it from
+	# the exported tree so the factory build and build_mbedtls.sh cannot drift.
+	# This catches a header edit that changes the crypto config without the
+	# factory build noticing (the header feeds both the C compile and the Zig
+	# cimport, and a mismatch is silent memory corruption on every TLS call).
+	MBEDTLS_CFG="$SRC/manager/config/mbedtls_manager_config.h"
+	[ -f "$MBEDTLS_CFG" ] || die "manager config header $MBEDTLS_CFG is missing"
+	cfg_digest=$(sha256sum "$MBEDTLS_CFG" | cut -d' ' -f1)
+	# The build-mips-manager tree records its config digest when built via
+	# build_mbedtls.sh. The factory build uses cmake directly, so we record it here
+	# and let build.zig's mbedtlsTreeMatches() validate it if the override is removed.
+	printf '%s\n' "$cfg_digest" > "$DEPS/mbedtls-$MBEDTLS_VERSION/build-mips-manager/config.sha256"
+	RUN "config digest: $cfg_digest (from $MBEDTLS_CFG)"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSmall \
@@ -336,6 +350,8 @@ stage() {
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-manager"
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon-buttons" "$STAGE/etc/init.d/goheishamon-buttons"
 	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-buttons"
+	cp "$SRC/factory/overlay/etc/rc.local" "$STAGE/etc/rc.local"
+	chmod 0755 "$STAGE/etc/rc.local"
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
@@ -353,6 +369,12 @@ stage() {
 	# because /etc/gh/nextboot.sh ships empty and rc.local clears it. checks/030
 	# asserts exactly this and nothing stronger.)
 	rm -f "$STAGE/etc/rc.d/S50uhttpd" "$STAGE/etc/rc.d/K50uhttpd"
+
+	# -- enable manager and buttons via rc.d links (factory-only, not in base image)
+	# The collector (S22goheishamon) is already enabled in the base image.
+	# Manager (START=23) and buttons (START=24) are factory additions.
+	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
+	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"
 
 	# -- uci-defaults run on first boot and would undo the staged config:
 	# this one rewrites dropbear PasswordAuth back to 'on'.
