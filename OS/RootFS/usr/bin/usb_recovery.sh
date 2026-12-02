@@ -622,7 +622,7 @@ prepare_export_dir() {
 apply_bundle() {
     _b="$1"
     if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then
-        log_msg "REJECT: USB enrollment is disabled in this build - importing as root leaves state the ghmmanager service cannot read, so the device would keep the password it already has. Nothing on the stick was applied and no credential was destroyed. Cutover gate: docs/m3-config-recovery.md"
+        log_msg "REJECT: USB enrollment is disabled in this build - importing as root leaves state the ghmmanager service cannot read, so the device would keep the password it already has. Nothing on the stick was applied and no credential was destroyed. Gate: factory/README.md integration blockers"
         return 1
     fi
     if [ ! -x "$MANAGER_BIN" ]; then

@@ -467,6 +467,23 @@ docs/m3-config-recovery.md §14 and are not resolved by this PR.
    and owns its writes end to end, which is a change in `manager/src` under a
    different owner.
 
+   The smallest shape that would close it, for whoever owns the manager: one
+   subcommand, invoked through the existing privilege drop so the process is uid 423
+   before it opens anything —
+
+   ```sh
+   /sbin/start-stop-daemon -S -c "$MGR_USER:$MGR_GROUP" -x /usr/bin/goheishamon-manager -- \
+       import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
+   ```
+
+   with the same arguments `enroll` and `re-enroll` take today, the same witness and
+   `confirm_wipe` checks, and state/identity writes made under `mkdirPrivate` and
+   `writePrivateFile` as that uid. The root caller then owns nothing it writes: it hands
+   over paths on tmpfs and the bundle file. Clearing
+   `USB_ENROLL_PRIVILEGE_GATE` is the only change needed on the shell side, and
+   `checks/090` plus `checks-negative/boot-wiring-mutations.sh` are what stop it being
+   cleared quietly.
+
 3. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
 
