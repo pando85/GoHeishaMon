@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.0-rc3
+
+- Auto-tag needs actions:write to dispatch; correct secret docs
+
 ## 2.0.0-rc2
 
 - Enable universe so qemu-user-static installs on the runner
