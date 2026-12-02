@@ -403,7 +403,14 @@ async function applyNetwork(event) {
   const form = event.target;
   const fields = networkFields(form);
   note('network-note', 'Applying…', '');
-  const r = await api('/api/network/apply', { method: 'POST', form: fields });
+  let r;
+  try {
+    r = await api('/api/network/apply', { method: 'POST', form: fields });
+  } catch (e) {
+    note('network-note', 'The device stopped responding during the apply. Check both the new ' +
+      'and previous addresses before retrying. Use local recovery if neither responds.', 'warn');
+    return;
+  }
   const d = r.data || {};
   if (r.status === 200 && d.ok) {
     const left = secondsLeft(d.pending ? d.pending.remaining_ms : 0);
@@ -416,7 +423,18 @@ async function applyNetwork(event) {
     }
     if (d.candidate_hostname) setText('eff-hostname', d.candidate_hostname + ' (pending)');
   } else {
-    note('network-note', 'Nothing was changed: ' + (d.reason || errCode(r)), 'bad');
+    const reason = d.reason || errCode(r);
+    if (['no-known-configuration', 'known-file-invalid', 'rollback-unverified'].includes(reason)) {
+      note('network-note', 'Network change refused before applying: there is no verified rollback ' +
+        'configuration (' + reason + '). Local provisioning is required; this page cannot ' +
+        'set up the first network configuration.', 'bad');
+    } else if (d.txn && d.txn.phase === 'staged') {
+      note('network-note', 'The apply could not be confirmed. The device will retry restoring the ' +
+        'previous settings. Use local recovery if access does not return (' + reason + ').', 'warn');
+    } else {
+      note('network-note', 'Network apply did not complete (' + reason + '). Check the effective ' +
+        'settings before retrying.', 'bad');
+    }
   }
   await loadNetwork();
 }
