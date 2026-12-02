@@ -56,10 +56,14 @@ Bundle layout (the artifact name is `release-info`'s `asset_app`):
 | `manifest-stable.json` | unsigned manifest candidate, 15 fields, one line, ≤4096 bytes |
 | `manifest-stable.json.sig.REQUIRED` | a note saying what has to be added, in a name no device reads as a signature |
 | `release-info` | the identity the firmware reports, captured verbatim |
-| `sbom.json` | CycloneDX 1.5, offline and deterministic (Mbed TLS 3.6.2, musl, zig-std, the Go module graph) |
-| `buildinfo` | toolchain version, target, cpu, optimize mode, packer, `SOURCE_DATE_EPOCH` |
+| `sbom.json` | CycloneDX 1.5 inventory for the intended Zig build (coreMQTT, Mbed TLS, musl); not a measurement of a caller-supplied executable |
+| `buildinfo` | Bundle inputs, packing status, `SOURCE_DATE_EPOCH`, and the separately built manager's toolchain; app provenance is not inferred from the ELF ABI |
 | `publish-map.txt` | which file becomes which asset, and the two fixed `latest` names |
 | `SHA256SUMS` | digests of every bundle file except itself |
+
+The cutover bundle targets **CZ-TAW1B only**. The workflow records its own Zig
+build inputs separately; callers passing `--app-binary` must retain the build evidence
+for those bytes. The bundle tool validates the ABI, not source provenance.
 
 There is deliberately **no** `manifest-stable.json.sig` in a CI bundle. A placeholder with the
 real name is how an unsigned release gets promoted to `latest` by an upload step that only

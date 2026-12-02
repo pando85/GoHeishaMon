@@ -33,6 +33,7 @@
 # run and deleted with the work directory.
 #
 # Run: sh manager/tests/run_release_tooling.sh
+#      GHM_TOOLING_APP=/path/to/raw/goheishamon-zig sh manager/tests/run_release_tooling.sh
 #      QUICK=1 sh manager/tests/run_release_tooling.sh   # skip the bundle builds (~2 min)
 set -eu
 
@@ -151,6 +152,10 @@ if [ -x "$MIPS" ] && [ -n "$QEMU" ]; then
 else
     echo "skip  no MIPS build or qemu-mips-static; the device identity was not cross-checked"
     APP="$MANAGER"
+fi
+if [ -n "${GHM_TOOLING_APP:-}" ]; then
+    [ -x "$GHM_TOOLING_APP" ] || die "GHM_TOOLING_APP is not executable: $GHM_TOOLING_APP"
+    APP=$(realpath "$GHM_TOOLING_APP")
 fi
 idev() { sed -n "s/^$1=//p" "$INFO" | head -1; }
 
@@ -412,6 +417,10 @@ else
 fi
 [ -s "$BUNDLE/manifest-stable.json" ] || bad "the bundle contains no manifest"
 check "the manifest is one line" "1" "$(grep -c '' "$BUNDLE/manifest-stable.json")"
+check "the default targets only CZ-TAW1B" "cz-taw1b" \
+    "$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["models"])' "$BUNDLE/manifest-stable.json")"
+has "buildinfo does not infer a compiler from caller-supplied bytes" "$BUNDLE/buildinfo" \
+    '^app_build=unverified by bundle tool'
 check "CI's bundle is unsigned, as it must be" "0" \
     "$([ -e "$BUNDLE/manifest-stable.json.sig" ] && echo 1 || echo 0)"
 [ -s "$BUNDLE/manifest-stable.json.sig.REQUIRED" ] &&
@@ -738,6 +747,8 @@ has to be refused here rather than on every device that downloads the release, b
 refusal that arrives after publication is not a refusal at all"
 refuse_build "a note with a quote in it" "notes" --notes "the device\'s own build"
 refuse_build "a model name that is not a token" "model" --models "cz-taw1; ls"
+refuse_build "an unqualified model" "model must be cz-taw1b" --models cz-taw1
+refuse_build "a list including an unqualified model" "model must be cz-taw1b" --models cz-taw1,cz-taw1b
 # Not the host binary: that is refused for the wrong reason ("not a 32-bit MIPS executable"),
 # long before the size gate. This is the case the gate exists for -- a genuine MIPS artifact of
 # the size a Go build actually produces when nobody packed it -- so the suite pads the MIPS

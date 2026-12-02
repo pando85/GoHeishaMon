@@ -23,7 +23,7 @@
 #
 # Optional:
 #   --channel <name>        stable|testing           (default: stable)
-#   --models <list>         Comma-separated models   (default: cz-taw1,cz-taw1b)
+#   --models cz-taw1b       Model targeted by this cutover tool (default: cz-taw1b)
 #   --min-base <ver>        Minimum base version     (default: none)
 #   --min-manager <ver>     Minimum manager version  (default: none)
 #   --notes <text>          Release notes, ≤200 chars, printable ASCII only
@@ -49,7 +49,7 @@ set -eu
 version=""
 counter=""
 channel="stable"
-models="cz-taw1,cz-taw1b"
+models="cz-taw1b"
 min_base="none"
 min_manager="none"
 notes=""
@@ -181,22 +181,9 @@ if [ -n "$notes" ]; then
     fi
 fi
 
-# models is a comma-separated list; each token must be one the manifest parser
-# accepts (alphanumerics with . _ -), so validating the whole list here means a
-# bundle is never built that every device will refuse with model-mismatch.
-case "$models" in
-    '') die "models must not be empty" ;;
-esac
-old_ifs=$IFS
-IFS=,
-for model_token in $models; do
-    IFS=$old_ifs
-    case "$model_token" in
-        *[!a-zA-Z0-9._-]*) die "model name is not a token: '$model_token'" ;;
-        '') die "models has an empty entry: $models" ;;
-    esac
-done
-IFS=$old_ifs
+# The manifest can name other models, but the cutover build and recovery plan
+# qualify only the CZ-TAW1B. Do not claim support for an untested device.
+[ "$models" = cz-taw1b ] || die "model must be cz-taw1b for this cutover"
 
 # ---------------------------------------------------------------------------
 # locate repository root
@@ -599,10 +586,6 @@ PYPACKED
 # ---------------------------------------------------------------------------
 
 zig_version=$(zig version)
-go_version=""
-if command -v go >/dev/null 2>&1; then
-    go_version=$(cd "$repo_root" && go version | sed -n 's/^go version \(go[^ ]*\).*$/\1/p')
-fi
 
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
     build_epoch="$SOURCE_DATE_EPOCH"
@@ -632,16 +615,10 @@ commit=$(cd "$repo_root" && git rev-parse HEAD 2>/dev/null || printf 'unknown')
     printf 'source_date_epoch=%s\n' "$build_epoch"
     printf 'build_date=%s\n' "$issued"
     if [ "$component" = "app" ]; then
-        # The artifact is the Zig daemon, built by the workflow from zig/build.zig. This bundle
-        # does not build it; it receives it via --app-binary and records where it came from. The
-        # manifest's target triple is read from the ELF header, so this provenance field cannot
-        # claim something the binary contradicts.
+        # An ABI check does not identify a compiler or prove source provenance.
+        # The workflow's independently recorded build steps identify its own input.
         printf 'app_source=%s\n' "$app_provenance"
-        printf 'app_build=zig build (P3 daemon, mips-linux-musleabi/mips32r2)\n'
-        if [ -n "$go_version" ]; then
-            printf 'go_version_present=%s\n' "$go_version"
-            printf 'go_version_note=the workflow builds Zig, not Go; go is present but unused\n'
-        fi
+        printf 'app_build=unverified by bundle tool (caller-supplied executable)\n'
     fi
     printf 'manager_toolchain=zig\n'
     printf 'manager_toolchain_version=%s\n' "$zig_version"
@@ -666,7 +643,7 @@ artifact_size=$(wc -c < "$output_dir/$artifact_name" | tr -d ' ')
 if [ "$artifact_size" -gt 4194304 ]; then
     printf 'build-release-bundle: the artifact is %s bytes, over the 4194304 a manifest may name.\n' "$artifact_size" >&2
     if [ -z "$want_upx" ]; then
-        die "Re-run with --upx (the Makefile pins UPX 4.x, which is what this device kernel can decompress), or pass --app-binary with a packed artifact."
+        die "Re-run with --upx and the raw artifact so its ABI can be checked before packing."
     fi
     die "Even packed this is too large for the device to stage; shrink the application or ship it from the base image."
 fi
@@ -739,11 +716,9 @@ chmod 644 "$manifest_file.sig.REQUIRED"
 # SBOM (CycloneDX JSON, offline, deterministic)
 # ---------------------------------------------------------------------------
 
-# The SBOM describes what this bundle contains. For component=app, the artifact is the Zig
-# daemon built from zig/build.zig with pinned Zig, coreMQTT and Mbed TLS. For
-# component=manager, the artifact is the Zig-built manager. Neither component is built with
-# Go; the workflow builds Zig, not Go. The SBOM records the pinned versions, not claims
-# inferred from the artifact's bytes.
+# Inventory the intended repository build profile. The bundle tool can validate
+# a supplied executable's ABI but cannot confirm the source or dependencies it
+# was built with; only the workflow or equivalent build evidence can do that.
 sbom_components=$(python3 - "$component" "$version" "$zig_version" <<'PYEOF'
 import json
 import sys
@@ -821,6 +796,9 @@ cat > "$output_dir/sbom.json" <<EOF
   "version": 1,
   "metadata": {
     "timestamp": "$issued",
+    "properties": [
+      {"name": "goheishamon:inventory-scope", "value": "intended build profile; not verified against supplied executable"}
+    ],
     "component": {
       "type": "application",
       "name": "goheishamon-$component",
