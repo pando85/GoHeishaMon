@@ -39,8 +39,14 @@ for every row. A missing result is not a pass.
 | Reliability | On representative spare hardware, run at least 168 hours with the planned serial/network disturbances. Record telemetry/availability, peak and steady RSS/CPU, restart counts, and any queue growth. Require zero unexpected restarts and no sustained memory growth. |
 
 Do not treat QEMU user-mode as proof of the CZ-TAW1B kernel, procd, GPIO, USB,
-flash durability, or cold-boot behavior. The prior 4,800,512-byte P4a image did not
-include enabled recovery boot and is not the final candidate budget.
+flash durability, or cold-boot behavior.
+
+The combined offline baseline at `d654198` passed all eight factory checks in a
+clean checkout, including byte-for-byte reproduction. Its SquashFS was 4,886,528
+bytes (75 of 101 nominal rootfs erase blocks); the kernel remained 1,245,184 bytes.
+This image does not include enabled recovery boot or candidate verification.
+Rebuild and remeasure the integrated candidate; do not infer usable flash from
+this baseline.
 
 ## 3. Authorization and production window
 
