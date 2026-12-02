@@ -69,8 +69,8 @@ use them. Nothing on the boot path ever changes ownership afterwards.
 | `/etc/gh/manager/` | `ghmmanager:ghmmanager` | 0700 | manager serve | manager serve |
 | `/etc/gh/manager/state` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
 | `/etc/gh/manager/known-*` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
-| `/var/run/goheishamon/` | `root:ghmsock` | 0750 | manager init script (every boot, tmpfs) | helper, serve |
-| `/var/run/goheishamon/helper.sock` | `root:ghmsock` | 0660 | helper (bind, egid=ghmsock) | serve (member of ghmsock) |
+| `/var/run/goheishamon-manager/` | `root:ghmsock` | 0750 | manager init script (every boot, tmpfs) | helper, serve |
+| `/var/run/goheishamon-manager/helper.sock` | `root:ghmsock` | 0660 | helper (bind, egid=ghmsock) | serve (member of ghmsock) |
 | `/tmp/gh-recovery-witness` | root | 0644 | check_buttons.sh, usb_recovery.sh | manager serve |
 
 ### Identity: created by the reader, not by root
@@ -132,7 +132,7 @@ would be a security regression.
 
 ### Helper socket
 
-The helper binds its Unix socket at `/var/run/goheishamon/helper.sock`. The
+The helper binds its Unix socket at `/var/run/goheishamon-manager/helper.sock`. The
 directory is created 0750 root:ghmsock by the init script before the helper
 starts. The helper runs via `start-stop-daemon -c root:ghmsock`, so its egid at
 bind() time is ghmsock. `manager/src/sys.zig`'s `listenUnix()` chmods the socket
@@ -348,7 +348,7 @@ that was broken. A check nobody has seen fail is not evidence.
    listed under integration blockers.
 
 3. **The helper socket permission model is designed but not board-validated.**
-   The socket lives under /var/run/goheishamon (tmpfs), owned root:ghmsock
+   The socket lives under /var/run/goheishamon-manager (tmpfs), owned root:ghmsock
    0660. The helper runs with euid 0 and egid ghmsock, so the socket's
    group is ghmsock (manager/src/sys.zig chmods 0660 without chown).
    The manager (serve) runs as ghmmanager, member of ghmsock, and can

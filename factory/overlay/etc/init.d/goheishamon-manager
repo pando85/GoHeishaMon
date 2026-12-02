@@ -69,7 +69,10 @@
 # does not. SO_PEERCRED stays the real check: the helper accepts only uid 423 and
 # pins the peer to this same binary.
 
+# Read by the packaged /etc/rc.common.
+# shellcheck disable=SC2034
 USE_PROCD=1
+# shellcheck disable=SC2034
 START=23
 
 BIN=/usr/bin/goheishamon-manager
@@ -78,7 +81,7 @@ IDENTITY_SCRIPT=/usr/bin/device_identity.sh
 GH_ROOT=/etc/gh
 IDENTITY_DIR=$GH_ROOT/identity
 CONF_DIR=$GH_ROOT/manager
-SOCK_DIR=/var/run/goheishamon
+SOCK_DIR=/var/run/goheishamon-manager
 SOCK=$SOCK_DIR/helper.sock
 HELPER_PID=$SOCK_DIR/helper.pid
 SERVE_PID=$SOCK_DIR/serve.pid
@@ -204,12 +207,9 @@ prepare_dirs() {
 	ensure_leaf_dir "$CONF_DIR" "$MGR_USER:$MGR_GROUP" "$STATE_MODE" || return 1
 	verify_dir_owner_mode "$CONF_DIR" "$MGR_UID" "$MGR_GID" "$STATE_MODE" || return 1
 
-	# --- socket dir: /var/run/goheishamon = root:ghmsock 0750 (tmpfs) ---------
-	# Recreated every boot because /var is tmpfs. Verified rather than trusted:
-	# anything that put this path here earlier in the boot shows up as a mismatch.
-	mkdir -p "$SOCK_DIR" || { log "refuse: cannot mkdir -p $SOCK_DIR"; return 1; }
-	chown "root:$SOCK_GROUP" "$SOCK_DIR" || { log "refuse: cannot chown $SOCK_DIR to root:$SOCK_GROUP"; return 1; }
-	chmod "$SOCKDIR_MODE" "$SOCK_DIR" || { log "refuse: cannot chmod $SOCK_DIR to $SOCKDIR_MODE"; return 1; }
+	# The manager has its own runtime leaf. The collector can traverse its own
+	# progress parent without gaining access to this socket directory.
+	ensure_leaf_dir "$SOCK_DIR" "root:$SOCK_GROUP" "$SOCKDIR_MODE" || return 1
 	verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID" "$SOCKDIR_MODE" || return 1
 
 	return 0

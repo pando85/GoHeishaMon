@@ -247,7 +247,7 @@ dir_shape "$QSCRATCH/rootfs/etc/gh" >/dev/null || exit 14
 GH_ROOT=$WB/root/etc/gh
 IDENTITY_DIR=$GH_ROOT/identity
 CONF_DIR=$GH_ROOT/manager
-SOCK_DIR=$WB/root/var/run/goheishamon
+SOCK_DIR=$WB/root$SOCK_DIR
 SOCK=$SOCK_DIR/helper.sock
 HELPER_PID=$SOCK_DIR/helper.pid
 SERVE_PID=$SOCK_DIR/serve.pid
@@ -290,6 +290,15 @@ grep -q '^instance:' "$_trace" && exit 32
 grep -q '^chown:' "$_trace" && exit 33
 grep -q 'has mode drwxr-xr-x' "$_trace" || exit 34
 command chmod 700 "$CONF_DIR"
+
+# A preexisting socket-directory symlink is refused before privileged changes.
+command mkdir -p "$(dirname "$SOCK_DIR")" "$WB/socket-target"
+ln -s "$WB/socket-target" "$SOCK_DIR"
+: >"$_trace"
+prepare_dirs >/dev/null 2>&1 && exit 46
+grep -q '^chown:\|^chmod:\|^mkdir:' "$_trace" && exit 47
+grep -q 'is a symlink' "$_trace" || exit 48
+rm -f "$SOCK_DIR"
 
 # 6e. with all three leaves right, the instances get registered with the privileges
 #     the boot path depends on. The uid strings are matched exactly: an assertion that
@@ -335,6 +344,8 @@ _trace=$WB/trace/usb
 # Point MANAGER_BIN at a binary that exists. Without this, apply_bundle would refuse
 # at its own "the manager is not installed" branch and the test would pass without
 # ever exercising the privilege gate.
+# Read by the sourced apply_bundle function.
+# shellcheck disable=SC2034
 MANAGER_BIN=$WB/bin/goheishamon-manager
 log_msg() { printf 'log:%s\n' "$*" >>"$_trace"; }
 prepare_export_dir() { printf 'export-dir\n' >>"$_trace"; return 0; }
@@ -358,10 +369,17 @@ exit 0
 ) || { echo "the USB gate does not refuse before every side effect (rc $?)"; exit 1; }
 
 # --- 9: rc.d ordering, from the built image ------------------------------------
-_mgr=$(ls etc/rc.d/ | grep '^S[0-9]*goheishamon-manager$' | sed 's/^S0*//;s/[a-z].*//')
-_btn=$(ls etc/rc.d/ | grep '^S[0-9]*goheishamon-buttons$' | sed 's/^S0*//;s/[a-z].*//')
-_col=$(ls etc/rc.d/ | grep '^S[0-9]*goheishamon$' | sed 's/^S0*//;s/[a-z].*//')
-_done=$(ls etc/rc.d/ | grep '^S[0-9]*done$' | sed 's/^S0*//;s/[a-z].*//')
+boot_order() {
+	_name=$1
+	set -- etc/rc.d/S[0-9][0-9]"$_name"
+	[ "$#" -eq 1 ] && [ -L "$1" ] || return 0
+	_order=${1##*/S}
+	printf '%s\n' "${_order%"$_name"}"
+}
+_mgr=$(boot_order goheishamon-manager)
+_btn=$(boot_order goheishamon-buttons)
+_col=$(boot_order goheishamon)
+_done=$(boot_order 'done')
 [ -n "$_mgr" ] && [ -n "$_btn" ] && [ -n "$_col" ] && [ -n "$_done" ] || {
 	echo "a required rc.d link is missing: collector[$_col] manager[$_mgr] buttons[$_btn] done[$_done]"; exit 1; }
 [ "$_col" -lt "$_mgr" ] || { echo "collector S$_col does not precede manager S$_mgr"; exit 1; }
