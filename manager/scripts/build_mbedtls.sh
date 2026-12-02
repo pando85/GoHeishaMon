@@ -62,7 +62,7 @@ fetch_source() {
     [ "$checksum" = "$MBEDTLS_SHA256" ] ||
         die "digest mismatch: got $checksum want $MBEDTLS_SHA256"
     printf 'extracting\n'
-    tar tjf "$TARBALL" | head -1 | grep -q "^mbedtls-$MBEDTLS_VERSION/\$" ||
+    tar tjf "$TARBALL" | head -1 | grep -q "^mbedtls-$MBEDTLS_VERSION/" ||
         die "unexpected archive layout in $TARBALL"
     tar xjf "$TARBALL" -C "$WORK"
 }
