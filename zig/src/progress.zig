@@ -436,8 +436,8 @@ fn captureIdentity() ?Identity {
 
 /// Filesystem magic numbers for volatile filesystems. These are stable across
 /// kernel versions and architectures.
-const TMPFS_MAGIC = 0x01021994;
-const RAMFS_MAGIC = 0x858458f6;
+const TMPFS_MAGIC: u32 = 0x01021994;
+const RAMFS_MAGIC: u32 = 0x858458f6;
 
 /// Minimal statfs for filesystem-type detection. Only `f_type` is read, but its size is
 /// the target's `__fsword_t` — a C `long`, 4 bytes on 32-bit MIPS and 8 on x86-64. Using
@@ -463,10 +463,14 @@ fn isVolatileFs(dirfd: i32) bool {
     const rc = linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(&statfs));
     // Check if the syscall returned an error (negative value)
     if (@as(isize, @bitCast(rc)) < 0) return false;
+    // The magic numbers are 32-bit constants stored in the low bits of `f_type`.
+    // Mask to 32 bits to match what the kernel actually stores, regardless of whether
+    // `c_long` is 32-bit (MIPS) or 64-bit (x86-64).
     const Signed = @TypeOf(statfs.f_type);
     const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(Signed));
-    const magic: Unsigned = @bitCast(statfs.f_type);
-    return magic == @as(Unsigned, TMPFS_MAGIC) or magic == @as(Unsigned, RAMFS_MAGIC);
+    const raw: Unsigned = @bitCast(statfs.f_type);
+    const magic: u32 = @truncate(raw);
+    return magic == TMPFS_MAGIC or magic == RAMFS_MAGIC;
 }
 
 /// Whether `path` sits on a filesystem that loses its contents at reboot — the only
