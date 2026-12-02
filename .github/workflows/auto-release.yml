@@ -245,6 +245,11 @@ jobs:
           extra=""
           if [ "$latest_manifest" != "$manifest" ]; then cp "$manifest" "$latest_manifest"; extra="$extra $latest_manifest"; fi
           if [ "$latest_signature" != "$signature" ]; then cp "$signature" "$latest_signature"; extra="$extra $latest_signature"; fi
+          # Regenerate checksums to cover exactly the published, signed assets
+          # (the bundle's pre-signing SHA256SUMS lists the removed .sig.REQUIRED
+          # placeholder and omits the new .sig).
+          # shellcheck disable=SC2086
+          sha256sum "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt > SHA256SUMS
           flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
           # shellcheck disable=SC2086
           gh release create "v$REL_VERSION" \
