@@ -8,6 +8,7 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | --- | --- | --- |
 | `build-release-bundle.sh` | host or CI | no |
 | `generate-changelog.sh` | host or CI | no |
+| `prepare-legacy-config.py` | operator workstation, offline | reads a private 1.2.0 config backup |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
 | `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
 

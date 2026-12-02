@@ -8,7 +8,8 @@ Aquarea Cloud.
 | Version | Installation and updates |
 | --- | --- |
 | **[1.2.0 (Go)](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0)** | Latest stable firmware. Use the README from that tag for legacy instructions. |
-| **[2.0.0-preview1 (Zig)](docs/releases/2.0.0-preview1.md)** | **CZ-TAW1B source preview only. Do not flash or use it to update 1.2.0.** No supported installer, signed app update, or working USB import is provided. |
+| **[2.0.0-preview1 (Zig)](docs/releases/2.0.0-preview1.md)** | CZ-TAW1B source preview only. No signed app bundle or supported installer. |
+| **[v2.0.0-rc2 (Zig)](https://github.com/pando85/GoHeishaMon/releases/tag/v2.0.0-rc2)** | Signed CZ-TAW1B collector prerelease only. **Not a firmware image or an upgrade from 1.2.0.** |
 
 ### v2: factory installation and routine updates
 
@@ -17,8 +18,8 @@ Aquarea Cloud.
 | Task | Operator flow |
 | --- | --- |
 | **Fresh install from Panasonic firmware** | Verify the CZ-TAW1B model and release files → use the documented stock-firmware procedure to install v2 into the identified target slot, leaving a bootable Panasonic slot and calibration intact → use the physical setup bundle to enroll and connect → open trusted HTTPS and verify MQTT/Home Assistant. Stock Wi-Fi is not assumed to transfer. **The stock-to-v2 procedure is not yet qualified.** |
-| **Migrating an existing 1.x device** | Separate path: back up settings off-device, use the qualified migration procedure when available, then restore compatible settings. The one-time flash recreates the writable settings partition. |
-| **Later collector update** | In the HTTPS manager, open **Updates** → upload the signed manifest, detached signature and matching collector binary → approve activation → check the final result. This replaces only the app and is designed to preserve Wi-Fi, MQTT, credentials and device identity. A failed trial must return to a verified app. This path is not yet qualified. |
+| **Migrating an existing 1.2.0 device** | [Separate migration path](docs/cz-taw1b-legacy-migration.md): back up settings off-device, flash v2 once after the procedure is qualified, then restore compatible settings. The flash recreates the writable overlay; it does not preserve it in place. |
+| **Later collector update** | Planned: in the HTTPS manager, open **Updates**, fetch the signed collector release directly from GitHub and approve activation. Only the collector changes; Wi-Fi, MQTT settings, credentials and device identity stay in place. Signed local uploads are a separate option. Neither activation path is qualified on the current image. |
 | **Wi-Fi changed** | If HTTPS still works, use **Network → Apply**, reconnect at the new address and confirm. Without confirmation the manager attempts to restore prior verified settings. If you're already offline, check DHCP leases or temporarily restore the old Wi-Fi if practical. **USB network-only repair is planned, not implemented.** A Wi-Fi change should not require wiping credentials or reflashing. |
 
 Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button instructions below for a v2 installer. The [release plan](docs/cz-taw1b-v2-release.md) covers backup, first setup, recovery and release status. The [factory build guide](factory/README.md) is for offline development, not deployment.
