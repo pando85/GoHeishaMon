@@ -319,7 +319,7 @@ pub const Engine = struct {
         //    c. No known-good at all: refuse. Reaching this over the API means
         //    initial provisioning, which is the physically gated flow (USB
         //    recovery, WPS, console factory reset) — see docs/device-management.md
-        //    and docs/settings-baseline.md.
+        //    and docs/settings-rollback.md.
         //
         //    MQTT has no window and must never roll back administration, so it
         //    keeps its existing behaviour: a known-good is copied when there is
@@ -441,12 +441,43 @@ pub const Engine = struct {
             // place when it fails; ask for a restore anyway when we had one,
             // because "the script cleaned up after itself" is not something the
             // manager can verify.
-            rec.phase = .failed;
             rec.outcome = .apply_failed;
-            txn.setBoot(&rec, self.boot);
-            if (st.had_previous) {
-                _ = actor.run(if (st.kind == .network) .restore_network else .restore_mqtt);
+
+            // Whether the record may close depends on what that restore did.
+            // `failed` asserts the previous configuration is in place, and a
+            // refused or unavailable restore has not established that: the
+            // candidate may well be live. Closing anyway would finalise an
+            // unconfirmed change, and `reconcile` skips closed records, so the
+            // restore the manager just failed to perform would never be tried
+            // again. For a kind that gates access the record therefore stays
+            // open, keeping its verified rollback, until a restore succeeds.
+            var owed_restore = false;
+            if (st.kind.gatesAccess()) {
+                owed_restore = !st.had_previous or actor.run(.restore_network) != .ok;
+            } else if (st.had_previous) {
+                // MQTT keeps its behaviour: the result is discarded, because a
+                // broker configuration that never arrived is not an access
+                // hazard and the record has no window to owe.
+                _ = actor.run(.restore_mqtt);
             }
+            if (owed_restore) {
+                // `staged` is the phase that already means "dispatched, outcome
+                // not settled, a restore is owed", so the next tick - or the next
+                // boot, if this is where the process ends - resolves it the same
+                // way it resolves the dispatch-to-report crash. Both the rollback
+                // and the candidate stay put: reconcile clears them when it
+                // finishes the job.
+                rec.phase = .staged;
+                rec.attempts +%= 1;
+                txn.setBoot(&rec, self.boot);
+                self.saveRecord(&rec) catch {};
+                d.reason = "apply-failed";
+                d.rec = rec;
+                return d;
+            }
+
+            rec.phase = .failed;
+            txn.setBoot(&rec, self.boot);
             self.saveRecord(&rec) catch {};
             d.reason = "apply-failed";
             d.rec = rec;
@@ -649,7 +680,12 @@ pub const Engine = struct {
             .restore => |info| {
                 var live = rec;
                 live.attempts +%= 1;
-                live.outcome = info.reason;
+                // `info.reason` is what the window looks like from here, not what
+                // happened. A record that already carries a real reason - an apply
+                // the device reported as failed, whose first restore also failed
+                // and was left open for retry - keeps it. Rewriting that as
+                // `timeout` would record a confirmation window that never elapsed.
+                if (live.outcome == .none) live.outcome = info.reason;
                 txn.setBoot(&live, self.boot);
                 // Write the intent first: if the restore below is interrupted by
                 // another reboot, the record still says an unconfirmed change is
@@ -1570,7 +1606,7 @@ test "a record with no id can never be staged twice" {
 //      there: they never call `finishApply`.
 //
 // The known-good content comes from a fixture the test seeds, not from a capture:
-// no safe producer writes it on this build (docs/settings-baseline.md).
+// no safe producer writes it on this build (docs/settings-rollback.md).
 
 const known_fixture =
     \\ghm-net v=1
@@ -1968,8 +2004,126 @@ test "apply failure asks for a restore of the verified rollback" {
     try std.testing.expect(!d.ok);
     try std.testing.expectEqualStrings("apply-failed", d.reason);
     try std.testing.expect(ta.saw(.restore_network));
+    // The restore worked, so the record is entitled to say so and close.
+    try std.testing.expectEqual(txn.Phase.failed, d.rec.phase);
+    try std.testing.expect(!e.hasOpen());
     var buf: [app.max_settings_file_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+}
+
+// The bug this test exists for: `finishApply` used to discard the result of that
+// restore and write `failed` regardless. `failed` is a claim that the previous
+// configuration is in place, and a refused or unavailable restore has not earned
+// it. Worse, a closed record is invisible to `reconcile`, so the restore the
+// manager failed to perform would never be attempted again - leaving a change the
+// device reported as failed possibly live, with a tidy record saying otherwise.
+//
+// The shape checked here is the one the owner described: apply fails, the first
+// restore fails too, and the recovery comes from a *new* startup finding the open
+// record. One actor across all three calls, so the retry is what is counted.
+test "a failed apply whose restore also failed stays open until the device is back" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("failed-restore");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+    var ta = TestActor{ .reply = .{ .failed = "helper-busy" } };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_network), st.action);
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    // The restore was attempted, and it is the attempt that failed.
+    try std.testing.expectEqual(@as(usize, 1), ta.times(.restore_network));
+    // So nothing closed: the work is still owed.
+    try std.testing.expectEqual(txn.Phase.staged, d.rec.phase);
+    try std.testing.expectEqual(txn.Outcome.apply_failed, d.rec.outcome);
+    try std.testing.expect(e.hasOpen());
+
+    // What that looks like on flash: still open, still holding both files, with
+    // the rollback the retry needs intact.
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-network", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=staged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=failed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "outcome=apply-failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "attempts=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "previous=none") == null);
+    try std.testing.expect(td.exists(app.rollback_network_file_name));
+    try std.testing.expect(td.exists(app.candidate_network_file_name));
+    // It is owed work, not a window: there is nothing for the operator to confirm,
+    // so it must not appear as pending either.
+    try std.testing.expect(e.pending(3_000) == null);
+
+    // A new startup (fresh engine, same state directory) finds it and finishes the
+    // job once the helper can act again.
+    ta.reply = .ok;
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    const r = after.reconcile(ta.actor(), 4_000);
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(r[0].?.did_restore);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+    try std.testing.expect(!after.hasOpen());
+
+    // And the record it leaves tells the truth about why: an apply that failed, not
+    // a confirmation window that timed out. `timeout` here would be a fiction - no
+    // window was ever opened for this change.
+    var rbuf2: [app.max_txn_file_bytes]u8 = undefined;
+    const done = try td.read("txn-network", &rbuf2);
+    try std.testing.expect(std.mem.indexOf(u8, done, "phase=restored") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "outcome=apply-failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "outcome=timeout") == null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "attempts=2") != null);
+    // The unconfirmed candidate is gone, the rollback survives, and the committed
+    // configuration was never touched: the change never made it past the device.
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+    var buf2: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.known_network_file_name, &buf2));
+
+    // Closed means closed: the next tick has nothing to do and asks for nothing.
+    const again = after.reconcile(ta.actor(), 5_000);
+    try std.testing.expect(again[0] == null);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+}
+
+// MQTT is not an access path, so a failed apply there owes nothing nobody can see:
+// it closes even when the restore fails. If the gated rule ever leaks into this kind,
+// the record would stay open forever and the broker change would keep being
+// "repaired" - the opposite of what MQTT recovery is allowed to do.
+test "mqtt: a failed apply still closes when its restore fails" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("mqtt-failed-restore");
+    defer td.clean();
+    try td.write(app.known_mqtt_file_name, "ghm-mqtt v=1\nhost=10.1.1.1\nport=1883\n");
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    var ta = TestActor{ .reply = .{ .failed = "helper-busy" } };
+
+    const st = e.stage(.mqtt, &mqtt_fields, 1_000);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_mqtt), st.action);
+    try std.testing.expect(st.had_previous);
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    try std.testing.expectEqual(txn.Phase.failed, d.rec.phase);
+    try std.testing.expect(!e.hasOpen());
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-mqtt", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "outcome=apply-failed") != null);
+
+    // Reconciliation agrees there is nothing left to retry.
+    const r = e.reconcile(ta.actor(), 3_000);
+    try std.testing.expect(r[1] == null);
+    try std.testing.expectEqual(@as(usize, 1), ta.times(.restore_mqtt));
 }
 
 test "an elapsed window restores the verified rollback" {

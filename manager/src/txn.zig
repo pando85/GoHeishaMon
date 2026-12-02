@@ -85,7 +85,9 @@ pub const Phase = enum {
     /// helper to change the device, then rewrites the record — so a crash in
     /// the middle leaves a change that may already be live with nothing but
     /// this phase saying so. Reconciliation must therefore treat it as open,
-    /// uncertain work and restore, never as work that never happened.
+    /// uncertain work and restore, never as work that never happened. A gated
+    /// record whose apply the device reported as failed stays here too when the
+    /// restore that was owed could not be performed: same meaning, same remedy.
     staged,
     /// candidate live, confirmation window open
     applied,
@@ -93,7 +95,10 @@ pub const Phase = enum {
     committed,
     /// previous configuration restored automatically (timeout/reboot/invalid)
     restored,
-    /// apply refused or failed; the previous configuration was never touched
+    /// apply refused or failed and the previous configuration is in place: either
+    /// there was nothing to undo, or the restore the manager owed did run. A gated
+    /// kind whose restore failed stays `staged` instead, because writing this phase
+    /// would assert a fact the failed restore just contradicted.
     failed,
     /// candidate discarded before apply (crash between persist and apply)
     aborted,
