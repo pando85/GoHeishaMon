@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # required to dispatch auto-release.yml via the API
 
 jobs:
   tag:
