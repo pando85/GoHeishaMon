@@ -2129,6 +2129,9 @@ case_usb_settings_not_applied() {
 case_usb_bundle_applied() {
     t_start "usb: exit 0 means an actually imported bundle, not a validated one"
     usb_run_setup "$WORK/usb_enrol"
+    # Exercise the legacy dispatch only with a stub importer. The image's actual
+    # refusal is covered separately below and by factory/checks/090-boot-wiring.sh.
+    USB_ENROLL_PRIVILEGE_GATE=
     stick_present
     MANAGER_BIN=$W/bin/manager
     printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "enroll: ok"' \
@@ -2147,6 +2150,28 @@ case_usb_bundle_applied() {
     t_present "and says the device changed" "$TX" "a provisioning bundle was imported"
     _n=$(grep -c '^mount -o remount' "$TX")
     t_eq "an enrol bundle never needs a writable stick" 0 "$_n"
+    t_present "cleanup unmounted the stick" "$TX" "umount "
+}
+
+case_usb_bundle_import_gated() {
+    t_start "usb: the factory gate refuses before dispatching to an installed importer"
+    usb_run_setup "$WORK/usb_enrol_gated"
+    stick_present
+    MANAGER_BIN=$W/bin/manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager invoked\n" >>"$GHM_TX"' >"$MANAGER_BIN"
+    chmod 755 "$MANAGER_BIN"
+    GHM_TX=$TX
+    export GHM_TX
+    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    ( main )
+    _rc=$?
+    t_eq "the run signals a refused import" 6 "$_rc"
+    t_present "the gate explains the refusal" "$TX" "disabled in this build"
+    t_absent "no success is reported" "$TX" "completed"
+    t_absent "the importer was never called" "$TX" "manager invoked"
+    t_absent "the stick was never remounted writable" "$TX" "mount -o remount"
+    t_not_exists "no witness was emitted" "$W/witness"
     t_present "cleanup unmounted the stick" "$TX" "umount "
 }
 
@@ -2567,6 +2592,8 @@ usb_apply_setup() {
     TX=$W/uci
     # shellcheck disable=SC1090,SC1091
     . "$SCRIPTS/usb_recovery.sh"
+    # These cases exercise dispatch to a stub, not an installed root importer.
+    USB_ENROLL_PRIVILEGE_GATE=
     WITNESS_FILE=$W/witness
     WITNESS_SEQ_FILE=$W/seq
     BOOT_ID_FILE=$W/boot_id
@@ -3312,6 +3339,7 @@ run_case case_usb_cleanup
 run_case case_usb_import_cannot_happen
 run_case case_usb_settings_not_applied
 run_case case_usb_bundle_applied
+run_case case_usb_bundle_import_gated
 run_case case_usb_foreign_mount
 run_case case_usb_adopt_leftover
 run_case case_usb_unhardened_mount

@@ -621,16 +621,13 @@ prepare_export_dir() {
 # the manager side lands is clearing one variable, not rewriting the function.
 apply_bundle() {
     _b="$1"
-    if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then
-        log_msg "REJECT: USB enrollment is disabled in this build - importing as root leaves state the ghmmanager service cannot read, so the device would keep the password it already has. Nothing on the stick was applied and no credential was destroyed. Gate: factory/README.md integration blockers"
+    if [ ! -x "$MANAGER_BIN" ]; then
+        # Preserve the diagnostic for images that do not ship the manager.
+        log_msg "REJECT: $MANAGER_BIN is not installed, so nothing was imported (the bundle was validated only)"
         return 1
     fi
-    if [ ! -x "$MANAGER_BIN" ]; then
-        # Nothing here can import. Reporting success would leave the operator
-        # holding a stick whose bundle was never applied, with a green LED and
-        # a device that still has the password they lost. Nothing was staged,
-        # exported or destroyed: the refusal comes before the first side effect.
-        log_msg "REJECT: $MANAGER_BIN is not installed, so nothing was imported (the bundle was validated only)"
+    if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then
+        log_msg "REJECT: USB enrollment is disabled in this build; no bundle was imported and no credential was destroyed. See factory/README.md."
         return 1
     fi
     if [ "$_intent" = "re-enrol" ] && ! prepare_export_dir; then
