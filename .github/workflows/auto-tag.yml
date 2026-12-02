@@ -1,0 +1,122 @@
+name: Auto Tag
+
+# Automates the release-preparation steps that were previously manual:
+# generate the changelog from git history, record it in CHANGELOG.md and
+# docs/releases/v<version>.md, commit that to main, then create and push the
+# v<version> tag. Pushing the tag triggers auto-release.yml (build -> sign in CI
+# -> publish). The release stays a prerelease while the v2 device gates are open.
+#
+# main only requires linear history (no required reviews/checks), so a
+# fast-forward bot commit is allowed. The tag push itself is not a branch update.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version to tag, e.g. 2.0.0-rc2 (no leading v)'
+        required: true
+        type: string
+      since:
+        description: 'Base ref for the changelog (default: most recent tag)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          case "$VERSION" in
+            *[!0-9A-Za-z.-]*|'') echo "::error::invalid version '$VERSION'"; exit 1 ;;
+          esac
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::tag v$VERSION already exists; choose a new version"
+            exit 1
+          fi
+          # Derive the monotonic counter from major.minor.patch (same rule as
+          # auto-release's tag path): maj*1e6 + min*1e4 + pat*100.
+          base=${VERSION%%-*}
+          maj=${base%%.*}; rest=${base#*.}; min=${rest%%.*}; pat=${rest#*.}
+          case "$maj$min$pat" in *[!0-9]*) echo "::error::cannot derive counter"; exit 1;; esac
+          counter=$(( maj * 1000000 + min * 10000 + pat * 100 ))
+          echo "REL_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "REL_COUNTER=$counter" >> "$GITHUB_ENV"
+
+      - name: Generate changelog and release notes
+        env:
+          SINCE: ${{ inputs.since }}
+        run: |
+          set -eu
+          args="--version $REL_VERSION"
+          [ -n "$SINCE" ] && args="$args --since $SINCE"
+          # shellcheck disable=SC2086
+          sh scripts/generate-changelog.sh $args > /tmp/section.md
+          since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "the beginning")
+          echo "changelog base: $since"
+          # Prepend the new section before the first existing "## " heading.
+          awk -v sf=/tmp/section.md '
+            !done && /^## / { while ((getline l < sf) > 0) print l; print ""; done=1 }
+            { print }
+            END { if (!done) { while ((getline l < sf) > 0) print l } }
+          ' CHANGELOG.md > CHANGELOG.new
+          mv CHANGELOG.new CHANGELOG.md
+          # Release notes file used by auto-release as the GitHub Release body.
+          mkdir -p docs/releases
+          {
+            printf '# GoHeishaMon %s\n\n' "$REL_VERSION"
+            printf 'Signed in CI (channel: stable). Experimental prerelease while the v2 device\n'
+            printf 'install/enrollment/recovery gates are open; not a production upgrade and not\n'
+            printf 'promoted to Latest (1.2.0 remains the stable release).\n\n'
+            printf '## Changes since %s\n\n' "$since"
+            tail -n +3 /tmp/section.md
+          } > "docs/releases/v$REL_VERSION.md"
+          echo "--- new CHANGELOG head ---"; head -15 CHANGELOG.md
+
+      - name: Commit changelog to main
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --ff-only origin main
+          git add CHANGELOG.md "docs/releases/v$REL_VERSION.md"
+          git commit -m "docs: changelog and release notes for v$REL_VERSION"
+          git push origin main
+
+      - name: Create and push tag
+        run: |
+          set -eu
+          git tag -a "v$REL_VERSION" -m "GoHeishaMon $REL_VERSION (signed CI release)"
+          git push origin "v$REL_VERSION"
+          echo "Pushed v$REL_VERSION."
+
+      # A tag pushed with GITHUB_TOKEN does not fire auto-release's on:push:tags
+      # (GitHub blocks recursive workflow triggers), so dispatch it explicitly.
+      # workflow_dispatch via the API is allowed with GITHUB_TOKEN.
+      - name: Trigger auto-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh workflow run auto-release.yml --repo "$GITHUB_REPOSITORY" --ref "v$REL_VERSION" \
+            -f version="$REL_VERSION" \
+            -f counter="$REL_COUNTER" \
+            -f channel=stable \
+            -f prerelease=true \
+            -f allow_stable=false \
+            -f pack=true \
+            -f notes_file="docs/releases/v$REL_VERSION.md"
+          echo "Dispatched auto-release for v$REL_VERSION (prerelease, signed in CI)."
