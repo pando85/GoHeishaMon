@@ -45,8 +45,15 @@ The combined offline baseline at `d654198` passed all eight factory checks in a
 clean checkout, including byte-for-byte reproduction. Its SquashFS was 4,886,528
 bytes (75 of 101 nominal rootfs erase blocks); the kernel remained 1,245,184 bytes.
 This image does not include enabled recovery boot or candidate verification.
-Rebuild and remeasure the integrated candidate; do not infer usable flash from
-this baseline.
+
+The recovery-boot branch at `2a043d9` passed all ten offline checks, including
+the boot launcher under the shipped BusyBox shell with no collector present,
+and the negative checks for missing or unsafe directories. Its SquashFS was
+4,894,720 bytes (75 nominal blocks). This is not a boot on the board: USB
+credential import is deliberately refused in that build, and the launcher
+checks do not establish actual procd behavior or JFFS2 capacity. Rebuild and
+remeasure the integrated candidate; do not infer usable flash from these
+measurements.
 
 ## 3. Authorization and production window
 
