@@ -145,7 +145,7 @@ A 50% reduction in idle RSS and raw executable size and a <=5 MiB SquashFS are e
 - [ ] **P3 — Transport and service:** serial and MQTT/TLS, configuration, HA discovery, privilege separation, supervisor, observability and fault-injection tests; complete Go parity.
 - [ ] **P4 — Installation and update:** signed release flow, USB provisioning, safe overlay updates, recovery and documentation; validate power-failure scenarios and flash budgets.
 - [ ] **P5 — Release candidate:** independent security review, complete CI and hardware matrix, soak and measured comparison; publish opt-in candidate and retain supported Go releases until migration is validated.
-- [ ] **P6 — Production decision:** only replace Go after all mandatory gates pass. If feasibility or security fails, retain Go and ship independent hardening and usability improvements. Additional features follow separately.
+- [ ] **P6 — Production decision:** only replace Go after all mandatory gates pass. Use the [CZ-TAW1B qualification and cutover checklist](cz-taw1b-cutover.md) to record evidence and owner approval. If feasibility or security fails, retain Go and ship independent hardening and usability improvements. Additional features follow separately.
 
 ## Open decisions and evidence required
 
