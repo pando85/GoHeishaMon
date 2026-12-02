@@ -34,6 +34,12 @@ const settings = @import("settings.zig");
 const txn = @import("txn.zig");
 const helper = @import("helper.zig");
 
+/// Baseline network snapshot: captured from UCI before the first network change,
+/// so there is always a known-good state to restore to. Defined here because the
+/// baseline lifecycle is a config.zig concern; the safe capture transport and
+/// helper/runtime wiring are documented in docs/settings-baseline.md.
+pub const baseline_network_file_name = "baseline-network";
+
 pub const Error = error{
     Io,
     Storage,
@@ -132,6 +138,34 @@ pub const Engine = struct {
         const p = self.path(&self.sc.path, name) orelse return false;
         var buf: [2]u8 = undefined;
         _ = sys.readSmallFile(p, &buf) catch |e| return e == error.TooLarge;
+        return true;
+    }
+
+    /// Whether a network baseline has been captured. The baseline is the stock
+    /// UCI state, taken before the first network change: when this is false and
+    /// no known-good exists, stage() will refuse to proceed (fail-closed).
+    pub fn hasBaseline(self: *Engine) bool {
+        return self.hasFile(baseline_network_file_name);
+    }
+
+    /// Whether the baseline file exists AND parses as a valid ghm-net v=1
+    /// configuration through the manager's semantic validator. `hasFile` alone
+    /// is not enough: an unreadable or corrupt file at the baseline path is
+    /// not a rollback target, and stage() must refuse rather than copy
+    /// nonsense into a place restore-network will later try to apply. The
+    /// file's bytes go through settings.parseNetwork, the same parser the
+    /// known-good file uses, so a baseline that would fail a later merge is
+    /// rejected now, before any state is written.
+    pub fn baselineUsable(self: *Engine) bool {
+        const p = self.path(&self.sc.path, baseline_network_file_name) orelse return false;
+        var buf: [app.max_settings_file_bytes]u8 = undefined;
+        const text = sys.readSmallFile(p, &buf) catch return false;
+        const n = settings.parseNetwork(&buf, text) catch return false;
+        // parseNetwork checks the wire schema; validate() checks the semantic
+        // rules the manager applies to a submitted candidate (dhcp vs static,
+        // psk required when ssid present, addresses in the right shape). Only
+        // a network that passes both is trusted as a rollback target.
+        n.validate() catch return false;
         return true;
     }
 
@@ -261,9 +295,19 @@ pub const Engine = struct {
         const roll_name = if (kind == .network) app.rollback_network_file_name else app.rollback_mqtt_file_name;
 
         // 1. rollback copy of the previous configuration, before anything else
-        //    changes. No previous file means there is nothing to restore to, and
-        //    the record says so: reconciliation then reverts to the physically
-        //    gated setup instead of inventing a network.
+        //    changes. Three cases, in order of preference:
+        //
+        //    a. A known-good file exists (a previous change was confirmed): copy
+        //    it to rollback. This is the normal case after the first confirmed
+        //    change.
+        //    b. No known-good, but a baseline exists AND parses as a valid
+        //    ghm-net v=1 configuration: copy it to rollback. This is the first-
+        //    change case, where the baseline is the stock device state.
+        //    c. Neither exists, or the baseline is unreadable/corrupt: refuse to
+        //    stage. Without a verified rollback target, a failed apply or a
+        //    reboot during the confirmation window would leave the device
+        //    unreachable with no way to recover. The operator must use the
+        //    physically gated provisioning flow instead.
         if (self.hasFile(known_name)) {
             const from = self.path(&self.sc.path, known_name) orelse {
                 s.reason = "storage-error";
@@ -278,6 +322,27 @@ pub const Engine = struct {
                 return s;
             };
             s.had_previous = true;
+        } else if (kind == .network and self.baselineUsable()) {
+            const from = self.path(&self.sc.path, baseline_network_file_name) orelse {
+                s.reason = "storage-error";
+                return s;
+            };
+            const to = self.path(&self.sc.path2, roll_name) orelse {
+                s.reason = "storage-error";
+                return s;
+            };
+            self.copyFile(from, to) catch {
+                s.reason = "storage-error";
+                return s;
+            };
+            s.had_previous = true;
+        } else if (kind == .network) {
+            // No known-good and no usable baseline: the first network change has
+            // no verified rollback target. Refuse rather than stage a change
+            // that cannot be undone. The physically gated flow (USB/WPS) is the
+            // fallback, and the mandatory-gates list in the docs names it.
+            s.reason = "no-rollback-baseline";
+            return s;
         }
 
         // 2. the candidate itself, durable before it is ever applied.
@@ -1456,4 +1521,351 @@ test "a record with no id can never be staged twice" {
     try std.testing.expectEqual(txn.ConfirmDecision.no_transaction, txn.confirmAllowed(&rec, 10, "b", 5, "", null));
     rec.phase = .applied;
     try std.testing.expectEqual(txn.ConfirmDecision.wrong_id, txn.confirmAllowed(&rec, 10, "b", 5, "abc", null));
+}
+
+// ---------------------------------------------------------------------------
+// baseline: tests driving the transaction engine through a full lifecycle
+// ---------------------------------------------------------------------------
+//
+// These tests use a real temporary state directory and a stub Actor that
+// records which helper operation was requested, so the apply / restore /
+// reconcile paths are exercised end-to-end without touching a real device or
+// a live network. They prove three things the shell-side capture tests cannot:
+//
+//   1. Rejection writes nothing: no baseline + no known-good leaves no candidate,
+//      no rollback and no record behind (fail-closed).
+//   2. Baseline is the rollback source: the rollback file the manager writes is
+//      byte-for-byte the baseline, and the record marks it known-good, so a
+//      later restore applies the actual stock configuration, not a marker.
+//   3. Restore fires on every recovery path: forced fail, timeout, and reboot
+//      each reach the helper's restore operation for a first-change transaction
+//      that was staged from the baseline.
+//
+// The baseline content itself is produced in a fixture, not by a capture: no
+// safe producer exists yet (see docs/settings-baseline.md, "Remaining paths").
+// These tests therefore verify the manager's contract with whatever eventually
+// writes the file, not the producer itself.
+
+const baseline_fixture =
+    \\ghm-net v=1
+    \\protocol=static
+    \\ip=192.0.2.50
+    \\netmask=255.255.255.0
+    \\gateway=192.0.2.1
+    \\dns=192.0.2.53
+    \\hostname=goheishamon
+    \\
+;
+
+const known_good_fixture =
+    \\ghm-net v=1
+    \\protocol=dhcp
+    \\hostname=confirmed-host
+    \\
+;
+
+const TestActor = struct {
+    calls: [16]helper.Op = [_]helper.Op{.restart_app} ** 16,
+    count: usize = 0,
+    reply: helper.CallResult = .ok,
+
+    fn actor(self: *TestActor) Actor {
+        return .{
+            .ptr = self,
+            .call = struct {
+                fn f(ctx: *anyopaque, op: helper.Op) helper.CallResult {
+                    const s: *TestActor = @ptrCast(@alignCast(ctx));
+                    if (s.count < s.calls.len) s.calls[s.count] = op;
+                    s.count += 1;
+                    return s.reply;
+                }
+            }.f,
+        };
+    }
+
+    fn saw(self: *const TestActor, op: helper.Op) bool {
+        var i: usize = 0;
+        while (i < self.count and i < self.calls.len) : (i += 1) {
+            if (self.calls[i] == op) return true;
+        }
+        return false;
+    }
+};
+
+/// Owns a unique temp state directory and cleans it up. One per test: the
+/// engine writes real files, so a leftover baseline or record would change
+/// which branch of stage() runs. Declared with `var td: TestDir = .{};` and
+/// initialised by pointer so `path` never dangles: it is a slice into the
+/// caller-owned struct's own `buf`.
+const TestDir = struct {
+    buf: [64]u8 = undefined,
+    path_len: usize = 0,
+
+    fn path(self: *const TestDir) []const u8 {
+        return self.buf[0..self.path_len];
+    }
+
+    fn init(self: *TestDir, comptime name: []const u8) !void {
+        const p = std.fmt.bufPrint(&self.buf, "/tmp/ghm-baseline-test-{s}", .{name}) catch return error.NoSpace;
+        self.path_len = p.len;
+        sys.mkdirPrivate(self.path()) catch {}; // already there from a previous run: unlink its files below
+        self.clean();
+    }
+
+    fn write(self: *const TestDir, comptime name: []const u8, contents: []const u8) !void {
+        var pbuf: [128]u8 = undefined;
+        const p = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.path(), name }) catch return error.NoSpace;
+        sys.writePrivateFile(p, contents) catch return error.Io;
+    }
+
+    fn read(self: *const TestDir, comptime name: []const u8, dst: []u8) ![]const u8 {
+        var pbuf: [128]u8 = undefined;
+        const p = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.path(), name }) catch return error.NoSpace;
+        return sys.readSmallFile(p, dst) catch |e| switch (e) {
+            error.NotFound => error.NotFound,
+            else => error.Io,
+        };
+    }
+
+    fn exists(self: *const TestDir, comptime name: []const u8) bool {
+        var pbuf: [128]u8 = undefined;
+        const p = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.path(), name }) catch return false;
+        var probe: [2]u8 = undefined;
+        _ = sys.readSmallFile(p, &probe) catch |e| return e == error.TooLarge;
+        return true;
+    }
+
+    fn clean(self: *const TestDir) void {
+        for ([_][]const u8{
+            app.known_network_file_name,
+            app.candidate_network_file_name,
+            app.rollback_network_file_name,
+            baseline_network_file_name,
+            "txn-network",
+        }) |f| {
+            var pbuf: [128]u8 = undefined;
+            if (std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.path(), f })) |p| sys.remove(p) else |_| {}
+        }
+    }
+};
+
+const net_fields = [_]http.QueryField{
+    .{ .name = "protocol", .value = "dhcp" },
+};
+
+test "baseline: first-change stage with no baseline writes nothing" {
+    if (!entropy.initForTests()) return; // txn.newId needs the DRBG
+    var td: TestDir = .{};
+    try td.init("refuse");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("no-rollback-baseline", st.reason);
+    // Zero writes: no candidate, no rollback, no record.
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    try std.testing.expect(!td.exists(app.rollback_network_file_name));
+    try std.testing.expect(!td.exists("txn-network"));
+    // No action requested, so the caller will never reach the helper.
+    try std.testing.expect(st.action == null);
+}
+
+test "baseline: first-change stage uses baseline as rollback source" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("rollback-from-baseline");
+    defer td.clean();
+    try td.write(baseline_network_file_name, baseline_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    try std.testing.expect(st.had_previous);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_network), st.action);
+    // The rollback file is byte-for-byte the baseline: a later restore applies
+    // the actual stock configuration, not a synthetic marker.
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(baseline_fixture, rb);
+
+    // The record marks the previous as known-good and names the baseline digest.
+    try std.testing.expect(st.rec.previous_known_good);
+    try std.testing.expect(st.rec.prev_len > 0);
+    var tbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const btext = try td.read(baseline_network_file_name, &tbuf);
+    var dbuf: [64]u8 = undefined;
+    const digest = txn.digestHex(&dbuf, btext).?;
+    try std.testing.expectEqualStrings(digest, st.rec.previous[0..st.rec.prev_len]);
+}
+
+test "baseline: known-good wins over baseline (baseline is not re-snapshotted)" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("known-wins");
+    defer td.clean();
+    try td.write(baseline_network_file_name, baseline_fixture);
+    try td.write(app.known_network_file_name, known_good_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expect(st.had_previous);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(known_good_fixture, rb);
+}
+
+test "baseline: forced apply failure calls restore and the baseline file is the restore source" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("forced-fail");
+    defer td.clean();
+    try td.write(baseline_network_file_name, baseline_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    var ta = TestActor{};
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expect(st.had_previous);
+
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    // Restore was requested, and the file it reads is the baseline content.
+    try std.testing.expect(ta.saw(.restore_network));
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(baseline_fixture, rb);
+}
+
+test "baseline: window opens, then timeout restores from the baseline" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("timeout");
+    defer td.clean();
+    try td.write(baseline_network_file_name, baseline_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+
+    var ta = TestActor{};
+    const st = e.stage(.network, &net_fields, 1_000);
+    const d = e.finishApply(&st, ta.actor(), true, 2_000);
+    try std.testing.expect(d.ok);
+    try std.testing.expectEqualStrings("awaiting-confirmation", d.reason);
+    try std.testing.expectEqual(txn.Phase.applied, d.rec.phase);
+
+    // Past the window: reconcile must restore, not just mark. The record written
+    // before the restore is durable, so a second reboot re-enters this path.
+    var ta2 = TestActor{};
+    const r = e.reconcile(ta2.actor(), 2_000 + e.window_ms + 1);
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(ta2.saw(.restore_network));
+    try std.testing.expect(r[0].?.did_restore);
+    // And the file the restore reads is still the baseline, unchanged.
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(baseline_fixture, rb);
+}
+
+test "baseline: reboot before confirm restores from the baseline" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("reboot");
+    defer td.clean();
+    try td.write(baseline_network_file_name, baseline_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+
+    var ta = TestActor{};
+    const st = e.stage(.network, &net_fields, 1_000);
+    const d = e.finishApply(&st, ta.actor(), true, 2_000);
+    try std.testing.expect(d.ok);
+
+    // A reboot with the window still open: the boot id differs, and a monotonic
+    // clock cannot carry the deadline across it. Reconcile must restore.
+    var e2 = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-2" };
+    e2.window_ms = 10_000;
+    var ta2 = TestActor{};
+    const r = e2.reconcile(ta2.actor(), 100); // "after the reboot"
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(ta2.saw(.restore_network));
+    try std.testing.expectEqual(txn.Outcome.reboot, r[0].?.outcome);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(baseline_fixture, rb);
+}
+
+test "baseline: engine refuses MQTT first change (no baseline concept)" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("mqtt");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    const fields = [_]http.QueryField{
+        .{ .name = "host", .value = "10.1.1.2" },
+        .{ .name = "port", .value = "1883" },
+    };
+    const st = e.stage(.mqtt, &fields, 1_000);
+    // MQTT is not an access path: it stages without a rollback baseline and the
+    // physically-gated refusal rule above is network-only.
+    try std.testing.expectEqual(@as(?helper.Op, .apply_mqtt), st.action);
+}
+
+test "baseline: corrupt or non-ghm-net baseline is not trusted (fail-closed)" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("corrupt-baseline");
+    defer td.clean();
+    // A file that is present but does not parse as ghm-net v=1 must not be
+    // copied into the rollback slot: the record would claim a known-good
+    // previous state that the shell cannot apply, and restore-network would
+    // either fail or, worse, apply a config nobody chose.
+    try td.write(baseline_network_file_name, "not a ghm-net file\n");
+    var sc: Scratch = .{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    try std.testing.expect(!e.baselineUsable());
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("no-rollback-baseline", st.reason);
+    // Zero writes: the corrupt baseline never became a rollback target.
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    try std.testing.expect(!td.exists(app.rollback_network_file_name));
+    try std.testing.expect(!td.exists("txn-network"));
+    try std.testing.expect(st.action == null);
+}
+
+test "baseline: wifi without psk is refused by parseNetwork (open network not a rollback)" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("open-baseline");
+    defer td.clean();
+    // The manager's parser rejects an SSID without a PSK. A baseline that
+    // would describe an open network is therefore never trusted as a
+    // rollback target — even though the file itself is a real ghm-net v=1.
+    try td.write(baseline_network_file_name, "ghm-net v=1\nprotocol=dhcp\nssid=Some-Network\n");
+    var sc: Scratch = .{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    try std.testing.expect(!e.baselineUsable());
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("no-rollback-baseline", st.reason);
+}
+
+test "baseline: static without ip/netmask is refused by parseNetwork" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("bad-static-baseline");
+    defer td.clean();
+    try td.write(baseline_network_file_name, "ghm-net v=1\nprotocol=static\n");
+    var sc: Scratch = .{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    try std.testing.expect(!e.baselineUsable());
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("no-rollback-baseline", st.reason);
 }
