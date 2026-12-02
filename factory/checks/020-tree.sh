@@ -12,6 +12,7 @@ cd "$QSCRATCH/rootfs"
 for f in \
 	"$DAEMON_BIN" \
 	"$MANAGER_BIN" \
+	"$MANAGER_START" \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
 	"$BUTTONS_INIT" \
@@ -26,6 +27,17 @@ for f in \
 	etc/rc.d/S24goheishamon-buttons; do
 	[ -f "$f" ] || [ -L "$f" ] || { echo "missing $f"; exit 1; }
 done
+
+# The startup wrapper is the ordering boundary between procd and serve: it is the
+# process that puts the device identity in place as ghmmanager before the daemon
+# binds. Executable, or the boot path stops at "Permission denied" on a device.
+[ -x "$MANAGER_START" ] || { echo "$MANAGER_START is not executable"; exit 1; }
+head -1 "$MANAGER_START" | grep -q '^#!/bin/ash' || { echo "$MANAGER_START: unexpected interpreter"; exit 1; }
+# Neither private leaf ships in the image. They are created at boot by the init
+# script with the manager's ownership; a shipped copy would be root-owned and the
+# manager could not write identity or state into it.
+[ ! -e etc/gh/identity ] || { echo "etc/gh/identity must not ship: the boot path creates it as ghmmanager's"; exit 1; }
+[ ! -e etc/gh/manager ] || { echo "etc/gh/manager must not ship: the boot path creates it as ghmmanager's"; exit 1; }
 
 # --- rc.d links resolve to their init scripts --------------------------------
 # The factory adds S23 and S24 links; verify they point to the right targets.
@@ -69,6 +81,24 @@ for f in \
 	image_hash=$(sha256sum "$f" | cut -d' ' -f1)
 	[ "$repo_hash" = "$image_hash" ] || {
 		echo "$f: image hash $image_hash != HEAD hash $repo_hash"
+		exit 1
+	}
+done
+
+# --- factory overlay files byte-identical to the repo at HEAD -----------------
+# Same rule for the files this build owns rather than inherited: the boot path in
+# the image is the boot path in the repository, with no third copy.
+for f in \
+	etc/rc.local \
+	etc/init.d/goheishamon \
+	etc/init.d/goheishamon-manager \
+	etc/init.d/goheishamon-buttons \
+	usr/bin/goheishamon-manager-start; do
+	[ -f "$f" ] || { echo "missing $f"; exit 1; }
+	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)
+	image_hash=$(sha256sum "$f" | cut -d' ' -f1)
+	[ "$repo_hash" = "$image_hash" ] || {
+		echo "$f: image hash $image_hash != HEAD:factory/overlay hash $repo_hash"
 		exit 1
 	}
 done

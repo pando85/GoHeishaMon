@@ -1,9 +1,15 @@
-# P4a — Offline, reproducible factory image
+# P4 — Offline, reproducible factory image
 
 Status: **draft, structure verified, board validation absent**. This is the
-first factory image for the CZ-TAW1B Zig cutover. It is unsigned, not for
-deployment, and has never been booted on a board. It is a structure: the
-build, the staging, the qualification, and the integration blockers.
+first factory image for the CZ-TAW1B Zig cutover. It is unsigned, **not approved to
+flash**, and has never been booted on a board. It is a structure: the build, the
+staging, the qualification, and the integration blockers. Two of those blockers are
+hard: no `rcS` file exists to walk the rc.d links, and USB re-enrollment is refused by
+a gate in this build. They are listed under integration blockers.
+
+The boot path is the P4b work in this branch: an unprivileged manager, an identity
+created by the process that reads it, a supervised button service, and a qualification
+check that *executes* the staged launcher instead of grepping it.
 
 ## What it is
 
@@ -22,7 +28,7 @@ The image ships:
 - Vendor HTTP disabled at boot (uhttpd rc.d link removed)
 - Firmware side switch disabled (FIRMWARE_SIDE_SWITCH_VALIDATED=0)
 - All M1–M3 recovery scripts byte-identical to the repository at #28
-- Safe boot sequence: rc.local (identity) → S22 (collector) → S23 (manager) → S24 (buttons)
+- Safe boot sequence: S22 (collector) → S23 (manager, identity first) → S24 (buttons) → S95done (rc.local)
 
 The image does **not** ship:
 - The Go collector (replaced by Zig)
@@ -44,60 +50,85 @@ the service from starting, rather than silently falling back to a weaker posture
 | --- | --- | --- | --- | --- |
 | Collector (`goheishamon`) | 422:422 | none | `goheishamon:goheishamon` | Reads config, talks serial+MQTT; no filesystem writes beyond its PID file |
 | Manager helper | 0 + egid 421 | none (initgroups rebuilds from /etc/group) | `root:ghmsock` via SSD | Runs privileged scripts (settings, reset, AP); gated by SO_PEERCRED on the Unix socket |
-| Manager serve | 423:423 | ghmsock (421) | `ghmmanager:ghmmanager` | Network-facing HTTPS; reads identity and state, talks to helper over the socket |
+| Manager serve | 423:423 | ghmsock (421) | `ghmmanager:ghmmanager` via `goheishamon-manager-start` | Network-facing HTTPS; reads identity and state, talks to helper over the socket. Started through the wrapper so the identity is in place before it binds |
 | Button handler | 0 | n/a | root | GPIO, USB mount, witness writes; physical recovery path that must work when nothing else does |
 
 ### Filesystem ownership
 
+Neither private directory ships in the image. Both are created at boot by the init
+script, inside the root-owned `/etc/gh` (0755), already owned by the uid that will
+use them. Nothing on the boot path ever changes ownership afterwards.
+
 | Path | Owner | Mode | Who writes | Who reads |
 | --- | --- | --- | --- | --- |
-| `/etc/gh/identity/` | `ghmmanager:ghmmanager` | 0700 | device_identity.sh (root, bridged by manager init), identity.zig (manager) | manager serve |
-| `/etc/gh/identity/device-id` | `ghmmanager:ghmmanager` | 0600 | device_identity.sh (root) | manager serve |
+| `/etc/gh/` | `root:root` | 0755 | — (immutable squashfs) | the init script, to find its parent |
+| `/etc/gh/identity/` | `ghmmanager:ghmmanager` | 0700 | the startup wrapper (as `ghmmanager`) | manager serve |
+| `/etc/gh/identity/device-id` | `ghmmanager:ghmmanager` | 0600 | `device_identity.sh`, run by the wrapper as `ghmmanager` | manager serve |
 | `/etc/gh/identity/https-key.pem` | `ghmmanager:ghmmanager` | 0600 | identity.zig (manager) | manager serve |
 | `/etc/gh/identity/https-cert.pem` | `ghmmanager:ghmmanager` | 0600 | identity.zig (manager) | manager serve (also exported to USB as public) |
-| `/etc/gh/manager/` | `ghmmanager:ghmmanager` | 0750 | manager serve | manager serve |
+| `/etc/gh/manager/` | `ghmmanager:ghmmanager` | 0700 | manager serve | manager serve |
 | `/etc/gh/manager/state` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
 | `/etc/gh/manager/known-*` | `ghmmanager:ghmmanager` | 0600 | manager serve | manager serve |
 | `/var/run/goheishamon/` | `root:ghmsock` | 0750 | manager init script (every boot, tmpfs) | helper, serve |
 | `/var/run/goheishamon/helper.sock` | `root:ghmsock` | 0660 | helper (bind, egid=ghmsock) | serve (member of ghmsock) |
 | `/tmp/gh-recovery-witness` | root | 0644 | check_buttons.sh, usb_recovery.sh | manager serve |
 
-### Identity directory bridge
+### Identity: created by the reader, not by root
 
-M1's `device_identity.sh` runs as root and creates `/etc/gh/identity` with
-root:root 0700 and `device-id` with root:root 0600. The manager runs as
-`ghmmanager` (uid 423) and needs to read both the device-id and the HTTPS
-key/cert. The manager init script bridges this gap:
+M1's `device_identity.sh` creates `/etc/gh/identity/device-id`. If it runs as root it
+lands root-owned in the directory the manager owns, and the manager cannot read its
+own device identity. The earlier revision of this image bridged that with a recursive
+chown from the init script. That was wrong twice over: a privileged `chown -R`, or
+`find … -exec chown`, over a tree the unprivileged network-facing manager can write
+into is not an ownership boundary (it follows whatever that process put there), and it
+repairs behind the operator's back a state that should stop the boot and be looked at.
 
-1. If `/etc/gh/identity` exists and is root-owned, the init script chowns it
-   (recursively) to `ghmmanager:ghmmanager`.
-2. If it doesn't exist, the init script creates it with `ghmmanager` ownership,
-   so `device_identity.sh` writes into a directory the manager can already read.
-3. The state directory `/etc/gh/manager` is chowned recursively on every boot,
-   because USB re-enrollment (`usb_recovery.sh`) runs the manager binary as root,
-   which creates state files as root:root 0600.
+The image now has no ownership repair at all:
 
-This is a one-time migration for existing devices, and a no-op for fresh ones.
-The init script runs before the manager service starts, so there is no race.
+1. The init script, as root, creates the two leaves (`identity`, `manager`) with
+   `ghmmanager:ghmmanager` and mode 0700, checking `mkdir`, `chown` and `chmod`
+   individually, then reads each back with `ls -ldn` and refuses to start if the
+   result is not exactly the expected uid, gid and mode. A leaf that already exists
+   with the wrong shape is a refusal, not something to fix.
+2. Serve is started through `/usr/bin/goheishamon-manager-start`, as `ghmmanager`
+   (`start-stop-daemon -c`). The wrapper re-checks both leaves from inside that uid,
+   runs `device_identity.sh` as that uid — so the identity files are owned by the
+   process that reads them, with no privileged write into a manager-writable tree —
+   and only then exec's `serve`.
+3. If entropy is not ready, `device_identity.sh` exits 1 and the wrapper retries up to
+   5 times with 10 s between attempts, then exits 2 without serving. procd respawns it,
+   so the retry continues across the boot with a new clock. Serving without an identity
+   is not an available outcome: it would be a network service with no device credential
+   reporting itself healthy.
 
-### USB re-enrollment ownership
+Reading ownership back with `ls -ldn` rather than `stat` is not a style choice: the
+BusyBox 1.19.4 on this image has no `stat` applet. That was confirmed by running the
+shipped binary (`busybox stat … → stat: applet not found`), and `factory.env` now
+declares `stat` (with `hostname`, `su`, `runuser`, `setpriv`) in `BOOT_TOOLS_ABSENT`,
+which check 090 enforces against every boot-path script.
 
-`usb_recovery.sh` runs as root and invokes `$MANAGER_BIN re-enroll` directly.
-The manager writes state files (known-network, known-mqtt, rollback, etc.) as
-root. The script fixes ownership at the point of write: after a successful
-manager run, `chown_manager_state` walks `/etc/gh/manager` and `/etc/gh/identity`
-without following symlinks (`find -not -type l -exec chown`) and chowns entries
-to `ghmmanager:ghmmanager`. This makes the running manager service able to read
-its own state immediately, without waiting for the next boot's init script.
+### USB enrollment: refused, not repaired
 
-The init script also runs the same find-based chown on every boot, as a safety
-net for cases where the USB enrollment fails partway through or the manager is
-reinstalled. This is a secondary fix, not the primary one.
+`usb_recovery.sh` runs as root. The manager it would invoke therefore writes its
+records as root into the state tree the running service owns as `ghmmanager`; the
+service cannot read them, and the device keeps answering with the password the operator
+lost while the LED says the recovery succeeded. A root shell cannot arrange that
+correctly — closing the gap needs a manager command that runs as `ghmmanager` and owns
+its writes end to end, which is a `manager/src` change and a different owner's files.
 
-The witness and destructive-confirmation checks in usb_recovery.sh are preserved:
-the physical witness (`/tmp/gh-recovery-witness`) must exist and match this boot,
-and a re-enrolment bundle must carry `intent=re-enrol` with `confirm_wipe=yes`.
-Removing either check would be a security regression.
+So this build refuses instead of pretending. `USB_ENROLL_PRIVILEGE_GATE` (set by
+default) makes `apply_bundle` return non-zero *before* `prepare_export_dir`, *before*
+`write_usb_witness`, and *before* the manager runs: the stick is not remounted
+writable, no witness is recorded for the boot, no credential is destroyed, no state
+file is touched. The run exits 6 ("a bundle was found and not imported"), which the
+button handler and the boot log report as a failure rather than a green light. This is
+a hard cutover gate, listed under integration blockers; the branch it lives on is not
+flashable while it stands.
+
+The bundle rules that do exist are untouched and still enforced: the physical witness
+(`/tmp/gh-recovery-witness`, matching this boot) and, for a re-enrolment bundle,
+`intent=re-enrol` with `confirm_wipe=yes` plus the device binding. Removing either
+would be a security regression.
 
 ### Helper socket
 
@@ -114,23 +145,36 @@ SO_PEERCRED is the real check: `--allow-uid 423` only, so even a ghmsock member
 running as a different uid is refused. `--require-exe` pins the peer to the same
 binary.
 
-### What is not enabled at boot
+### What runs at boot, in what order
 
-The collector (S22goheishamon), manager (S23goheishamon-manager), and button
-handler (S24goheishamon-buttons) all start at boot via rc.d links. The boot
-sequence is:
+The order below is read off the packaged image, not assumed. `/etc/inittab` is
+`::sysinit:/etc/init.d/rcS S boot`, and the rc.d walk is carried by the shipped
+`/sbin/procd` (it contains `/etc/rc.d`, the `running %s/%s%s %s` call and "valid format
+is rcS <S|K> <param>"). `/etc/init.d/done` is `START=95`, and its `boot()` at lines 9-10
+is what runs `sh /etc/rc.local`:
 
-1. **rc.local** (runs as root, before rc.d): runs `device_identity.sh` to
-   create `/etc/gh/identity` with root:root 0700. The legacy unsupervised
-   button handler background start is removed.
-2. **S22goheishamon** (collector): starts as `goheishamon:goheishamon` via
-   start-stop-daemon.
-3. **S23goheishamon-manager** (manager + helper): runs as root, bridges
-   `/etc/gh/identity` and `/etc/gh/manager` ownership to `ghmmanager` using
-   find-based safe chown (no symlink following), then starts the helper
-   (root:ghmsock) and serve (ghmmanager:ghmmanager) via start-stop-daemon.
-4. **S24goheishamon-buttons** (button handler): runs as root, supervised by
-   procd. Can run independently of the manager and collector.
+1. **S22goheishamon** — the collector, as `goheishamon:goheishamon` via
+   start-stop-daemon. Already enabled in the base image.
+2. **S23goheishamon-manager** — creates and verifies the two private leaves as root,
+   then registers two procd instances: the helper (`root:ghmsock`) and serve
+   (`ghmmanager:ghmmanager`, through the startup wrapper that generates the identity
+   first).
+3. **S24goheishamon-buttons** — the button handler, as root, supervised, respawned. It
+   needs only `check_buttons.sh`: no collector, no manager, no identity. A dead
+   collector still leaves a physical way in.
+4. **S95done** — runs `/etc/rc.local`, then sets the LEDs.
+
+**rc.local is last, not first.** That is why identity generation is not in it: an
+identity created at S95 arrives after S23 has already tried to read it. The factory
+overlay's rc.local keeps the watchdog and `nextboot.sh` handling and starts no button
+watcher (the base image's unsupervised background start is removed in favour of S24, so
+there is exactly one watcher).
+
+The unproven step is the walk itself: there is no `/etc/init.d/rcS` file in the packaged
+rootfs (checked against the vendor squashfs inside `OS/original_firmware.tgz` as well as
+against `OS/RootFS`), so nothing here demonstrates that the platform reaches these
+links. Check 090 proves the launcher's logic and the packaged wiring; the rc.d
+invocation is a board question and is listed under integration blockers.
 
 The button handler can run independently of the manager and collector: it writes
 witnesses to tmpfs and calls recovery scripts directly, so a failed collector or
@@ -179,25 +223,33 @@ on the device; this build does not claim to have measured it.
 
 ## Qualification
 
-The qualification suite (`factory/qualify.sh`) runs 9 checks:
+`factory/qualify.sh` runs the 9 checks below and then the negative suite (10 result
+lines total; `FACTORY_NEG=0` skips the negative suite):
 
 | Check | What it proves |
 | --- | --- |
 | 010-mips-elf | Both binaries are MIPS32r2/O32/soft-float ELF, not Go, UPX round-trip identical |
-| 020-tree | Canonical paths exist, single service, vendor HTTP disabled, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned |
-| 030-no-legacy-boot | No HTTP startup, side switch disabled, config pins present, no Go poller markers |
+| 020-tree | Canonical paths exist (including the startup wrapper), single service, vendor HTTP disabled, recovery scripts and factory overlay files byte-identical to HEAD, init-script command targets resolve inside the image, neither private leaf ships in the image, all files root-owned |
+| 030-no-legacy-boot | No HTTP startup, side switch disabled, config pins present, no Go poller markers, no second watcher and no root-side identity in rc.local |
 | 040-credentials | No secrets: root locked, no banned hash, no embedded keys/certs, no MQTT credentials |
 | 050-size | Flash budget: image fits within nominal partitions, overlay unmeasured |
 | 060-qemu | Daemon startup, manager entropy-probe, helper refusal, SSD exec-replacement via /sbin symlink |
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
 | 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
-| 090-boot-wiring | Boot-wiring regression: rc.d links present, boot ordering (S22 < S23 < S24), no duplicate watcher, safe ownership (find-based chown), fail-closed refusals |
+| 090-boot-wiring | Executes the staged launcher under the image's own BusyBox ash: leaf checks refuse, identity precedes serve, retry is bounded, gate closes USB, rc.d order and ids hold, every tool the path invokes exists |
 
-All 9 checks pass. The reproducibility check builds twice with separate
-scratch directories and compares sha256 of every artifact: identical. The
-input model check exercises the refusal paths (no archive, bad digest,
-adjacent poisoned trees) and verifies the manifest digests match the
-archive-derived digests.
+Checks 010 and 060–070 need the compiled artifacts, so they run only against a full
+`build.sh` output. Checks 020, 030, 040 and 090 read the extracted tree.
+
+Check 090 is not a source grep. It runs `/usr/bin/goheishamon-manager-start` under
+`qemu-mips` with the image's BusyBox as the shell, in scratch paths, with the syslog
+socket, the wall clock and the MIPS binary stubbed, and asserts the resulting trace:
+exit status, which programs ran, in what order, how many times. `factory/checks-negative/boot-wiring-mutations.sh`
+then breaks 16 of those properties one at a time on a throwaway copy of the image —
+deleting the wrapper's mode check, replacing a refusal with `chown -R`, putting identity
+back in rc.local, renaming an rc.d link, emptying the USB gate, running serve as root,
+dropping the manager from `ghmsock` — and requires check 090 to fail, naming the property
+that was broken. A check nobody has seen fail is not evidence.
 
 ## What it proves
 
@@ -232,22 +284,30 @@ archive-derived digests.
    absent, the firmware side switch is gated off (FIRMWARE_SIDE_SWITCH_VALIDATED=0),
    the factory config pins Readonly=true and EnableCommand=false.
 
-6. **The boot wiring is correct.** The factory image enables the manager and
-   button handler via rc.d links (S23, S24). The legacy unsupervised button
-   handler from rc.local is removed, replaced by a procd-supervised service.
-   The boot sequence runs device_identity.sh (root, from rc.local) before the
-   manager init script (which bridges ownership) before the manager service
-   starts (unprivileged). Ownership fixes use find-based chown (no symlink
-   following). USB re-enrollment fixes state ownership at the point of write,
-   not on next boot. Check 090 proves all of this statically on the extracted
-   image.
+6. **The boot wiring is correct, and it was executed rather than read.** The manager
+   and the button handler are enabled as `S23goheishamon-manager` and
+   `S24goheishamon-buttons`; `/etc/init.d/done` (S95) is what runs `/etc/rc.local`,
+   so rc.local is the last thing on the path, not the first. rc.local starts no
+   button watcher. The manager's serve instance is started through
+   `/usr/bin/goheishamon-manager-start` as `ghmmanager`, and that wrapper is what
+   generates the identity, so identity exists before the daemon binds. There is no
+   ownership repair anywhere on the path: the two private directories are created
+   once, at fixed paths, with per-step error checks and a read-back of owner and
+   mode, and an unexpected existing leaf is a refusal.
+
+   Check 090 runs the staged launcher and the staged init functions under the
+   image's own BusyBox ash (qemu-mips) with scratch paths and stubs, and asserts
+   what actually happened: exit status, which programs ran, in what order, how many
+   times. `factory/checks-negative/boot-wiring-mutations.sh` then breaks the
+   guarantees one at a time on a throwaway copy and requires check 090 to fail
+   naming the property it broke.
 
 7. **The recovery scripts ship from the repository at HEAD.** The six recovery
    scripts (check_buttons.sh, usb_recovery.sh, gh_factory_reset.sh,
    gh_settings.sh, gh_recovery_ap.sh, device_identity.sh) ship with the
-   same sha256 as the repository at the built commit. usb_recovery.sh
-   adds safe ownership fixup after manager enrollment/re-enrollment;
-   the other five are byte-identical to #28.
+   same sha256 as the repository at the built commit, and so do the five files the
+   factory overlay owns (rc.local, the three init scripts, the startup wrapper). The
+   image's boot path is the repository's boot path, with no third copy.
 
 8. **The binaries are functional under qemu-user.** The daemon starts,
    logs the entropy gate opening, retries the serial port, and does not
@@ -265,27 +325,46 @@ archive-derived digests.
    and the power-loss resilience are all unmeasured. These are board-only
    measurements.
 
-2. **The helper socket permission model is designed but not board-validated.**
+2. **The rc.d walk itself is not demonstrated.** `/etc/inittab` says
+   `::sysinit:/etc/init.d/rcS S boot` and `/sbin/procd` carries the strings that walk
+   it (`/etc/rc.d`, `running %s/%s%s %s`, "valid format is rcS <S|K> <param>"), but
+   there is no `/etc/init.d/rcS` file in the packaged rootfs — not in `OS/RootFS` and
+   not in the vendor squashfs inside `OS/original_firmware.tgz`. The order above is
+   read off the rc.d link names and the init scripts' `START=`, and check 090 proves
+   the two agree. That the platform reaches those links at all is a board question,
+   listed under integration blockers.
+
+3. **The helper socket permission model is designed but not board-validated.**
    The socket lives under /var/run/goheishamon (tmpfs), owned root:ghmsock
    0660. The helper runs with euid 0 and egid ghmsock, so the socket's
-   group is ghmsock (manager/src/sys.zig:631 chmods 0660 without chown).
+   group is ghmsock (manager/src/sys.zig chmods 0660 without chown).
    The manager (serve) runs as ghmmanager, member of ghmsock, and can
    reach the socket. The collector (goheishamon uid 422) has no
-   supplementary groups and cannot. This is the designed model; the board
-   validation of start-stop-daemon's privilege drop (initgroups, setgid,
-   setuid) and the socket's actual reachability are open.
+   supplementary groups and cannot. Check 090 proves the init script registers
+   exactly those drops and that the staged identities and group membership match
+   what the launcher expects. What it cannot show is the kernel side: that
+   start-stop-daemon's initgroups, setgid and setuid behave as designed under the
+   3.14 kernel, and that the socket's group lands as predicted.
 
-3. **The firmware side switch is disabled, not removed.** The gesture is
+4. **The wrapper's identity step is proven against a stub.** Check 090 runs
+   `goheishamon-manager-start` with a scripted stand-in for `device_identity.sh`,
+   which is how the ordering (identity before `serve`), the bounded retry and the
+   exit codes get proven without a working MIPS manager binary. The real generator's
+   contract under uid 423 — writing `device-id` 0600 and exiting 1 while the entropy
+   gate is shut — belongs to `OS/RootFS/usr/bin/device_identity.sh` and is a board
+   measurement.
+
+5. **The firmware side switch is disabled, not removed.** The gesture is
    recognized and refused (FIRMWARE_SIDE_SWITCH_VALIDATED=0 in
    check_buttons.sh). Enabling it is a board-validation decision, not a
    code change. The image does not claim A/B switching works.
 
-4. **The recovery AP cannot come up.** hostapd is not in the image
+6. **The recovery AP cannot come up.** hostapd is not in the image
    (OS/RootFS/usr/sbin/ has udhcpd and wpa_supplicant, not hostapd). The
    recovery AP gesture is refused. This is documented in
    docs/m3-config-recovery.md §14.7.
 
-5. **The collector's own USB import loop is not gated.** The Go daemon's
+7. **The collector's own USB import loop is not gated.** The Go daemon's
    UpdateConfigLoop (src/taw2mqtt.go:186) imports a config from any USB
    stick and feeds a password to /root/pass.sh. The Zig daemon has no
    such code (CE-023 OSCommand removed, no USB code), but the collector's
@@ -294,7 +373,7 @@ archive-derived digests.
    factory config (EnableCommand=false), but the collector-side boundary
    itself is a Go change needing the owner's approval.
 
-6. **The first change has no rollback baseline.** The transaction records
+8. **The first change has no rollback baseline.** The transaction records
    previous=none on a device's first network change, so the fallback is
    reverted-to-physical-setup and not the configuration the device had.
    This is by design (docs/m3-config-recovery.md §3.1), but a factory
@@ -314,12 +393,17 @@ about whether the designed behavior matches the hardware's actual behavior.
    3.14 kernel, and that the helper socket's group ownership (inherited
    from the helper's egid at bind time) lands correctly.
 
-2. **Identity directory bridge.** The manager init script chowns
-   `/etc/gh/identity` from root to ghmmanager on every boot using find-based
-   safe ownership (no symlink following). The board must confirm this works
-   correctly with the actual JFFS2 overlay, the actual device_identity.sh
-   execution order (rc.local runs before rc.d), and the actual USB
-   re-enrollment flow (which chowns state at the point of write).
+2. **Identity is created by the reader.** The init script makes the two private
+   leaves with the manager's ownership and the startup wrapper generates the
+   identity inside them as `ghmmanager`. Nothing chowns afterwards, so the first
+   boot is the only chance to get this right: the board must confirm that
+   `mkdir`/`chown`/`chmod` land as expected on the actual JFFS2 overlay, that
+   `start-stop-daemon -c ghmmanager:ghmmanager` really drops to uid 423 with
+   ghmsock in the supplementary set (procd's `user` parameter is a no-op in this
+   image, so the drop is the only thing standing between serve and root), and that
+   `device_identity.sh` succeeds writing into a 0700 directory it already owns.
+   Check 090 proves the scripts' logic; the kernel and filesystem behaviour under
+   it is a board measurement.
 
 3. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
    but the board must confirm that /dev/urandom provides sufficient
@@ -351,21 +435,37 @@ about whether the designed behavior matches the hardware's actual behavior.
 
 ## Integration blockers
 
-The following are documented in docs/m3-config-recovery.md §14 and are not
-resolved by this PR:
+Two of these are blockers on *this* branch: the image is a qualification artifact and
+is not approved to flash while they stand. The rest are documented in
+docs/m3-config-recovery.md §14 and are not resolved by this PR.
 
-1. **The recovery AP cannot come up.** hostapd is not in the image. The
+1. **The rc.d walk is not present as a file.** `/etc/inittab` invokes
+   `/etc/init.d/rcS`, which is where the `S??` links would be read, and no `rcS` exists
+   in the packaged rootfs or in the vendor squashfs. Either the shipped `procd`
+   implements it (its strings say it does) or the links are never walked and the
+   manager, the button service and rc.local all fail to start. This has to be settled
+   on a board before this image is flashed anywhere.
+
+2. **USB re-enrollment is refused by design.** `usb_recovery.sh` runs as root, so a
+   manager it invokes writes state the running `ghmmanager` service cannot read; the
+   alternative — a silent success that leaves the lost password in place — is worse.
+   `USB_ENROLL_PRIVILEGE_GATE` makes `apply_bundle` fail before any side effect and
+   makes the run exit 6. Opening it needs a manager command that runs as `ghmmanager`
+   and owns its writes end to end, which is a change in `manager/src` under a
+   different owner.
+
+3. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
 
-2. **The firmware side switch is disabled, not removed.** The gesture is
+4. **The firmware side switch is disabled, not removed.** The gesture is
    recognized and refused. Enabling it is a board-validation decision.
 
-3. **The collector's own USB import loop is not gated.** The Go daemon's
+5. **The collector's own USB import loop is not gated.** The Go daemon's
    UpdateConfigLoop imports a config from any USB stick. The Zig daemon
    has no such code, but the collector's own boundary is a Go change
    needing the owner's approval.
 
-4. **The first change has no rollback baseline.** The transaction records
+6. **The first change has no rollback baseline.** The transaction records
    previous=none on a device's first network change. Shipping a baseline
    alongside the first boot is a release decision.
 
@@ -375,28 +475,32 @@ resolved by this PR:
 factory/
   build.sh                  orchestrator: preflight, export, extract, build, stage, pack, manifest
   qualify.sh                qualification suite driver
-  factory.env               single source of truth: identities, budgets, versions, digests
+  factory.env               single source of truth: identities, paths, modes, boot tools, budgets, versions, digests
   checks/
     010-mips-elf.sh         binary provenance
-    020-tree.sh             extracted tree invariants + init-script command resolution + rc.d links
-    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, rc.d links present, no duplicate watcher
+    020-tree.sh             extracted tree invariants + startup wrapper + init-script command resolution + rc.d links
+    030-no-legacy-boot.sh   no Go/vendor HTTP startup, config pins, one watcher, no root-side identity in rc.local
     040-credentials.sh      no secrets
     050-size.sh             flash budget
     060-qemu.sh             qemu-user probes (via /sbin symlink layout)
     070-repro.sh            reproducibility
     080-inputs.sh           input model acceptance (archive-only, digest-verified, HEAD-only)
-    090-boot-wiring.sh      boot-wiring regression: rc.d links, ordering, safe ownership, fail-closed
+    090-boot-wiring.sh      executes the staged launcher and init functions under the image's own ash
+  checks-negative/
+    boot-wiring-mutations.sh  breaks 16 guarantees one at a time; check 090 must fail on each
   overlay/
     etc/
       init.d/
         goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
-        goheishamon-manager manager + helper (enabled via S23 rc.d link; bridges identity dir ownership)
-        goheishamon-buttons button handler (enabled via S24 rc.d link; runs as root, independent of collector)
+        goheishamon-manager creates and verifies the private leaves, registers helper (root:ghmsock) and serve (ghmmanager)
+        goheishamon-buttons button handler (S24, runs as root, needs no collector and no identity)
       config/
         goheishamon.toml    factory defaults (pinned)
         dropbear            key-only SSH
-      rc.local              device_identity.sh, no unsupervised button handler
-  README.md                 this file
+      rc.local              watchdog and nextboot handling only; runs last (from S95done), starts no watcher
+    usr/
+      bin/
+        goheishamon-manager-start  serve's launcher: re-checks the leaves as ghmmanager, generates identity, exec's serve
 ```
 
 ## What changed from the base image
@@ -406,22 +510,28 @@ The changes are:
 
 - **Added:** goheishamon (Zig daemon, packed), goheishamon-manager (packed),
   goheishamon-manager init script (enabled via S23 rc.d link),
-  goheishamon-buttons init script (enabled via S24 rc.d link), factory
-  config, locked shadow, service identities (goheishamon uid 422, ghmmanager
-  uid 423, ghmsock gid 421).
+  goheishamon-manager-start (serve's launcher, run as `ghmmanager`, creates the
+  device identity before the daemon binds), goheishamon-buttons init script
+  (enabled via S24 rc.d link), factory config, locked shadow, service identities
+  (goheishamon uid 422, ghmmanager uid 423, ghmsock gid 421).
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear
   (would re-enable PasswordAuth on first boot), legacy unsupervised button
-  handler from rc.local.
+  handler from rc.local. Neither private directory under /etc/gh ships in the image;
+  the boot path creates them.
 - **Replaced:** init.d/goheishamon (Zig daemon with privilege drop via SSD at /sbin/start-stop-daemon),
   config/goheishamon.toml (factory defaults, pinned), config/dropbear
-  (key-only), rc.local (removed unsupervised button handler, kept device_identity.sh).
+  (key-only), rc.local (removed the unsupervised button handler and the root-side
+  device_identity.sh call, both of which S95done ran after the manager had started).
 - **Derived:** passwd, group, shadow (appended service identities, locked root).
 
 The M1–M3 recovery scripts (check_buttons.sh, usb_recovery.sh,
 gh_factory_reset.sh, gh_settings.sh, gh_recovery_ap.sh, device_identity.sh)
-ship byte-identical to the repository at the built commit, except usb_recovery.sh
-which adds safe ownership fixup after USB enrollment/re-enrollment.
+ship byte-identical to the repository at the built commit. `usb_recovery.sh`
+is the one this branch edits: the ownership fixup the previous revision added
+after enrollment is removed, and in its place `apply_bundle` refuses to import
+while the privilege gate stands. The bundle validation, the witness check and
+the destructive confirmation are unchanged.
 
 ## What is not changed
 
@@ -429,15 +539,19 @@ The factory image does not edit:
 - The legacy Makefile install target (out of scope)
 - The Go daemon's source (replaced, not edited)
 - The manager's source or tests (PR #27 still in flight)
-- The recovery scripts (PR #28 merged, shipped byte-identical)
+- The recovery scripts, apart from the `usb_recovery.sh` gate above
 - The CI files (out of scope)
+- `device_identity.sh`. Its hardcoded `/etc/gh/identity` and 0700 are exactly what
+  the boot path prepares for it, so the wrapper calls it unmodified; it runs as
+  `ghmmanager` rather than as root, which is a change in who invokes it, not in it.
 
 ## Conventional commits
 
 This PR uses conventional commits:
 - `feat(factory): P4a offline reproducible factory image`
 - `fix(factory): review fixes — ship-path SSD, archive-pinned inputs, isolated probe`
-- `docs(factory): P4a README with integration blockers and gates`
+- `feat(factory): P4b unprivileged manager boot path`
+- `docs(factory): P4 README with integration blockers and gates`
 
 No attribution or session links.
 

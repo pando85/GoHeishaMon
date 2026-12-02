@@ -1,7 +1,8 @@
 #!/bin/sh
-# factory/qualify.sh — static qualification of a P4a factory build.
+# factory/qualify.sh — qualification of a P4 factory build.
 #
-# Runs every check in factory/checks/ against the output directory produced by
+# Runs the check suite in factory/checks/, plus the negative suite in
+# factory/checks-negative/, against the output directory produced by
 # factory/build.sh. The checks unpack the image with unsquashfs (no root
 # needed), read the binaries with readelf and strings, and exercise both
 # binaries under qemu-user. Nothing here touches a device, signs, publishes,
@@ -36,8 +37,10 @@ export OUT QSCRATCH REPO SCRIPT_DIR
 export FACTORY_MIPS_TARGET FACTORY_MIPS_CPU
 export MBEDTLS_VERSION MBEDTLS_SHA256 COREMQTT_VERSION COREMQTT_SHA256 KERNEL_NAME
 export ROOTFS_BUDGET KERNEL_BUDGET ERASE_BLOCK
-export GHM_USER GHM_UID GHM_GID MGR_USER MGR_UID MGR_GID SOCK_GROUP SOCK_GID
-export SOCK_DIR SOCK_PATH DAEMON_BIN MANAGER_BIN DAEMON_INIT MANAGER_INIT BUTTONS_INIT SSD_PATH
+export GHM_USER GHM_UID GHM_GID MGR_USER MGR_GROUP MGR_UID MGR_GID SOCK_GROUP SOCK_GID
+export SOCK_DIR SOCK_PATH DAEMON_BIN MANAGER_BIN MANAGER_START DAEMON_INIT MANAGER_INIT BUTTONS_INIT SSD_PATH
+export GH_ROOT IDENTITY_DIR STATE_DIR IDENTITY_SCRIPT IDENTITY_MODE STATE_MODE SOCKDIR_MODE
+export BOOT_TOOLS BOOT_TOOLS_ABSENT
 export BANNED_SECRET_TOKEN BANNED_POLLER_MARKERS
 
 total=0 passed=0 failed=0
@@ -63,5 +66,22 @@ for c in "$SCRIPT_DIR"/checks/*.sh; do
 	fi
 done
 
-printf '\nP4a qualification: %d/%d passed, %d failed\n%s\n' "$passed" "$total" "$failed" "$results"
+# A passing check is worth only as much as its failures. The negative suite copies
+# the extracted image to a throwaway tree, breaks one boot-path guarantee at a time,
+# and requires checks/090 to fail naming the property it broke. Set FACTORY_NEG=0 to
+# skip it (it re-runs check 090 sixteen times); the results are meaningless without it.
+if [ "${FACTORY_NEG:-1}" = 1 ]; then
+	for c in "$SCRIPT_DIR"/checks-negative/*.sh; do
+		[ -x "$c" ] || continue
+		name=$(basename "$c")
+		if FACTORY_NEG_ROOT="$QSCRATCH/rootfs" FACTORY_QUALIFY_SCRATCH="$QSCRATCH" \
+			sh "$c" > "$QSCRATCH/$name.out" 2>&1; then
+			record "$name" ok "$(tail -1 "$QSCRATCH/$name.out")"
+		else
+			record "$name" fail "$(grep -m1 NOT.CAUGHT "$QSCRATCH/$name.out" | cut -c1-60)"
+		fi
+	done
+fi
+
+printf '\nP4 qualification: %d/%d passed, %d failed\n%s\n' "$passed" "$total" "$failed" "$results"
 [ "$failed" -eq 0 ]

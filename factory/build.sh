@@ -352,6 +352,21 @@ stage() {
 	chmod 0755 "$STAGE/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon-manager" "$STAGE/etc/init.d/goheishamon-buttons"
 	cp "$SRC/factory/overlay/etc/rc.local" "$STAGE/etc/rc.local"
 	chmod 0755 "$STAGE/etc/rc.local"
+	# The manager startup wrapper runs as ghmmanager under procd: it checks the
+	# private directories the init script created, runs device_identity.sh as
+	# that uid with a bounded retry, then exec's serve. Identity therefore never
+	# comes from a root script writing into a manager-owned tree. It is staged
+	# from the overlay, not from OS/RootFS, because it is a factory boot-path
+	# component (checks/090 executes the real staged launcher).
+	mkdir -p "$STAGE/usr/bin"
+	cp "$SRC/factory/overlay/usr/bin/goheishamon-manager-start" "$STAGE/usr/bin/goheishamon-manager-start"
+	chmod 0755 "$STAGE/usr/bin/goheishamon-manager-start"
+	# /etc/gh is the root-owned parent (0755) shipped by the base image; its
+	# identity and manager leaves are created at boot by the init script and are
+	# deliberately absent here, so no pre-existing content can confuse ownership
+	# (checks/090 asserts neither leaf ships in the image).
+	[ ! -e "$STAGE/etc/gh/identity" ] || die "base image ships /etc/gh/identity; the boot path must create it"
+	[ ! -e "$STAGE/etc/gh/manager" ] || die "base image ships /etc/gh/manager; the boot path must create it"
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
@@ -371,8 +386,17 @@ stage() {
 	rm -f "$STAGE/etc/rc.d/S50uhttpd" "$STAGE/etc/rc.d/K50uhttpd"
 
 	# -- enable manager and buttons via rc.d links (factory-only, not in base image)
-	# The collector (S22goheishamon) is already enabled in the base image.
-	# Manager (START=23) and buttons (START=24) are factory additions.
+	# Order, taken from the packaged image rather than assumed: /etc/init.d/rcS
+	# runs etc/rc.d/S* in name order, and /etc/init.d/done (S95done) is the thing
+	# that executes /etc/rc.local. So the real sequence is
+	#   S22goheishamon (collector, already enabled in the base image)
+	#   S23goheishamon-manager (this link)
+	#   S24goheishamon-buttons (this link)
+	#   S95done -> /etc/rc.local
+	# Manager (START=23) and buttons (START=24) are factory additions and both run
+	# before rc.local, which is why identity setup lives in the manager startup
+	# wrapper instead of in rc.local: rc.local happens too late to seed anything a
+	# service started at S23 needs.
 	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
 	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"
 

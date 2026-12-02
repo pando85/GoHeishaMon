@@ -1,131 +1,230 @@
 #!/bin/sh /etc/rc.common
-# /etc/init.d/goheishamon-manager — manager + privileged helper (P4a).
+# /etc/init.d/goheishamon-manager — manager + privileged helper (P4b).
 #
-# ENABLED via rc.d link (S23goheishamon-manager) in the factory image only.
-# The base image has no manager; the factory adds it as part of the cutover.
+# ENABLED via the rc.d link S23goheishamon-manager.
 #
-# Layout, with the reasoning where it constrains the manager binary:
+# ---------------------------------------------------------------------------
+# Boot order, read off the packaged image rather than assumed
+# ---------------------------------------------------------------------------
+# /etc/inittab is `::sysinit:/etc/init.d/rcS S boot`, and /sbin/procd is the
+# binary that carries the rcS implementation (it contains the strings "/etc/rc.d",
+# "valid format is rcS <S|K> <param>" and the "running %s/%s%s %s" call). The
+# sysinit line therefore walks /etc/rc.d/S* in name order:
 #
-# * Identities (factory/factory.env): `serve` runs as ghmmanager (423:423,
-#   member of ghmsock), the helper runs with euid 0 and egid ghmsock (421).
-# * Socket path: /var/run/goheishamon/helper.sock. The manager's default
-#   (/run/goheishamon-helper.sock, manager/src/app.zig:232) cannot exist on
-#   this image — there is no /run — and /var is a symlink to /tmp, so the
-#   directory below is tmpfs and must be (re)created every boot. That is
-#   exactly what makes the permission model clean: nothing can predate it.
-# * The directory is created 0750 root:ghmsock *before* the helper binds, and
-#   the helper is started via start-stop-daemon -c root:ghmsock, so its egid
-#   at bind() time is ghmsock. manager/src/sys.zig's listenUnix() chmods the
-#   socket 0660 but never chowns it, so the socket inode's group is whatever
-#   the binding process' egid is: this lands root:ghmsock 0660 with no
-#   manager-side change. Reachability therefore requires membership in
-#   ghmsock — `serve` has it, the collector (422, no supplementary groups)
-#   does not, and neither does any other uid.
-# * SO_PEERCRED is still the real check: --allow-uid 423 only, so even a
-#   ghmsock member running as a different uid is refused. --require-exe pins
-#   the peer to the same binary.
-# * The helper's operation scripts are the ones merged in M1–M3 (#28 wiring);
-#   the factory image ships them unmodified and checks/020 proves they are
-#   byte-identical to the repository at the built commit.
+#   S22goheishamon         collector, already enabled in the base image
+#   S23goheishamon-manager this script
+#   S24goheishamon-buttons button handler
+#   S95done                /etc/init.d/done, whose boot() runs `sh /etc/rc.local`
+#                          (etc/init.d/done:9-10)
 #
-# Boot sequence and identity handoff:
+# rc.local is the LAST of these, not the first. The base image's rc.local calls
+# device_identity.sh, which is after this script has already started the manager:
+# on a first boot the identity would arrive after serve tried to read it. That is
+# why identity generation lives in the manager's own startup wrapper and not here
+# or in rc.local, and why rc.local in this image does not call it.
 #
-#   rc.local (runs as root, before rc.d)
-#     → /usr/bin/device_identity.sh (creates /etc/gh/identity as root:root 0700)
-#   S22goheishamon (collector, starts as goheishamon:goheishamon via SSD)
-#   S23goheishamon-manager (this script, runs as root)
-#     → creates /var/run/goheishamon (tmpfs, root:ghmsock 0750)
-#     → bridges /etc/gh/identity ownership to ghmmanager (find, no symlink follow)
-#     → bridges /etc/gh/manager ownership to ghmmanager (find, no symlink follow)
-#     → starts helper (root:ghmsock via SSD)
-#     → starts serve (ghmmanager:ghmmanager via SSD)
-#   S24goheishamon-buttons (button handler, runs as root)
+# ---------------------------------------------------------------------------
+# What this script does, and what it refuses to do
+# ---------------------------------------------------------------------------
+# As root, before procd starts anything:
 #
-# The identity directory exists before the manager starts (rc.local runs first),
-# so there is no race. The find-based chown refuses to follow symlinks, so a
-# compromised manager cannot create symlinks that the init script would follow
-# into other directories.
+#   1. Create the two private leaf directories the manager needs
+#      (/etc/gh/identity, /etc/gh/manager) under the root-owned /etc/gh parent,
+#      each with ghmmanager:ghmmanager and mode 0700, checking the exit status of
+#      mkdir, chown and chmod individually.
+#   2. Read back each result with `ls -ldn` and refuse to start unless it is
+#      exactly the expected uid, gid and mode, and unless the leaf is a real
+#      directory and not a symlink.
+#   3. Recreate the tmpfs socket directory (root:ghmsock 0750) and verify it the
+#      same way.
+#   4. Start the helper as root with egid ghmsock, and start serve through
+#      /usr/bin/goheishamon-manager-start as ghmmanager.
+#
+# It never repairs ownership. There is no `chown -R`, and no `find ... -exec
+# chown`, anywhere on this path. A recursive chown over a tree the unprivileged,
+# network-facing manager can write into is not an ownership boundary: it follows
+# whatever that process put there, and it turns a compromise of the manager into
+# a write to any path on the system that root can reach. Where a leaf already
+# exists, this script only reads it: right shape means start, wrong shape means
+# refuse with the specific mismatch in the log. A device that arrives at the wrong
+# shape needs an operator, not a script that quietly rewrites it.
+#
+# `ls -ldn` and not `stat`: the BusyBox on this image (v1.19.4) has no stat applet
+# — verified against the shipped binary, `busybox stat` reports "applet not
+# found". `ls -ldn` gives the mode string and the numeric uid and gid, which is
+# all the comparison needs. checks/090 runs this script's start_service against
+# stubs; a stat-based version fails there and would fail on the device.
+#
+# ---------------------------------------------------------------------------
+# Socket permissions
+# ---------------------------------------------------------------------------
+# /var is a symlink to /tmp on this image, so /var/run is tmpfs and this whole
+# tree is recreated every boot: nothing can predate it. The directory is created
+# root:ghmsock 0750 before the helper binds, and the helper is launched through
+# start-stop-daemon -c root:ghmsock so its egid at bind() time is ghmsock.
+# manager/src/sys.zig's listenUnix() chmods the bound socket 0660 and never chowns
+# it, so the socket's group is exactly the binding process' egid: this lands
+# root:ghmsock 0660 with no change to the manager's source. Reaching the socket
+# takes membership in ghmsock, which ghmmanager has and the collector (uid 422)
+# does not. SO_PEERCRED stays the real check: the helper accepts only uid 423 and
+# pins the peer to this same binary.
 
 USE_PROCD=1
 START=23
 
 BIN=/usr/bin/goheishamon-manager
-CONF_DIR=/etc/gh/manager
+WRAPPER=/usr/bin/goheishamon-manager-start
+IDENTITY_SCRIPT=/usr/bin/device_identity.sh
+GH_ROOT=/etc/gh
+IDENTITY_DIR=$GH_ROOT/identity
+CONF_DIR=$GH_ROOT/manager
 SOCK_DIR=/var/run/goheishamon
 SOCK=$SOCK_DIR/helper.sock
 HELPER_PID=$SOCK_DIR/helper.pid
 SERVE_PID=$SOCK_DIR/serve.pid
 
-# Keep in sync with factory/factory.env (checked by checks/030).
-MGR_ID=ghmmanager:ghmmanager
-SOCK_GROUP=ghmsock
+# Kept in sync with factory/factory.env; checks/090 compares the two.
+MGR_USER=ghmmanager
+MGR_GROUP=ghmmanager
 MGR_UID=423
+MGR_GID=423
+SOCK_GROUP=ghmsock
+SOCK_GID=421
+IDENTITY_MODE=700
+STATE_MODE=700
+SOCKDIR_MODE=750
 
-start_service() {
-	[ -x "$BIN" ] || { logger -t goheishamon-manager "ERROR: $BIN missing"; return 1; }
+log() { logger -t goheishamon-manager "$1" 2>/dev/null; }
 
-	mkdir -p "$SOCK_DIR"
-	chown root:"$SOCK_GROUP" "$SOCK_DIR"
-	chmod 0750 "$SOCK_DIR"
+# Permission triple for one octal digit (0-7), the way `ls -l` prints it. The
+# explicit format is required: `printf '---'` is read as an option word, which is
+# what checks/090 caught when it ran this function.
+_perm_digit() {
+	case "$1" in
+		7) printf '%s' 'rwx' ;; 6) printf '%s' 'rw-' ;; 5) printf '%s' 'r-x' ;;
+		4) printf '%s' 'r--' ;; 3) printf '%s' '-wx' ;; 2) printf '%s' '-w-' ;;
+		1) printf '%s' '--x' ;; *) printf '%s' '---' ;;
+	esac
+}
 
-	# --- identity directory: bridge M1's root ownership to the manager --------
-	# M1's device_identity.sh runs as root (from rc.local, before rc.d) and
-	# creates /etc/gh/identity with root:root 0700, and device-id as root:root 0600.
-	# The manager runs as ghmmanager (uid 423) and needs to read both the device-id
-	# and the HTTPS key/cert it generates.
-	#
-	# This init script bridges the gap safely: it walks the directory without
-	# following symlinks, chowns each entry individually, and refuses if it finds
-	# anything unexpected. This prevents a compromised manager from creating
-	# symlinks that the init script would follow into other directories.
-	#
-	# Order: rc.local runs device_identity.sh (root) → S23 init script chowns to
-	# ghmmanager → S23 starts manager (ghmmanager). The identity directory exists
-	# before the manager starts, so there's no race.
-	if [ -d /etc/gh/identity ]; then
-		# Walk without following symlinks, chown each entry individually.
-		# -not -type l skips symlinks; -exec chown ... {} + batches for efficiency.
-		# The || { ... return 1; } ensures a chown failure stops the service.
-		find /etc/gh/identity -not -type l -exec chown "$MGR_ID" {} + 2>/dev/null || {
-			logger -t goheishamon-manager "ERROR: failed to chown /etc/gh/identity"
-			return 1
-		}
-		chmod 0700 /etc/gh/identity
-	else
-		# Directory doesn't exist: create it with the right ownership.
-		# This handles the case where rc.local's device_identity.sh failed
-		# (entropy not ready) and the directory was never created.
-		mkdir -p /etc/gh/identity || {
-			logger -t goheishamon-manager "ERROR: failed to create /etc/gh/identity"
-			return 1
-		}
-		chown "$MGR_ID" /etc/gh/identity
-		chmod 0700 /etc/gh/identity
+# Expected `ls -l` permission string for a 3-digit octal mode, so the numeric mode
+# in factory.env stays the single source of truth and is still comparable against
+# what ls prints. Only the nine permission bits are mapped: these directories are
+# created here with no setuid, setgid or sticky bit, and `mkdir` cannot set one.
+mode_to_ls() {
+	_m=$1
+	_a=$(printf '%s' "$_m" | cut -c 1) || return 1
+	_b=$(printf '%s' "$_m" | cut -c 2) || return 1
+	_c=$(printf '%s' "$_m" | cut -c 3) || return 1
+	case "$_m" in
+		[0-7][0-7][0-7]) ;;
+		*) return 1 ;;
+	esac
+	printf 'd%s%s%s' "$(_perm_digit "$_a")" "$(_perm_digit "$_b")" "$(_perm_digit "$_c")"
+}
+
+# Reads a path with `ls -ldn` and emits "mode uid gid". Fails if the path cannot
+# be read at all. Never follows a symlink at the leaf: ls -ld reports the link,
+# whose mode string starts with 'l', which the caller below rejects.
+dir_shape() {
+	_line=$(ls -ldn "$1" 2>/dev/null) || return 1
+	set -- $_line
+	[ $# -ge 4 ] || return 1
+	printf '%s %s %s\n' "$1" "$3" "$4"
+}
+
+# Verifies a directory this script is about to hand to a service: real directory
+# (not a symlink, not a file), expected owner, expected mode. Every refusal names
+# what it found, because the operator's only view of this is the system log.
+verify_dir_owner_mode() {
+	_d=$1; _uid=$2; _gid=$3; _mode=$4
+	_want=$(mode_to_ls "$_mode") || { log "refuse: bad mode $_mode for $_d"; return 1; }
+	if [ -L "$_d" ]; then
+		log "refuse: $_d is a symlink; expected a real directory owned by $_uid:$_gid"
+		return 1
 	fi
+	_shape=$(dir_shape "$_d") || { log "refuse: cannot read $_d"; return 1; }
+	_have_mode=${_shape%% *}
+	_rest=${_shape#* }
+	_have_uid=${_rest%% *}
+	_have_gid=${_rest##* }
+	if [ "$_have_uid" != "$_uid" ] || [ "$_have_gid" != "$_gid" ]; then
+		log "refuse: $_d is $_have_uid:$_have_gid, expected $_uid:$_gid"
+		return 1
+	fi
+	if [ "$_have_mode" != "$_want" ]; then
+		log "refuse: $_d has mode $_have_mode, expected $_want (0$_mode)"
+		return 1
+	fi
+	return 0
+}
 
-	# --- state directory: safe ownership fix ----------------------------------
-	# USB re-enrollment (usb_recovery.sh) runs the manager binary as root, which
-	# creates state files as root:root 0600. The running manager service (ghmmanager)
-	# cannot read those. This init script fixes ownership safely: walk without
-	# following symlinks, chown each entry individually.
-	#
-	# This runs before the manager starts, so there's no race with the manager
-	# creating files. The manager service is not running yet when this init script runs.
-	mkdir -p "$CONF_DIR" || {
-		logger -t goheishamon-manager "ERROR: failed to create $CONF_DIR"
+# Creates one leaf directory with the expected owner and mode, checking each
+# step. If something is already at that path this function does not touch it:
+# the caller verifies what is there and refuses on a mismatch. Creating, repairing
+# and reclaiming are different operations, and only the first one belongs in a
+# boot script.
+ensure_leaf_dir() {
+	_d=$1; _owner=$2; _mode=$3
+	if [ -L "$_d" ]; then
+		log "refuse: $_d is a symlink, not a directory this script created"
+		return 1
+	fi
+	if [ -e "$_d" ]; then
+		return 0
+	fi
+	mkdir "$_d" || { log "refuse: cannot create $_d"; return 1; }
+	chown "$_owner" "$_d" || {
+		log "refuse: cannot chown $_d to $_owner; removing the directory this script made"
+		rmdir "$_d" 2>/dev/null
 		return 1
 	}
-	find "$CONF_DIR" -not -type l -exec chown "$MGR_ID" {} + 2>/dev/null || {
-		logger -t goheishamon-manager "ERROR: failed to chown $CONF_DIR"
+	chmod "$_mode" "$_d" || {
+		log "refuse: cannot chmod $_d to $_mode; removing the directory this script made"
+		rmdir "$_d" 2>/dev/null
 		return 1
 	}
-	chmod 0750 "$CONF_DIR"
+	return 0
+}
 
+# The root-side half: create the three private directories and verify them, or
+# refuse. Split out of start_service so checks/090 can execute this same code
+# against a scratch tree by pointing the path variables there; there is no
+# test-only branch in the boot path, the qualification runs the function the
+# device runs.
+prepare_dirs() {
+	# --- identity leaf: /etc/gh/identity = ghmmanager:ghmmanager 0700 ---------
+	# The manager reads device-id here and writes its TLS key here. Created
+	# ghmmanager-owned from the start, so no privileged pass over it is ever
+	# needed, and the wrapper can generate the identity as that uid.
+	ensure_leaf_dir "$IDENTITY_DIR" "$MGR_USER:$MGR_GROUP" "$IDENTITY_MODE" || return 1
+	verify_dir_owner_mode "$IDENTITY_DIR" "$MGR_UID" "$MGR_GID" "$IDENTITY_MODE" || return 1
+
+	# --- state leaf: /etc/gh/manager = ghmmanager:ghmmanager 0700 -------------
+	ensure_leaf_dir "$CONF_DIR" "$MGR_USER:$MGR_GROUP" "$STATE_MODE" || return 1
+	verify_dir_owner_mode "$CONF_DIR" "$MGR_UID" "$MGR_GID" "$STATE_MODE" || return 1
+
+	# --- socket dir: /var/run/goheishamon = root:ghmsock 0750 (tmpfs) ---------
+	# Recreated every boot because /var is tmpfs. Verified rather than trusted:
+	# anything that put this path here earlier in the boot shows up as a mismatch.
+	mkdir -p "$SOCK_DIR" || { log "refuse: cannot mkdir -p $SOCK_DIR"; return 1; }
+	chown "root:$SOCK_GROUP" "$SOCK_DIR" || { log "refuse: cannot chown $SOCK_DIR to root:$SOCK_GROUP"; return 1; }
+	chmod "$SOCKDIR_MODE" "$SOCK_DIR" || { log "refuse: cannot chmod $SOCK_DIR to $SOCKDIR_MODE"; return 1; }
+	verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID" "$SOCKDIR_MODE" || return 1
+
+	return 0
+}
+
+# The procd half: register the two instances. No filesystem access; the paths named
+# here are the ones prepare_dirs verified, and the uid drop happens inside
+# start-stop-daemon before exec (procd's own `user` parameter is silently dropped by
+# this image's /etc/rc.common, which is why it is not used).
+register_instances() {
 	# --- helper: the privileged broker ---------------------------------------
-	# Same -c-before-exec argument as the collector script: after exec, procd
-	# supervises the helper itself. root + egid ghmsock is the socket-group
-	# mechanism described at the top; the helper needs the uid for its
-	# allowlisted operations.
+	# -c root:ghmsock sets euid 0 and egid ghmsock before exec, which is what
+	# gives the bound socket its group (see the note at the top). procd supervises
+	# this instance; start-stop-daemon exec-replaces so the tracked pid is the
+	# helper's own.
 	procd_open_instance helper
 	procd_set_param command /sbin/start-stop-daemon -S \
 		-c "root:$SOCK_GROUP" -p "$HELPER_PID" -m -x "$BIN" -- \
@@ -140,15 +239,37 @@ start_service() {
 	procd_set_param stderr 1
 	procd_close_instance
 
-	# --- serve: the network-facing manager ------------------------------------
+	# --- serve: the network-facing manager -----------------------------------
+	# Runs as ghmmanager through the startup wrapper. The wrapper verifies the two
+	# private leaves again from inside that uid, generates the device identity as
+	# ghmmanager (so the files land owned by the reader, no privileged write into a
+	# manager-writable tree), retries the entropy gate, and then exec's serve so
+	# procd's tracked pid is the daemon itself.
 	procd_open_instance serve
 	procd_set_param command /sbin/start-stop-daemon -S \
-		-c "$MGR_ID" -p "$SERVE_PID" -m -x "$BIN" -- \
-		serve --socket "$SOCK"
+		-c "$MGR_USER:$MGR_GROUP" -p "$SERVE_PID" -m -x "$WRAPPER" -- \
+		--identity-dir "$IDENTITY_DIR" \
+		--state-dir "$CONF_DIR" \
+		--socket "$SOCK" \
+		--bin "$BIN" \
+		--identity-script "$IDENTITY_SCRIPT"
 	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+start_service() {
+	[ -x "$BIN" ] || { log "refuse: $BIN missing"; return 1; }
+	[ -x "$WRAPPER" ] || { log "refuse: $WRAPPER missing"; return 1; }
+	[ -x "$IDENTITY_SCRIPT" ] || { log "refuse: $IDENTITY_SCRIPT missing"; return 1; }
+	if [ ! -d "$GH_ROOT" ] || [ -L "$GH_ROOT" ]; then
+		log "refuse: $GH_ROOT is not a real directory; the manager's private leaves have no root-owned parent"
+		return 1
+	fi
+
+	prepare_dirs || return 1
+	register_instances
 }
 
 stop_service() {

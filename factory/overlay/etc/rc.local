@@ -1,18 +1,22 @@
 # Put your custom commands here that should be executed once
 # the system init finished. By default this file does nothing.
+#
+# Factory overlay changes (this file is staged by factory/build.sh):
+#
+# * The legacy background `(/usr/bin/check_buttons.sh > /dev/null 2>&1) &`
+#   is removed. S24goheishamon-buttons runs the same program under procd
+#   supervision with respawn, and starting both would give two watchers
+#   fighting over the same GPIO state and the same witness sequence file.
+# * The `device_identity.sh` call is moved into the manager startup wrapper
+#   (/usr/bin/goheishamon-manager-start) and runs as ghmmanager, not root.
+#   This file is invoked by S95done (see /etc/init.d/done), which runs AFTER
+#   S23, so identity generated here would arrive after the manager has
+#   already tried to read it. The wrapper is the ordering boundary.
+# * Everything else (watchdog, nextboot.sh execution and clearing) is kept.
 
 logger "Start watchdog"
 echo 300 > /proc/sys/kernel/panic
 echo 0 > /proc/sys/kernel/panic_on_oops
-
-# Generate device identity on first boot (fails closed if entropy unavailable)
-# This runs as root before the manager starts, so the identity directory exists
-# and is owned by root. The manager init script (S23goheishamon-manager) bridges
-# the ownership to ghmmanager before starting the unprivileged manager service.
-/usr/bin/device_identity.sh
-
-# M1 button handler is now started via procd (S24goheishamon-buttons), not here.
-# The legacy unsupervised background start is removed to prevent duplicate watchers.
 
 logger -t rc.local "Execute nextboot.sh"
 /etc/gh/nextboot.sh

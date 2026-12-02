@@ -27,8 +27,9 @@
 #   3 = lock held by another process
 #   4 = mount failure, including a mount point this run does not own
 #   5 = validation failure (bad files)
-#   6 = a bundle was found and not imported: it belongs to another device, or the manager
-#       that would import it is not installed (see apply_bundle)
+#   6 = a bundle was found and not imported: it belongs to another device, the manager
+#       that would import it is not installed, or this build gates the import until the
+#       manager can run as its service uid (see apply_bundle)
 #   7 = the stick was read and nothing was applied: it held only a settings.txt, and this
 #       build does not import one (see process_settings). Not a success: the caller's LED
 #       and the boot log have to say so, because "recovery completed" for a file that was
@@ -84,6 +85,25 @@ UPTIME_PROC=/proc/uptime
 # Where the manager's transcript is collected before it is logged line by line; see
 # run_manager. It is on tmpfs, created 0600, and removed again.
 ENROLL_OUT=/tmp/gh-usb-enroll.out
+# Cutover gate for the P4b privilege-separated boot path (see apply_bundle).
+#
+# While this is non-empty, USB enrollment and re-enrollment refuse before they
+# touch a credential. The reason is privilege, not policy: usb_recovery.sh runs as
+# root, so a manager invoked from here writes its records as root into the state
+# tree the running service owns as ghmmanager. The service cannot read what it
+# just wrote, so a "successful" re-enrolment would hand the operator a new
+# password that the device ignores. Making that work needs a manager command that
+# runs as ghmmanager and owns its writes end to end (manager/src is another
+# owner's file); it is not something a root shell can arrange with a recursive
+# chown over a tree the manager can write into. Emptying this gate without that
+# command landing is a security regression.
+#
+# This does not change the legacy vendor tree, which has no behavior to change:
+# that tree ships no /usr/bin/goheishamon-manager at all, so apply_bundle already
+# refused there with the same exit 6 and the same "nothing was applied" log line.
+# Only an image that actually installs the manager binary can reach this gate, and
+# the factory build is the only thing that installs it.
+USB_ENROLL_PRIVILEGE_GATE=${USB_ENROLL_PRIVILEGE_GATE:-yes}
 # Whether this stick carried a settings.txt. The file is validated, never imported, by
 # this build; the flag is what stops the run from reporting a successful recovery for a
 # stick that changed nothing. See process_settings.
@@ -574,52 +594,42 @@ prepare_export_dir() {
     return 1
 }
 
-# The manager binary runs as root during USB enrollment/re-enrollment, creating
-# state files as root:root 0600. The running manager service (ghmmanager uid 423)
-# cannot read those. This function fixes ownership at the point of write, not on
-# next boot: after the manager finishes, chown the state directory so the running
-# service can read its own files immediately.
-#
-# Safe ownership: walk without following symlinks, chown each entry individually.
-# This prevents a compromised manager from creating symlinks that this script
-# would follow into other directories.
-#
-# The identity directory is also chowned: the manager may have created HTTPS
-# key/cert during enrollment, and those need to be readable by the running service.
-chown_manager_state() {
-    _mgr_id="ghmmanager:ghmmanager"
-    # State directory: /etc/gh/manager
-    if [ -d /etc/gh/manager ]; then
-        find /etc/gh/manager -not -type l -exec chown "$_mgr_id" {} + 2>/dev/null || {
-            log_msg "WARNING: failed to chown /etc/gh/manager after manager run"
-            return 1
-        }
-    fi
-    # Identity directory: /etc/gh/identity
-    if [ -d /etc/gh/identity ]; then
-        find /etc/gh/identity -not -type l -exec chown "$_mgr_id" {} + 2>/dev/null || {
-            log_msg "WARNING: failed to chown /etc/gh/identity after manager run"
-            return 1
-        }
-    fi
-    return 0
-}
-
 # The destructive half: a bundle that re-enrols is applied here, on the device, as
 # root, because the person holding the stick has no password to authenticate with.
 # The manager refuses to do this over any socket, and the export writes the new
 # recovery credential back onto the same stick so the operator leaves with it.
+#
+# Cutover gate: USB_ENROLL_PRIVILEGE_GATE (declared with the constants at the
+# top) makes this function refuse before it has any effect, in the factory build.
+# The reason is privilege, not policy. This script runs as root, so a manager
+# invoked from here writes its records as root into the state tree the running
+# service owns as ghmmanager; the service cannot read what was just written, so a
+# "successful" re-enrolment would hand the operator a new password the device
+# ignores. Closing that gap needs a manager command that runs as ghmmanager and
+# owns its writes end to end (manager/src belongs to another owner); it is not
+# something a root shell can arrange with a recursive chown over a tree the
+# manager can write into.
+#
+# The refusal sits before prepare_export_dir and before write_usb_witness on
+# purpose: the mount is not remounted writable, no witness is recorded for this
+# boot, no credential is destroyed, no state file is touched. check_bundle has
+# already run, so the log still says the bundle was readable and names what this
+# build will not do with it. Returning non-zero is what keeps the run from
+# reporting a recovery the running service cannot honour.
+#
+# The branches below the gate are unchanged from #28 so re-enabling the path once
+# the manager side lands is clearing one variable, not rewriting the function.
 apply_bundle() {
     _b="$1"
-    # _intent was decided by check_bundle on this same file, after the device binding
-    # and the destructive confirmation were checked.
+    if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then
+        log_msg "REJECT: USB enrollment is disabled in this build - importing as root leaves state the ghmmanager service cannot read, so the device would keep the password it already has. Nothing on the stick was applied and no credential was destroyed. Cutover gate: docs/m3-config-recovery.md"
+        return 1
+    fi
     if [ ! -x "$MANAGER_BIN" ]; then
-        # This is the import step, and there is nothing here that can import. Reporting
-        # success would leave the operator holding a stick whose bundle was never applied,
-        # with a green LED and a device that still has the password they lost. Nothing was
-        # staged, exported or destroyed: the refusal comes before the first side effect.
-        # The manager is not yet packaged for this image, which is a release blocker
-        # recorded in docs/m3-config-recovery.md, not a state to report as work done.
+        # Nothing here can import. Reporting success would leave the operator
+        # holding a stick whose bundle was never applied, with a green LED and
+        # a device that still has the password they lost. Nothing was staged,
+        # exported or destroyed: the refusal comes before the first side effect.
         log_msg "REJECT: $MANAGER_BIN is not installed, so nothing was imported (the bundle was validated only)"
         return 1
     fi
@@ -635,21 +645,10 @@ apply_bundle() {
         log_msg "Physical re-enrolment: the current owner's credentials are about to be destroyed"
         run_manager "$MANAGER_BIN" re-enroll --bundle "$_b" --witness "$WITNESS_FILE" \
             --export "$USB_MOUNT"
-        _rc=$?
-        # Fix ownership at the point of write: the manager ran as root and created
-        # state files as root. Chown them so the running manager service can read them.
-        if [ "$_rc" -eq 0 ]; then
-            chown_manager_state || log_msg "WARNING: state ownership fix failed (non-fatal)"
-        fi
-        return $_rc
+        return $?
     fi
     run_manager "$MANAGER_BIN" enroll --bundle "$_b"
-    _rc=$?
-    # Fix ownership at the point of write: same as re-enrol above.
-    if [ "$_rc" -eq 0 ]; then
-        chown_manager_state || log_msg "WARNING: state ownership fix failed (non-fatal)"
-    fi
-    return $_rc
+    return $?
 }
 
 # Process validated settings.txt (import configuration)
