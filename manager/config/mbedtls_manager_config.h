@@ -46,6 +46,23 @@
 
 /* ---- System ---------------------------------------------------------- */
 #define MBEDTLS_HAVE_TIME
+/* MBEDTLS_HAVE_TIME alone is not enough for certificate validation, and the
+ * difference is silent: library/x509_crt.c sets MBEDTLS_X509_BADCERT_EXPIRED and
+ * MBEDTLS_X509_BADCERT_FUTURE only inside `#if defined(MBEDTLS_HAVE_TIME_DATE)`
+ * (x509_crt.c:2565-2573 in 3.6.2), and mbedtls_x509_time_gmtime() -- the clock read behind
+ * those comparisons -- is compiled out of x509.c without it either. With HAVE_TIME alone, a
+ * server certificate that expired a year ago verifies cleanly and the handshake reports
+ * success. docs/device-management.md asks for "HTTPS with valid chain/hostname and time" on
+ * the GitHub update path, so date checking is not an extra here: it is one of the three
+ * things "verified" is supposed to mean.
+ *
+ * Defining it makes the check real, and makes the check depend on the system clock: a device
+ * whose clock is behind will now refuse a valid certificate. That is the right direction to
+ * fail in, and src/update.zig still closes the whole GitHub path until an operator asserts the
+ * clock (docs/m4-ota.md §5). What this does not do is make the clock trustworthy -- a bootstrap
+ * the device has reason to believe is a release gate, not a config option.
+ */
+#define MBEDTLS_HAVE_TIME_DATE
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_MEMORY_BUFFER_ALLOC_C /* fixed arena, sized from Zig */
@@ -101,11 +118,22 @@
 #define MBEDTLS_SSL_PROTO_TLS1_2
 #define MBEDTLS_SSL_ALPN
 #define MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
-/* 3.6 replaced MBEDTLS_SSL_MAX_CONTENT_LEN with separate in/out limits. 4096
- * keeps each record buffer at 4 KiB (plus overhead) instead of 16 KiB: the
- * manager writes whole responses in one record and its bodies are far smaller,
- * and the gain is ~24 KiB of static buffers per TLS context. */
-#define MBEDTLS_SSL_IN_CONTENT_LEN 4096
+/* 3.6 replaced MBEDTLS_SSL_MAX_CONTENT_LEN with separate in/out limits.
+
+ * The receiving limit has to be 16384, not 4096: RFC 5246 §6.2.1 lets a peer send a
+ * plaintext fragment of up to 2^14 bytes, so a smaller buffer cannot hold a legal TLS 1.2
+ * record. 4096 appeared to work everywhere it was tested because both ends of every earlier
+ * test were this same library, which never writes more than its own limit; the M4 release
+ * fetch is the first place the manager talks to software it does not control, and OpenSSL
+ * (GitHub) sends full-size records. manager/tests/run_update.sh §5 downloads a 64 KiB chunk
+ * and fails with response-invalid on any build where this line is set below 16384, so the
+ * limit is covered by a test rather than by argument.
+
+ * The sending limit stays at 4096: mbedtls splits a larger write across records by itself,
+ * the manager's own responses are small, and nothing about a peer's choice of record size is
+ * affected by it. The cost of the asymmetry is 12 KiB of static buffer, once, because
+ * app.max_connections is 1 and the client uses a single context. */
+#define MBEDTLS_SSL_IN_CONTENT_LEN 16384
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
 
 /* ---- Diagnostics (added, numeric-safe) ---------------------------- */

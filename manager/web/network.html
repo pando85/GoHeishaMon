@@ -122,13 +122,13 @@
         </label>
         <button type="submit">Apply and start the confirmation window</button>
       </form>
-      <p class="msg" id="network-note">The device validates everything before it writes anything,
-        and it refuses a Wi-Fi network with no passphrase: an open management network is not
-        something this interface can create. A network change is applied as a candidate and only
-        becomes permanent when you confirm from the new address within the window.</p>
-      <p class="msg warn" id="network-warning">If you change the SSID, hostname or address, this
-        page will stop loading until you reconnect at the new location. That is the point of the
-        confirmation window: an unreachable configuration times out and undoes itself.</p>
+      <p class="msg" id="network-note">The device refuses a change unless it has a verified
+        rollback configuration. This page cannot set up the first network configuration or
+        create an open Wi-Fi network. A candidate becomes permanent only when you confirm it
+        within the window.</p>
+      <p class="msg warn" id="network-warning">After changing the SSID, hostname or address,
+        reconnect at the new location to confirm. If you do not confirm, the device tries to
+        restore the previous settings. Use local recovery if access does not return.</p>
     </section>
   </div>
 </main>

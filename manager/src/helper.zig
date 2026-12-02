@@ -39,6 +39,12 @@ pub const Op = enum {
     ap_start,
     ap_stop,
     factory_reset,
+    // M4: release activation. Still exactly "run this fixed script with this fixed
+    // argument": the staged file, the live path, the factory path and the report path are
+    // compile-time constants the script knows, never request data. A version string from a
+    // manifest can therefore never reach an argument.
+    update_activate,
+    update_restore,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -55,6 +61,8 @@ pub const Op = enum {
             .ap_start => "ap-start",
             .ap_stop => "ap-stop",
             .factory_reset => "factory-reset",
+            .update_activate => "update-activate",
+            .update_restore => "update-restore",
         };
     }
 
@@ -62,7 +70,8 @@ pub const Op = enum {
     /// whole uci/netifd cycle, so they get the longer runtime limit.
     pub fn isScripted(self: Op) bool {
         return switch (self) {
-            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset => true,
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset,
+            .update_activate, .update_restore => true,
             else => false,
         };
     }
@@ -103,6 +112,7 @@ pub const Paths = struct {
     settings: [*:0]const u8 = app.default_settings_program,
     ap: [*:0]const u8 = app.default_ap_program,
     reset: [*:0]const u8 = app.default_reset_program,
+    update: [*:0]const u8 = app.default_update_program,
 };
 
 /// Maximum argv slots: program, two arguments, NUL terminator. M3 needs no more
@@ -186,6 +196,16 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.reset, "run", null, null },
             .label = "factory-reset",
             .op = .factory_reset,
+        },
+        .update_activate => Exec{
+            .argv = .{ paths.update, "activate", null, null },
+            .label = "update-activate",
+            .op = .update_activate,
+        },
+        .update_restore => Exec{
+            .argv = .{ paths.update, "restore", null, null },
+            .label = "update-restore",
+            .op = .update_restore,
         },
     };
 }

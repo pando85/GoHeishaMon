@@ -1,0 +1,180 @@
+#!/bin/ash
+# goheishamon-manager-start — supervised manager startup wrapper (P4b).
+#
+# Started by /etc/init.d/goheishamon-manager as ghmmanager (via
+# start-stop-daemon -c), and supervised by procd. Its job is to be the thing that
+# puts the device identity in place *as the uid that will read it*, before any
+# network bind, and to fail loudly rather than half-working if it cannot.
+#
+#   1. Check the two private directories the init script created: real directories,
+#      owned by this uid, mode 0700. Refuse (exit 1) if any of that is not true.
+#      This wrapper never creates and never chowns anything: a privileged script
+#      repairing a tree this unprivileged process can write into is not an
+#      ownership boundary, so the check is the whole story here.
+#   2. Run the device-identity generator as this uid. The files it writes land
+#      ghmmanager:ghmmanager, which is exactly who has to read them, so no
+#      ownership fix-up is needed at any later point.
+#   3. Retry it a bounded number of times if entropy is not ready (the M1 gate:
+#      /etc/gh/identity/device-id must never be generated from a starved pool, and
+#      an identity generated wrong is permanent).
+#   4. exec the manager's serve subcommand, replacing this shell. procd then tracks
+#      the real daemon pid, so respawn, stop and SIGTERM all reach it.
+#
+# Why this exists instead of a line in /etc/rc.local: /etc/inittab's sysinit line
+# runs the rc.d sequence in name order, and /etc/init.d/done (S95done, boot() at
+# lines 9-10) is what invokes /etc/rc.local. S95done runs *after* S23. Identity
+# generated from rc.local therefore arrives after serve has already started and
+# failed to read it. Doing it here also gets the entropy retry for free, because
+# procd respawns this wrapper.
+#
+# Not a security boundary — that is SO_PEERCRED on the helper socket plus the uid
+# drop. This is the ordering boundary: identity before bind, as the reader.
+#
+# Arguments (absolute paths, supplied by the init script):
+#   --identity-dir DIR    private 0700 directory, holds device-id and TLS key
+#   --state-dir DIR       private 0700 directory, holds manager state
+#   --socket PATH         helper unix socket to talk to
+#   --bin PATH            manager binary to exec into once identity is present
+#   --identity-script PATH  device_identity.sh
+#   --retry-max N         identity attempts before giving up (default 5)
+#   --retry-delay N       seconds between attempts (default 10)
+#
+# Exit codes:
+#   1  a required directory is missing, is a symlink, or is not this uid's 0700
+#   2  identity still unavailable after the retries; refused to serve
+#   3  bad or missing arguments
+#   (0 is unreachable: a successful run ends in exec)
+
+set -u
+
+log() { logger -t goheishamon-manager-start "$1" 2>/dev/null; }
+
+IDENTITY_DIR=
+STATE_DIR=
+SOCKET=
+BIN=
+IDENTITY_SCRIPT=/usr/bin/device_identity.sh
+RETRY_MAX=5
+RETRY_DELAY=10
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--identity-dir) IDENTITY_DIR=${2:-}; shift 2 ;;
+		--state-dir) STATE_DIR=${2:-}; shift 2 ;;
+		--socket) SOCKET=${2:-}; shift 2 ;;
+		--bin) BIN=${2:-}; shift 2 ;;
+		--identity-script) IDENTITY_SCRIPT=${2:-}; shift 2 ;;
+		--retry-max) RETRY_MAX=${2:-}; shift 2 ;;
+		--retry-delay) RETRY_DELAY=${2:-}; shift 2 ;;
+		*) log "ERROR: unknown argument $1"; exit 3 ;;
+	esac
+done
+
+for _v in IDENTITY_DIR STATE_DIR SOCKET BIN; do
+	eval "_val=\${$_v}"
+	if [ -z "$_val" ]; then
+		log "ERROR: --$_v is required"
+		exit 3
+	fi
+done
+
+case "$RETRY_MAX" in '' | *[!0-9]*) log "ERROR: --retry-max is not a number"; exit 3 ;; esac
+case "$RETRY_DELAY" in '' | *[!0-9]*) log "ERROR: --retry-delay is not a number"; exit 3 ;; esac
+[ "$RETRY_MAX" -ge 1 ] || { log "ERROR: --retry-max must be at least 1"; exit 3; }
+
+[ -f "$BIN" ] && [ -x "$BIN" ] || { log "ERROR: $BIN is not an executable file"; exit 1; }
+[ -f "$IDENTITY_SCRIPT" ] && [ -x "$IDENTITY_SCRIPT" ] || { log "ERROR: $IDENTITY_SCRIPT is not an executable file"; exit 1; }
+
+# --- the private-directory check ---------------------------------------------
+# The contract is exact, and every refusal names what was found: this is the only
+# thing an operator sees. The mode string is compared as printed by ls, because the
+# BusyBox on this image has no stat applet (`busybox stat` reports "applet not
+# found", verified against the shipped binary).
+#
+# Order of checks, each of which can abort:
+#   - the leaf is a symlink: refuse. Its target may be anywhere on the system, and
+#     following it is precisely what a process that already writes here would want.
+#   - the leaf does not exist or is not a directory: refuse. The init script creates
+#     it as root before this wrapper starts; recreating it here would race with that
+#     and would silently accept a path that was never checked.
+#   - the owner is not this uid, or the mode is not drwx------: refuse. Anything
+#     with group or other bits set is not a private directory, whatever it is
+#     otherwise, and a directory owned by somebody else is not ours to use.
+#
+# dir_shape prints "mode uid gid" from one `ls -ldn`; -d means "the entry itself",
+# -n means numeric ids, and neither follows the leaf symlink.
+dir_shape() {
+	_line=$(ls -ldn "$1" 2>/dev/null) || return 1
+	set -- $_line
+	[ $# -ge 4 ] || return 1
+	printf '%s %s %s\n' "$1" "$3" "$4"
+}
+
+check_private_dir() {
+	_dir=$1
+	_label=$2
+	_uid=$3
+	if [ -L "$_dir" ]; then
+		log "ERROR: $_label directory $_dir is a symlink; refusing to use or repair it"
+		return 1
+	fi
+	if [ ! -d "$_dir" ]; then
+		log "ERROR: $_label directory $_dir is missing; the init script creates it before this wrapper runs"
+		return 1
+	fi
+	_shape=$(dir_shape "$_dir") || { log "ERROR: cannot read $_label directory $_dir"; return 1; }
+	_mode=${_shape%% *}
+	_rest=${_shape#* }
+	_own_uid=${_rest%% *}
+	if [ "$_own_uid" != "$_uid" ]; then
+		log "ERROR: $_label directory $_dir is owned by uid $_own_uid, not by this uid $_uid"
+		return 1
+	fi
+	if [ "$_mode" != "drwx------" ]; then
+		log "ERROR: $_label directory $_dir has mode $_mode, expected drwx------ (0700)"
+		return 1
+	fi
+	return 0
+}
+
+MY_UID=$(id -u) || { log "ERROR: cannot determine this uid"; exit 1; }
+check_private_dir "$IDENTITY_DIR" identity "$MY_UID" || exit 1
+check_private_dir "$STATE_DIR" state "$MY_UID" || exit 1
+
+# --- identity generation, bounded retry ---------------------------------------
+# device_identity.sh is idempotent: an existing identity exits 0 without touching
+# anything, and an unready entropy pool exits 1 without writing a partial one. The
+# retry loop is for that second case only. The bound matters: an endless loop would
+# look like a healthy supervised service that never serves, and an unbounded number
+# of writes would risk a permanent bad identity. When the retries run out, this
+# exits 2 and procd's respawn starts a fresh attempt later with a different clock.
+_attempt=0
+_id_ok=0
+while [ "$_attempt" -lt "$RETRY_MAX" ]; do
+	_attempt=$((_attempt + 1))
+	if "$IDENTITY_SCRIPT"; then
+		_id_ok=1
+		break
+	fi
+	[ "$_attempt" -lt "$RETRY_MAX" ] && {
+		log "identity attempt $_attempt/$RETRY_MAX failed (entropy not ready?), retrying in ${RETRY_DELAY}s"
+		sleep "$RETRY_DELAY"
+	}
+done
+if [ "$_id_ok" != "1" ]; then
+	log "ERROR: identity unavailable after $RETRY_MAX attempts; refusing to serve"
+	exit 2
+fi
+
+# --- exec serve ----------------------------------------------------------------
+# The paths are passed explicitly rather than left to the binary's compiled defaults
+# (app.default_identity_dir, app.default_state_dir): the directories this wrapper just
+# verified are the ones serve must use, so factory.env stays the single source of truth
+# and a change there cannot leave the checker and the daemon looking at different trees.
+# exec-replacement is what makes procd's pid the daemon's pid.
+log "identity present; exec serve"
+exec "$BIN" serve --identity-dir "$IDENTITY_DIR" --state-dir "$STATE_DIR" --socket "$SOCKET"
+# Only reached if exec failed: the binary vanished or the kernel refused it. Fall
+# through with an error so procd respawns instead of seeing a clean exit.
+log "ERROR: could not exec $BIN serve"
+exit 2

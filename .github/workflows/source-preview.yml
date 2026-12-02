@@ -1,0 +1,60 @@
+name: Publish v2 source preview
+
+on:
+  push:
+    tags: ['2.0.0-preview*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'pando85/GoHeishaMon'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Check preview tag and release notes
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^2\.0\.0-preview[1-9][0-9]*$ ]]
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+      - name: Check gesture logic and recovery scripts
+        run: |
+          bash --posix tests/gesture_state_machine_test.sh
+          bash --posix manager/tests/test_scripts.sh
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Publish source only, without changing Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^2\.0\.0-preview[1-9][0-9]*$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          # Refuse a moved or deleted tag. Prefer the peeled commit for annotated tags.
+          remote=$(git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          remote_commit=$(awk '$2 ~ /\^\{\}$/ { peeled = $1 } !base { base = $1 } END { print (peeled ? peeled : base) }' <<< "$remote")
+          test "$remote_commit" = "$(git rev-parse HEAD)"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            printf 'Release %s already exists; leaving it untouched.\n' "$tag"
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false \
+            --title "GoHeishaMon $tag (CZ-TAW1B source preview)" \
+            --notes-file "docs/releases/$tag.md"

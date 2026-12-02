@@ -205,6 +205,7 @@ p() {
     echo $?
 }
 mode_of() { stat -c '%a' "$1" 2>/dev/null; }
+digest_of() { "$PY" -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null; }
 status_of() { sed -n 's/^HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' "$1" 2>/dev/null | head -1; }
 cookie_of() { sed -n 's/.*ghm_session=\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
 csrf_of() { sed -n 's/.*"csrf":"\([0-9a-f]*\)".*/\1/p' "$1" 2>/dev/null | head -1; }
@@ -617,15 +618,21 @@ check "network view: unauthenticated is 401" 401 "$(status_of "$WORK/n0")"
 rc=$(p "$WORK/n4" --path /api/recovery --header "Cookie: ghm_session=$CK2")
 check "recovery view: 200 once authenticated" 200 "$(status_of "$WORK/n4")"
 hasnt "recovery view: no recovery credential in the response" "$WORK/n4" "recovery-credential="
-# Milestone placeholders must say so instead of returning an empty success.
+# M4: the update view. It is readable once authenticated and it says nothing that has not
+# happened: no candidate, no version, the factory application as known-good.
 rc=$(p "$WORK/n3" --path /api/update --header "Cookie: ghm_session=$CK2")
-check "placeholder: /api/update is 501" 501 "$(status_of "$WORK/n3")"
-has "placeholder: /api/update names M4" "$WORK/n3" "not-implemented-in-M2:M4"
+check "update: /api/update answers once authenticated" 200 "$(status_of "$WORK/n3")"
+has "update: the machine reports a durable phase" "$WORK/n3" '"update_phase":"none"'
+has "update: with nothing staged" "$WORK/n3" '"pending_bytes":0'
+has "update: and the factory app as known-good" "$WORK/n3" '"known_good_factory":true'
+has "update: the OTA path is closed without a trusted clock" "$WORK/n3" '"github_refusal":"clock-unavailable"'
+rc=$(p "$WORK/n3u" --path /api/update)
+check "update: unauthenticated is 401" 401 "$(status_of "$WORK/n3u")"
 for page in network mqtt update; do
     rc=$(p "$WORK/p-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p-$page")"
 done
-has "page: /update admits it is not implemented" "$WORK/p-update" "Not implemented"
+has "page: /update explains the trust model" "$WORK/p-update" "signed bundle"
 for page in "" status access; do
     rc=$(p "$WORK/p2-$page" --path "/$page" --header "Cookie: ghm_session=$CK2")
     check "page: /$page renders" 200 "$(status_of "$WORK/p2-$page")"
@@ -1133,11 +1140,45 @@ check "upload: an oversized field is 413" 413 "$(status_of "$WORK/v.big")"
 has "upload: and it names the field, not the body" "$WORK/v.big" "field-too-large"
 [ -e "$ST7/upload-ca.pem" ] && bad "upload: the oversized field was stored" || ok "upload: nothing was stored"
 
+# --- a gated change needs a verified way back, and refuses without one ------
+#
+# Nothing on this build writes a pre-manager baseline, so a device with no
+# confirmed configuration has no rollback the manager can trust. The first change
+# is refused rather than staged-and-unrecoverable, and the refusal writes nothing:
+# initial provisioning stays on the physically gated path (docs/device-management.md).
+rc=$(p "$WORK/g1" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/n6")
+check "gate: a first change with nothing to fall back to is refused" 400 "$(status_of "$WORK/g1")"
+has "gate: and it says there is no known configuration" "$WORK/g1" "no-known-configuration"
+[ -e "$ST7/candidate-network" ] && bad "gate: a candidate survived the refusal" || ok "gate: no candidate file"
+[ -e "$ST7/rollback-network" ] && bad "gate: a rollback was made for nothing" || ok "gate: no rollback file"
+[ -e "$ST7/txn-network" ] && bad "gate: a record survived the refusal" || ok "gate: no transaction record"
+rc=$(p "$WORK/g2" --path /api/txn --header "Cookie: ghm_session=$CK7")
+has "gate: and the device is left with nothing pending" "$WORK/g2" '"network":null'
+
+# A known-good that exists but is not something restore-network could apply is
+# refused too: presence is not validity, and a rollback that fails on the device
+# is worse than one that was never promised.
+printf 'ghm-net v=1\nprotocol=dhcp\nserial=/dev/ttyUSB0\n' >"$ST7/known-network"
+rc=$(p "$WORK/g3" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7" \
+    --header "X-GHM-CSRF: $CS7" --body "$WORK/n6")
+check "gate: a known-good the shell cannot apply is refused" 400 "$(status_of "$WORK/g3")"
+has "gate: and it names the stored file as the problem" "$WORK/g3" "known-file-invalid"
+[ -e "$ST7/rollback-network" ] && bad "gate: the unusable file was copied to rollback" ||
+    ok "gate: nothing was copied into the rollback slot"
+[ -e "$ST7/txn-network" ] && bad "gate: a record was made from it anyway" || ok "gate: still no record"
+rm -f "$ST7/known-network"
+
+# From here on the state directory looks like a device that has already been
+# provisioned and has had one change confirmed: there is something to roll back to.
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-stock\n' >"$ST7/known-network"
+has "gate: a confirmed configuration is on disk to fall back to" "$ST7/known-network" 'hostname=ghm-stock'
+
 # --- stage, apply, and the window -----------------------------------------
 
 rc=$(p "$WORK/a1" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK7" \
     --header "X-GHM-CSRF: $CS7" --body "$WORK/n6")
-check "apply: the first change is accepted" 200 "$(status_of "$WORK/a1")"
+check "apply: the change is accepted once a rollback exists" 200 "$(status_of "$WORK/a1")"
 has "apply: it reports the transaction" "$WORK/a1" '"phase":"applied"'
 has "apply: the window is open" "$WORK/a1" '"window_open":true'
 has "apply: and this kind gates access" "$WORK/a1" '"gates_access":true'
@@ -1152,8 +1193,13 @@ has "apply: and so is the record" "$ST7/txn-network" "id=$TXN_ID"
 has "apply: stamped with this boot" "$ST7/txn-network" \
     "boot=$(tr -d ' \n' </proc/sys/kernel/random/boot_id)"
 has "apply: with a deadline inside the window" "$ST7/txn-network" 'deadline_ms='
-has "apply: and no previous configuration to fall back to" "$ST7/txn-network" 'previous=none'
-[ -e "$ST7/known-network" ] && bad "apply: nothing is committed yet" || ok "apply: no known-good file before confirmation"
+has "apply: the rollback digests the configuration being replaced" "$ST7/txn-network" 'previous='
+hasnt "apply: and it is not the sentinel" "$ST7/txn-network" 'previous=none'
+# The known-good is untouched until a confirmation arrives: the rollback slot, not
+# the live configuration, is what the unconfirmed change can be undone into.
+has "apply: the committed configuration is still the old one" "$ST7/known-network" 'hostname=ghm-stock'
+[ -e "$ST7/rollback-network" ] && ok "apply: a verified rollback exists before the device changes" ||
+    bad "apply: nothing was staged to fall back to"
 
 # Confirmation with the session that made the change is refused. The point of the
 # window is to prove the device is still reachable on the path it just changed, and
@@ -1516,6 +1562,9 @@ printf '%s\n' "$DEV" >"$ID8/device-id"
 "$MANAGER" enroll --identity-dir "$ID8" --state-dir "$ST8" --bundle "$WORK/t0.bundle" \
     --kdf-iters 2000 >"$WORK/t0.en.out" 2>&1
 check "window: enrolled for the timeout test" 0 "$?"
+# Seeded with one confirmed change, so this device has a rollback the manager can
+# verify: without it every apply below would be refused before reaching the window.
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-previous\n' >"$ST8/known-network"
 start_txn_serve "$PORT8" "$ID8" "$ST8" "$WORK/manager8.log" 30000
 wait_ready "$PORT8" || die "the window instance never became ready"
 PORT_SAVE=$PORT
@@ -1527,7 +1576,7 @@ CS8=$(csrf_of "$WORK/t.login1")
 mkform "$WORK/t.base" protocol=dhcp hostname=ghm-base
 rc=$(p "$WORK/t.commit" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK8" \
     --header "X-GHM-CSRF: $CS8" --body "$WORK/t.base")
-check "window: a first change is applied" 200 "$(status_of "$WORK/t.commit")"
+check "window: a change over a known-good is applied" 200 "$(status_of "$WORK/t.commit")"
 BID=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$WORK/t.commit" | head -1)
 mkform "$WORK/t.cbase" kind=network id="$BID"
 sleep 0.4
@@ -1606,6 +1655,9 @@ printf '%s\n' "$DEV" >"$ID9/device-id"
 "$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" >"$WORK/u0.bundle"
 "$MANAGER" enroll --identity-dir "$ID9" --state-dir "$ST9" --bundle "$WORK/u0.bundle" \
     --kdf-iters 2000 >"$WORK/u0.en.out" 2>&1
+# One confirmed configuration on disk first: without a verifiable rollback the
+# apply below would be refused and the reboot would have nothing to repair.
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-factory\n' >"$ST9/known-network"
 start_txn_serve "$PORT9" "$ID9" "$ST9" "$WORK/manager9.log" 60000
 wait_ready "$PORT9" || die "the reboot instance never became ready"
 PORT_SAVE=$PORT
@@ -1653,10 +1705,101 @@ rc=$(p "$WORK/u.net" --path /api/network --header "Cookie: ghm_session=$CK9B")
 hasnt "reboot: the device is not advertising a network nobody confirmed" "$WORK/u.net" 'GHM-Deadlock'
 PORT=$PORT_SAVE
 
-# The same event on a device that was never configured: there is nothing to restore,
-# so it goes back to the physically gated setup rather than to an open network. This is
-# the first-provisioning case, and the important one - a half-applied enrolment must
-# not turn into an unauthenticated way in.
+# ---------------------------------------------------------------------------
+# 10b. a crash between dispatch and report leaves work, not a clean slate
+# ---------------------------------------------------------------------------
+#
+# The manager persists the transaction record, then asks the privileged helper to
+# change the device, then writes what the helper said. A process killed in the
+# middle - power loss, watchdog reset, OOM - leaves a record that says "staged"
+# while the network may already be the new one. Reading that phase as "nothing
+# happened yet" discards the candidate, closes the record, and leaves a change
+# nobody confirmed running with nothing tracking it. Here the process is killed
+# outright, the record is rewound to exactly the bytes that window leaves behind,
+# and the restart has to restore rather than write it off.
+ID12="$WORK/id12"
+ST12="$WORK/st12"
+PORT12=$((PORT + 16))
+mkdir -p "$ID12" "$ST12"
+printf '%s\n' "$DEV" >"$ID12/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" >"$WORK/w0.bundle"
+"$MANAGER" enroll --identity-dir "$ID12" --state-dir "$ST12" --bundle "$WORK/w0.bundle" \
+    --kdf-iters 2000 >"$WORK/w0.en.out" 2>&1
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-before\n' >"$ST12/known-network"
+start_txn_serve "$PORT12" "$ID12" "$ST12" "$WORK/manager12.log" 120000
+wait_ready "$PORT12" || die "the dispatch-crash instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT12
+sleep 0.4
+rc=$(p "$WORK/w.login1" --method POST --path /api/login --body "$WORK/pw1.body")
+CK12=$(cookie_of "$WORK/w.login1")
+CS12=$(csrf_of "$WORK/w.login1")
+mkform "$WORK/w.change" protocol=static ip=198.51.100.60 netmask=255.255.255.0 \
+    gateway=198.51.100.1 hostname=ghm-crashed
+rc=$(p "$WORK/w.apply" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK12" \
+    --header "X-GHM-CSRF: $CS12" --body "$WORK/w.change")
+check "crash: the change is applied against a verified rollback" 200 "$(status_of "$WORK/w.apply")"
+has "crash: the rollback holds the configuration being replaced" "$ST12/rollback-network" 'hostname=ghm-before'
+has "crash: and the record digests it" "$ST12/txn-network" "previous=$(digest_of "$ST12/rollback-network")"
+# What the manager writes, before anything below rewinds it. Its key list is the
+# contract mkrecord.py has to keep: a synthetic record that the real one does not
+# match would prove nothing about the crash it claims to model.
+cut -d= -f1 "$ST12/txn-network" >"$WORK/w.keys.manager"
+# The window is open, so the record says applied. Rewinding it to staged is the
+# state the process was in when it died: dispatched, nothing reported back.
+kill_reboot "$PORT12"
+ok "crash: the process is gone without any cleanup running"
+sed -i 's/^phase=.*/phase=staged/; s/^deadline_ms=.*/deadline_ms=0/; s/^outcome=.*/outcome=none/' "$ST12/txn-network"
+has "crash: the record left on disk says staged" "$ST12/txn-network" 'phase=staged'
+has "crash: with no window to wait for" "$ST12/txn-network" 'deadline_ms=0'
+has "crash: and the candidate it dispatched is still there" "$ST12/candidate-network" 'hostname=ghm-crashed'
+# The record the manager reads back has to be one the manager could have written.
+# Same keys, same order: `parse` tolerates unknown lines, so a shape mismatch would
+# otherwise pass silently and the test would be asserting nothing about the real one.
+"$PY" "$TESTS/mkrecord.py" --out "$WORK/w.probe" --kind network --phase staged \
+    --boot "$(tr -d ' \n' </proc/sys/kernel/random/boot_id)" \
+    --previous "$(digest_of "$ST12/rollback-network")" \
+    --candidate "$(digest_of "$ST12/candidate-network")" >/dev/null 2>&1
+cut -d= -f1 "$WORK/w.probe" >"$WORK/w.keys.probe"
+if cmp -s "$WORK/w.keys.manager" "$WORK/w.keys.probe"; then
+    ok "crash: the synthetic record is shaped exactly like the manager's own"
+else
+    bad "crash: mkrecord.py no longer matches the manager's record format"
+    diff "$WORK/w.keys.manager" "$WORK/w.keys.probe" | head -6
+fi
+start_txn_serve "$PORT12" "$ID12" "$ST12" "$WORK/manager12.log" 120000
+wait_ready "$PORT12" || die "the dispatch-crash instance did not come back"
+sleep 0.4
+rc=$(p "$WORK/w.login2" --method POST --path /api/login --body "$WORK/pw1.body")
+CK12B=$(cookie_of "$WORK/w.login2")
+rc=$(p "$WORK/w.txn" --path /api/txn --header "Cookie: ghm_session=$CK12B")
+has "crash: the restart restores it instead of discarding it" "$WORK/w.txn" '"phase":"restored"'
+hasnt "crash: the record was not written off as work that never happened" "$WORK/w.txn" '"phase":"aborted"'
+has "crash: it is not left open for a later boot either" "$WORK/w.txn" '"phase":"restored"'
+has "crash: and the fallback was a real configuration" "$WORK/w.txn" '"fallback":"known-good"'
+has "crash: the window is closed" "$WORK/w.txn" '"window_open":false'
+has "crash: restored on disk too" "$ST12/txn-network" 'phase=restored'
+hasnt "crash: no aborted phase was ever recorded" "$ST12/txn-network" 'phase=aborted'
+grep -q 'aborted-before-apply' "$WORK/manager12.log" 2>/dev/null &&
+    bad "crash: the log says the apply never ran" ||
+    ok "crash: nothing claims the apply never ran"
+[ -e "$ST12/candidate-network" ] && bad "crash: the unconfirmed candidate survived" || ok "crash: the candidate is gone"
+has "crash: the rollback still holds what was restored" "$ST12/rollback-network" 'hostname=ghm-before'
+has "crash: the known-good is the pre-crash configuration" "$ST12/known-network" 'hostname=ghm-before'
+rc=$(p "$WORK/w.net" --path /api/network --header "Cookie: ghm_session=$CK12B")
+hasnt "crash: the device is not running the address nobody confirmed" "$WORK/w.net" 'ghm-crashed'
+PORT=$PORT_SAVE
+
+# Two facts about a device that was never configured, both checked here over the
+# real wire. (1) The first network change is refused: the manager has no verified
+# rollback to offer, so staging it would leave an unconfirmable change that
+# survives a reboot. Initial provisioning stays physically gated
+# (docs/device-management.md), and this build writes no pre-manager baseline.
+# (2) A change left half-applied by an older build - a record still at `staged`,
+# with no previous configuration - is repaired on the next boot as a revert to the
+# physically gated setup, not quietly discarded as though it never happened. That
+# is the crash window this build closes: the manager persisted the record, asked
+# the helper to apply, and died before the outcome was written.
 ID11="$WORK/id11"
 ST11="$WORK/st11"
 PORT11=$((PORT + 14))
@@ -1679,23 +1822,39 @@ CS11=$(csrf_of "$WORK/u2.login")
 mkform "$WORK/u2.wifi" protocol=dhcp ssid=GHM-Halfway psk='Tangent-Parity-12'
 rc=$(p "$WORK/u2.apply" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CK11" \
     --header "X-GHM-CSRF: $CS11" --body "$WORK/u2.wifi")
-check "provision: the first network change is applied" 200 "$(status_of "$WORK/u2.apply")"
-has "provision: and there is nothing to fall back to" "$ST11/txn-network" 'previous=none'
+check "provision: a first network change is refused, not staged unrecoverably" 400 "$(status_of "$WORK/u2.apply")"
+has "provision: and it says there is nothing to fall back to" "$WORK/u2.apply" "no-known-configuration"
+[ -e "$ST11/txn-network" ] && bad "provision: a record was written for a change that cannot be undone" ||
+    ok "provision: no record, so nothing is left pending"
+[ -e "$ST11/candidate-network" ] && bad "provision: a candidate survived the refusal" || ok "provision: no candidate"
+rc=$(p "$WORK/u2.net" --path /api/network --header "Cookie: ghm_session=$CK11")
+hasnt "provision: the refused device was not put on an unconfirmed network" "$WORK/u2.net" 'GHM-Halfway'
+
+# Now the half-applied record an older build could leave behind: dispatched, never
+# reported, no previous configuration. The process is killed first, so the record is
+# found the way a crash leaves it, and written here the way the manager writes it.
 kill_reboot "$PORT11"
-sed -i "s/^boot=.*/boot=00000000-1111-4222-8333-555555555555/" "$ST11/txn-network"
+ok "provision: the process is gone without any cleanup running"
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-halfway\n' >"$ST11/rollback-network"
+cp "$ST11/rollback-network" "$ST11/candidate-network"
+"$PY" "$TESTS/mkrecord.py" --out "$ST11/txn-network" --kind network --phase staged --previous none \
+    --boot 00000000-1111-4222-8333-555555555555 --candidate "$(digest_of "$ST11/candidate-network")"
+has "provision: a dispatched-but-unreported change is on disk" "$ST11/txn-network" 'phase=staged'
+has "provision: and it records no way back" "$ST11/txn-network" 'previous=none'
 start_txn_serve "$PORT11" "$ID11" "$ST11" "$WORK/manager11.log" 60000
 wait_ready "$PORT11" || die "the provisioning instance did not come back"
 sleep 0.4
 rc=$(p "$WORK/u2.login2" --method POST --path /api/login --body "$WORK/pw1.body")
 rc=$(p "$WORK/u2.txn" --path /api/txn --header "Cookie: ghm_session=$(cookie_of "$WORK/u2.login2")")
+has "provision: the boot resolves it, rather than leaving it open" "$WORK/u2.txn" '"phase":"restored"'
 has "provision: the outcome is a revert, not a restore" "$WORK/u2.txn" '"outcome":"reverted-to-physical-setup"'
 has "provision: the view says the fallback was physical setup" "$WORK/u2.txn" '"fallback":"physical-setup"'
 has "provision: and the window is closed" "$WORK/u2.txn" '"window_open":false'
 [ -e "$ST11/known-network" ] && bad "provision: a configuration was invented for a reverted device" ||
     ok "provision: no configuration was invented"
 [ -e "$ST11/candidate-network" ] && bad "provision: the candidate survived the revert" || ok "provision: the candidate is gone"
-rc=$(p "$WORK/u2.net" --path /api/network --header "Cookie: ghm_session=$(cookie_of "$WORK/u2.login2")")
-hasnt "provision: the reverted device is not open on Wi-Fi" "$WORK/u2.net" 'GHM-Halfway'
+rc=$(p "$WORK/u2.net2" --path /api/network --header "Cookie: ghm_session=$(cookie_of "$WORK/u2.login2")")
+hasnt "provision: the reverted device is not open on Wi-Fi" "$WORK/u2.net2" 'GHM-Halfway'
 PORT=$PORT_SAVE
 
 # ---------------------------------------------------------------------------

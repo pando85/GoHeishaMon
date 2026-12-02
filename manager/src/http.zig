@@ -201,6 +201,110 @@ pub fn headComplete(buf: []const u8) bool {
     return std.mem.indexOf(u8, buf, "\r\n\r\n") != null;
 }
 
+// ---------------------------------------------------------------------------
+// reading a head someone else sent
+// ---------------------------------------------------------------------------
+//
+// parseHead above deals with requests this server receives. This half is for a client
+// reading a response, and it exists as one tested implementation because reading a head
+// line by line has one trap that is invisible until it costs you the whole message: the
+// caller's slice usually stops *before* the blank line, so the last header has no
+// terminating newline. A loop keyed on "find the next newline, else stop" then discards
+// exactly that one line — and the line a client cannot afford to lose is `Content-Length`.
+
+/// The two CRLFs that end an HTTP head. Public, and named, so that a client which has just
+/// found the terminator with its own `indexOf` still converts it to an offset through one
+/// definition rather than through the literal 4 that the shape happens to have.
+pub const head_terminator = "\r\n\r\n";
+
+/// The head, without the blank line that ends it.
+pub fn headText(head: []const u8) []const u8 {
+    const end = std.mem.indexOf(u8, head, head_terminator) orelse return head;
+    return head[0..end];
+}
+
+/// The bytes after the head, i.e. the beginning of the body.
+pub fn bodyStart(head: []const u8) usize {
+    const end = std.mem.indexOf(u8, head, head_terminator) orelse return head.len;
+    return end + head_terminator.len;
+}
+
+/// Header lines, in order, excluding the status line and anything after the blank line.
+/// A line that ends at the end of the slice — the usual case for a sliced head — counts,
+/// and a leading space (obsolete line folding) does not begin one.
+pub const HeadLines = struct {
+    rest: []const u8,
+    count: usize = 0,
+
+    pub fn init(head: []const u8) HeadLines {
+        const text = headText(head);
+        // Skip the status line, wherever its newline is: a head that is nothing but a
+        // status line has no headers, and must not report one.
+        const line = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+        return .{ .rest = text[@min(line + 1, text.len)..] };
+    }
+
+    pub fn next(self: *HeadLines) ?[]const u8 {
+        while (self.rest.len > 0) {
+            const at = std.mem.indexOfScalar(u8, self.rest, '\n') orelse self.rest.len;
+            const raw = std.mem.trim(u8, self.rest[0..at], "\r\n");
+            self.rest = self.rest[@min(at + 1, self.rest.len)..];
+            if (raw.len == 0) return null; // the blank line: the head is over
+            if (raw[0] == ' ' or raw[0] == '\t') continue; // folded, not a header
+            self.count += 1;
+            return raw;
+        }
+        return null;
+    }
+};
+
+fn nameOf(line: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    return line[0..colon];
+}
+
+fn valueOf(line: []const u8) []const u8 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return "";
+    return std.mem.trim(u8, line[colon + 1 ..], " \t\r");
+}
+
+/// First value of `name`, case-insensitive. A field that may not appear twice wants
+/// `headerOnce`, not this.
+pub fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var it = HeadLines.init(head);
+    while (it.next()) |line| {
+        const line_name = nameOf(line) orelse continue;
+        if (std.ascii.eqlIgnoreCase(line_name, name)) return valueOf(line);
+    }
+    return null;
+}
+
+/// The value of `name`, or null when it is absent, says something more than once, or the
+/// head has more lines than `max_lines`. A two-valued `Content-Length` is a request-smuggling
+/// shape, and a head that overruns its budget is not a head — guessing either way is worse
+/// than refusing.
+pub fn headerOnce(head: []const u8, name: []const u8, max_lines: usize) ?[]const u8 {
+    var it = HeadLines.init(head);
+    var found: ?[]const u8 = null;
+    while (it.next()) |line| {
+        if (it.count > max_lines) return null;
+        const line_name = nameOf(line) orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line_name, name)) continue;
+        if (found != null) return null;
+        found = valueOf(line);
+    }
+    return found;
+}
+
+/// The declared body length of a response, or null when the head does not state one it can
+/// be trusted to read: absent, duplicated, signed, padded, or larger than `max_bytes`.
+/// Null means "unknown", never zero — a client that conflates the two stops after the first
+/// record and serves its caller a truncated page as if it were the whole thing.
+pub fn contentLength(head: []const u8, max_lines: usize, max_bytes: usize) ?usize {
+    const raw = headerOnce(head, "content-length", max_lines) orelse return null;
+    return ct.parseUsize(raw, max_bytes);
+}
+
 pub const QueryField = struct {
     name: []const u8,
     value: []const u8,

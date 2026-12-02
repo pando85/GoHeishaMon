@@ -69,6 +69,11 @@ fetch_source() {
 
 # Symbols the manager links; a tree built from a different config will not have
 # them, and the failure would otherwise surface at link time with less context.
+# mbedtls_x509_time_gmtime is the exception: the manager never calls it, it is
+# here as a config assertion. It exists only when MBEDTLS_HAVE_TIME_DATE is
+# defined, and without it Mbed TLS skips certificate expiry entirely and reports
+# an expired chain as verified. A header edit that drops the define must fail
+# here, not silently shrink the security of every HTTPS fetch.
 require_symbols() {
     dir=$1
     for pair in "mbedcrypto:mbedtls_pkcs5_pbkdf2_hmac_ext" \
@@ -76,6 +81,7 @@ require_symbols() {
         "mbedcrypto:mbedtls_ecp_gen_key" \
         "mbedx509:mbedtls_x509write_crt_pem" \
         "mbedx509:mbedtls_x509write_crt_set_subject_alternative_name" \
+        "mbedx509:mbedtls_x509_time_gmtime" \
         "mbedtls:mbedtls_ssl_handshake"; do
         lib=${pair%%:*}
         sym=${pair#*:}
@@ -85,13 +91,18 @@ require_symbols() {
             die "$ar does not export $sym (wrong config header?)"
         fi
     done
-    printf 'symbol check ok: %s\n' "$(basename "$dir")"
+    printf 'symbol check ok: %s (config %s)\n' "$(basename "$dir")" "$(sed -n '1p' "$dir/config.sha256" 2>/dev/null || echo unknown)"
 }
 
 build_tree() {
     name=$1
     shift
-    dir=$SRC/build-$name
+    # The directory is named after the digest of the config header it was built from, for two
+    # reasons. build.zig can refuse a tree that does not match the header in the source tree (a
+    # silent struct-layout mismatch is memory corruption in every TLS call), and two worktrees on
+    # different crypto configurations stop overwriting each other's libraries.
+    cfg_digest=$(sha256sum "$CONFIG" | cut -d' ' -f1)
+    dir=$SRC/build-$name-$cfg_digest
     printf 'configuring %s\n' "$dir"
     # MBEDTLS_FATAL_WARNINGS=Off: upstream 3.6.2 trips clang's
     # -Wuninitialized-const-pointer in x509_crt.c on MIPS (false positive: `now`
@@ -106,7 +117,16 @@ build_tree() {
         -DGEN_FILES=Off \
         "$@" >/dev/null
     printf 'building %s (-j%s)\n' "$name" "$JOBS"
-    make -C "$dir" -j"$JOBS" >/dev/null
+    # Only the three static libraries the manager links. The upstream demo programs are not
+    # part of anything here, and building them on the cross target is both wasted work and
+    # fragile: zig's linker has been seen to fault while linking `generic_sum` for mips, which
+    # would fail this script for a reason that has nothing to do with the manager.
+    make -C "$dir" -j"$JOBS" mbedtls mbedx509 mbedcrypto >/dev/null
+    # The crypto configuration is compiled into the library while Zig computes struct layouts
+    # from the same header. If the two disagree, the mismatch is silent memory corruption in
+    # every TLS call rather than a build error, so the digest of the header this tree was built
+    # with is recorded next to it and manager/build.zig refuses a tree whose record disagrees.
+    printf '%s\n' "$cfg_digest" > "$dir/config.sha256"
     require_symbols "$dir"
 }
 

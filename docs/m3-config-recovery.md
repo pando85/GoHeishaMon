@@ -138,6 +138,17 @@ Phases: `staged`, `applied`, `committed`, `restored`, `failed`, `aborted`,
 `validation-failed`, `apply-failed`, `operator-reverted`,
 `reverted-to-physical-setup`.
 
+`staged` means different things to the two kinds, and the difference is the crash
+window. The manager persists the record, *then* asks the helper to change the device,
+*then* writes what the helper reported. For MQTT, which has no confirmation window and
+must never roll back administration, `staged` still means "not applied yet" and an
+unconfirmed candidate is discarded (`aborted`). For a network change it cannot mean
+that: a process killed between the dispatch and the report leaves a live configuration
+with only this phase to say so, so `staged` is read as **"already dispatched, outcome
+unrecorded"** and resolved by restoring the rollback, like an elapsed window. That is
+only safe because staging a gated change is refused unless a verified rollback exists
+first (docs/settings-rollback.md), so the restore always has something to restore.
+
 A record that cannot be parsed is treated as absent, and an absent record means
 "nothing is pending" — the fail-open direction is only ever taken when there is
 nothing to fail open *to*, which is the factory state.
@@ -423,6 +434,9 @@ port, waits for enrolment, and refuses both passwords it used to know.
 ---
 
 ## 9. LED and gesture map
+
+This table records the M3 shell handler. For the standalone Zig watcher and its newer
+LED patterns, see the [v2 operator table](../README.md#v2-buttons-and-leds).
 
 Colours below are the ones `check_buttons.sh` produces on **CZ-TAW1B**, where the
 GPIO→channel mapping was measured in M1. The mapping for **CZ-TAW1** (non-B) is

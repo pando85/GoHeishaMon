@@ -319,9 +319,14 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
 
     // Read the response head, then the declared body.
+    // Bound the head the way a server bounds one, and refuse to read a body that could not
+    // have been declared: a caller that asks for a page gets a page, not a stream.
+    const max_head_lines = 64;
+    const max_reported_body = 1 << 20;
     var rsp: [131072]u8 = undefined;
     var got: usize = 0;
     var head_end: ?usize = null;
+    var no_length = false;
     while (got < rsp.len) {
         const r = c.mbedtls_ssl_read(&ssl, rsp[got..].ptr, rsp.len - got);
         if (r == c.MBEDTLS_ERR_SSL_WANT_READ) continue;
@@ -330,16 +335,23 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         got += @intCast(r);
         if (head_end == null) head_end = std.mem.indexOf(u8, rsp[0..got], "\r\n\r\n");
         if (head_end) |he| {
-            const cl_len = contentLength(rsp[0..he]) orelse break;
-            if (got >= he + 4 + cl_len) break;
+            // A declared length means the body is done when it arrives. No usable length is
+            // not the same as a zero-length body: this server closes after responding, so the
+            // only sound reading is to keep going until it does.
+            const cl_len = http.contentLength(rsp[0..he], max_head_lines, max_reported_body) orelse {
+                no_length = true;
+                continue;
+            };
+            if (got >= he + http.head_terminator.len + cl_len) break;
         }
     }
     if (got == 0) return fail(Exit.io, "empty response (server closed without replying)");
+    if (no_length) out("probe: warning: the response declared no usable Content-Length\n");
 
     if (head_end) |he| {
         const status_line = rsp[0..he];
         const first = std.mem.indexOfScalar(u8, status_line, '\n') orelse he;
-        const line = std.fmt.bufPrint(&out_buf, "probe: head {d} bytes, status line: {s}\n", .{ he + 4, std.mem.trim(u8, status_line[0..first], "\r") }) catch
+        const line = std.fmt.bufPrint(&out_buf, "probe: head {d} bytes, status line: {s}\n", .{ he + http.head_terminator.len, std.mem.trim(u8, status_line[0..first], "\r") }) catch
             return fail(Exit.io, "response too large to report");
         out(line);
     } else {
@@ -353,19 +365,6 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     return Exit.ok;
 }
 
-fn contentLength(head: []const u8) ?usize {
-    var rest = head;
-    while (true) {
-        const end = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
-        const line = rest[0..end];
-        rest = rest[end + 1 ..];
-        if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) continue;
-        return ct.parseUsize(std.mem.trim(u8, line[colon + 1 ..], " \t\r"), 1 << 24);
-    }
-    return null;
-}
 
 fn nxt(it: *std.process.Args.Iterator) []const u8 {
     return it.next() orelse "";

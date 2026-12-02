@@ -17,6 +17,10 @@ const helper = @import("helper.zig");
 const config = @import("config.zig");
 const txn = @import("txn.zig");
 const recovery = @import("recovery.zig");
+const update = @import("update.zig");
+const manifest = @import("manifest.zig");
+const https = @import("https.zig");
+const status = @import("status.zig");
 
 pub const Runtime = struct {
     pub const Config = struct {
@@ -26,10 +30,51 @@ pub const Runtime = struct {
         helper_socket: []const u8 = app.default_helper_socket,
         kdf_iters: u32 = app.kdf_default_iters,
         log_path: []const u8 = app.default_log_path,
+        // M4: the release surface. Everything here is a startup fact - a path, an identity,
+        // a trust file - decided before any request exists. None of it may come from an HTTP
+        // message or from a manifest, because the manifest is the thing being checked.
+        app_live_path: []const u8 = app.default_app_live_path,
+        app_factory_path: []const u8 = app.default_app_factory_path,
+        stage_dir: []const u8 = app.default_state_dir,
+        /// Where the release script writes its report. A path, not a name: the tests point it
+        /// somewhere they own, and a device uses the packaged one.
+        update_report: []const u8 = app.update_report_path,
+        stage_limit_bytes: ?u64 = null,
+        /// Where the board says what it is, and which base it runs. Both feed manifest
+        /// policy; both are files the manager reads rather than values a request can set.
+        model_file: []const u8 = app.default_model_file,
+        base_version_file: []const u8 = "/etc/gh/base-version",
+        /// `--release-ca`: the PEM bundle used to verify the release host. Without it the
+        /// download path is refused outright, because an unverified TLS peer proves nothing
+        /// about who signed the bytes.
+        ca_file: []const u8 = "",
+        resolves: []const https.Mapping = &.{},
+        release_port: u16 = app.release_port,
+        channel: manifest.Channel = .stable,
+        /// `--release-clock`: the operator asserts this device's wall clock is correct. There
+        /// is no RTC and no time service here, so the manager cannot know that by itself, and
+        /// without a trustworthy clock certificate validation is meaningless: the GitHub path
+        /// stays off and only the manual upload path runs.
+        clock_ok: bool = false,
     };
 
     cfg: Config,
     st: state.State = .{},
+    /// The OTA state machine and its buffers. Built on first use (after the identity and
+    /// state files have been read), because the device's model and base version come from
+    /// the filesystem and must not be invented.
+    upd: update.Engine = undefined,
+    upd_scratch: update.Scratch = .{},
+    upd_ready: bool = false,
+    upd_model: [64]u8 = [_]u8{0} ** 64,
+    upd_model_len: usize = 0,
+    upd_base: [32]u8 = [_]u8{0} ** 32,
+    upd_base_len: usize = 0,
+    /// What boot reconciliation decided, kept for the console: an operator who power-cycled
+    /// in the middle of an activation needs to be told what the manager did about it.
+    upd_reconciled: bool = false,
+    upd_reconcile_action: []const u8 = "",
+    upd_reconcile_reason: []const u8 = "",
     store: sessions.Store = undefined,
     throttle: sessions.Throttle = .{},
     state_buf: [app.max_state_file_bytes]u8 = undefined,
@@ -73,6 +118,136 @@ pub const Runtime = struct {
     base_hostname: []const u8 = app.default_hostname,
     pending_host_buf: [64]u8 = [_]u8{0} ** 64,
     pending_host_len: usize = 0,
+
+    /// The OTA engine, built once from startup configuration plus what the device says about
+    /// itself. Model and base version come from the same files `/api/status` reports, so the
+    /// console and the manifest policy can never disagree about what device this is.
+    pub fn updater(self: *Runtime) *update.Engine {
+        if (!self.upd_ready) self.initUpdate();
+        return &self.upd;
+    }
+
+    fn initUpdate(self: *Runtime) void {
+        const src = status.Sources{
+            .log_path = self.cfg.log_path,
+            // The storage gate measures the filesystem a candidate would land on, which is the
+            // stage directory rather than "/" : on this image those are the same overlay, but a
+            // test or a future layout where they differ must not be told there is room when the
+            // bytes would not fit.
+            .overlay_path = self.cfg.stage_dir,
+            .model_file = self.cfg.model_file,
+            .base_version_file = self.cfg.base_version_file,
+        };
+        var sc: status.Scratch = .{};
+        const snap = status.collect(&sc, src, self.cfg.identity_dir, self.enrolled());
+        self.copyInto(&self.upd_model, &self.upd_model_len, snap.model);
+        self.copyInto(&self.upd_base, &self.upd_base_len, snap.base_version);
+        self.upd = .{
+            .dir = self.cfg.state_dir,
+            .stage_dir = self.cfg.stage_dir,
+            .report_path = self.cfg.update_report,
+            .live_path = self.cfg.app_live_path,
+            .factory_path = self.cfg.app_factory_path,
+            .target = app.target_id,
+            .model = self.upd_model[0..self.upd_model_len],
+            .channel = self.cfg.channel,
+            .base_version = self.upd_base[0..self.upd_base_len],
+            .manager_version = app.manager_version,
+            .ca_file = self.cfg.ca_file,
+            .resolves = self.cfg.resolves,
+            .release_port = self.cfg.release_port,
+            .clock_ok = self.cfg.clock_ok,
+            .stage_limit_bytes = self.cfg.stage_limit_bytes,
+            .boot = self.boot(),
+            .hooks = .{
+                .actor = .{ .ptr = self, .call = helperActor },
+                .health = update.procHealth,
+                .health_ctx = &self.upd_scratch.proc_cpu,
+            },
+            .sc = &self.upd_scratch,
+        };
+        self.upd_ready = true;
+        _ = self.upd.load();
+    }
+
+    fn copyInto(self: *Runtime, dst: []u8, len: *usize, text: []const u8) void {
+        const n = @min(text.len, dst.len);
+        @memcpy(dst[0..n], text[0..n]);
+        len.* = n;
+        _ = self;
+    }
+
+    /// Free bytes on the filesystem that would hold a candidate. Measured when it is needed
+    /// rather than cached: the storage gate is a question about this flash right now, and an
+    /// operator who frees space should get a different answer without restarting anything.
+    pub fn stageFreeBytes(self: *const Runtime) ?u64 {
+        return status.freeSpace(self.cfg.stage_dir);
+    }
+
+    /// Runs once at startup, before anything is served: an interrupted activation is decided
+    /// here, so a device that was unplugged in the middle of an update comes back either on
+    /// the known-good application or on the candidate with a fresh probation window, never on
+    /// a binary nobody can account for.
+    pub fn reconcileUpdate(self: *Runtime) void {
+        const e = self.updater();
+        const now = sys.monotonicMs();
+        const r = update.reconcile(e, now, e.liveIsCandidate());
+        self.upd_reconciled = true;
+        switch (r) {
+            .idle => return,
+            .discarded => |why| {
+                self.upd_reconcile_action = "discarded";
+                self.upd_reconcile_reason = why.name();
+            },
+            .pending => {
+                self.upd_reconcile_action = "pending";
+                self.upd_reconcile_reason = e.rec.reason.name();
+            },
+            .reprobated => {
+                self.upd_reconcile_action = "probation";
+                self.upd_reconcile_reason = e.rec.reason.name();
+            },
+            .aborted => |why| {
+                self.upd_reconcile_action = "aborted";
+                self.upd_reconcile_reason = why.name();
+            },
+            .needs_restore => |why| {
+                // The record claims a candidate may be live and the filesystem says it is not.
+                // Restoring is the only answer that cannot leave an unproven binary running,
+                // and it happens now rather than on some later request: the device is already
+                // in a state the operator did not ask for.
+                self.upd_reconcile_action = "restored";
+                self.upd_reconcile_reason = why.name();
+                _ = e.restore(why, now);
+            },
+            .corrupt => {
+                self.upd_reconcile_action = "corrupt";
+                self.upd_reconcile_reason = update.Reason.record_corrupt.name();
+            },
+        }
+        sys.logMsg("update", self.upd_reconcile_action);
+    }
+
+    /// Time-driven work for the OTA machine, run from the server idle tick: one bounded step of
+    /// a download, then the health probation that decides whether an activation stays. Neither
+    /// belongs in a request handler. A stalled network must not be able to hold up the console,
+    /// and a device nobody is looking at must still finish deciding about its own firmware.
+    /// Whether the OTA machine needs a scheduled wake-up rather than a knock.
+    pub fn updateBusy(self: *Runtime) bool {
+        if (!self.upd_ready) return false;
+        const e = &self.upd;
+        return e.dl.active or e.rec.phase == .probation;
+    }
+
+    pub fn tickUpdate(self: *Runtime, now: u64) void {
+        if (!self.upd_ready) return;
+        const e = &self.upd;
+        if (e.dl.active) {
+            e.free_bytes = self.stageFreeBytes();
+            _ = update.fetchStep(e, now);
+        }
+        if (e.rec.phase == .probation) _ = e.tick(now);
+    }
 
     pub fn init(cfg: Config) Runtime {
         return .{

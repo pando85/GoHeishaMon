@@ -135,6 +135,47 @@ pub const Engine = struct {
         return true;
     }
 
+    /// Whether the stored configuration for `kind` is a rollback target the
+    /// manager may actually use: it reads, it parses through the same schema the
+    /// manager itself writes, and (for network) it passes the same semantic
+    /// validation a submitted candidate has to pass.
+    ///
+    /// `hasFile` is not enough. `restore-network` applies these bytes verbatim,
+    /// so a known-good that is truncated, from another schema, or semantically
+    /// invalid — an SSID with no passphrase, a static block with no address, a
+    /// field over its limit — would put the device somewhere nobody chose, which
+    /// is the failure the rollback exists to prevent. Presence and validity are
+    /// different claims, and only the second one earns a `previous_known_good`.
+    ///
+    /// What this deliberately does not claim: that the live device still matches
+    /// the file. Nothing in the manager can prove that without reading UCI back
+    /// through the helper, which is a separate step this build does not have. It
+    /// is why a first network change over the API is refused rather than trusted,
+    /// and why initial provisioning stays on the physically gated path.
+    pub fn rollbackUsable(self: *Engine, kind: txn.Kind) bool {
+        const known_name = if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name;
+        return self.fileIsRollback(kind, known_name);
+    }
+
+    /// The same question asked of a file by name, so the copy in the rollback slot
+    /// can be checked after it has been written: what the restore path consumes is
+    /// that file, not the known-good it came from.
+    fn fileIsRollback(self: *Engine, kind: txn.Kind, name: []const u8) bool {
+        const p = self.path(&self.sc.path, name) orelse return false;
+        var buf: [app.max_settings_file_bytes]u8 = undefined;
+        const text = sys.readSmallFile(p, &buf) catch return false;
+        if (kind == .network) {
+            const n = settings.parseNetwork(&buf, text) catch return false;
+            n.validate() catch return false;
+            return true;
+        }
+        // MQTT keeps its existing behaviour: no confirmation window, and its
+        // rollback is only ever used by an operator-initiated revert, which
+        // reports the script's own failure instead of acting on a guess here.
+        _ = settings.parseMqtt(&buf, text) catch return false;
+        return true;
+    }
+
     /// What certificate material is present in the state directory, right now.
     pub fn material(self: *Engine) Material {
         return .{
@@ -260,11 +301,34 @@ pub const Engine = struct {
         const known_name = if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name;
         const roll_name = if (kind == .network) app.rollback_network_file_name else app.rollback_mqtt_file_name;
 
-        // 1. rollback copy of the previous configuration, before anything else
-        //    changes. No previous file means there is nothing to restore to, and
-        //    the record says so: reconciliation then reverts to the physically
-        //    gated setup instead of inventing a network.
+        // 1. The rollback target, durable and verified before anything on the
+        //    device can change. For a kind that gates access this is a hard
+        //    precondition, not a preference: the record written below says
+        //    "the apply may already have happened", and every path that has to
+        //    undo it — a failed apply, an elapsed window, a reboot, a crash
+        //    between dispatch and report — resolves by restoring this file. A
+        //    gated change with nothing verified to go back to is refused here,
+        //    with nothing written, rather than staged and left unrecoverable.
+        //
+        //    a. A known-good exists and is usable (it parses and validates):
+        //    copy it to rollback. Normal case after a confirmed change.
+        //    b. A known-good exists but cannot be trusted as a restore target:
+        //    refuse. Copying it anyway would record a `previous_known_good` the
+        //    shell cannot apply, and a later restore would fail on the device
+        //    instead of failing here where the operator can still act.
+        //    c. No known-good at all: refuse. Reaching this over the API means
+        //    initial provisioning, which is the physically gated flow (USB
+        //    recovery, WPS, console factory reset) — see docs/device-management.md
+        //    and docs/settings-rollback.md.
+        //
+        //    MQTT has no window and must never roll back administration, so it
+        //    keeps its existing behaviour: a known-good is copied when there is
+        //    one, and its absence is not a reason to refuse.
         if (self.hasFile(known_name)) {
+            if (kind.gatesAccess() and !self.rollbackUsable(kind)) {
+                s.reason = "known-file-invalid";
+                return s;
+            }
             const from = self.path(&self.sc.path, known_name) orelse {
                 s.reason = "storage-error";
                 return s;
@@ -278,6 +342,21 @@ pub const Engine = struct {
                 return s;
             };
             s.had_previous = true;
+        } else if (kind.gatesAccess()) {
+            s.reason = "no-known-configuration";
+            return s;
+        }
+
+        // Whether the rollback slot now holds a configuration the restore path can
+        // actually use. Decided here, before the candidate is written, so a refusal
+        // leaves the state directory exactly as it was found: `copyFile` is atomic,
+        // but a rollback that was copied from a known-good the shell cannot apply is
+        // worse than none, because the record would claim a way back that fails on
+        // the device instead of failing here where the operator can still act.
+        if (kind.gatesAccess() and !self.fileIsRollback(kind, roll_name)) {
+            self.removeFile(roll_name);
+            s.reason = if (s.had_previous) "rollback-unverified" else "no-known-configuration";
+            return s;
         }
 
         // 2. the candidate itself, durable before it is ever applied.
@@ -291,6 +370,13 @@ pub const Engine = struct {
         };
 
         // 3. the record, naming both digests.
+        //
+        // This write is the apply intent for a kind that gates access: it is
+        // durable, with a verified rollback slot behind it, before the caller is
+        // handed an action to dispatch. `txn.reconcile` therefore reads a gated
+        // `staged` record as "the device may already be live and nobody has
+        // confirmed it" and restores, so a crash anywhere between here and
+        // `finishApply` cannot leave an unconfirmed change with no record.
         var rec = txn.Record{ .kind = kind, .phase = .staged };
         @memcpy(rec.id[0..id.len], id);
         rec.id_len = id.len;
@@ -311,6 +397,15 @@ pub const Engine = struct {
                     }
                 } else |_| {}
             }
+        }
+        if (kind.gatesAccess() and !rec.previous_known_good) {
+            // The slot was verified moments ago and cannot now be read back and
+            // digested: a record without the digest of a real rollback is a record
+            // that promises a way back it does not have, so nothing is left behind.
+            self.removeFile(roll_name);
+            self.removeFile(cand_name);
+            s.reason = "storage-error";
+            return s;
         }
         if (s.access_ip) |ip| {
             rec.access_ip = ip;
@@ -346,12 +441,43 @@ pub const Engine = struct {
             // place when it fails; ask for a restore anyway when we had one,
             // because "the script cleaned up after itself" is not something the
             // manager can verify.
-            rec.phase = .failed;
             rec.outcome = .apply_failed;
-            txn.setBoot(&rec, self.boot);
-            if (st.had_previous) {
-                _ = actor.run(if (st.kind == .network) .restore_network else .restore_mqtt);
+
+            // Whether the record may close depends on what that restore did.
+            // `failed` asserts the previous configuration is in place, and a
+            // refused or unavailable restore has not established that: the
+            // candidate may well be live. Closing anyway would finalise an
+            // unconfirmed change, and `reconcile` skips closed records, so the
+            // restore the manager just failed to perform would never be tried
+            // again. For a kind that gates access the record therefore stays
+            // open, keeping its verified rollback, until a restore succeeds.
+            var owed_restore = false;
+            if (st.kind.gatesAccess()) {
+                owed_restore = !st.had_previous or actor.run(.restore_network) != .ok;
+            } else if (st.had_previous) {
+                // MQTT keeps its behaviour: the result is discarded, because a
+                // broker configuration that never arrived is not an access
+                // hazard and the record has no window to owe.
+                _ = actor.run(.restore_mqtt);
             }
+            if (owed_restore) {
+                // `staged` is the phase that already means "dispatched, outcome
+                // not settled, a restore is owed", so the next tick - or the next
+                // boot, if this is where the process ends - resolves it the same
+                // way it resolves the dispatch-to-report crash. Both the rollback
+                // and the candidate stay put: reconcile clears them when it
+                // finishes the job.
+                rec.phase = .staged;
+                rec.attempts +%= 1;
+                txn.setBoot(&rec, self.boot);
+                self.saveRecord(&rec) catch {};
+                d.reason = "apply-failed";
+                d.rec = rec;
+                return d;
+            }
+
+            rec.phase = .failed;
+            txn.setBoot(&rec, self.boot);
             self.saveRecord(&rec) catch {};
             d.reason = "apply-failed";
             d.rec = rec;
@@ -554,7 +680,12 @@ pub const Engine = struct {
             .restore => |info| {
                 var live = rec;
                 live.attempts +%= 1;
-                live.outcome = info.reason;
+                // `info.reason` is what the window looks like from here, not what
+                // happened. A record that already carries a real reason - an apply
+                // the device reported as failed, whose first restore also failed
+                // and was left open for retry - keeps it. Rewriting that as
+                // `timeout` would record a confirmation window that never elapsed.
+                if (live.outcome == .none) live.outcome = info.reason;
                 txn.setBoot(&live, self.boot);
                 // Write the intent first: if the restore below is interrupted by
                 // another reboot, the record still says an unconfirmed change is
@@ -854,6 +985,17 @@ const report_details = [_][]const u8{
     "app-restart-failed",
     "file-missing",
     "rollback-missing",
+    // M4: the release activation script's vocabulary. One allowlist for every root script,
+    // because a report is written as root and read by a process that must not reflect
+    // anything it did not approve.
+    "size-mismatch",
+    "digest-mismatch",
+    "staging-missing",
+    "factory-missing",
+    "not-same-fs",
+    "live-not-writable",
+    "fsync-failed",
+    "busy",
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {
@@ -1445,4 +1587,689 @@ test "a record with no id can never be staged twice" {
     try std.testing.expectEqual(txn.ConfirmDecision.no_transaction, txn.confirmAllowed(&rec, 10, "b", 5, "", null));
     rec.phase = .applied;
     try std.testing.expectEqual(txn.ConfirmDecision.wrong_id, txn.confirmAllowed(&rec, 10, "b", 5, "abc", null));
+}
+// ---------------------------------------------------------------------------
+// rollback gating and the crash window: tests driving the transaction engine
+// ---------------------------------------------------------------------------
+//
+// These tests use a real temporary state directory and a stub Actor that records
+// which helper operation was requested, so stage / apply / reconcile / restore
+// run end to end without touching a device or a network. They cover two things:
+//
+//   1. A gated change is only stageable when a rollback target has been verified
+//      from flash. No known-good, or a known-good the shell could not apply, is
+//      refused before a single byte is written.
+//   2. The record `stage()` persists is the apply intent. It is durable before
+//      the caller is handed an action, so a process that dies between the
+//      dispatch and `finishApply` leaves an open record that reconciliation
+//      restores rather than discards. The crash-window cases below stop exactly
+//      there: they never call `finishApply`.
+//
+// The known-good content comes from a fixture the test seeds, not from a capture:
+// no safe producer writes it on this build (docs/settings-rollback.md).
+
+const known_fixture =
+    \\ghm-net v=1
+    \\protocol=static
+    \\ip=192.0.2.50
+    \\netmask=255.255.255.0
+    \\gateway=192.0.2.1
+    \\dns=192.0.2.53
+    \\hostname=goheishamon
+    \\
+;
+
+const dhcp_fixture =
+    \\ghm-net v=1
+    \\protocol=dhcp
+    \\hostname=stock-host
+    \\
+;
+
+const TestActor = struct {
+    calls: [16]helper.Op = [_]helper.Op{.restart_app} ** 16,
+    count: usize = 0,
+    reply: helper.CallResult = .ok,
+
+    fn actor(self: *TestActor) Actor {
+        return .{
+            .ptr = self,
+            .call = struct {
+                fn f(ctx: *anyopaque, op: helper.Op) helper.CallResult {
+                    const s: *TestActor = @ptrCast(@alignCast(ctx));
+                    if (s.count < s.calls.len) s.calls[s.count] = op;
+                    s.count += 1;
+                    return s.reply;
+                }
+            }.f,
+        };
+    }
+
+    fn saw(self: *const TestActor, op: helper.Op) bool {
+        var i: usize = 0;
+        while (i < self.count and i < self.calls.len) : (i += 1) {
+            if (self.calls[i] == op) return true;
+        }
+        return false;
+    }
+
+    fn times(self: *const TestActor, op: helper.Op) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < self.count and i < self.calls.len) : (i += 1) {
+            if (self.calls[i] == op) n += 1;
+        }
+        return n;
+    }
+};
+
+/// Owns a unique temp state directory and cleans up after itself. One per test:
+/// the engine reads real files, so a leftover known-good or record would change
+/// which branch of stage() runs. Declared with `var td: TestDir = .{};` and
+/// initialised through a pointer so `path` never dangles: it is a slice into the
+/// caller-owned struct's own `buf`.
+const TestDir = struct {
+    buf: [64]u8 = undefined,
+    path_len: usize = 0,
+
+    fn path(self: *const TestDir) []const u8 {
+        return self.buf[0..self.path_len];
+    }
+
+    fn init(self: *TestDir, comptime name: []const u8) !void {
+        const p = std.fmt.bufPrint(&self.buf, "/tmp/ghm-rollback-test-{s}", .{name}) catch return error.NoSpace;
+        self.path_len = p.len;
+        // Anything a previous, interrupted run left behind is removed *before* the
+        // directory is created: a known-good from the last test would silently take
+        // the other branch of stage() and turn a refusal assertion into a pass.
+        self.clean();
+        sys.mkdirPrivate(self.path()) catch return error.Io;
+    }
+
+    fn file(self: *const TestDir, dst: []u8, name: []const u8) ?[]const u8 {
+        return std.fmt.bufPrint(dst, "{s}/{s}", .{ self.path(), name }) catch null;
+    }
+
+    fn write(self: *const TestDir, name: []const u8, contents: []const u8) !void {
+        var pbuf: [128]u8 = undefined;
+        const p = self.file(&pbuf, name) orelse return error.NoSpace;
+        sys.writePrivateFile(p, contents) catch return error.Io;
+    }
+
+    fn read(self: *const TestDir, name: []const u8, dst: []u8) ![]const u8 {
+        var pbuf: [128]u8 = undefined;
+        const p = self.file(&pbuf, name) orelse return error.NoSpace;
+        return sys.readSmallFile(p, dst) catch |e| switch (e) {
+            error.NotFound => error.NotFound,
+            else => error.Io,
+        };
+    }
+
+    fn exists(self: *const TestDir, name: []const u8) bool {
+        var pbuf: [128]u8 = undefined;
+        const p = self.file(&pbuf, name) orelse return false;
+        var probe: [2]u8 = undefined;
+        _ = sys.readSmallFile(p, &probe) catch |e| return e == error.TooLarge;
+        return true;
+    }
+
+    /// Every file this suite is allowed to create. Names, not globs: the point of
+    /// the zero-writes assertions is that nothing appeared, so the list has to be
+    /// the engine's own constants rather than a directory scan.
+    const files = [_][]const u8{
+        app.known_network_file_name,
+        app.known_mqtt_file_name,
+        app.candidate_network_file_name,
+        app.candidate_mqtt_file_name,
+        app.rollback_network_file_name,
+        app.rollback_mqtt_file_name,
+        "txn-network",
+        "txn-mqtt",
+    };
+
+    /// True when the state directory holds none of `files`.
+    fn holdsNothing(self: *const TestDir) bool {
+        for (files) |f| if (self.exists(f)) return false;
+        return true;
+    }
+
+    fn clean(self: *const TestDir) void {
+        for (files) |f| {
+            var pbuf: [128]u8 = undefined;
+            if (self.file(&pbuf, f)) |p| sys.remove(p);
+        }
+        // The directory too, not just the files in it: after a full run the suite
+        // should leave nothing behind, so `ls /tmp` proves it created none of this.
+        const z = sys.pathZ(self.path());
+        if (z.ok) _ = std.os.linux.rmdir(z.constPtr());
+    }
+};
+
+const net_fields = [_]http.QueryField{
+    .{ .name = "protocol", .value = "dhcp" },
+    .{ .name = "hostname", .value = "applied-host" },
+};
+
+const mqtt_fields = [_]http.QueryField{
+    .{ .name = "host", .value = "10.1.1.2" },
+    .{ .name = "port", .value = "1883" },
+};
+
+// --- the gate ---------------------------------------------------------------
+
+test "stage: a gated change with no known-good is refused and writes nothing" {
+    if (!entropy.initForTests()) return; // txn.newId needs the DRBG
+    var td: TestDir = .{};
+    try td.init("refuse");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("no-known-configuration", st.reason);
+    // No action, so the caller can never reach the helper.
+    try std.testing.expectEqual(@as(?helper.Op, null), st.action);
+    // And the state directory is untouched: no candidate, no rollback, no record.
+    try std.testing.expect(td.holdsNothing());
+}
+
+test "stage: a known-good the shell could not apply is refused, not copied to rollback" {
+    if (!entropy.initForTests()) return;
+    // Presence and validity are different claims. Each of these is a file that
+    // exists, is named correctly, and is not a configuration `restore-network`
+    // could put on the device. The reason differs by which rule sees it first: a
+    // stored block the candidate inherits is reported by the candidate validator,
+    // and one the candidate happens not to inherit is reported by the rollback
+    // gate. Either way the answer is a refusal with nothing written.
+    const Case = struct { body: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "not a ghm-net file\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=2\nprotocol=dhcp\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=1\nprotocol=dhcp\nserial=/dev/ttyUSB0\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=1\nprotocol=static\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=1\nprotocol=static\nip=999.1.1.1\nnetmask=255.255.255.0\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=1\nprotocol=dhcp\nhostname=Not A Hostname\n", .reason = "known-file-invalid" },
+        .{ .body = "ghm-net v=1\nprotocol=dhcp\nssid=Some-Network\n", .reason = "open-network-refused" },
+    };
+    var sc = Scratch{};
+    for (cases) |case| {
+        var td: TestDir = .{};
+        try td.init("unusable");
+        defer td.clean();
+        try td.write(app.known_network_file_name, case.body);
+        var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+        // The stored file is never a usable rollback target, whatever the merge
+        // makes of it.
+        try std.testing.expect(!e.rollbackUsable(.network));
+        const st = e.stage(.network, &net_fields, 1_000);
+        try std.testing.expectEqualStrings(case.reason, st.reason);
+        try std.testing.expectEqual(@as(?helper.Op, null), st.action);
+        // The known-good is the operator's file and stays; nothing else appeared.
+        try std.testing.expect(td.exists(app.known_network_file_name));
+        try std.testing.expect(!td.exists(app.candidate_network_file_name));
+        try std.testing.expect(!td.exists(app.rollback_network_file_name));
+        try std.testing.expect(!td.exists("txn-network"));
+    }
+}
+
+test "stage: a usable known-good becomes the rollback, byte for byte and by digest" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("verified");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_network), st.action);
+    try std.testing.expect(st.had_previous);
+    try std.testing.expectEqual(txn.Phase.staged, st.rec.phase);
+
+    // The rollback file is the actual previous configuration, not a marker: this
+    // is the exact bytes every recovery path hands to `restore-network`.
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf);
+    try std.testing.expectEqualStrings(known_fixture, rb);
+
+    // And the record names them.
+    try std.testing.expect(st.rec.previous_known_good);
+    var dbuf: [64]u8 = undefined;
+    const digest = txn.digestHex(&dbuf, known_fixture).?;
+    try std.testing.expectEqualStrings(digest, st.rec.previous[0..st.rec.prev_len]);
+}
+
+// --- the crash window -------------------------------------------------------
+
+// The hazard: `stage()` persists the record, the caller dispatches the helper,
+// and the process dies before `finishApply` can write what happened. On a gated
+// kind the device may already be live, so the record has to be treated as open,
+// uncertain work and resolved by restoring — not discarded as "never applied".
+// Nothing here calls `finishApply`; that absence is the crash being modelled.
+test "crash after dispatch, same boot: the change is restored, not discarded" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("crash-same-boot");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_network), st.action);
+    // The intent is already durable before the helper is reached.
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const on_disk = try td.read("txn-network", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, on_disk, "phase=staged") != null);
+
+    // The process dies. A new engine, same boot id, later clock: no window was
+    // ever opened, so only the phase says an apply is outstanding.
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    try std.testing.expect(after.hasOpen());
+    var repair = TestActor{};
+    const r = after.reconcile(repair.actor(), 5_000);
+
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(repair.saw(.restore_network));
+    try std.testing.expect(r[0].?.did_restore);
+    // Not `aborted`: discarding the candidate is precisely the bug.
+    try std.testing.expectEqual(txn.Outcome.timeout, r[0].?.outcome);
+    var rbuf2: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-network", &rbuf2);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=restored") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=aborted") == null);
+    // The restore consumed the verified rollback, and the candidate is gone.
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+    // Nothing was confirmed: the known-good is still the pre-change configuration.
+    var buf2: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.known_network_file_name, &buf2));
+}
+
+// The same crash, but the device also rebooted before the manager came back.
+test "crash after dispatch, across a reboot: the change is restored as a reboot" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("crash-reboot");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    _ = e.stage(.network, &net_fields, 1_000);
+
+    // Rebooted: a monotonic clock cannot carry a deadline across it, and there is
+    // no deadline in this record to carry. The boot stamp is the only evidence.
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-2" };
+    var repair = TestActor{};
+    const r = after.reconcile(repair.actor(), 10);
+
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(repair.saw(.restore_network));
+    try std.testing.expectEqual(txn.Outcome.reboot, r[0].?.outcome);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+}
+
+// An apply nobody reported must not be confirmable either: the operator voting
+// "keep it" would commit a configuration whose arrival was never observed.
+test "crash after dispatch: the outstanding apply cannot be confirmed" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("crash-unconfirmable");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 60_000;
+    const st = e.stage(.network, &net_fields, 1_000);
+
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    const c = after.confirm(.network, st.rec.idText(), 9_000, null, 9_000);
+    try std.testing.expect(!c.allowed);
+    try std.testing.expectEqual(txn.ConfirmDecision.no_transaction, c.decision);
+    // And the view reports no window: `pending` is about a change awaiting a vote,
+    // and this one never got as far as asking for one.
+    try std.testing.expect(after.pending(9_000) == null);
+}
+
+// A restore that fails is not the end of the story. Finalising the record would
+// leave the unconfirmed change live with a closed record claiming it was dealt
+// with, so the phase has to stay open for the next tick to try again.
+test "a failed restore is retried, not finalised" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("restore-retry");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    _ = e.stage(.network, &net_fields, 1_000);
+
+    // One actor across both ticks, so the retry itself is what is counted.
+    var ta = TestActor{ .reply = .{ .failed = "helper-exit-nonzero" } };
+
+    // First attempt: the helper cannot restore (radio busy, script failed).
+    const first = e.reconcile(ta.actor(), 5_000);
+    try std.testing.expect(first[0] != null);
+    try std.testing.expect(!first[0].?.did_restore);
+    try std.testing.expectEqualStrings("restore-failed", first[0].?.reason);
+    // The record is still open work, still asking for the same thing.
+    try std.testing.expect(e.hasOpen());
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    var rec = try td.read("txn-network", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=staged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "attempts=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=restored") == null);
+    try std.testing.expectEqual(@as(usize, 1), ta.times(.restore_network));
+
+    // Second tick: the helper succeeds, and only now is the record final.
+    ta.reply = .ok;
+    const second = e.reconcile(ta.actor(), 6_000);
+    try std.testing.expect(second[0] != null);
+    try std.testing.expect(second[0].?.did_restore);
+    try std.testing.expect(!e.hasOpen());
+    var rbuf2: [app.max_txn_file_bytes]u8 = undefined;
+    rec = try td.read("txn-network", &rbuf2);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=restored") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "attempts=2") != null);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+    // A third tick has nothing left to do: the work is closed, not merely quiet.
+    const after = e.reconcile(ta.actor(), 7_000);
+    try std.testing.expect(after[0] == null);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+}
+
+// --- the paths that already worked, still working ---------------------------
+
+test "apply failure asks for a restore of the verified rollback" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("forced-fail");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    var ta = TestActor{};
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    try std.testing.expect(ta.saw(.restore_network));
+    // The restore worked, so the record is entitled to say so and close.
+    try std.testing.expectEqual(txn.Phase.failed, d.rec.phase);
+    try std.testing.expect(!e.hasOpen());
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+}
+
+// The bug this test exists for: `finishApply` used to discard the result of that
+// restore and write `failed` regardless. `failed` is a claim that the previous
+// configuration is in place, and a refused or unavailable restore has not earned
+// it. Worse, a closed record is invisible to `reconcile`, so the restore the
+// manager failed to perform would never be attempted again - leaving a change the
+// device reported as failed possibly live, with a tidy record saying otherwise.
+//
+// The shape checked here is the one the owner described: apply fails, the first
+// restore fails too, and the recovery comes from a *new* startup finding the open
+// record. One actor across all three calls, so the retry is what is counted.
+test "a failed apply whose restore also failed stays open until the device is back" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("failed-restore");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+    var ta = TestActor{ .reply = .{ .failed = "helper-busy" } };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_network), st.action);
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    // The restore was attempted, and it is the attempt that failed.
+    try std.testing.expectEqual(@as(usize, 1), ta.times(.restore_network));
+    // So nothing closed: the work is still owed.
+    try std.testing.expectEqual(txn.Phase.staged, d.rec.phase);
+    try std.testing.expectEqual(txn.Outcome.apply_failed, d.rec.outcome);
+    try std.testing.expect(e.hasOpen());
+
+    // What that looks like on flash: still open, still holding both files, with
+    // the rollback the retry needs intact.
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-network", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=staged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=failed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "outcome=apply-failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "attempts=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "previous=none") == null);
+    try std.testing.expect(td.exists(app.rollback_network_file_name));
+    try std.testing.expect(td.exists(app.candidate_network_file_name));
+    // It is owed work, not a window: there is nothing for the operator to confirm,
+    // so it must not appear as pending either.
+    try std.testing.expect(e.pending(3_000) == null);
+
+    // A new startup (fresh engine, same state directory) finds it and finishes the
+    // job once the helper can act again.
+    ta.reply = .ok;
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    const r = after.reconcile(ta.actor(), 4_000);
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(r[0].?.did_restore);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+    try std.testing.expect(!after.hasOpen());
+
+    // And the record it leaves tells the truth about why: an apply that failed, not
+    // a confirmation window that timed out. `timeout` here would be a fiction - no
+    // window was ever opened for this change.
+    var rbuf2: [app.max_txn_file_bytes]u8 = undefined;
+    const done = try td.read("txn-network", &rbuf2);
+    try std.testing.expect(std.mem.indexOf(u8, done, "phase=restored") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "outcome=apply-failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "outcome=timeout") == null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "attempts=2") != null);
+    // The unconfirmed candidate is gone, the rollback survives, and the committed
+    // configuration was never touched: the change never made it past the device.
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+    var buf2: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.known_network_file_name, &buf2));
+
+    // Closed means closed: the next tick has nothing to do and asks for nothing.
+    const again = after.reconcile(ta.actor(), 5_000);
+    try std.testing.expect(again[0] == null);
+    try std.testing.expectEqual(@as(usize, 2), ta.times(.restore_network));
+}
+
+// MQTT is not an access path, so a failed apply there owes nothing nobody can see:
+// it closes even when the restore fails. If the gated rule ever leaks into this kind,
+// the record would stay open forever and the broker change would keep being
+// "repaired" - the opposite of what MQTT recovery is allowed to do.
+test "mqtt: a failed apply still closes when its restore fails" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("mqtt-failed-restore");
+    defer td.clean();
+    try td.write(app.known_mqtt_file_name, "ghm-mqtt v=1\nhost=10.1.1.1\nport=1883\n");
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    var ta = TestActor{ .reply = .{ .failed = "helper-busy" } };
+
+    const st = e.stage(.mqtt, &mqtt_fields, 1_000);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_mqtt), st.action);
+    try std.testing.expect(st.had_previous);
+    const d = e.finishApply(&st, ta.actor(), false, 2_000);
+    try std.testing.expect(!d.ok);
+    try std.testing.expectEqualStrings("apply-failed", d.reason);
+    try std.testing.expectEqual(txn.Phase.failed, d.rec.phase);
+    try std.testing.expect(!e.hasOpen());
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-mqtt", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "outcome=apply-failed") != null);
+
+    // Reconciliation agrees there is nothing left to retry.
+    const r = e.reconcile(ta.actor(), 3_000);
+    try std.testing.expect(r[1] == null);
+    try std.testing.expectEqual(@as(usize, 1), ta.times(.restore_mqtt));
+}
+
+test "an elapsed window restores the verified rollback" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("timeout");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+
+    var ta = TestActor{};
+    const st = e.stage(.network, &net_fields, 1_000);
+    const d = e.finishApply(&st, ta.actor(), true, 2_000);
+    try std.testing.expect(d.ok);
+    try std.testing.expectEqual(txn.Phase.applied, d.rec.phase);
+
+    var ta2 = TestActor{};
+    const r = e.reconcile(ta2.actor(), 2_000 + e.window_ms + 1);
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(ta2.saw(.restore_network));
+    try std.testing.expect(r[0].?.did_restore);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+}
+
+test "a reboot inside the window restores the verified rollback" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("reboot");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+
+    var ta = TestActor{};
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expect(e.finishApply(&st, ta.actor(), true, 2_000).ok);
+
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-2" };
+    after.window_ms = 10_000;
+    var ta2 = TestActor{};
+    const r = after.reconcile(ta2.actor(), 100);
+    try std.testing.expect(r[0] != null);
+    try std.testing.expect(ta2.saw(.restore_network));
+    try std.testing.expectEqual(txn.Outcome.reboot, r[0].?.outcome);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(known_fixture, try td.read(app.rollback_network_file_name, &buf));
+}
+
+test "a confirmed change supersedes the rollback it came from" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("superseded");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    e.window_ms = 10_000;
+
+    var ta = TestActor{};
+    const st = e.stage(.network, &net_fields, 1_000);
+    _ = e.finishApply(&st, ta.actor(), true, 2_000);
+    var sc2 = Scratch{};
+    var e2 = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    e2.window_ms = 10_000;
+    // A session opened after the change went live, confirming through it.
+    const c = e2.confirm(.network, st.rec.idText(), 3_000, null, 3_000);
+    try std.testing.expect(c.allowed);
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const now_known = try td.read(app.known_network_file_name, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, now_known, "hostname=applied-host") != null);
+
+    // The next rollback therefore comes from what was confirmed, not from the
+    // stale configuration the first change replaced.
+    var sc3 = Scratch{};
+    var e3 = Engine{ .dir = td.path(), .sc = &sc3, .boot = "boot-1" };
+    const st2 = e3.stage(.network, &net_fields, 4_000);
+    try std.testing.expectEqualStrings("ok", st2.reason);
+    var buf2: [app.max_settings_file_bytes]u8 = undefined;
+    const rb = try td.read(app.rollback_network_file_name, &buf2);
+    try std.testing.expectEqualStrings(now_known, rb);
+    try std.testing.expect(std.mem.indexOf(u8, rb, "hostname=goheishamon") == null);
+}
+
+// --- MQTT: unchanged --------------------------------------------------------
+
+// MQTT is not an access path, so it never had a window and its staged candidate
+// really can be discarded. The new rule is gated kinds only: this test fails if
+// the crash-window change leaks into MQTT, and the `aborted` outcome is asserted
+// rather than merely not-restored so the difference is visible in the record.
+test "mqtt keeps its behaviour: no gate, no window, staged work aborts" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("mqtt");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+
+    // No known-mqtt at all: staging still proceeds, because a discarded broker
+    // configuration cannot lock the operator out of the device.
+    const st = e.stage(.mqtt, &mqtt_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    try std.testing.expectEqual(@as(?helper.Op, .apply_mqtt), st.action);
+    try std.testing.expect(!st.had_previous);
+    try std.testing.expect(!td.exists(app.rollback_mqtt_file_name));
+    try std.testing.expectEqual(txn.Outcome.none, st.rec.outcome);
+
+    // Die before the report. Reconciliation discards: the change is not restored,
+    // because rolling back an unreachable broker must never be what reconfigures
+    // a device (docs/device-management.md).
+    var sc2 = Scratch{};
+    var after = Engine{ .dir = td.path(), .sc = &sc2, .boot = "boot-1" };
+    var ta = TestActor{};
+    const r = after.reconcile(ta.actor(), 5_000);
+    try std.testing.expect(r[1] != null);
+    try std.testing.expect(!ta.saw(.restore_mqtt));
+    try std.testing.expect(!r[1].?.did_restore);
+    try std.testing.expectEqualStrings("aborted-before-apply", r[1].?.reason);
+    var rbuf: [app.max_txn_file_bytes]u8 = undefined;
+    const rec = try td.read("txn-mqtt", &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "phase=aborted") != null);
+    try std.testing.expect(!td.exists(app.candidate_mqtt_file_name));
+}
+
+test "an unconfirmed mqtt change is committed by the apply, not by a window" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("mqtt-commit");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    var ta = TestActor{};
+
+    const st = e.stage(.mqtt, &mqtt_fields, 1_000);
+    const d = e.finishApply(&st, ta.actor(), true, 2_000);
+    try std.testing.expect(d.ok);
+    try std.testing.expectEqual(txn.Phase.committed, d.rec.phase);
+    try std.testing.expectEqual(txn.Outcome.confirmed, d.rec.outcome);
+    try std.testing.expect(!ta.saw(.restore_mqtt));
+    // Nothing left open for reconciliation, and the known-good is the candidate.
+    try std.testing.expect(!e.hasOpen());
+    var buf: [app.max_settings_file_bytes]u8 = undefined;
+    const known = try td.read(app.known_mqtt_file_name, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, known, "host=10.1.1.2") != null);
 }

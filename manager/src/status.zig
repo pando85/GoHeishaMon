@@ -21,6 +21,9 @@ pub const Sources = struct {
     overlay_path: []const u8 = "/",
     log_path: []const u8 = app.default_log_path,
     base_version_file: []const u8 = "/etc/gh/base-version",
+    /// The board's own description of what it is. The release manifest names a model, and the
+    /// only honest source for the device's side of that comparison is the hardware itself.
+    model_file: []const u8 = app.default_model_file,
     process_names: []const []const u8 = &daemon_names,
     /// The SSH daemon is reported separately: knowing it is alive is not the same
     /// as knowing the app is, and the Access page needs both.
@@ -39,6 +42,9 @@ pub const Snapshot = struct {
     device_id: []const u8 = "unknown",
     manager_version: []const u8 = app.manager_version,
     base_version: []const u8 = "unknown",
+    /// Reported as "unknown" when the board says nothing, which is also what makes a manifest
+    /// that names a model refuse to install here rather than match an empty string.
+    model: []const u8 = "unknown",
     uptime_sec: ?u64 = null,
     daemon_running: bool = false,
     daemon_pid: ?u32 = null,
@@ -63,6 +69,7 @@ pub const Scratch = struct {
     log: [app.max_log_tail_bytes]u8 = undefined,
     red: [app.max_log_tail_bytes]u8 = undefined,
     small: [256]u8 = undefined,
+    model: [64]u8 = undefined,
     device_id: [128]u8 = undefined,
     base: [128]u8 = undefined,
     device_id_path: [512]u8 = undefined,
@@ -95,6 +102,11 @@ pub fn collect(scratch: *Scratch, src: Sources, identity_dir: []const u8, enroll
 
     if (sys.readSmallFile(src.base_version_file, &scratch.base)) |t| {
         s.base_version = std.mem.trim(u8, t, " \r\n");
+    } else |_| {}
+
+    if (sys.readSmallFile(src.model_file, &scratch.model)) |t| {
+        const trimmed = std.mem.trim(u8, t, " \r\n\t");
+        if (trimmed.len > 0 and printable(trimmed)) s.model = trimmed;
     } else |_| {}
 
     if (overlaySpace(src.overlay_path)) |sp| {
@@ -181,6 +193,27 @@ pub fn parseMtdSizes(text: []const u8, total: *u64) bool {
     }
     total.* = sum;
     return found;
+}
+
+/// A model name is printed on the console and compared against a manifest field, so it is
+/// only usable if it cannot carry control characters or a quote that would break a shell
+/// argument downstream. Anything else reports "unknown".
+fn printable(text: []const u8) bool {
+    if (text.len > 64) return false;
+    for (text) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '.' or ch == '-' or ch == '_' or ch == ' ';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Free bytes of the filesystem that would hold a candidate, or null when statfs cannot say.
+/// src/update.zig's storage gate is measured against this rather than a compiled-in number,
+/// which is what makes "insufficient flash" an answer about this device and not about the
+/// datasheet.
+pub fn freeSpace(path: []const u8) ?u64 {
+    return if (overlaySpace(path)) |sp| sp.free else null;
 }
 
 /// Free and total bytes of the writable overlay via statfs: the real question an

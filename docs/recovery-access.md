@@ -36,10 +36,7 @@ and is independent of the OS. The management plan's proposed gesture table super
 combos in the 2.0 image, pending board validation; the green-button default-password restore
 is removed outright (no shared default password in 2.0).
 
-The 2.0 handler recognises the all-three gesture and **refuses** it:
-`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`, so no `fwupdate` call and no
-reboot happen until both sides have been booted on spare hardware (m3-config-recovery.md
-§12). The row above describes the base image, which remains the only way to switch sides.
+The v2 development Zig watcher recognises the all-three gesture and **refuses** it with a long red pulse. It has no side-switch command and does not reboot. The row above is a historical inventory, not a supported recovery route. See the [v2 operator table](../README.md#v2-buttons-and-leds) for current behavior.
 
 ## Removal sequencing (the contract)
 

@@ -1,0 +1,215 @@
+#!/bin/sh
+# Negative test for checks/090: prove the check fails when the boot path's
+# guarantees are broken.
+#
+# A passing check is only worth what its failures are. This script copies the
+# extracted image to its own scratch tree, breaks one property at a time the way a
+# future edit plausibly would, runs checks/090 against that copy, and requires it to
+# fail naming the property that was broken. The repository and the qualification tree
+# are never modified; every mutation happens on a throwaway copy.
+#
+# Usage (after build.sh and qualify.sh):
+#   FACTORY_NEG_ROOT=/tmp/opencode/factory-qualify/rootsh factory/checks-negative/boot-wiring-mutations.sh
+#   FACTORY_NEG_ROOT=/tmp/opencode/factory-qualify/rootfs factory/checks-negative/boot-wiring-mutations.sh
+#
+# Exit codes: 0 = every mutation was caught and both baselines passed,
+#             1 = something slipped through, 2 = the harness could not run.
+set -eu
+
+SCRIPT_DIR=$(cd "$(dirname "$0")/.." && pwd)
+REPO=$(cd "$SCRIPT_DIR/.." && pwd)
+. "$REPO/factory/factory.env"
+
+SRC=${FACTORY_NEG_ROOT:-${QSCRATCH:-/tmp/opencode/factory-qualify}/rootfs}
+[ -d "$SRC/etc/init.d" ] || { printf 'no extracted image at %s (run build.sh and qualify.sh first)\n' "$SRC" >&2; exit 2; }
+CHECK=$REPO/factory/checks/090-boot-wiring.sh
+[ -f "$CHECK" ] || { echo "missing $CHECK" >&2; exit 2; }
+
+N=${FACTORY_QUALIFY_SCRATCH:-/tmp/opencode/factory-qualify}/neg
+fails=0
+skips=0
+
+fresh() {
+	rm -rf "$N"
+	mkdir -p "$N"
+	cp -a "$SRC" "$N/rootfs"
+}
+
+# Literal substring replacement, one occurrence per line. Sed patterns for these
+# strings need four levels of quoting and silently miss; index()/substr() cannot.
+mutate() {
+	_f=$1; _from=$2; _to=$3
+	_p=$N/rootfs/$_f
+	[ -f "$_p" ] || { echo "mutation target $_f is not in the image"; return 1; }
+	awk -v from="$_from" -v to="$_to" '
+		index($0, from) > 0 { $0 = substr($0, 1, index($0, from) - 1) to substr($0, index($0, from) + length(from)) }
+		{ print }' "$_p" >"$_p.new"
+	mv "$_p.new" "$_p"
+	# A mutation that matched nothing would make the run meaningless, so it has to be
+	# visible: compare the file to the pristine copy.
+	cmp -s "$_p" "$SRC/$_f" && return 1
+	return 0
+}
+
+run_check() {
+	(
+		cd "$REPO"
+		set -a; . ./factory/factory.env; set +a
+		QSCRATCH=$N REPO=$REPO OUT=${OUT:-/tmp/opencode/factory-out} \
+			sh factory/checks/090-boot-wiring.sh 2>&1 || true
+	)
+}
+
+verdict() { printf '  %-4s %-44s %s\n' "$1" "$2" "$3"; }
+
+# Each case: file, exact text to remove, what to put instead, and the phrase the
+# check's failure must contain.
+case_run() {
+	_name=$1; _want=$2; _file=$3; _from=$4; _to=$5
+	fresh
+	if ! mutate "$_file" "$_from" "$_to"; then
+		verdict skip "$_name" "mutation did not match anything in $_file"
+		skips=$((skips + 1))
+		return
+	fi
+	_out=$(run_check)
+	if printf '%s' "$_out" | grep -q "$_want"; then
+		verdict ok "$_name" "caught: $(printf '%s' "$_out" | tail -1 | cut -c1-56)"
+	else
+		verdict FAIL "$_name" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-64)"
+		fails=$((fails + 1))
+	fi
+}
+
+baseline() {
+	_out=$(run_check)
+	if printf '%s' "$_out" | grep -q '^boot path executed'; then
+		verdict ok "$1" "unmodified image passes"
+	else
+		verdict FAIL "$1" "pristine image did not pass: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+		fails=$((fails + 1))
+	fi
+}
+
+printf 'checks/090 negative test, mutating a copy of %s\n\n' "$SRC"
+
+fresh
+baseline "baseline (before)"
+
+# --- the wrapper's directory gate -------------------------------------------
+case_run "wrapper: mode check removed" \
+	"0755 identity directory" usr/bin/goheishamon-manager-start \
+	'if [ "$_mode" != "drwx------" ]; then' 'if [ "x" = "y" ]; then'
+
+case_run "wrapper: owner check removed" \
+	"does not own" usr/bin/goheishamon-manager-start \
+	'if [ "$_own_uid" != "$_uid" ]; then' 'if [ "x" = "y" ]; then'
+
+case_run "wrapper: repairs instead of refusing" \
+	"recursive ownership repair" usr/bin/goheishamon-manager-start \
+	'check_private_dir "$STATE_DIR" state "$MY_UID" || exit 1' \
+	'chown -R "$MY_UID" "$STATE_DIR" 2>/dev/null
+	check_private_dir "$STATE_DIR" state "$MY_UID" || exit 1'
+
+# --- ordering ----------------------------------------------------------------
+case_run "rc.local: root-side identity again" \
+	"generates identity as root" etc/rc.local \
+	'logger -t rc.local "Execute nextboot.sh"' \
+	'/usr/bin/device_identity.sh
+logger -t rc.local "Execute nextboot.sh"'
+
+case_run "rc.local: duplicate button watcher" \
+	"unsupervised button watcher" etc/rc.local \
+	'logger "Start watchdog"' \
+	'logger "Start watchdog"
+(/usr/bin/check_buttons.sh > /dev/null 2>&1) &'
+
+# The watcher must stay independent: pointing it at the collector binary (or the
+# legacy script) breaks the physical-recovery guarantee that buttons work when
+# the collector is dead.
+case_run "buttons: watcher points at collector" \
+	"depends on the collector" etc/init.d/goheishamon-buttons \
+	'BUTTONS=/usr/bin/goheishamon-buttons' \
+	'BUTTONS=/usr/bin/goheishamon'
+
+case_run "buttons: watcher points at legacy script" \
+	"depends on the collector" etc/init.d/goheishamon-buttons \
+	'BUTTONS=/usr/bin/goheishamon-buttons' \
+	'BUTTONS=/usr/bin/check_buttons.sh'
+
+case_run "init: START no longer 23" \
+	"the manager is not START=23" etc/init.d/goheishamon-manager \
+	'START=23' 'START=25'
+
+# The other half of the same property: START kept, link renamed. The walk follows the
+# link name, so this is the one a reviewer would miss.
+fresh
+mv "$N/rootfs/etc/rc.d/S23goheishamon-manager" "$N/rootfs/etc/rc.d/S25goheishamon-manager"
+_out=$(run_check)
+if printf '%s' "$_out" | grep -qE "its rc.d link is S25|does not precede buttons"; then
+	verdict ok "rc.d: link renamed behind START" "caught"
+else
+	verdict FAIL "rc.d: link renamed behind START" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+	fails=$((fails + 1))
+fi
+
+# The shipped-leaf case is not a text mutation, so it is written out: the image
+# carrying a root-owned /etc/gh/identity is exactly what the boot path must not inherit.
+fresh
+mkdir -p "$N/rootfs/etc/gh/identity"
+_out=$(run_check)
+if printf '%s' "$_out" | grep -q "ships etc/gh/identity"; then
+	verdict ok "image ships the private leaf" "caught"
+else
+	verdict FAIL "image ships the private leaf" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+	fails=$((fails + 1))
+fi
+
+# --- the USB privilege gate ---------------------------------------------------
+case_run "usb: gate constant emptied" \
+	"does not refuse" usr/bin/usb_recovery.sh \
+	'USB_ENROLL_PRIVILEGE_GATE=${USB_ENROLL_PRIVILEGE_GATE:-yes}' 'USB_ENROLL_PRIVILEGE_GATE='
+
+case_run "usb: gate bypassed inside apply_bundle" \
+	"does not refuse" usr/bin/usb_recovery.sh \
+	'if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then' 'if false; then'
+
+# --- the privilege drops the init script registers ----------------------------
+case_run "init: serve instance runs as root" \
+	"root-side path does not behave" etc/init.d/goheishamon-manager \
+	'-c "$MGR_USER:$MGR_GROUP" -p "$SERVE_PID"' '-c root:root -p "$SERVE_PID"'
+
+case_run "init: helper loses the socket group" \
+	"root-side path does not behave" etc/init.d/goheishamon-manager \
+	'-c "root:$SOCK_GROUP" -p "$HELPER_PID"' '-c root:root -p "$HELPER_PID"'
+
+case_run "init: serve bypasses the wrapper" \
+	"root-side path does not behave" etc/init.d/goheishamon-manager \
+	'-m -x "$WRAPPER" --' '-m -x "$BIN" --'
+
+# The wrapper checks the leaves by path and then hands serve its argv. If the paths
+# stop being forwarded, the two processes can be looking at different trees and the
+# verification proves nothing about what the daemon reads.
+case_run "wrapper: serve not given the verified paths" \
+	"not exec'd with the directories" usr/bin/goheishamon-manager-start \
+	'exec "$BIN" serve --identity-dir "$IDENTITY_DIR" --state-dir "$STATE_DIR" --socket "$SOCKET"' \
+	'exec "$BIN" serve --socket "$SOCKET"'
+
+# Injected into stop_service, which the executed sections do not call: this is the
+# case the static sweep-detection exists for, so nothing else may be what catches it.
+case_run "init: recursive chown sweep reintroduced" \
+	"recursive ownership repair" etc/init.d/goheishamon-manager \
+	'rm -f "$SOCK" "$HELPER_PID" "$SERVE_PID"' \
+	'chown -R "$MGR_USER:$MGR_GROUP" /etc/gh
+	rm -f "$SOCK" "$HELPER_PID" "$SERVE_PID"'
+
+case_run "group: manager removed from ghmsock" \
+	"cannot reach the helper socket" etc/group \
+	"ghmsock:x:$SOCK_GID:$MGR_USER" "ghmsock:x:$SOCK_GID:"
+
+fresh
+baseline "baseline (after)"
+
+rm -rf "$N"
+printf '\nchecks/090 negative test: %d not caught, %d skipped\n' "$fails" "$skips"
+[ "$fails" -eq 0 ] || exit 1

@@ -3,7 +3,47 @@
 This project is to modify Panasonic CZ-TAW1 Firmware to send data from heat pump to MQTT instead to
 Aquarea Cloud.
 
-## This Project Contains
+## Start here: choose your version
+
+| Version | Installation and updates |
+| --- | --- |
+| **[1.2.0 (Go)](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0)** | Latest stable firmware. Use the README from that tag for legacy instructions. |
+| **[2.0.0-preview1 (Zig)](docs/releases/2.0.0-preview1.md)** | **CZ-TAW1B source preview only. Do not flash or use it to update 1.2.0.** No supported installer, signed app update, or working USB import is provided. |
+
+### v2: factory installation and routine updates
+
+**Start with a stock Panasonic CZ-TAW1B. You do not need to install GoHeishaMon 1.x first.** These are the planned workflows, not install commands for the preview:
+
+| Task | Operator flow |
+| --- | --- |
+| **Fresh install from Panasonic firmware** | Verify the CZ-TAW1B model and release files → use the documented stock-firmware procedure to install v2 into the identified target slot, leaving a bootable Panasonic slot and calibration intact → use the physical setup bundle to enroll and connect → open trusted HTTPS and verify MQTT/Home Assistant. Stock Wi-Fi is not assumed to transfer. **The stock-to-v2 procedure is not yet qualified.** |
+| **Migrating an existing 1.x device** | Separate path: back up settings off-device, use the qualified migration procedure when available, then restore compatible settings. The one-time flash recreates the writable settings partition. |
+| **Later collector update** | In the HTTPS manager, open **Updates** → upload the signed manifest, detached signature and matching collector binary → approve activation → check the final result. This replaces only the app and is designed to preserve Wi-Fi, MQTT, credentials and device identity. A failed trial must return to a verified app. This path is not yet qualified. |
+| **Wi-Fi changed** | If HTTPS still works, use **Network → Apply**, reconnect at the new address and confirm. Without confirmation the manager attempts to restore prior verified settings. If you're already offline, check DHCP leases or temporarily restore the old Wi-Fi if practical. **USB network-only repair is planned, not implemented.** A Wi-Fi change should not require wiping credentials or reflashing. |
+
+Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button instructions below for a v2 installer. The [release plan](docs/cz-taw1b-v2-release.md) covers backup, first setup, recovery and release status. The [factory build guide](factory/README.md) is for offline development, not deployment.
+
+### v2: buttons and LEDs
+
+The factory image runs a standalone Zig GPIO watcher under OpenWrt `procd`, independently of HTTPS and the collector. It samples roughly once a second and acts only when all buttons are released. A brief **blue flash** on a recognized long hold means **release now**, not success. An unreadable GPIO sample cancels the gesture. This describes the v2 development build, not stock firmware or the published `preview1`.
+
+| Button gesture | Action on release |
+| --- | --- |
+| **Reset only**, 2–4 sampled ticks | Requests a collector restart, not a module reboot. Two green blinks acknowledge the restart command, not collector readiness. |
+| **WPS + Reset**, at least 10 ticks | Checks the USB stick. Import and network-only repair are not available in this build. |
+| **WPS only**, at least 5 ticks | Recovery AP unavailable: long red pulse, no Wi-Fi change. |
+| **All three**, at least 10 ticks | Side switching unavailable: long red pulse, no flash or reboot. |
+| **Check only** | No standalone action. |
+
+**Middle LED:** steady **amber** while working → **2 short green blinks** for success, **3 short amber blinks** if USB validation applied nothing, or **1 long red pulse** for refusal/failure. USB green is reserved for an actual import. Short blinks are 300 ms; the red pulse is 2 s. Physical colors and timing have not been verified on the board.
+
+Outside gestures, the watcher lights the middle LED white only when the collector PID file identifies a process running the installed collector executable; the manager alone does not count. White is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
+
+## Legacy Go firmware reference (1.x only)
+
+The remaining instructions below describe the legacy Go firmware. They are **not** instructions for v2.
+
+### This Project Contains
 
 - Main software (called GoHeishaMon) responsible for parsing data from Heat Pump - it's golang
   implementation of project https://github.com/Egyras/HeishaMon All MQTT topics are compatible with
