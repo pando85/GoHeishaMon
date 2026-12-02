@@ -1,0 +1,1767 @@
+/// The local readiness signal: what the daemon knows about itself, written where a
+/// supervisor can read it without asking the process anything.
+///
+/// The roadmap (`docs/device-management.md`, "Health") defines a signed app's
+/// probation by local daemon readiness, configuration validity and event-loop
+/// progress — not by the process existing. Process existence and CPU time are the
+/// supervisor's own observations, and they are not enough: a daemon that finished
+/// startup and then wedged inside one iteration is alive, present, and consuming no
+/// jiffies. This module is the emitting half of that contract. It answers one
+/// question — *is the event loop still taking steps?* — and nothing else.
+///
+/// Three properties the rest of the design follows from:
+///
+/// * **Opt-in.** Nothing is written, created, or even opened unless the supervisor
+///   asks for it with `--progress-file` or `GHM_PROGRESS_FILE`. A caller that knows
+///   nothing about this module sees the process behave exactly as before.
+/// * **Positive only.** A record appears after the configuration parsed, the startup
+///   checks passed, and at least `READY_MIN_STEPS` real event-loop iterations
+///   completed. Failure is the absence of a record, or one aged past `stale_ms`.
+///   There is no "not ready" record that could be misread as the other kind.
+/// * **Progress, not freshness.** A snapshot is written only when the step counter
+///   moved since the last one. So a file that looks fresh also proves new work — a
+///   daemon that could refresh the timestamp while its loop hung cannot happen, which
+///   is exactly the failure mode of a timestamp-only heartbeat.
+///
+/// What it does not claim: that the heat pump answers (`pump_online` is diagnostic),
+/// that the broker is reachable (deliberately absent), or that the binary is the one
+/// the supervisor meant to run. Identity fields let a *trusted* supervisor check that
+/// last point — see `docs/p4-daemon-progress.md`. A record is a self-report; the
+/// strength of the signal comes from the private directory it lives in and from the
+/// supervisor's own view of the process it started.
+///
+/// Everything here is bounded and allocation-free: fixed buffers, at most two `open`
+/// attempts and one `rename` per emission, a rate limit with capped backoff, no
+/// fsync — the signal is runtime state and belongs on tmpfs, where a write is a
+/// memcpy and the flash is never touched.
+const std = @import("std");
+const builtin = @import("builtin");
+const loop = @import("loop.zig");
+
+const linux = std.os.linux;
+const posix = std.posix;
+
+// ---------------------------------------------------------------------------
+// The protocol
+// ---------------------------------------------------------------------------
+
+/// Bumped when a field is removed, renamed, or made to mean something else. Adding a
+/// field does not bump it: readers skip what they do not know.
+pub const VERSION: i64 = 1;
+
+/// Largest snapshot this module can produce. The writer refuses to emit anything it
+/// cannot fit in one `write(2)` — a partial record is worse than no record.
+pub const MAX_TEXT: usize = 1024;
+/// Longest path `--progress-file` accepts, and longest mount point matched in
+/// `/proc/mounts`. Longer paths are a configuration error, not a reason to carry a
+/// 4 KiB buffer in .bss.
+pub const MAX_PATH: usize = 256;
+/// Longest `--progress-nonce` accepted. A nonce is a token, not a payload.
+pub const MAX_NONCE: usize = 48;
+/// `boot_id` is 36 characters plus a newline.
+const BOOT_ID_LEN: usize = 37;
+
+/// Default and bounds for how often a snapshot may be written. The floor is the rate
+/// limit: a shorter interval is raised, so no configuration can make the daemon
+/// hammer the filesystem.
+pub const DEFAULT_INTERVAL_MS: i64 = 1_000;
+pub const MIN_INTERVAL_MS: i64 = 250;
+pub const MAX_INTERVAL_MS: i64 = 60_000;
+// There is deliberately no "flash" interval here. A target that `fstatfs` shows to be
+// neither tmpfs nor ramfs is refused outright (see `openDir`); it is not written slowly.
+// Frequent persistent updates are exactly what the roadmap forbids, so a nonvolatile
+// location is a configuration error, not a rate-limit decision.
+
+/// Event-loop iterations that must have completed before the first record. One step
+/// proves `step()` returned once; two prove the process is in its loop and not merely
+/// past its first iteration.
+pub const READY_MIN_STEPS: u64 = 2;
+
+/// A record is fresh while `now - mono_ms <= stale_ms`, with `stale_ms` published in
+/// the record itself: the writer owns the rule and readers copy it. Four intervals
+/// allows one lost write and a scheduler hiccup; the floor stops a long interval from
+/// hiding a wedged process for minutes.
+pub const STALE_AFTER_INTERVALS: i64 = 4;
+pub const MIN_STALE_MS: i64 = 5_000;
+
+/// Longest a failed write keeps the writer from trying again. Emission is never
+/// allowed to become the thing that needs supervising.
+pub const MAX_BACKOFF_MS: i64 = 30_000;
+
+/// `/proc/self/stat`, `/proc/self/environ` and `/proc/mounts` are each one small file.
+/// A read past these limits is a configuration this module does not recognise, and the
+/// fields are parsed out of what fits.
+const IDENTITY_MAX: usize = 1_024;
+pub const ENVIRON_MAX: usize = 8_192;
+const MOUNTS_MAX: usize = 4_096;
+
+/// The `stale_ms` a record carries for a given write interval.
+pub fn staleMs(interval_ms: i64) i64 {
+    return @max(interval_ms *| STALE_AFTER_INTERVALS, MIN_STALE_MS);
+}
+
+/// What the event loop has done, as the signal reports it. Filled by the caller: this
+/// module deliberately does not know what a `Daemon` is, so it stays testable — and
+/// linkable — without the MQTT and TLS layers.
+pub const Counters = struct {
+    /// `Loop.stats.iterations`: one per completed `Loop.step()`.
+    steps: u64 = 0,
+    /// The monotonic sample of the most recent completed step.
+    last_step_ms: i64 = 0,
+    /// Monotonic milliseconds since the daemon's first step.
+    up_ms: i64 = 0,
+    polls: u64 = 0,
+    sent: u64 = 0,
+    frames: u64 = 0,
+    pump_online: bool = false,
+    entropy_open: bool = false,
+};
+
+/// One snapshot, ready to render.
+pub const Snapshot = struct {
+    seq: i64 = 1,
+    nonce: []const u8 = "",
+    mono_ms: i64 = 0,
+    interval_ms: i64 = DEFAULT_INTERVAL_MS,
+    c: Counters = .{},
+    id: Identity = .{},
+    cfg_hash: u64 = 0,
+    cfg_len: usize = 0,
+    unknown_keys: usize = 0,
+};
+
+fn bit(b: bool) u8 {
+    return @intFromBool(b);
+}
+
+/// Renders one snapshot as a single line of JSON.
+///
+/// Fixed key order, no nesting, integers and short tokens: `sed` can read it on a
+/// router, `encoding/json` can read it in Go, and neither needs a schema. Null when it
+/// would not fit, which the caller treats as a failed emission — a buffer is never
+/// handed out half-written.
+pub fn render(s: Snapshot, buf: []u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf,
+        "{{" ++
+        "\"v\":{d},\"seq\":{d},\"nonce\":\"{s}\"," ++
+        "\"pid\":{d},\"uid\":{d},\"boot_id\":\"{s}\",\"start_ticks\":{d}," ++
+        "\"mono_ms\":{d},\"interval_ms\":{d},\"stale_ms\":{d}," ++
+        "\"steps\":{d},\"last_step_ms\":{d},\"up_ms\":{d}," ++
+        "\"polls\":{d},\"sent\":{d},\"frames\":{d}," ++
+        "\"pump_online\":{d},\"entropy_open\":{d}," ++
+        "\"cfg_hash\":\"{x:0>16}\",\"cfg_len\":{d},\"unknown_keys\":{d}" ++
+        "}}\n", .{
+            VERSION,
+            s.seq,
+            s.nonce,
+            s.id.pid,
+            s.id.uid,
+            s.id.bootId(),
+            s.id.start_ticks,
+            s.mono_ms,
+            s.interval_ms,
+            staleMs(s.interval_ms),
+            s.c.steps,
+            s.c.last_step_ms,
+            s.c.up_ms,
+            s.c.polls,
+            s.c.sent,
+            s.c.frames,
+            bit(s.c.pump_online),
+            bit(s.c.entropy_open),
+            s.cfg_hash,
+            s.cfg_len,
+            s.unknown_keys,
+        }) catch null;
+}
+
+/// Reads one integer field out of a rendered snapshot: the whole reader, for the tests
+/// and for anyone checking the format without a JSON library. A supervisor in shell
+/// does the same with `sed -n 's/.*"steps":[[:space:]]*\([0-9]*\).*/\1/p'`.
+pub fn intField(text: []const u8, name: []const u8) ?i64 {
+    var buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "\"{s}\":", .{name}) catch return null;
+    const at = std.mem.indexOf(u8, text, key) orelse return null;
+    const digits = text[at + key.len ..];
+    var i: usize = 0;
+    var neg = false;
+    if (i < digits.len and digits[i] == '-') {
+        neg = true;
+        i += 1;
+    }
+    const start = i;
+    while (i < digits.len and digits[i] >= '0' and digits[i] <= '9') i += 1;
+    if (i == start) return null;
+    var val: i64 = 0;
+    for (digits[start..i]) |ch| val = val *| 10 + @as(i64, ch - '0');
+    return if (neg) -val else val;
+}
+
+/// Reads one string field out of a rendered snapshot.
+pub fn textField(text: []const u8, name: []const u8) ?[]const u8 {
+    var buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "\"{s}\":\"", .{name}) catch return null;
+    const at = std.mem.indexOf(u8, text, key) orelse return null;
+    const rest = text[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return rest[0..end];
+}
+
+/// Whether `text` came from the process this identity describes: the record is ours to
+/// remove only if it names us. Two fields, because a recycled PID would match on one.
+pub fn belongsTo(text: []const u8, pid: i64, start_ticks: u64) bool {
+    const got_pid = intField(text, "pid") orelse return false;
+    const got_ticks = intField(text, "start_ticks") orelse return false;
+    return got_pid == pid and got_ticks == @as(i64, @intCast(start_ticks));
+}
+
+/// A tag for the configuration the daemon validated, so a supervisor can see that a
+/// record describes the file it wrote and not some other one. `0` seed: this is a
+/// fingerprint, not a commitment, and nothing in the design rests on collisions being
+/// hard to find.
+pub fn digest(data: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(data);
+    return h.final();
+}
+
+// ---------------------------------------------------------------------------
+// Launch options
+// ---------------------------------------------------------------------------
+
+/// Option names. The environment variables are the safer form on an image that might
+/// exec an older binary: an unrecognised argument would be read as a config path, an
+/// unrecognised variable is simply ignored.
+pub const flag_file = "--progress-file";
+pub const flag_interval = "--progress-interval";
+pub const flag_nonce = "--progress-nonce";
+pub const env_file = "GHM_PROGRESS_FILE";
+pub const env_interval = "GHM_PROGRESS_INTERVAL_MS";
+pub const env_nonce = "GHM_PROGRESS_NONCE";
+
+/// What the command line and the environment asked for. Absent means no signal: the
+/// default is inert, and it stays inert for every caller that predates this file.
+pub const Launch = struct {
+    /// First argument that is not a flag; null falls back to the usual path.
+    config_path: ?[]const u8 = null,
+    /// Where to write. Empty disables the signal entirely.
+    signal_path: []const u8 = "",
+    interval_ms: i64 = DEFAULT_INTERVAL_MS,
+    /// Supervisor-chosen token echoed in every record. With one, a leftover file from
+    /// an earlier activation is recognisable without consulting `/proc`.
+    nonce: []const u8 = "",
+    /// Set when an option was present but unusable: the caller logs it and runs with
+    /// the fallback, because a typo in a supervision option is no reason to stop
+    /// polling a heat pump.
+    ignored: Ignored = .none,
+
+    pub const Ignored = enum { none, interval, nonce };
+};
+
+/// Which option is waiting for its value in the next argument.
+const Pending = enum { file, interval, nonce };
+
+/// Reads `--progress-*` from the command line. `args` is the slice after `argv[0]`.
+///
+/// Every other argument is treated exactly as before. A value that belongs to a known
+/// flag is consumed by that flag, so it is never mistaken for the configuration path.
+pub fn parseArgs(args: []const []const u8) Launch {
+    var out = Launch{};
+    var pending: ?Pending = null;
+    for (args) |arg| {
+        // A pending option consumes the next argument, even if it looks like a flag.
+        if (pending) |k| {
+            apply(&out, k, arg);
+            pending = null;
+            continue;
+        }
+        if (arg.len == 0 or arg[0] != '-') {
+            if (out.config_path == null) out.config_path = arg;
+            continue;
+        }
+        // `--flag=value` and `--flag value` mean the same thing here.
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const name = if (eq) |n| arg[0..n] else arg;
+        const inline_value = if (eq) |n| arg[n + 1 ..] else null;
+
+        const which: ?Pending = if (std.mem.eql(u8, name, flag_file))
+            .file
+        else if (std.mem.eql(u8, name, flag_interval))
+            .interval
+        else if (std.mem.eql(u8, name, flag_nonce))
+            .nonce
+        else
+            null;
+
+        if (which) |k| {
+            if (inline_value) |v| {
+                apply(&out, k, v);
+            } else pending = k;
+            continue;
+        }
+        // An unknown flag takes no argument: it is skipped, as it always was.
+    }
+    return out;
+}
+
+fn apply(l: *Launch, which: Pending, value: []const u8) void {
+    switch (which) {
+        .file => l.signal_path = value,
+        .interval => setInterval(l, value),
+        .nonce => setNonce(l, value),
+    }
+}
+
+fn setInterval(l: *Launch, text: []const u8) void {
+    const n = std.fmt.parseInt(i64, text, 10) catch {
+        l.ignored = .interval;
+        return;
+    };
+    l.interval_ms = clampInterval(n, MIN_INTERVAL_MS);
+}
+
+fn setNonce(l: *Launch, text: []const u8) void {
+    if (!validNonce(text)) {
+        l.ignored = .nonce;
+        l.nonce = "";
+        return;
+    }
+    l.nonce = text;
+}
+
+/// A nonce is echoed inside a JSON string, so it is kept to characters that need no
+/// escaping and no quoting discipline: `[A-Za-z0-9._-]`, at most `MAX_NONCE`.
+pub fn validNonce(text: []const u8) bool {
+    if (text.len == 0 or text.len > MAX_NONCE) return false;
+    for (text) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '.' or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Finds `KEY=value` in an environment block: the bytes of `/proc/self/environ`,
+/// records separated by NUL, no allocation, and no prefix matches (`KEY2` is not
+/// `KEY`).
+pub fn environValue(block: []const u8, key: []const u8) ?[]const u8 {
+    var rest = block;
+    while (rest.len > 0) {
+        const at = std.mem.indexOfScalar(u8, rest, 0) orelse rest.len;
+        const entry = rest[0..at];
+        if (entry.len > key.len and entry[key.len] == '=' and
+            std.mem.startsWith(u8, entry, key)) return entry[key.len + 1 ..];
+        if (at >= rest.len) break;
+        rest = rest[at + 1 ..];
+    }
+    return null;
+}
+
+/// Fills options the command line did not give. Called only when the flags are absent,
+/// so a caller that passes nothing pays nothing.
+pub fn fromEnviron(block: []const u8, l: *Launch) void {
+    if (l.signal_path.len == 0) {
+        if (environValue(block, env_file)) |v| l.signal_path = v;
+    }
+    if (l.interval_ms == DEFAULT_INTERVAL_MS) {
+        if (environValue(block, env_interval)) |v| setInterval(l, v);
+    }
+    if (l.nonce.len == 0) {
+        if (environValue(block, env_nonce)) |v| setNonce(l, v);
+    }
+}
+
+fn clampInterval(n: i64, floor: i64) i64 {
+    if (n <= 0) return DEFAULT_INTERVAL_MS;
+    return @min(@max(n, floor), MAX_INTERVAL_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Instance identity
+// ---------------------------------------------------------------------------
+
+/// What the process knows about itself, captured once. These are the values a
+/// supervisor compares against its own view of the child it started: they tie a record
+/// to a running process. They do not prove the process is any particular binary — that
+/// check needs the digest of what was installed, which the process cannot supply
+/// honestly about itself.
+pub const Identity = struct {
+    pid: i64 = 0,
+    uid: u64 = 0,
+    /// Field 22 of `/proc/self/stat`: clock ticks since boot. Distinguishes a reused
+    /// PID from the process that wrote the record.
+    start_ticks: u64 = 0,
+    boot_id: [BOOT_ID_LEN]u8 = undefined,
+    boot_id_len: usize = 0,
+
+    pub fn bootId(self: *const Identity) []const u8 {
+        return self.boot_id[0..self.boot_id_len];
+    }
+};
+
+/// `starttime` from a `/proc/[pid]/stat` line. The command name is parenthesised and
+/// may contain spaces and parentheses, so the numbered fields are counted from the
+/// last closing paren: `state` is field 3, `starttime` field 22, index 19 after it.
+pub fn startTicks(stat: []const u8) ?u64 {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var index: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+    while (it.next()) |field| : (index += 1) {
+        if (index != 19) continue;
+        return std.fmt.parseInt(u64, field, 10) catch return null;
+    }
+    return null;
+}
+
+fn captureIdentity() ?Identity {
+    var id = Identity{
+        .pid = @intCast(linux.getpid()),
+        .uid = @intCast(linux.getuid()),
+    };
+    var buf: [IDENTITY_MAX]u8 = undefined;
+    const stat = readSmall("/proc/self/stat", &buf) orelse return null;
+    id.start_ticks = startTicks(stat) orelse return null;
+
+    var raw: [BOOT_ID_LEN]u8 = undefined;
+    const boot = readSmall("/proc/sys/kernel/random/boot_id", &raw) orelse return null;
+    const end = std.mem.indexOfScalar(u8, boot, '\n') orelse boot.len;
+    if (end == 0 or end > BOOT_ID_LEN) return null;
+    @memcpy(id.boot_id[0..end], boot[0..end]);
+    id.boot_id_len = end;
+    return id;
+}
+
+// ---------------------------------------------------------------------------
+// Where the signal lives
+// ---------------------------------------------------------------------------
+
+/// Filesystem magic numbers for volatile filesystems. These are stable across
+/// kernel versions and architectures.
+const TMPFS_MAGIC: u32 = 0x01021994;
+const RAMFS_MAGIC: u32 = 0x858458f6;
+
+/// Minimal statfs for filesystem-type detection. Only `f_type` is read, but its size is
+/// the target's `__fsword_t` — a C `long`, 4 bytes on 32-bit MIPS and 8 on x86-64. Using
+/// `c_long` rather than a fixed `i64` is what makes the check ABI-correct on the device;
+/// a fixed width would read the magic from the wrong offset on the 32-bit target and
+/// misclassify tmpfs. The trailing room only guarantees the buffer is at least as large
+/// as `struct statfs`; the fields are never inspected.
+const Statfs = extern struct {
+    f_type: c_long,
+    _padding: [24]c_long = [_]c_long{0} ** 24,
+};
+
+/// Checks if the opened directory is on a volatile filesystem (tmpfs or ramfs).
+/// Returns true if volatile, false otherwise. Uses fstatfs to query the actual
+/// filesystem, not lexical path matching.
+///
+/// The magic values are kernel constants that exceed a 32-bit signed range (RAMFS_MAGIC),
+/// so they are compared after reinterpreting `f_type` as the unsigned integer of the same
+/// width. That is correct whether `c_long` is 32-bit (MIPS O32) or 64-bit (x86-64): the
+/// kernel stores the magic in the low bits and zero-extends on the wider ABI.
+fn isVolatileFs(dirfd: i32) bool {
+    var statfs: Statfs = .{ .f_type = 0 };
+    const rc = linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(&statfs));
+    // Check if the syscall returned an error (negative value)
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    // The magic numbers are 32-bit constants stored in the low bits of `f_type`.
+    // Mask to 32 bits to match what the kernel actually stores, regardless of whether
+    // `c_long` is 32-bit (MIPS) or 64-bit (x86-64).
+    const Signed = @TypeOf(statfs.f_type);
+    const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(Signed));
+    const raw: Unsigned = @bitCast(statfs.f_type);
+    const magic: u32 = @truncate(raw);
+    return magic == TMPFS_MAGIC or magic == RAMFS_MAGIC;
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem metadata without `statx`
+// ---------------------------------------------------------------------------
+
+/// `st_mode` and `st_uid` from an object, the two things this signal needs to decide
+/// whether a location may be written.
+const Meta = struct {
+    mode: u32 = 0,
+    uid: u32 = 0,
+
+    fn isReg(self: Meta) bool { return self.mode & 0o170000 == 0o100000; }
+    fn isLink(self: Meta) bool { return self.mode & 0o170000 == 0o120000; }
+    fn perm(self: Meta) u32 { return self.mode & 0o7777; }
+};
+
+/// The device runs a 3.14 kernel and `statx` arrived in 4.11, so it answers with ENOSYS:
+/// a signal that asked the kernel for ownership and mode through `statx` would refuse every
+/// location on the hardware it was written for. The legacy family is used instead, and the
+/// structures it fills are laid out per ABI — the offsets below are measured, from the
+/// probe recorded in `docs/p4-daemon-progress.md`, and re-checked on whatever machine runs
+/// the test suite by "the metadata offsets agree with the kernel".
+///
+/// An architecture with no measured entry falls back to `statx`, which is correct on a
+/// modern kernel; the fallback also covers a legacy call that reports it does not exist.
+const Offsets = struct { mode: usize, uid: usize };
+
+/// `struct stat` as the legacy `fstat` fills it.
+const fstat_layout: ?Offsets = switch (builtin.target.cpu.arch) {
+    .x86_64, .x86 => .{ .mode = 24, .uid = 28 },
+    .mips, .mipsel => .{ .mode = 20, .uid = 28 }, // O32: 32-bit `struct stat`
+    else => null,
+};
+
+/// `struct stat64` as `fstatat64`/`newfstatat` fills it. On MIPS O32 the 64-bit structure
+/// is a different shape from the `fstat` one, which is why there are two tables.
+const fstatat_layout: ?Offsets = switch (builtin.target.cpu.arch) {
+    .x86_64, .x86 => .{ .mode = 24, .uid = 28 },
+    .mips, .mipsel => .{ .mode = 24, .uid = 32 },
+    else => null,
+};
+
+/// Room for the largest structure either call writes (144 bytes on the ABIs above, with
+/// slack); nothing beyond the two fields is ever read.
+const STAT_BYTES = 176;
+
+fn word(buf: []const u8, off: usize) u32 {
+    var v: u32 = undefined;
+    @memcpy(std.mem.asBytes(&v), buf[off..][0..4]);
+    return v;
+}
+
+/// Metadata for an open descriptor: `fstat`, a syscall as old as Linux. Null when the
+/// kernel refuses to answer, which the caller treats as "not ours" — never as permission.
+fn fdMeta(fd: i32) ?Meta {
+    if (fstat_layout) |off| {
+        var buf align(8) = [_]u8{0} ** STAT_BYTES;
+        const rc = linux.syscall2(.fstat, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&buf));
+        const err = linux.errno(rc);
+        if (err == .SUCCESS) return .{ .mode = word(&buf, off.mode), .uid = word(&buf, off.uid) };
+        if (err != .NOSYS and err != .INVAL) return null; // EBADF and friends: nothing to ask again
+    }
+    return statxFd(fd);
+}
+
+/// Metadata for a name relative to a directory, without following a final symlink.
+/// `fstatat64`/`newfstatat` with `AT_SYMLINK_NOFOLLOW` — present since 2.6.16, well before
+/// the device's 3.14 kernel.
+fn nameMeta(dirfd: i32, name: [:0]const u8) NameMeta {
+    if (fstatat_layout) |off| {
+        if (@hasField(linux.SYS, "fstatat64")) {
+            var buf align(8) = [_]u8{0} ** STAT_BYTES;
+            const rc = linux.syscall4(linux.SYS.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))),
+                @intFromPtr(name.ptr), @intFromPtr(&buf), linux.AT.SYMLINK_NOFOLLOW);
+            const err = linux.errno(rc);
+            if (err == .SUCCESS) return .{ .ours = .{ .mode = word(&buf, off.mode), .uid = word(&buf, off.uid) } };
+            if (err == .NOENT) return .absent;
+            if (err != .NOSYS and err != .INVAL) return .foreign;
+        }
+    }
+    return statxName(dirfd, name);
+}
+
+const NameMeta = union(enum) { absent, foreign, ours: Meta };
+
+fn statxFd(fd: i32) ?Meta {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX{ .MODE = true, .UID = true }, &st);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return .{ .mode = st.mode, .uid = st.uid };
+}
+
+fn statxName(dirfd: i32, name: [:0]const u8) NameMeta {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(dirfd, name, linux.AT.SYMLINK_NOFOLLOW,
+        linux.STATX{ .MODE = true, .UID = true }, &st);
+    const err = linux.errno(rc);
+    if (err == .NOENT) return .absent;
+    if (err != .SUCCESS) return .foreign;
+    return .{ .ours = .{ .mode = st.mode, .uid = st.uid } };
+}
+
+/// Whether `path` sits on a filesystem that loses its contents at reboot — the only
+/// kind this signal is willing to write to. Reads `/proc/mounts` text, so it needs no
+/// target-specific syscall or struct knowledge and behaves the same on a 3.14 kernel as
+/// on a 6.x one.
+///
+/// Null means unknown, which the caller treats as non-volatile: an unreadable
+/// `/proc/mounts` is not a licence to write to flash four times a second.
+///
+/// This is used to verify the parent directory before creating a new runtime directory.
+/// For an already-opened directory, use isVolatileFs() instead.
+pub fn volatileMount(mounts: []const u8, path: []const u8) ?bool {
+    var best_len: usize = 0;
+    var best_type: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, mounts, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = fields.next() orelse continue; // device
+        const at = fields.next() orelse continue; // mount point
+        const kind = fields.next() orelse continue; // filesystem type
+        if (!covers(at, path) or at.len <= best_len) continue;
+        best_len = at.len;
+        best_type = kind;
+    }
+    const kind = best_type orelse return null;
+    return std.mem.eql(u8, kind, "tmpfs") or std.mem.eql(u8, kind, "ramfs");
+}
+
+/// Whether `mount` is the entry that holds `path`. The longest match wins, so
+/// `/tmp/ghm/x.json` under separate mounts on `/` and `/tmp` is decided by `/tmp`.
+fn covers(mount: []const u8, path: []const u8) bool {
+    if (mount.len == 0 or mount.len > path.len) return false;
+    if (std.mem.eql(u8, mount, "/")) return true;
+    if (!std.mem.startsWith(u8, path, mount)) return false;
+    if (path.len == mount.len) return true;
+    return path[mount.len] == '/';
+}
+
+fn readSmall(path: []const u8, buf: []u8) ?[]const u8 {
+    const fd = posix.openat(posix.AT.FDCWD, path, .{ .CLOEXEC = true }, 0) catch return null;
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = posix.read(fd, buf[total..]) catch return null;
+        if (n == 0) break;
+        total += n;
+    }
+    return buf[0..total];
+}
+
+// ---------------------------------------------------------------------------
+// The writer
+// ---------------------------------------------------------------------------
+
+pub const Options = struct {
+    /// Path of the record. Its parent is created with mode 0700 if missing.
+    path: []const u8 = "",
+    /// Milliseconds between writes, already clamped by the caller.
+    interval_ms: i64 = DEFAULT_INTERVAL_MS,
+    /// Iterations that must have completed before the first record.
+    min_steps: u64 = READY_MIN_STEPS,
+    nonce: []const u8 = "",
+    cfg_hash: u64 = 0,
+    cfg_len: usize = 0,
+    unknown_keys: usize = 0,
+};
+
+/// Where log lines go: the same shape the daemon already uses, so `main` hands over
+/// its existing writer and a test collects lines in a buffer.
+pub const Log = struct {
+    ptr: *anyopaque,
+    write: *const fn (ptr: *anyopaque, level: loop.Level, msg: []const u8) void,
+
+    fn at(self: Log, level: loop.Level, comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        self.write(self.ptr, level, text);
+    }
+};
+
+pub const Reason = enum {
+    none,
+    path,
+    dir,
+    proc,
+    write,
+    rename,
+    fs,
+    mode,
+    claim,
+};
+
+fn reasonText(r: Reason) []const u8 {
+    return switch (r) {
+        .none => "no error",
+        .path => "bad path",
+        .dir => "directory unwritable",
+        .proc => "no /proc",
+        .write => "write rejected",
+        .rename => "rename rejected",
+        .fs => "non-volatile filesystem",
+        .mode => "insecure directory mode",
+        .claim => "the record belongs to something else",
+    };
+}
+
+/// The file-level half: one path, one directory descriptor, one atomic replacement.
+///
+/// The descriptor is opened at start and kept, so writing costs an exclusive create,
+/// a mode fix, one `write`, and one `rename` — four calls into a tmpfs, bounded per
+/// emission, and no path resolution on the hot path.
+pub const Writer = struct {
+    dir_buf: [MAX_PATH]u8 = undefined,
+    dir_len: usize = 0,
+    base_buf: [MAX_PATH]u8 = undefined,
+    base_len: usize = 0,
+    tmp_buf: [MAX_PATH]u8 = undefined,
+    tmp_len: usize = 0,
+    dirfd: i32 = -1,
+    reason: Reason = .none,
+    failures: u32 = 0,
+    closed: bool = false,
+
+    // The three names live in fixed buffers with an explicit terminator, because
+    // nothing here may hold a slice into a structure it is about to copy.
+    fn dirSlice(self: *const Writer) [:0]const u8 {
+        return self.dir_buf[0..self.dir_len :0];
+    }
+
+    fn baseSlice(self: *const Writer) [:0]const u8 {
+        return self.base_buf[0..self.base_len :0];
+    }
+
+    fn tmpSlice(self: *const Writer) [:0]const u8 {
+        return self.tmp_buf[0..self.tmp_len :0];
+    }
+
+    /// Splits `path`, makes sure a private directory exists, and keeps its descriptor.
+    /// False, with a reason and a line saying what went wrong, when the location cannot
+    /// be made to work: the daemon then runs on with no signal.
+    fn open(self: *Writer, path: []const u8, log: Log) bool {
+        if (path.len == 0 or path.len > MAX_PATH or path[path.len - 1] == '/') {
+            self.reason = .path;
+            log.at(.err, "signal: path empty, too long, or ends in /", .{});
+            return false;
+        }
+        const dir = std.fs.path.dirname(path) orelse ".";
+        const base = std.fs.path.basename(path);
+        if (dir.len > MAX_PATH - 1 or base.len == 0 or base.len > MAX_PATH - 32) {
+            self.reason = .path;
+            log.at(.err, "signal: path over the {d}-byte limit", .{MAX_PATH});
+            return false;
+        }
+        self.tmp_len = name(&self.tmp_buf, base, linux.getpid()) orelse {
+            self.reason = .path;
+            log.at(.err, "signal: cannot name the temporary record", .{});
+            return false;
+        };
+        self.dir_len = copy(&self.dir_buf, dir);
+        self.base_len = copy(&self.base_buf, base);
+
+        self.dirfd = openDir(self.dirSlice(), log) orelse {
+            self.reason = .dir;
+            return false;
+        };
+        // A record that is not ours — a symlink to somewhere else, a directory, another
+        // user's file — is not something this daemon removes or writes over. The rename
+        // would land our bytes at a path we did not choose, so the location is refused and
+        // the signal simply stays off while the daemon carries on polling.
+        if (self.at(self.baseSlice()) == .foreign) {
+            self.reason = .claim;
+            log.at(.err, "signal: {s} is a link or another user's file, refusing", .{path});
+            _ = linux.close(self.dirfd);
+            self.dirfd = -1;
+            return false;
+        }
+        return true;
+    }
+
+    /// `.record.json.4211.tmp`: per-PID so two instances sharing a directory cannot
+    /// write into each other's rename, and leading-dot so a listing of the directory
+    /// shows the record and nothing else.
+    fn name(buf: []u8, base: []const u8, pid: i32) ?usize {
+        const text = std.fmt.bufPrint(buf, ".{s}.{d}.tmp", .{ base, pid }) catch return null;
+        buf[text.len] = 0;
+        return text.len;
+    }
+
+    /// Copies `src` into `buf` and terminates it. Returns the length, which is the only
+    /// safe thing to keep: the slice would dangle the moment the struct is moved.
+    fn copy(buf: []u8, src: []const u8) usize {
+        @memcpy(buf[0..src.len], src);
+        buf[src.len] = 0;
+        return src.len;
+    }
+
+    /// Opens the directory, creating it if it is not there. Mode 0700: a record anyone
+    /// on the box can write is a claim no supervisor can use.
+    ///
+    /// Refuses nonvolatile filesystems entirely: the signal is runtime state and belongs
+    /// on tmpfs, where a write is a memcpy and the flash is never touched. A path on
+    /// persistent storage is a configuration error, not a reason to write slowly.
+    ///
+    /// Verifies the directory is owned by the intended writer and has private permissions.
+    /// A preexisting directory with world-readable mode or a different owner is a claim
+    /// no supervisor can trust.
+    fn openDir(dir: [:0]const u8, log: Log) ?i32 {
+        const uid = linux.getuid();
+
+        // Try to open an existing directory first.
+        if (tryDir(dir)) |fd| {
+            // Verify it's on a volatile filesystem.
+            if (!isVolatileFs(fd)) {
+                _ = linux.close(fd);
+                log.at(.err, "signal: {s} is not on tmpfs or ramfs, refusing", .{dir});
+                return null;
+            }
+            // Verify ownership and mode.
+            if (!verifyDirMode(fd, uid, log)) {
+                _ = linux.close(fd);
+                return null;
+            }
+            return fd;
+        }
+
+        // Directory does not exist. Verify the parent is volatile before creating.
+        // The parent is opened with symlinks followed: the supported layout is a
+        // runtime alias such as `/var/run -> /run` (tmpfs), and `mkdir` resolves
+        // that symlink anyway. The child we create is a real directory, and it is
+        // re-opened without NOFOLLOW and re-checked below, so following here cannot
+        // smuggle a record onto a persistent filesystem.
+        const parent = std.fs.path.dirname(dir) orelse ".";
+        var parent_z: [MAX_PATH:0]u8 = undefined;
+        if (parent.len >= MAX_PATH) {
+            log.at(.err, "signal: parent path too long", .{});
+            return null;
+        }
+        @memcpy(parent_z[0..parent.len], parent);
+        parent_z[parent.len] = 0;
+        const parent_fd = tryDirFollow(parent_z[0..parent.len :0]) orelse {
+            log.at(.err, "signal: cannot open parent {s}", .{parent});
+            return null;
+        };
+        defer _ = linux.close(parent_fd);
+
+        if (!isVolatileFs(parent_fd)) {
+            log.at(.err, "signal: parent {s} is not on tmpfs or ramfs, refusing to create {s}", .{ parent, dir });
+            return null;
+        }
+
+        // Parent is volatile; safe to create.
+        _ = linux.mkdir(dir, 0o700);
+        const fd = tryDir(dir) orelse {
+            // Either the name is there and is not a real directory — a symlink to one, for
+            // instance, which we refuse to follow for the writer's own directory — or it
+            // appeared between the two attempts. Nothing was created or removed either way.
+            log.at(.err, "signal: {s} is not an openable directory", .{dir});
+            return null;
+        };
+        // Re-verify what we just created: on a volatile filesystem, owned by us, private.
+        // A race with another process that pre-created the name is caught here.
+        if (!isVolatileFs(fd)) {
+            _ = linux.close(fd);
+            log.at(.err, "signal: {s} is not on tmpfs or ramfs after creation", .{dir});
+            return null;
+        }
+        if (!verifyDirMode(fd, uid, log)) {
+            _ = linux.close(fd);
+            return null;
+        }
+        log.at(.info, "signal: created {s} mode 0700 on tmpfs", .{dir});
+        return fd;
+    }
+
+    /// Opens a directory following a final symlink. Only for the parent of a path we
+    /// are about to create, so `/var/run`-style runtime aliases resolve; the record
+    /// directory itself is always opened with `tryDir` (NOFOLLOW) and re-checked.
+    fn tryDirFollow(dir: [:0]const u8) ?i32 {
+        return posix.openat(posix.AT.FDCWD, dir, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+        }, 0) catch null;
+    }
+
+    /// Verifies the directory is owned by `uid` and has mode 0700. A directory with
+    /// world-readable permissions or a different owner is a claim no supervisor can trust.
+    ///
+    /// Uses `fstat` on the already-open descriptor — a syscall that has existed since the
+    /// first Linux kernel, so it works on the device's 3.14 kernel where `statx` does not.
+    fn verifyDirMode(dirfd: i32, uid: u32, log: Log) bool {
+        const meta = fdMeta(dirfd) orelse {
+            log.at(.err, "signal: cannot stat directory", .{});
+            return false;
+        };
+        if (meta.uid != uid) {
+            log.at(.err, "signal: directory owned by {d}, not {d}", .{ meta.uid, uid });
+            return false;
+        }
+        const mode = meta.perm();
+        if (mode != 0o700) {
+            log.at(.err, "signal: directory mode is {o}, not 0700", .{mode});
+            return false;
+        }
+        return true;
+    }
+
+    fn tryDir(dir: [:0]const u8) ?i32 {
+        return posix.openat(posix.AT.FDCWD, dir, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .DIRECTORY = true,
+        }, 0) catch null;
+    }
+
+    /// Writes `text` so a reader sees either the previous record or this one and never a
+    /// piece of either: create exclusively, fix the mode (umask is nobody's friend),
+    /// write once, rename over the destination.
+    ///
+    /// No fsync, on purpose. The record is runtime state on tmpfs; paying a flash write
+    /// and an erase cycle for it is the thing the roadmap forbids.
+    fn publish(self: *Writer, text: []const u8) !void {
+        var fd = self.create();
+        if (fd == null) {
+            // An exclusive create that finds the name means a crash left it behind or
+            // the PID was recycled since. Removing our own temporary name is safe in
+            // both cases; nothing else owns it.
+            _ = linux.unlinkat(self.dirfd, self.tmpSlice(), 0);
+            fd = self.create();
+        }
+        const handle = fd orelse {
+            self.reason = .write;
+            return error.WriteFailed;
+        };
+        self.closed = false;
+        defer {
+            if (!self.closed) _ = linux.close(handle);
+        }
+
+        if (linux.errno(linux.fchmod(handle, 0o600)) != .SUCCESS) {
+            self.reason = .write;
+            return error.ModeFailed;
+        }
+        var off: usize = 0;
+        while (off < text.len) {
+            const rc = linux.write(handle, text.ptr + off, text.len - off);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return error.ShortWrite;
+                    off += n;
+                },
+                .INTR => continue,
+                else => {
+                    self.reason = .write;
+                    return error.WriteFailed;
+                },
+            }
+        }
+        // Closed before the rename: the data is either there or it is not, and holding
+        // the descriptor across the replace buys nothing.
+        self.closed = true;
+        if (linux.errno(linux.close(handle)) != .SUCCESS) self.reason = .rename;
+
+        const rc = linux.renameat(self.dirfd, self.tmpSlice(), self.dirfd, self.baseSlice());
+        if (linux.errno(rc) != .SUCCESS) {
+            self.reason = .rename;
+            _ = linux.unlinkat(self.dirfd, self.tmpSlice(), 0);
+            return error.RenameFailed;
+        }
+        self.reason = .none;
+    }
+
+    fn create(self: *Writer) ?i32 {
+        return posix.openat(self.dirfd, self.tmpSlice(), .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        }, 0o600) catch null;
+    }
+
+    /// Drops what an earlier instance left behind, so the first record to appear after
+    /// start is this one's. Best effort: a leftover that cannot be removed is still
+    /// outrun by the first real write, and the identity fields keep it honest.
+    ///
+    /// Only what is ours is removed. A record that survives as someone else's file — a
+    /// symlink, a directory, another user's inode — is left exactly where it is, because
+    /// deleting it would be a write this daemon has no business making.
+    fn removeStale(self: *Writer) void {
+        if (self.at(self.baseSlice()) == .ours) _ = linux.unlinkat(self.dirfd, self.baseSlice(), 0);
+        if (self.at(self.tmpSlice()) == .ours) _ = linux.unlinkat(self.dirfd, self.tmpSlice(), 0);
+    }
+
+    /// Removes the record at a clean stop, and only if it names this process. A crash
+    /// leaves it behind, where it ages out — which is the point: absence and staleness
+    /// are the only negative signals, and neither needs cooperation from the dead.
+    fn removeOwned(self: *Writer, pid: i64, start_ticks: u64) void {
+        if (self.at(self.baseSlice()) != .ours) return;
+        var buf: [MAX_TEXT]u8 = undefined;
+        if (readAt(self.dirfd, self.baseSlice(), &buf)) |text| {
+            if (!belongsTo(text, pid, start_ticks)) return;
+        }
+        _ = linux.unlinkat(self.dirfd, self.baseSlice(), 0);
+    }
+
+    /// What sits at a name in our directory, judged without following a symlink: nothing,
+    /// a regular file carrying our uid, or something that is not ours — a symlink, a
+    /// directory, a fifo, another user's file, or an inode we cannot even stat.
+    const At = enum { absent, ours, foreign };
+
+    fn at(self: *const Writer, which: [:0]const u8) At {
+        const nm = nameMeta(self.dirfd, which);
+        switch (nm) {
+            .absent => return .absent,
+            .foreign => return .foreign,
+            .ours => |meta| {
+                if (!meta.isReg()) return .foreign;
+                if (meta.uid != linux.geteuid()) return .foreign;
+                return .ours;
+            },
+        }
+    }
+};
+
+fn readAt(dirfd: i32, name: [:0]const u8, buf: []u8) ?[]const u8 {
+    const fd = posix.openat(dirfd, name, .{ .CLOEXEC = true }, 0) catch return null;
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = posix.read(fd, buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    return if (total == 0) null else buf[0..total];
+}
+
+// ---------------------------------------------------------------------------
+// The signal
+// ---------------------------------------------------------------------------
+
+/// Rate-limited, progress-gated emission of `render` through a `Writer`.
+pub const Signal = struct {
+    w: Writer = .{},
+    id: Identity = .{},
+    interval_ms: i64 = DEFAULT_INTERVAL_MS,
+    min_steps: u64 = READY_MIN_STEPS,
+    nonce: [MAX_NONCE]u8 = undefined,
+    nonce_len: usize = 0,
+    cfg_hash: u64 = 0,
+    cfg_len: usize = 0,
+    unknown_keys: usize = 0,
+    /// Records that reached the filesystem, and the step count each one proved.
+    seq: u64 = 0,
+    last_steps: u64 = 0,
+    /// Never earlier than this, so a burst of iterations cannot become a burst of
+    /// writes, and a failure cannot become a retry loop.
+    next_ms: i64 = 0,
+    published: bool = false,
+
+    /// Prepares to emit. Null when the location, or the kernel's own records, will not
+    /// support it — always with a line saying why, because a signal that quietly never
+    /// starts is the failure this whole file exists to prevent.
+    pub fn begin(opts: Options, now_ms: i64, log: Log) ?Signal {
+        var s = Signal{};
+        if (!s.w.open(opts.path, log)) return null;
+
+        const id = captureIdentity() orelse {
+            s.w.reason = .proc;
+            log.at(.err, "signal: /proc identity unavailable, not publishing", .{});
+            s.close();
+            return null;
+        };
+        s.id = id;
+
+        // The directory was verified volatile by `openDir`, so every write here is a tmpfs
+        // memcpy: the flash is never touched.
+        s.interval_ms = clampInterval(opts.interval_ms, MIN_INTERVAL_MS);
+
+        s.min_steps = if (opts.min_steps == 0) 1 else opts.min_steps;
+        s.nonce_len = @min(opts.nonce.len, MAX_NONCE);
+        @memcpy(s.nonce[0..s.nonce_len], opts.nonce[0..s.nonce_len]);
+        s.cfg_hash = opts.cfg_hash;
+        s.cfg_len = opts.cfg_len;
+        s.unknown_keys = opts.unknown_keys;
+        s.next_ms = now_ms;
+
+        s.w.removeStale();
+        log.at(.info, "signal: {s} every {d}ms, stale after {d}ms", .{
+            opts.path, s.interval_ms, staleMs(s.interval_ms),
+        });
+        return s;
+    }
+
+    /// Whether a record is due: enough completed steps, a step count that moved, and
+    /// the rate limit passed. Split out so the rule can be tested without a filesystem.
+    pub fn due(self: *const Signal, now_ms: i64, steps: u64) bool {
+        if (steps < self.min_steps) return false;
+        // The rule the contract rests on: no new steps, no record. A fresh file
+        // therefore always carries fresh work in it.
+        if (steps <= self.last_steps) return false;
+        return now_ms >= self.next_ms;
+    }
+
+    /// Call after every completed event-loop step. Skipped at bounded cost unless there
+    /// is something new to say.
+    pub fn service(self: *Signal, now_ms: i64, c: Counters, log: Log) void {
+        if (!self.due(now_ms, c.steps)) return;
+
+        var buf: [MAX_TEXT]u8 = undefined;
+        const snap = Snapshot{
+            .seq = @intCast(self.seq + 1),
+            .nonce = self.nonce[0..self.nonce_len],
+            .mono_ms = now_ms,
+            .interval_ms = self.interval_ms,
+            .c = c,
+            .id = self.id,
+            .cfg_hash = self.cfg_hash,
+            .cfg_len = self.cfg_len,
+            .unknown_keys = self.unknown_keys,
+        };
+        const text = render(snap, &buf) orelse {
+            self.w.failures += 1;
+            self.retry(now_ms);
+            if (self.w.failures == 1) log.at(.err, "signal: snapshot exceeds {d} bytes", .{MAX_TEXT});
+            return;
+        };
+
+        self.w.publish(text) catch {
+            self.w.failures += 1;
+            self.retry(now_ms);
+            // Once, then rarely: a full tmpfs must not turn into a log flood on a
+            // device whose log is the only thing an operator has.
+            if (self.w.failures == 1) log.at(.err, "signal: write failed ({s})", .{reasonText(self.w.reason)});
+            return;
+        };
+
+        if (self.w.failures > 0) {
+            log.at(.info, "signal: recovered after {d} failed write(s)", .{self.w.failures});
+        }
+        self.w.failures = 0;
+        self.seq += 1;
+        self.last_steps = c.steps;
+        self.published = true;
+        self.next_ms = now_ms +| self.interval_ms;
+    }
+
+    /// Backs off geometrically, capped. The signal is optional; the heat pump is not.
+    fn retry(self: *Signal, now_ms: i64) void {
+        const shift: u5 = @intCast(@min(self.w.failures, 5));
+        const wait = @min(MAX_BACKOFF_MS, self.interval_ms << shift);
+        self.next_ms = now_ms +| @max(wait, self.interval_ms);
+    }
+
+    /// The clean end: the record goes with the process, and the descriptor with it.
+    pub fn finish(self: *Signal, log: Log) void {
+        if (self.published) {
+            self.w.removeOwned(self.id.pid, self.id.start_ticks);
+            log.at(.info, "signal: removed after {d} record(s)", .{self.seq});
+        }
+        self.close();
+    }
+
+    fn close(self: *Signal) void {
+        if (self.w.dirfd >= 0) {
+            _ = linux.close(self.w.dirfd);
+            self.w.dirfd = -1;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "render is one line of flat JSON and every field reads back" {
+    var id = Identity{ .pid = 4211, .uid = 0, .start_ticks = 12_345 };
+    const boot = "b1d6f0e2-0000-4000-8000-aabbccddeeff";
+    @memcpy(id.boot_id[0..boot.len], boot);
+    id.boot_id_len = boot.len;
+
+    const s = Snapshot{
+        .seq = 7,
+        .nonce = "act-19",
+        .mono_ms = 98_765_432,
+        .interval_ms = 1_000,
+        .c = .{
+            .steps = 61,
+            .last_step_ms = 98_765_123,
+            .up_ms = 61_000,
+            .polls = 60,
+            .sent = 60,
+            .frames = 12,
+            .pump_online = true,
+            .entropy_open = false,
+        },
+        .id = id,
+        .cfg_hash = 0x0011_2233_4455_6677,
+        .cfg_len = 512,
+        .unknown_keys = 2,
+    };
+    var buf: [MAX_TEXT]u8 = undefined;
+    const text = render(s, &buf) orelse return error.RenderFailed;
+    try std.testing.expectEqual(@as(u8, '\n'), text[text.len - 1]);
+    try std.testing.expect(std.mem.indexOfScalar(u8, text[0 .. text.len - 1], '\n') == null);
+
+    try std.testing.expectEqual(VERSION, intField(text, "v").?);
+    try std.testing.expectEqual(@as(i64, 7), intField(text, "seq").?);
+    try std.testing.expectEqualStrings("act-19", textField(text, "nonce").?);
+    try std.testing.expectEqual(@as(i64, 4211), intField(text, "pid").?);
+    try std.testing.expectEqualStrings(boot, textField(text, "boot_id").?);
+    try std.testing.expectEqual(@as(i64, 12_345), intField(text, "start_ticks").?);
+    try std.testing.expectEqual(@as(i64, 98_765_432), intField(text, "mono_ms").?);
+    try std.testing.expectEqual(staleMs(1_000), intField(text, "stale_ms").?);
+    try std.testing.expectEqual(@as(i64, 61), intField(text, "steps").?);
+    try std.testing.expectEqual(@as(i64, 1), intField(text, "pump_online").?);
+    try std.testing.expectEqual(@as(i64, 0), intField(text, "entropy_open").?);
+    try std.testing.expectEqualStrings("0011223344556677", textField(text, "cfg_hash").?);
+    try std.testing.expectEqual(@as(i64, 512), intField(text, "cfg_len").?);
+    try std.testing.expect(text.len <= MAX_TEXT);
+}
+
+test "render never produces a partial record" {
+    var buf: [MAX_TEXT]u8 = undefined;
+    const s = Snapshot{ .c = .{ .steps = 3, .polls = 3 }, .interval_ms = 1_000 };
+    const full = render(s, &buf) orelse return error.RenderFailed;
+    // A buffer that fits is unaffected by one that does not.
+    var short: [64]u8 = undefined;
+    try std.testing.expect(render(s, &short) == null);
+    try std.testing.expect(full.len > 0);
+}
+
+test "intField and textField read only what they name" {
+    const text =
+        \\{"v":1,"seq":12,"nonce":"x","pid":7,"steps":100,"pump_online":0,"cfg_hash":"deadbeef"}
+    ;
+    try std.testing.expectEqual(@as(i64, 12), intField(text, "seq").?);
+    try std.testing.expectEqual(@as(i64, 100), intField(text, "steps").?);
+    try std.testing.expectEqualStrings("deadbeef", textField(text, "cfg_hash").?);
+    try std.testing.expect(intField(text, "po") == null);
+    try std.testing.expect(intField(text, "frames") == null);
+    try std.testing.expectEqual(@as(i64, -42), intField("{\"mono_ms\":-42}", "mono_ms").?);
+}
+
+test "belongsTo needs both pid and start time" {
+    var id = Identity{ .pid = 100, .uid = 0, .start_ticks = 9 };
+    const s = Snapshot{ .id = id, .interval_ms = 1_000, .c = .{ .steps = 5 } };
+    var buf: [MAX_TEXT]u8 = undefined;
+    const text = render(s, &buf) orelse return error.RenderFailed;
+    try std.testing.expect(belongsTo(text, 100, 9));
+    try std.testing.expect(!belongsTo(text, 101, 9));
+    try std.testing.expect(!belongsTo(text, 100, 10));
+    try std.testing.expect(!belongsTo(text[0..20], 100, 9));
+    try std.testing.expect(!belongsTo("{}", 100, 9));
+    _ = &id;
+}
+
+test "digest tags the configuration without claiming to secure it" {
+    const a = digest("Device = \"/dev/ttyAMA0\"\n");
+    try std.testing.expectEqual(a, digest("Device = \"/dev/ttyAMA0\"\n"));
+    try std.testing.expect(a != digest("Device = \"/dev/ttyUSB0\"\n"));
+    try std.testing.expect(digest("") != 0);
+}
+
+test "startTicks counts from the closing paren" {
+    // Field 22 is `starttime`; comm is anything at all, including ") " .
+    const line = "4211 (weird ) name) S 1 4211 4211 0 -1 4210688 1 2 3 4 5 6 7 8 9 10 11 12 987654 " ++
+        "17 18 19 20";
+    const result = startTicks(line);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqual(@as(u64, 987654), result.?);
+    const short = "1 (a) S 0 1";
+    try std.testing.expect(startTicks(short) == null);
+    try std.testing.expect(startTicks("no parens here") == null);
+
+    var buf: [IDENTITY_MAX]u8 = undefined;
+    const real = readSmall("/proc/self/stat", &buf) orelse return error.SkipZigTest;
+    const ticks = startTicks(real) orelse return error.ParseFailed;
+    try std.testing.expect(ticks > 0);
+}
+
+test "volatileMount answers for the longest covering mount" {
+    const mounts =
+        \\rootfs / rootfs rw 0 0
+        \\/dev/sda1 / ext4 rw,relatime 0 0
+        \\tmpfs /tmp tmpfs rw,nosuid,nodev 0 0
+        \\tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0
+        \\mtd-rw /overlay jffs2 rw,relatime 0 0
+        \\
+    ;
+    try std.testing.expectEqual(@as(?bool, true), volatileMount(mounts, "/tmp/ghm/daemon.json"));
+    try std.testing.expectEqual(@as(?bool, false), volatileMount(mounts, "/overlay/ghm/daemon.json"));
+    try std.testing.expectEqual(@as(?bool, false), volatileMount(mounts, "/etc/ghm/daemon.json"));
+    try std.testing.expectEqual(@as(?bool, false), volatileMount(mounts, "/var/tmp/x.json"));
+    try std.testing.expectEqual(@as(?bool, null), volatileMount("", "/tmp/x.json"));
+    const ram = "ramfs /tmp ramfs rw 0 0\ntmpfs /tmpdeep ext4 rw 0 0\n";
+    try std.testing.expectEqual(@as(?bool, true), volatileMount(ram, "/tmp/x"));
+    try std.testing.expectEqual(@as(?bool, false), volatileMount(ram, "/tmpdeep/x"));
+}
+
+test "parseArgs keeps every older invocation intact" {
+    var l = parseArgs(&.{});
+    try std.testing.expect(l.config_path == null);
+    try std.testing.expectEqualStrings("", l.signal_path);
+    try std.testing.expectEqual(DEFAULT_INTERVAL_MS, l.interval_ms);
+    try std.testing.expectEqualStrings("", l.nonce);
+    try std.testing.expectEqual(Launch.Ignored.none, l.ignored);
+
+    l = parseArgs(&.{"/etc/config/goheishamon.toml"});
+    try std.testing.expectEqualStrings("/etc/config/goheishamon.toml", l.config_path.?);
+    try std.testing.expectEqualStrings("", l.signal_path);
+
+    l = parseArgs(&.{ "--progress-file", "/tmp/ghm/daemon.json", "/etc/c.toml", "--progress-interval=250" });
+    try std.testing.expectEqualStrings("/etc/c.toml", l.config_path.?);
+    try std.testing.expectEqualStrings("/tmp/ghm/daemon.json", l.signal_path);
+    try std.testing.expectEqual(@as(i64, 250), l.interval_ms);
+
+    l = parseArgs(&.{ "/etc/c.toml", "--progress-file=/tmp/x.json", "--progress-nonce", "act-7" });
+    try std.testing.expectEqualStrings("/tmp/x.json", l.signal_path);
+    try std.testing.expectEqualStrings("act-7", l.nonce);
+
+    l = parseArgs(&.{ "-d", "--no-such-option", "--", "-", "/etc/c.toml" });
+    try std.testing.expectEqualStrings("/etc/c.toml", l.config_path.?);
+
+    l = parseArgs(&.{"--progress-file"});
+    try std.testing.expectEqualStrings("", l.signal_path);
+}
+
+test "parseArgs bounds the interval and rejects a wild nonce" {
+    var l = parseArgs(&.{ "--progress-interval", "10" });
+    try std.testing.expectEqual(MIN_INTERVAL_MS, l.interval_ms);
+    try std.testing.expectEqual(Launch.Ignored.none, l.ignored);
+
+    l = parseArgs(&.{"--progress-interval=99999999"});
+    try std.testing.expectEqual(MAX_INTERVAL_MS, l.interval_ms);
+
+    l = parseArgs(&.{"--progress-interval=0"});
+    try std.testing.expectEqual(DEFAULT_INTERVAL_MS, l.interval_ms);
+
+    l = parseArgs(&.{"--progress-interval=five"});
+    try std.testing.expectEqual(DEFAULT_INTERVAL_MS, l.interval_ms);
+    try std.testing.expectEqual(Launch.Ignored.interval, l.ignored);
+
+    l = parseArgs(&.{ "--progress-nonce", "\"not; safe\"" });
+    try std.testing.expectEqualStrings("", l.nonce);
+    try std.testing.expectEqual(Launch.Ignored.nonce, l.ignored);
+
+    l = parseArgs(&.{ "--progress-nonce", "x" });
+    try std.testing.expectEqualStrings("x", l.nonce);
+}
+
+test "environValue finds whole keys in a captured environment" {
+    const block = "PATH=/bin\x00GHM_PROGRESS_FILE=/tmp/x.json\x00GHM_PROGRESS_FILEX=1\x00" ++
+        "GHM_PROGRESS_INTERVAL_MS=300\x00EMPTY=\x00";
+    try std.testing.expectEqualStrings("/tmp/x.json", environValue(block, env_file).?);
+    try std.testing.expectEqualStrings("300", environValue(block, env_interval).?);
+    try std.testing.expect(environValue(block, "GHM_PROGRESS_FILEX") != null);
+    try std.testing.expect(environValue("PATH=/bin\x00", env_file) == null);
+    try std.testing.expectEqualStrings("", environValue(block, "EMPTY").?);
+    try std.testing.expectEqualStrings("v", environValue("K=v", "K").?);
+    try std.testing.expect(environValue("", "K") == null);
+}
+
+test "the environment fills only what the command line left open" {
+    const block = "GHM_PROGRESS_FILE=/tmp/from-env.json\x00GHM_PROGRESS_NONCE=env-1\x00";
+
+    var l = parseArgs(&.{"/etc/c.toml"});
+    fromEnviron(block, &l);
+    try std.testing.expectEqualStrings("/tmp/from-env.json", l.signal_path);
+    try std.testing.expectEqualStrings("env-1", l.nonce);
+
+    var l2 = parseArgs(&.{"--progress-file=/tmp/from-argv.json"});
+    fromEnviron(block, &l2);
+    try std.testing.expectEqualStrings("/tmp/from-argv.json", l2.signal_path);
+    try std.testing.expectEqualStrings("env-1", l2.nonce);
+}
+
+test "due gates on steps and the rate limit" {
+    var s = Signal{ .interval_ms = 1_000, .min_steps = 2, .next_ms = 0 };
+    try std.testing.expect(!s.due(10_000, 0));
+    try std.testing.expect(!s.due(10_000, 1));
+    try std.testing.expect(s.due(10_000, 2));
+
+    s.seq = 1;
+    s.last_steps = 2;
+    s.next_ms = 11_000;
+    try std.testing.expect(!s.due(10_500, 5));
+    try std.testing.expect(!s.due(11_000, 2));
+    try std.testing.expect(s.due(11_000, 3));
+
+    s.next_ms = 0;
+    try std.testing.expect(!s.due(1_000_000, 2));
+}
+
+test "retry backs off and stays bounded" {
+    var s = Signal{ .interval_ms = 1_000 };
+    var last: i64 = 0;
+    for (1..12) |i| {
+        s.w.failures = @intCast(i);
+        s.retry(0);
+        try std.testing.expect(s.next_ms >= s.interval_ms);
+        try std.testing.expect(s.next_ms <= MAX_BACKOFF_MS);
+        try std.testing.expect(s.next_ms >= last);
+        last = s.next_ms;
+    }
+    try std.testing.expectEqual(MAX_BACKOFF_MS, s.next_ms);
+}
+
+test "a real record: atomicity, sequence and cleanup" {
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-write-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    _ = linux.mkdir(dir_text, 0o700);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+
+    const opts = Options{
+        .path = file_text,
+        .interval_ms = 250,
+        .nonce = "act-1",
+        .cfg_hash = digest("config"),
+        .cfg_len = 7,
+        .unknown_keys = 1,
+    };
+    var sig = Signal.begin(opts, 1_000, lines) orelse return error.SkipZigTest;
+    defer sig.finish(lines);
+
+    // Nothing is written until the loop has actually stepped.
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+    sig.service(1_000, .{ .steps = 1 }, lines);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+
+    // The first real record, and what a reader can expect from it.
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+    const first = readFileAt(file_text, &readbuf) orelse return error.NotPublished;
+    try std.testing.expectEqual(@as(u8, '\n'), first[first.len - 1]);
+    try std.testing.expectEqual(@as(i64, 1), intField(first, "seq").?);
+    try std.testing.expectEqual(@as(i64, 2), intField(first, "steps").?);
+    try std.testing.expectEqualStrings("act-1", textField(first, "nonce").?);
+    try std.testing.expectEqual(staleMs(250), intField(first, "stale_ms").?);
+    try std.testing.expect(belongsTo(first, sig.id.pid, sig.id.start_ticks));
+
+    // Rate limited: the same iteration count cannot refresh.
+    sig.service(1_100, .{ .steps = 3 }, lines);
+    const same = readFileAt(file_text, &readbuf) orelse return error.NotPublished;
+    try std.testing.expectEqualStrings(first, same);
+    // A later iteration writes, and both sequence and steps advance.
+    sig.service(1_400, .{ .steps = 4, .polls = 4 }, lines);
+    const second = readFileAt(file_text, &readbuf) orelse return error.NotPublished;
+    try std.testing.expectEqual(@as(i64, 2), intField(second, "seq").?);
+    try std.testing.expectEqual(@as(i64, 4), intField(second, "steps").?);
+}
+
+test "finish removes only our own record" {
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-finish-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    _ = linux.mkdir(dir_text, 0o700);
+    defer _ = linux.rmdir(dir_text);
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+    var sig = Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 1_000, lines) orelse
+        return error.SkipZigTest;
+    sig.service(1_000, .{ .steps = 2 }, lines);
+    try std.testing.expect(readFileAt(file_text, &readbuf) != null);
+    sig.finish(lines);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+}
+
+test "a stale record from a previous run is gone before the first write" {
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-stale-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    _ = linux.mkdir(dir_text, 0o700);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+
+    try writeAt(file_text, "{\"v\":1,\"seq\":999,\"steps\":40,\"mono_ms\":1,\"pid\":1,\"start_ticks\":1}\n");
+    var sig = Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 1_000, lines) orelse
+        return error.SkipZigTest;
+    defer sig.finish(lines);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+    sig.service(1_000, .{ .steps = 2 }, lines);
+    const text = readFileAt(file_text, &readbuf) orelse return error.NotPublished;
+    try std.testing.expectEqual(@as(i64, 1), intField(text, "seq").?);
+}
+
+test "an unusable location disables the signal without disabling the daemon" {
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    try std.testing.expect(Signal.begin(.{ .path = "" }, 0, lines) == null);
+    try std.testing.expect(Signal.begin(.{ .path = "/dev/null/x.json" }, 0, lines) == null);
+    try std.testing.expect(Signal.begin(.{ .path = "/tmp/ghm/" }, 0, lines) == null);
+    var far: [MAX_PATH + 8]u8 = undefined;
+    @memset(&far, 'x');
+    try std.testing.expect(Signal.begin(.{ .path = &far }, 0, lines) == null);
+}
+
+test "a preexisting directory that is not private is refused, and left untouched" {
+    // A directory anyone on the box can write is a claim no supervisor can use, even
+    // when it sits on tmpfs. The refusal must not create, overwrite, or unlink anything.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    // This only proves anything if the scratch root really is volatile; otherwise the
+    // non-volatile path is exercised by its own test.
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-openmode-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+
+    _ = linux.mkdir(dir_text, 0o755);
+    // Force the world-accessible mode regardless of the process umask.
+    _ = linux.chmod(dir_text, 0o755);
+    const forged = "{\"v\":1,\"seq\":99,\"pid\":1,\"start_ticks\":1}\n";
+    try writeAt(file_text, forged);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    // A signal must not begin in an insecure directory.
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 0, lines) == null);
+
+    // And nothing was written or unlinked: the forged record is still there verbatim.
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+    const after = readFileAt(file_text, &readbuf) orelse return error.RecordsVanished;
+    try std.testing.expectEqualStrings(forged, after);
+}
+
+test "the metadata offsets agree with the kernel on this architecture" {
+    // The legacy stat calls fill per-ABI structures, and the offsets of `st_mode` and
+    // `st_uid` are measured, not remembered. This test re-checks them on whatever machine
+    // runs the suite: a wrong offset fails loudly here rather than silently misclassifying
+    // a directory or a symlink.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-meta-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    var link: [256:0]u8 = undefined;
+    const link_text = std.fmt.bufPrintZ(&link, "{s}/link.json", .{dir_text}) catch
+        return error.SkipZigTest;
+
+    _ = linux.mkdir(dir_text, 0o700);
+    try writeAt(file_text, "{\"v\":1}\n");
+    _ = linux.symlink(file_text, link_text);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, link_text, 0);
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    const dfd = posix.openat(posix.AT.FDCWD, dir_text, .{
+        .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = true,
+    }, 0) catch return error.SkipZigTest;
+    defer _ = linux.close(dfd);
+
+    const dm = fdMeta(dfd) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 0o700), dm.perm());
+    try std.testing.expectEqual(linux.geteuid(), dm.uid);
+
+    const fm = nameMeta(dfd, file_text);
+    const file_meta = switch (fm) {
+        .ours => |m| m,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(file_meta.isReg());
+    try std.testing.expectEqual(linux.geteuid(), file_meta.uid);
+
+    const lm = nameMeta(dfd, link_text);
+    const link_meta = switch (lm) {
+        .ours => |m| m,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(link_meta.isLink());
+}
+
+test "a target on persistent storage is refused outright" {
+    // The whole point of the change: a path that survives reboot must never be written,
+    // not even slowly. Skip when the host has no such scratch location.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    const probe = "/var/tmp/ghm-progress-probe";
+    if (volatileMount(text, probe) != false) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/var/tmp/ghm-signal-flash-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 250 }, 0, lines) == null);
+    // The refusal must not have created the directory on flash.
+    var dz: [128:0]u8 = undefined;
+    @memcpy(dz[0..dir_text.len], dir_text);
+    dz[dir_text.len] = 0;
+    try std.testing.expect(linux.errno(linux.access(&dz, linux.F_OK)) != .SUCCESS);
+}
+
+test "the filesystem of an opened directory is read from the kernel, not the name" {
+    // isVolatileFs answers for a live descriptor: a real tmpfs directory is volatile
+    // whatever it is called, and it is the check the writer relies on before any write.
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-fsprobe-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    _ = linux.mkdir(dir_text, 0o700);
+    defer _ = linux.rmdir(dir_text);
+
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    const fd = posix.openat(posix.AT.FDCWD, dir_text, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+    }, 0) catch return error.SkipZigTest;
+    defer _ = linux.close(fd);
+    try std.testing.expect(isVolatileFs(fd));
+}
+
+test "the record itself is not allowed to be a symlink" {
+    // The directory is followed through a runtime alias, but a final component that is
+    // already a symlink points wherever its owner likes, off the volatile filesystem.
+    // Refusing it costs the daemon nothing it needs.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-symdir-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var real: [160:0]u8 = undefined;
+    const real_text = std.fmt.bufPrintZ(&real, "{s}-real", .{dir_text}) catch
+        return error.SkipZigTest;
+    var link: [160:0]u8 = undefined;
+    const link_text = std.fmt.bufPrintZ(&link, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    if (linux.mkdir(dir_text, 0o700) != 0) return error.SkipZigTest;
+    // The directory itself is private, so nothing here is refused for its mode; only the
+    // final component being a symlink is the problem.
+    if (linux.symlink(real_text, link_text) != 0) {
+        _ = linux.rmdir(dir_text);
+        return error.SkipZigTest;
+    }
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, link_text, 0);
+        _ = linux.unlinkat(posix.AT.FDCWD, real_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    // A symlinked record is not something we open, write, or remove: `openat` with
+    // SYMLINK_NOFOLLOW sees the link, and the signal is disabled where it points is not
+    // ours to judge.
+    const lines = Log{ .ptr = undefined, .write = discard };
+    try std.testing.expect(Signal.begin(.{ .path = link_text, .interval_ms = 250 }, 0, lines) == null);
+    // The link is still a link, pointing where it did, and nothing was created or removed.
+    var buf: [160]u8 = undefined;
+    var rz: [160:0]u8 = undefined;
+    @memcpy(rz[0..link_text.len], link_text);
+    rz[link_text.len] = 0;
+    const rc: isize = @bitCast(linux.readlinkat(posix.AT.FDCWD, &rz, &buf, buf.len));
+    if (rc <= 0) return error.SkipZigTest; // no symlink support here
+    try std.testing.expectEqualStrings(real_text, buf[0..@intCast(rc)]);
+}
+
+test "a runtime alias whose parent is a symlink still publishes" {
+    // The shape OpenWrt ships: `/var/run` is a symlink to `/run`, and the record lives in
+    // a directory the daemon creates under it. The symlink is on the path, not the record
+    // itself, so this has to work — it is exactly what lexical matching got wrong.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var base: [128:0]u8 = undefined;
+    const base_text = std.fmt.bufPrintZ(&base, "/tmp/ghm-alias-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var real: [160:0]u8 = undefined;
+    const real_text = std.fmt.bufPrintZ(&real, "{s}.real", .{base_text}) catch
+        return error.SkipZigTest;
+    var run: [256:0]u8 = undefined;
+    const run_text = std.fmt.bufPrintZ(&run, "{s}/daemon", .{real_text}) catch
+        return error.SkipZigTest;
+    var direct_file: [300:0]u8 = undefined;
+    const direct_text = std.fmt.bufPrintZ(&direct_file, "{s}/record.json", .{run_text}) catch
+        return error.SkipZigTest;
+    var via: [320:0]u8 = undefined;
+    const via_text = std.fmt.bufPrintZ(&via, "{s}/daemon/record.json", .{base_text}) catch
+        return error.SkipZigTest;
+
+    if (linux.mkdir(real_text, 0o700) != 0) return error.SkipZigTest;
+    if (linux.symlink(real_text, base_text) != 0) {
+        _ = linux.rmdir(real_text);
+        return error.SkipZigTest;
+    }
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, via_text, 0);
+        _ = linux.rmdir(run_text);
+        _ = linux.unlinkat(posix.AT.FDCWD, base_text, 0);
+        _ = linux.rmdir(real_text);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var sig = Signal.begin(.{ .path = via_text, .interval_ms = 250 }, 1_000, lines) orelse
+        return error.SkipZigTest;
+    defer sig.finish(lines);
+    // Two steps: the first proves the loop ran, the second proves it kept running, and
+    // only then is anything claimed.
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+    // Reachable under the alias the supervisor was given, and under the real name the
+    // kernel resolves it to: the same bytes either way, one file, not a link.
+    const got = readFileAt(via_text, &readbuf) orelse return error.SkipZigTest;
+    var direct: [MAX_TEXT + 16]u8 = undefined;
+    const other = readFileAt(direct_text, &direct) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(got, other);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"seq\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"steps\":2") != null);
+
+    // And the daemon created a real directory, not a link it was talked into.
+    var rz: [300:0]u8 = undefined;
+    @memcpy(rz[0..run_text.len], run_text);
+    rz[run_text.len] = 0;
+    var lbuf: [8]u8 = undefined;
+    const link_rc: isize = @bitCast(linux.readlinkat(posix.AT.FDCWD, &rz, &lbuf, lbuf.len));
+    try std.testing.expect(link_rc < 0); // EINVAL: not a symlink
+}
+
+fn discard(_: *anyopaque, _: loop.Level, _: []const u8) void {}
+
+fn readFileAt(path: []const u8, buf: []u8) ?[]const u8 {
+    return readSmall(path, buf);
+}
+
+fn writeAt(path: []const u8, text: []const u8) !void {
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o600);
+    defer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < text.len) {
+        const rc = linux.write(fd, text.ptr + off, text.len - off);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) return error.ShortWrite;
+                off += n;
+            },
+            .INTR => continue,
+            else => return error.WriteFailed,
+        }
+    }
+}

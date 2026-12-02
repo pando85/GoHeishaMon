@@ -8,6 +8,7 @@ The tests in `run.py` are assertions over what those processes produced, so a
 green run means the pieces fit together the way the documentation says they do.
 """
 
+import ctypes
 import errno
 import os
 import shutil
@@ -27,6 +28,81 @@ PKI = os.path.join(REPO, "zig", "net")
 # must not read each other's broker log.
 SCRATCH = os.environ.get("GHM_IT_TMP") or os.path.join(
     tempfile.gettempdir(), "goheishamon-it-%d" % os.getpid())
+
+# The progress signal is runtime state: the daemon writes it only where `statfs` says
+# tmpfs or ramfs (see `openDir` in zig/src/progress.zig), and a CI runner's /tmp is
+# ext4. So record directories do not live under SCRATCH; they live here.
+TMPFS_MAGIC = 0x01021994
+RAMFS_MAGIC = 0x858458F6
+_VOLATILE_ROOT = None
+_VOLATILE_DECIDED = False
+
+
+def statfs_type(path):
+    """What the kernel calls the filesystem under `path`: 'tmpfs', 'ramfs', or the
+    hexadecimal magic as a string for anything else, None when statfs failed.
+
+    This is the same question the daemon asks before it agrees to write a progress
+    record, and it is not the same question as the longest matching entry in
+    /proc/mounts: an overlay, a bind mount or a 9p share answers differently."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(256)
+        rc = libc.statfs(os.fsencode(path), buf)
+    except (OSError, AttributeError, ValueError):
+        return None
+    if rc != 0:
+        return None
+    magic = ctypes.cast(buf, ctypes.POINTER(ctypes.c_long)).contents.value & 0xFFFFFFFF
+    return {TMPFS_MAGIC: "tmpfs", RAMFS_MAGIC: "ramfs"}.get(magic, "0x%08x" % magic)
+
+
+def volatile_root():
+    """A per-run directory on a volatile filesystem, 0700, or None if the host has
+    none. Chosen once: SCRATCH itself when it is tmpfs (a developer's box, so the
+    record is in the artefacts of a failing run), otherwise the first of $GHM_IT_SHM
+    and the usual runtime mounts that `statfs` really reports as tmpfs or ramfs."""
+    global _VOLATILE_ROOT, _VOLATILE_DECIDED
+    if _VOLATILE_DECIDED:
+        return _VOLATILE_ROOT
+    _VOLATILE_DECIDED = True
+    candidates = []
+    if os.environ.get("GHM_IT_SHM"):
+        candidates.append(os.environ["GHM_IT_SHM"])
+    candidates.append(SCRATCH)
+    candidates += ["/dev/shm", "/run", "/var/run", "/tmp"]
+    for base in candidates:
+        if statfs_type(base) not in ("tmpfs", "ramfs"):
+            continue
+        path = os.path.join(base, "goheishamon-it-signal-%d" % os.getpid())
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            os.chmod(path, 0o700)
+            probe = os.path.join(path, ".probe")
+            with open(probe, "w") as fh:
+                fh.write("x")
+            os.unlink(probe)
+        except OSError:
+            continue
+        _VOLATILE_ROOT = path
+        return path
+    return None
+
+
+def volatile_workdir(name):
+    """One scenario's directory under `volatile_root()` — empty, 0700, and on a
+    filesystem the progress signal is allowed to live on. Returns None when the host
+    offers no volatile filesystem at all."""
+    root = volatile_root()
+    if root is None:
+        return None
+    path = os.path.join(root, name)
+    shutil.rmtree(path, ignore_errors=True)
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError:
+        return None
+    return path
 
 # `goheishamon-zig` is built by `zig build`; the caller may point at another copy
 # (the mips binary under qemu) with --binary.
@@ -408,7 +484,11 @@ def workdir_for(name):
 
 
 def purge_scratch():
-    """Delete the scratch root. Called only after a clean run: the logs of a failing
-    scenario are the evidence, and the run prints where they are instead."""
+    """Delete the scratch root and the volatile tree beside it. Called only after a
+    clean run: the logs of a failing scenario are the evidence, and the run prints
+    where they are instead."""
     if SCRATCH.startswith(tempfile.gettempdir()) and os.path.isdir(SCRATCH):
         shutil.rmtree(SCRATCH, ignore_errors=True)
+    root = volatile_root()
+    if root and os.path.isdir(root):
+        shutil.rmtree(root, ignore_errors=True)

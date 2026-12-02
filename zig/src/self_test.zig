@@ -25,4 +25,5 @@ comptime {
     _ = @import("telemetry.zig");
     _ = @import("loop.zig");
     _ = @import("entropy.zig");
+    _ = @import("progress.zig");
 }

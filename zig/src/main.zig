@@ -22,6 +22,7 @@ const clock = protocol.clock;
 const config = protocol.config;
 const entropy = protocol.entropy;
 const loop = protocol.loop;
+const progress = protocol.progress;
 const serial_posix = protocol.serial_posix;
 const tls = secure.tls;
 
@@ -58,6 +59,10 @@ const State = struct {
     config_text: [MAX_CONFIG]u8 = undefined,
     config_len: usize = 0,
     log_level: Level = .info,
+    launch: progress.Launch = .{},
+    environ: [progress.ENVIRON_MAX]u8 = undefined,
+    environ_len: usize = 0,
+    signal: ?progress.Signal = null,
 };
 
 var state: State = .{};
@@ -66,7 +71,23 @@ var state: State = .{};
 var stopping = std.atomic.Value(bool).init(false);
 
 pub fn main(init: std.process.Init.Minimal) void {
-    const path = firstArgument(init.args) orelse default_config_path;
+    var it = init.args.iterate();
+    _ = it.next(); // argv[0]
+    var args_buf: [64][]const u8 = undefined;
+    var argc: usize = 0;
+    while (it.next()) |a| : (argc += 1) {
+        if (argc >= args_buf.len) break;
+        args_buf[argc] = a;
+    }
+    state.launch = progress.parseArgs(args_buf[0..argc]);
+    if (state.launch.signal_path.len == 0) {
+        // The flags are absent, so check the environment before giving up on the signal.
+        const n = readFile("/proc/self/environ", &state.environ) catch 0;
+        state.environ_len = n;
+        progress.fromEnviron(state.environ[0..n], &state.launch);
+    }
+
+    const path = state.launch.config_path orelse default_config_path;
     const n = readFile(path, &state.config_text) catch |err| {
         logAt(.err, "{s}: {s}", .{ path, @errorName(err) });
         exit(1);
@@ -153,11 +174,33 @@ fn run(path: []const u8) RunError!void {
         .sink = .{ .ptr = undefined, .write = writeLog },
     }, &state.d);
 
+    // The readiness signal only begins after every startup check has passed. Config,
+    // TLS credentials, the broker and the daemon itself are all wired; the next thing
+    // that happens is the first event-loop step. A bad configuration never reaches
+    // here, so a broken option cannot overwrite or delete a previous record.
+    if (state.launch.ignored != .none) {
+        logAt(.warn, "ignored progress option: {s}", .{@tagName(state.launch.ignored)});
+    }
+    if (state.launch.signal_path.len > 0) {
+        state.signal = progress.Signal.begin(.{
+            .path = state.launch.signal_path,
+            .interval_ms = state.launch.interval_ms,
+            .nonce = state.launch.nonce,
+            .cfg_hash = progress.digest(state.config_text[0..state.config_len]),
+            .cfg_len = state.config_len,
+            .unknown_keys = state.parsed.undecoded_len,
+        }, state.d.nowMs(), .{ .ptr = undefined, .write = writeLog });
+    }
+
     while (!stopping.load(.unordered)) {
         state.d.step();
+        if (state.signal) |*sig| {
+            sig.service(state.d.nowMs(), signalCounters(&state.d), .{ .ptr = undefined, .write = writeLog });
+        }
         waitFor(undefined, state.d.wake(state.d.nowMs()));
     }
 
+    if (state.signal) |*sig| sig.finish(.{ .ptr = undefined, .write = writeLog });
     state.d.requestStop();
     const spent = state.d.drain();
     logAt(.info, "stopped after {d}ms of flush", .{spent});
@@ -171,15 +214,19 @@ pub const RunError = error{
     NoCaFile,
 };
 
-/// The first argument that is not a flag. Go accepts no arguments at all, so any
-/// invocation the old daemon tolerated still starts the same service here.
-fn firstArgument(args: std.process.Args) ?[]const u8 {
-    var it = args.iterate();
-    _ = it.next(); // argv[0]
-    while (it.next()) |a| {
-        if (a.len > 0 and a[0] != '-') return a;
-    }
-    return null;
+/// The loop's own tallies, as the readiness signal reports them.
+fn signalCounters(d: *daemon.Daemon) progress.Counters {
+    const s = d.lp.stats;
+    return .{
+        .steps = s.iterations,
+        .last_step_ms = d.lp.last_now,
+        .up_ms = d.nowMs() -| d.boot_ms,
+        .polls = s.polls,
+        .sent = s.totalSent(),
+        .frames = s.data_frames + s.optional_frames,
+        .pump_online = d.lp.online,
+        .entropy_open = d.gate_was_ready,
+    };
 }
 
 /// The port as configured. Go's default is 1883; with TLS on and no port given,
