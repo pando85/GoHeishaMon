@@ -1075,9 +1075,11 @@ fn apiNetworkApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Req
     const st = e.stage(.network, fields, now);
     const action = st.action orelse return err(scratch, settingsStatus(st.reason), st.reason);
 
-    // The candidate is on disk and recorded before the device is touched, so a
-    // crash in the next few seconds still leaves something for boot-time
-    // reconciliation to restore.
+    // `stage()` has put the candidate and a verified rollback on disk and written
+    // the record before returning, so this dispatch is bracketed by durable state:
+    // a crash from here on leaves a record that reads "may already be live", and
+    // boot-time reconciliation restores it. The helper is not called until that
+    // record exists, and never called if it could not be written.
     const applied = rt.callHelper(action) == .ok;
     const done = e.finishApply(&st, rt.actor(), applied, now);
 

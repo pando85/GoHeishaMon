@@ -77,7 +77,15 @@ pub const Kind = enum {
 };
 
 pub const Phase = enum {
-    /// candidate written, nothing applied yet
+    /// Candidate written and the record durable. For a kind that does not gate
+    /// access (MQTT) this means "nothing applied yet". For a kind that does
+    /// gate (network) it means something weaker and has to be read that way:
+    /// **the apply has been dispatched, or is about to be, and its outcome has
+    /// not been recorded**. The manager persists this phase, then asks the
+    /// helper to change the device, then rewrites the record — so a crash in
+    /// the middle leaves a change that may already be live with nothing but
+    /// this phase saying so. Reconciliation must therefore treat it as open,
+    /// uncertain work and restore, never as work that never happened.
     staged,
     /// candidate live, confirmation window open
     applied,
@@ -282,22 +290,38 @@ pub fn confirmAllowed(
 pub const Reconcile = union(enum) {
     /// the record is final or the window is still open: leave it alone
     keep,
-    /// candidate was never applied: discard it, remember the interruption
+    /// a non-gating candidate was staged and never confirmed: discard it, and
+    /// remember the interruption. Only reachable for a kind whose change cannot
+    /// lock the operator out, where discarding an unconfirmed candidate is the
+    /// documented behaviour and the candidate being live is not a hazard.
     abort,
-    /// candidate is live and unconfirmed: restore the previous configuration
+    /// the configuration on the device is not one anybody confirmed: restore
+    /// the previous one. Covers an applied-but-unconfirmed candidate (timeout,
+    /// reboot) and an apply whose outcome was never reported.
     restore: struct { known_good: bool, reason: Outcome },
 };
 
 pub fn reconcile(rec: *const Record, now: u64, boot: []const u8) Reconcile {
     if (!rec.phase.isOpen()) return .keep;
-    if (rec.phase == .staged) return .abort;
+    // A staged record for a gating kind is not evidence that nothing happened:
+    // `stage()` writes it *before* the helper is asked to touch the device, so
+    // this is precisely the state a crash between dispatch and report leaves
+    // behind. Discarding it would keep an unconfirmed change live forever with
+    // no record tracking it, which is the failure this whole machine exists to
+    // prevent. Such a record is therefore resolved like an overdue window.
+    const gated_staged = rec.phase == .staged and rec.kind.gatesAccess();
+    if (rec.phase == .staged and !gated_staged) return .abort;
     const rebooted = boot.len > 0 and rec.boot_len > 0 and !std.mem.eql(u8, rec.bootText(), boot);
     const monotonic_reset = rec.boot_len == 0 and now < rec.created_ms;
     if (rebooted or monotonic_reset) return .{ .restore = .{
         .known_good = rec.previous_known_good,
         .reason = .reboot,
     } };
-    if (now >= rec.deadline_ms) return .{ .restore = .{
+    // A gated kind's staged record opens no window and so has no deadline to
+    // wait for: it is overdue the moment it is seen. `finishApply` is what
+    // turns it into a window, and the single-threaded serve loop means no tick
+    // can observe the record while the apply it describes is still in flight.
+    if (gated_staged or now >= rec.deadline_ms) return .{ .restore = .{
         .known_good = rec.previous_known_good,
         .reason = .timeout,
     } };
@@ -604,11 +628,77 @@ test "window closes on the monotonic deadline and on a reboot" {
         .restore => |x| try std.testing.expect(x.known_good),
         else => return error.TestUnexpectedResult,
     }
-    // A staged record was never applied: nothing to restore, just discard.
+    // A staged record for a kind that gates access is an apply whose outcome was
+    // never reported, not a change that never happened: it restores.
     r.phase = .staged;
-    try std.testing.expect(reconcile(&r, 500_000, "boot-1") == .abort);
+    switch (reconcile(&r, 500_000, "boot-1")) {
+        .restore => |x| try std.testing.expectEqual(Outcome.timeout, x.reason),
+        else => return error.TestUnexpectedResult,
+    }
+    // ... and after a reboot it says so, because the boot stamp differs.
+    switch (reconcile(&r, 5, "boot-2")) {
+        .restore => |x| try std.testing.expectEqual(Outcome.reboot, x.reason),
+        else => return error.TestUnexpectedResult,
+    }
     r.phase = .committed;
     try std.testing.expect(reconcile(&r, 500_000, "boot-2") == .keep);
+}
+
+// The crash window itself: `stage()` persists the record, the caller dispatches
+// the helper, and the process dies before `finishApply` can write what happened.
+// The shapes that state can take are checked here so the recovery rule is pinned
+// at the record level, independently of the engine's file handling.
+test "a staged network record is open, uncertain work and is never discarded" {
+    var r = Record{};
+    @memcpy(r.id[0..32], "aabbccddeeff00112233445566778899");
+    r.id_len = 32;
+    r.kind = .network;
+    r.phase = .staged;
+    r.created_ms = 100_000;
+    setBoot(&r, "boot-1");
+    // No window was opened, so there is no deadline: the record must still be
+    // recognised as work that has to be resolved, not left open forever.
+    try std.testing.expect(r.phase.isOpen());
+    try std.testing.expectEqual(@as(u64, 0), r.deadline_ms);
+    switch (reconcile(&r, 100_001, "boot-1")) {
+        .restore => |x| {
+            try std.testing.expectEqual(Outcome.timeout, x.reason);
+            // Nothing has confirmed this candidate, and a record staged by an
+            // older build may not carry a previous digest at all: the caller
+            // has to be told which of the two it is restoring to.
+            try std.testing.expect(!x.known_good);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    r.previous_known_good = true;
+    switch (reconcile(&r, 100_001, "boot-1")) {
+        .restore => |x| try std.testing.expect(x.known_good),
+        else => return error.TestUnexpectedResult,
+    }
+    // Same boot id, but the boot id changed under it: still a reboot.
+    switch (reconcile(&r, 1, "boot-9")) {
+        .restore => |x| try std.testing.expectEqual(Outcome.reboot, x.reason),
+        else => return error.TestUnexpectedResult,
+    }
+    // A final phase is final: reconciliation stops touching it.
+    r.phase = .restored;
+    try std.testing.expect(reconcile(&r, 9_999_999, "boot-1") == .keep);
+}
+
+test "a staged mqtt record still aborts: it cannot lock anyone out" {
+    var r = Record{};
+    @memcpy(r.id[0..32], "aabbccddeeff00112233445566778899");
+    r.id_len = 32;
+    r.kind = .mqtt;
+    r.phase = .staged;
+    r.created_ms = 100_000;
+    setBoot(&r, "boot-1");
+    try std.testing.expect(!r.kind.gatesAccess());
+    // MQTT keeps its documented behaviour: an unconfirmed staged candidate is
+    // discarded, not restored, because restoring an unreachable broker must
+    // never be what reconfigures a device.
+    try std.testing.expect(reconcile(&r, 100_001, "boot-1") == .abort);
+    try std.testing.expect(reconcile(&r, 1, "boot-2") == .abort);
 }
 
 test "reboot detection without a boot identifier falls back to monotonic order" {
