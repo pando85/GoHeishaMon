@@ -7,6 +7,7 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | File | Runs on | Touches secrets |
 | --- | --- | --- |
 | `build-release-bundle.sh` | host or CI | no |
+| `generate-changelog.sh` | host or CI | no |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
 | `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
 
@@ -31,16 +32,46 @@ open; promoting to stable/Latest is a separate gated dispatch (`allow_stable=tru
 build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Release -> device fetches
 ```
 
+### Automatic tagging and changelog
+
+`.github/workflows/auto-tag.yml` (manual dispatch, input `version`, optional `since`)
+automates release preparation:
+
+1. `generate-changelog.sh --version <ver>` builds a `## <ver>` section from the non-merge
+   commits since the last tag (conventional-commit prefixes stripped, matching `CHANGELOG.md`).
+2. The section is prepended to `CHANGELOG.md`, and `docs/releases/v<ver>.md` is written as the
+   GitHub Release body. Both are committed to `main` by `github-actions[bot]`.
+3. An annotated `v<ver>` tag is created and pushed.
+4. Because a tag pushed with `GITHUB_TOKEN` does **not** fire `auto-release.yml`'s `on:push:tags`
+   (GitHub blocks recursive workflow triggers), auto-tag **explicitly dispatches** auto-release
+   with the derived counter (`maj*1e6 + min*1e4 + pat*100`), `channel=stable`, `prerelease=true`,
+   `allow_stable=false`, and `notes_file=docs/releases/v<ver>.md`.
+
+```sh
+gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-rc2
+```
+
 ### Provisioning the CI signing secret (owner)
 
 The secret must be the same Ed25519 key whose public half is `manager/trust/release-signing.pub`
 (`ghm-release-2026-a`); otherwise CI signing fails the anchor check and publishes nothing.
-Pipe it straight from the pass store into the repository secret — it is never written to a
-file or logged:
+
+The pass entry is a **passphrase-protected OpenSSH key**: line 1 is the passphrase, the
+remaining lines are the encrypted key. `sign-release-ci.sh` accepts only an unencrypted PEM,
+a 64-character hex seed, or a 44-character base64 seed — **not** the encrypted entry. Decrypt
+to the raw 32-byte seed and pipe its hex straight into the secret; the seed is never written
+to a file or printed to the terminal:
 
 ```sh
-pass show iot/panasonic_cz-taw1b/goheishamon-release-signing \
-  | gh secret set GHM_RELEASE_SIGNING_KEY -R pando85/GoHeishaMon
+pass show iot/panasonic_cz-taw1b/goheishamon-release-signing | python3 -c '
+import sys
+from cryptography.hazmat.primitives.serialization import (
+    load_ssh_private_key, Encoding, PrivateFormat, NoEncryption)
+raw = sys.stdin.buffer.read()
+passphrase, _, block = raw.partition(b"\n")
+key = load_ssh_private_key(block, password=passphrase.strip())
+sys.stdout.write(key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex())
+' | gh secret set GHM_RELEASE_SIGNING_KEY -R pando85/GoHeishaMon
 ```
 
 ### 1. Build the bundle
