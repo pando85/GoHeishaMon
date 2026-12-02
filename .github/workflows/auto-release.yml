@@ -133,9 +133,9 @@ jobs:
           sudo apt-get install -y -qq software-properties-common
           sudo add-apt-repository -y universe
           sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck upx qemu-user-static
+          sudo apt-get install -y -qq shellcheck upx qemu-user-static python3-cryptography
           qemu-mips-static --version
-          python3 -c "import cryptography" 2>/dev/null || pip install --quiet cryptography
+          python3 -c "import cryptography; print('cryptography', cryptography.__version__)"
 
       - name: Lint release scripts
         run: |
