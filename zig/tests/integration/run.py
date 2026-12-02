@@ -691,7 +691,15 @@ def _signal_config(wd, port, name="good"):
 def scenario_progress(report, binary, runner):
     slow = 4.0 if runner else 1.0
     wd = H.workdir_for("progress")
-    sig_dir = os.path.join(wd, "sig")
+    # The record cannot live in `wd`: SCRATCH is wherever CI put it (a runner's /tmp is
+    # ext4) and the daemon refuses to write a record to anything but tmpfs or ramfs.
+    # Logs stay in `wd` so they are in the job's artefacts; the signal gets a volatile home.
+    rt = H.volatile_workdir("progress")
+    if rt is None:
+        _record(report, "signal", "a volatile home for the record", False,
+                "statfs found no tmpfs or ramfs; SCRATCH=%s" % H.SCRATCH)
+        return
+    sig_dir = os.path.join(rt, "sig")
     record = os.path.join(sig_dir, "record.json")
     port = H.free_port()
     cfg = _signal_config(wd, port)
@@ -849,11 +857,12 @@ def scenario_progress(report, binary, runner):
               sorted(os.listdir(sig_dir)) == ["record.json"], str(os.listdir(sig_dir)))
 
         # --- a stop must not leave a claim behind ---------------------------
-        # These paths live in a private 0700 directory, exactly as the contract requires.
-        # The scenario's own workdir is 0755 (mosquitto reads configs from it), and the
-        # daemon now refuses a world-accessible record directory, so the record cannot go
-        # there. A supervisor precreating /run/ghm with mode 0700 is the supported shape.
-        priv_dir = os.path.join(wd, "priv")
+        # The signal's directories live under a volatile 0700 root, exactly as the
+        # contract requires. The scenario's own workdir is 0755 (mosquitto reads configs
+        # from it), and the daemon now refuses a world-accessible record directory, so
+        # the record cannot go there. A supervisor precreating /run/ghm with mode 0700
+        # is the supported shape.
+        priv_dir = os.path.join(rt, "priv")
         os.makedirs(priv_dir, exist_ok=True)
         os.chmod(priv_dir, 0o700)
         stale_path = os.path.join(priv_dir, "forged.json")
@@ -1040,16 +1049,16 @@ def scenario_progress(report, binary, runner):
 
         # --- a private runtime path on tmpfs works, and is proven volatile -----
         # The `configured` run above already writes into a daemon-created 0700 dir under
-        # SCRATCH; assert here that SCRATCH really is volatile, so that positive case means
-        # what it says (fstatfs, not the name).
-        check("the scratch runtime path is volatile",
-              _mount_type(H.SCRATCH) in ("tmpfs", "ramfs"),
-              "mount=%s" % _mount_type(H.SCRATCH))
+        # the volatile root; assert here that the record directory really is volatile,
+        # so that positive case means what it says (fstatfs, not the name).
+        check("the signal's runtime path is volatile",
+              H.statfs_type(sig_dir) in ("tmpfs", "ramfs"),
+              "mount=%s" % H.statfs_type(sig_dir))
 
         # --- a world-accessible existing directory is refused, untouched -------
         # A record directory anyone can write is a claim no supervisor can use. The daemon
         # must refuse it and must not overwrite or remove a preexisting file there.
-        open_dir = os.path.join(H.SCRATCH, "insecure-%d" % os.getpid())
+        open_dir = os.path.join(rt, "insecure-%d" % os.getpid())
         os.makedirs(open_dir, exist_ok=True)
         os.chmod(open_dir, 0o755)
         held = os.path.join(open_dir, "record.json")
@@ -1079,7 +1088,7 @@ def scenario_progress(report, binary, runner):
         # Renaming over a link would replace the link (never write through it), but the
         # honest answer is that a path we did not create is not ours to claim: no record,
         # no unlink, and nothing appears where the link points.
-        link_dir = os.path.join(H.SCRATCH, "symlink-%d" % os.getpid())
+        link_dir = os.path.join(rt, "symlink-%d" % os.getpid())
         os.makedirs(link_dir, exist_ok=True)
         os.chmod(link_dir, 0o700)
         target = os.path.join(link_dir, "target.txt")
@@ -1221,6 +1230,9 @@ def main():
     report.summary()
     if report.failures:
         print("  logs: %s" % H.SCRATCH)
+        root = H.volatile_root()
+        if root and root != H.SCRATCH:
+            print("  signal: %s" % root)
     elif not args.keep:
         H.purge_scratch()
     return 1 if report.failures else 0
