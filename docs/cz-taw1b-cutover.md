@@ -61,6 +61,13 @@ validated rollback file and retries a failed restore rather than closing the
 transaction. It does not yet produce a baseline or prove that a saved baseline
 matches live settings. First provisioning remains a separate cutover gate.
 
+The local integration at `bc7804a` passed all ten factory checks in a clean
+checkout, including byte-for-byte reproduction, and all 686 recovery script
+checks. Its SquashFS was 4,894,720 bytes (75 nominal blocks), SHA-256
+`2603d10b83719eff4d09a5d0cf9094c29e70e417d940e7a3c987675bd9cf2a80`.
+This baseline does not include exact-candidate OTA probation and is not an
+image to flash.
+
 ## 3. Authorization and production window
 
 Before requesting approval, prepare an owner-controlled encrypted backup and verify that
