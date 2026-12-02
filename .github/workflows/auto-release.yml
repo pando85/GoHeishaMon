@@ -251,12 +251,27 @@ jobs:
           # shellcheck disable=SC2086
           sha256sum "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt > SHA256SUMS
           flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
+          # Release body: prefer the generated notes file (auto-tag), else a summary.
+          if [ -n "${REL_NOTES_FILE:-}" ] && [ -f "$GITHUB_WORKSPACE/$REL_NOTES_FILE" ]; then
+            set -- --notes-file "$GITHUB_WORKSPACE/$REL_NOTES_FILE"
+          else
+            set -- --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
+          fi
           # shellcheck disable=SC2086
-          gh release create "v$REL_VERSION" \
-            "$artifact" "$manifest" "$signature" $extra \
-            SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
-            --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES" \
-            $flags
+          if gh release view "v$REL_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Idempotent re-run: refresh assets and notes on the existing release.
+            gh release upload "v$REL_VERSION" \
+              "$artifact" "$manifest" "$signature" $extra \
+              SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
+              --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "v$REL_VERSION" --repo "$GITHUB_REPOSITORY" \
+              --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" "$@" $flags
+          else
+            gh release create "v$REL_VERSION" \
+              "$artifact" "$manifest" "$signature" $extra \
+              SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
+              "$@" $flags
+          fi
           echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE)"
