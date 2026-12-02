@@ -184,8 +184,21 @@ manager does not prevent physical recovery.
 
 ```sh
 factory/build.sh                    # build into /tmp/opencode/factory-out
-factory/qualify.sh                  # run all qualification checks
+factory/qualify.sh                  # all checks, including the negative suite
+FACTORY_NEG=0 factory/qualify.sh    # skip the mutation suite (16 extra check runs)
+
+# the boot-path check on its own, against an unpacked image
+QSCRATCH=/tmp/opencode/factory-qualify REPO=$PWD OUT=/tmp/opencode/factory-out \
+	sh factory/checks/090-boot-wiring.sh
+
+# and proof that it fails when the guarantees are broken
+FACTORY_NEG_ROOT=/tmp/opencode/factory-qualify/rootfs \
+	sh factory/checks-negative/boot-wiring-mutations.sh
 ```
+
+`checks/090` needs `qemu-mips-static` (or `$QEMU_MIPS`) to run the staged launcher
+under the image's own shell; it is the only check that executes MIPS code. The
+negative suite needs write access to its scratch copy and nothing else.
 
 The build requires:
 - Zig 0.16.0 (pinned)
