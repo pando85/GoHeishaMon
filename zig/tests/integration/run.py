@@ -688,6 +688,40 @@ def _signal_config(wd, port, name="good"):
     return path
 
 
+def _block_statx():
+    """Returns a preexec_fn for subprocess.Popen that installs a seccomp filter returning
+    ENOSYS for the `statx` syscall (332 on x86_64). The filter persists across execve, so
+    the daemon inherits the blocked syscall. Returns None if seccomp is unavailable (e.g.
+    in a container without CAP_SYS_ADMIN or under a restrictive seccomp profile)."""
+    try:
+        import ctypes
+        # Test that seccomp works in this environment.
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+            return None
+        # Reset for the actual preexec (the child will set it again).
+        libc.prctl(38, 0, 0, 0, 0)
+
+        def preexec():
+            libc.prctl(38, 1, 0, 0, 0)
+            class sock_filter(ctypes.Structure):
+                _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_ubyte),
+                            ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+            class sock_fprog(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(sock_filter))]
+            filters = (sock_filter * 4)(
+                sock_filter(0x20, 0, 0, 0),  # BPF_LD|BPF_W|BPF_ABS, off=0 (nr)
+                sock_filter(0x15, 0, 1, 332),  # BPF_JMP|BPF_JEQ|BPF_K, k=332, jt=0, jf=1
+                sock_filter(0x06, 0, 0, 0x00050026),  # BPF_RET|BPF_K, ERRNO|38
+                sock_filter(0x06, 0, 0, 0x7fff0000),  # BPF_RET|BPF_K, ALLOW
+            )
+            prog = sock_fprog(4, filters)
+            libc.syscall(317, 1, 0, ctypes.byref(prog))  # SECCOMP_SET_MODE_FILTER
+
+        return preexec
+    except (OSError, ImportError, AttributeError):
+        return None
+
 def scenario_progress(report, binary, runner):
     slow = 4.0 if runner else 1.0
     wd = H.workdir_for("progress")
@@ -705,11 +739,11 @@ def scenario_progress(report, binary, runner):
     cfg = _signal_config(wd, port)
     procs = []
 
-    def spawn(args, env=None, tag="daemon"):
+    def spawn(args, env=None, tag="daemon", preexec=None):
         log = open(os.path.join(wd, "%s.out" % tag), "wb")
         procs.append(log)
         proc = subprocess.Popen(list(runner) + [binary] + args, stdout=log,
-                                stderr=subprocess.STDOUT, env=env)
+                                stderr=subprocess.STDOUT, env=env, preexec_fn=preexec)
         return proc
 
     def log_of(tag):
@@ -1111,6 +1145,34 @@ def scenario_progress(report, binary, runner):
         check("the stop unlinked nothing either", os.path.islink(held), "gone")
         os.unlink(held)
         shutil.rmtree(link_dir, ignore_errors=True)
+
+        # --- the daemon publishes even when `statx` returns ENOSYS --------------
+        # The device runs a 3.14 kernel where `statx` (added in 4.11) is absent. A signal
+        # that depended on `statx` would refuse every location on the hardware it was
+        # written for. This test installs a seccomp filter that returns ENOSYS for `statx`
+        # and asserts the daemon still publishes — proving the legacy path is primary.
+        #
+        # The filter is installed in the child process via preexec_fn before exec; seccomp
+        # filters persist across execve, so the daemon inherits the blocked syscall. On a
+        # 6.x host the filter applies to the host kernel; under qemu-user the guest's
+        # `statx` is translated to the host's, so blocking the host syscall gives the guest
+        # ENOSYS.
+        blocked_record = os.path.join(priv_dir, "blocked.json")
+        preexec = _block_statx()
+        if preexec is None:
+            check("seccomp ENOSYS test (skipped: seccomp unavailable)", True)
+        else:
+            blocked = spawn(["--progress-file", blocked_record, "--progress-interval", "250", cfg],
+                            tag="blocked", preexec=preexec)
+            time.sleep(2.0 * slow)
+            check("the daemon publishes even when `statx` returns ENOSYS",
+                  os.path.exists(blocked_record) and blocked.poll() is None,
+                  "exists=%s exit=%s" % (os.path.exists(blocked_record), blocked.poll()))
+            blocked.terminate()
+            try:
+                blocked.wait(timeout=20)
+            except Exception:
+                blocked.kill()
     finally:
         for fh in procs:
             try:

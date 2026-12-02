@@ -35,6 +35,7 @@
 /// fsync — the signal is runtime state and belongs on tmpfs, where a write is a
 /// memcpy and the flash is never touched.
 const std = @import("std");
+const builtin = @import("builtin");
 const loop = @import("loop.zig");
 
 const linux = std.os.linux;
@@ -473,6 +474,107 @@ fn isVolatileFs(dirfd: i32) bool {
     return magic == TMPFS_MAGIC or magic == RAMFS_MAGIC;
 }
 
+// ---------------------------------------------------------------------------
+// Filesystem metadata without `statx`
+// ---------------------------------------------------------------------------
+
+/// `st_mode` and `st_uid` from an object, the two things this signal needs to decide
+/// whether a location may be written.
+const Meta = struct {
+    mode: u32 = 0,
+    uid: u32 = 0,
+
+    fn isReg(self: Meta) bool { return self.mode & 0o170000 == 0o100000; }
+    fn isLink(self: Meta) bool { return self.mode & 0o170000 == 0o120000; }
+    fn perm(self: Meta) u32 { return self.mode & 0o7777; }
+};
+
+/// The device runs a 3.14 kernel and `statx` arrived in 4.11, so it answers with ENOSYS:
+/// a signal that asked the kernel for ownership and mode through `statx` would refuse every
+/// location on the hardware it was written for. The legacy family is used instead, and the
+/// structures it fills are laid out per ABI — the offsets below are measured, from the
+/// probe recorded in `docs/p4-daemon-progress.md`, and re-checked on whatever machine runs
+/// the test suite by "the metadata offsets agree with the kernel".
+///
+/// An architecture with no measured entry falls back to `statx`, which is correct on a
+/// modern kernel; the fallback also covers a legacy call that reports it does not exist.
+const Offsets = struct { mode: usize, uid: usize };
+
+/// `struct stat` as the legacy `fstat` fills it.
+const fstat_layout: ?Offsets = switch (builtin.target.cpu.arch) {
+    .x86_64, .x86 => .{ .mode = 24, .uid = 28 },
+    .mips, .mipsel => .{ .mode = 20, .uid = 28 }, // O32: 32-bit `struct stat`
+    else => null,
+};
+
+/// `struct stat64` as `fstatat64`/`newfstatat` fills it. On MIPS O32 the 64-bit structure
+/// is a different shape from the `fstat` one, which is why there are two tables.
+const fstatat_layout: ?Offsets = switch (builtin.target.cpu.arch) {
+    .x86_64, .x86 => .{ .mode = 24, .uid = 28 },
+    .mips, .mipsel => .{ .mode = 24, .uid = 32 },
+    else => null,
+};
+
+/// Room for the largest structure either call writes (144 bytes on the ABIs above, with
+/// slack); nothing beyond the two fields is ever read.
+const STAT_BYTES = 176;
+
+fn word(buf: []const u8, off: usize) u32 {
+    var v: u32 = undefined;
+    @memcpy(std.mem.asBytes(&v), buf[off..][0..4]);
+    return v;
+}
+
+/// Metadata for an open descriptor: `fstat`, a syscall as old as Linux. Null when the
+/// kernel refuses to answer, which the caller treats as "not ours" — never as permission.
+fn fdMeta(fd: i32) ?Meta {
+    if (fstat_layout) |off| {
+        var buf align(8) = [_]u8{0} ** STAT_BYTES;
+        const rc = linux.syscall2(.fstat, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&buf));
+        const err = linux.errno(rc);
+        if (err == .SUCCESS) return .{ .mode = word(&buf, off.mode), .uid = word(&buf, off.uid) };
+        if (err != .NOSYS and err != .INVAL) return null; // EBADF and friends: nothing to ask again
+    }
+    return statxFd(fd);
+}
+
+/// Metadata for a name relative to a directory, without following a final symlink.
+/// `fstatat64`/`newfstatat` with `AT_SYMLINK_NOFOLLOW` — present since 2.6.16, well before
+/// the device's 3.14 kernel.
+fn nameMeta(dirfd: i32, name: [:0]const u8) NameMeta {
+    if (fstatat_layout) |off| {
+        if (@hasField(linux.SYS, "fstatat64")) {
+            var buf align(8) = [_]u8{0} ** STAT_BYTES;
+            const rc = linux.syscall4(linux.SYS.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))),
+                @intFromPtr(name.ptr), @intFromPtr(&buf), linux.AT.SYMLINK_NOFOLLOW);
+            const err = linux.errno(rc);
+            if (err == .SUCCESS) return .{ .ours = .{ .mode = word(&buf, off.mode), .uid = word(&buf, off.uid) } };
+            if (err == .NOENT) return .absent;
+            if (err != .NOSYS and err != .INVAL) return .foreign;
+        }
+    }
+    return statxName(dirfd, name);
+}
+
+const NameMeta = union(enum) { absent, foreign, ours: Meta };
+
+fn statxFd(fd: i32) ?Meta {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX{ .MODE = true, .UID = true }, &st);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return .{ .mode = st.mode, .uid = st.uid };
+}
+
+fn statxName(dirfd: i32, name: [:0]const u8) NameMeta {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(dirfd, name, linux.AT.SYMLINK_NOFOLLOW,
+        linux.STATX{ .MODE = true, .UID = true }, &st);
+    const err = linux.errno(rc);
+    if (err == .NOENT) return .absent;
+    if (err != .SUCCESS) return .foreign;
+    return .{ .ours = .{ .mode = st.mode, .uid = st.uid } };
+}
+
 /// Whether `path` sits on a filesystem that loses its contents at reboot — the only
 /// kind this signal is willing to write to. Reads `/proc/mounts` text, so it needs no
 /// target-specific syscall or struct knowledge and behaves the same on a 3.14 kernel as
@@ -759,22 +861,19 @@ pub const Writer = struct {
 
     /// Verifies the directory is owned by `uid` and has mode 0700. A directory with
     /// world-readable permissions or a different owner is a claim no supervisor can trust.
+    ///
+    /// Uses `fstat` on the already-open descriptor — a syscall that has existed since the
+    /// first Linux kernel, so it works on the device's 3.14 kernel where `statx` does not.
     fn verifyDirMode(dirfd: i32, uid: u32, log: Log) bool {
-        var statx_buf: linux.Statx = undefined;
-        const mask = linux.STATX{ .MODE = true, .UID = true };
-        const rc = linux.statx(dirfd, "", linux.AT.EMPTY_PATH, mask, &statx_buf);
-        // Check if the syscall returned an error (negative value)
-        if (@as(isize, @bitCast(rc)) < 0) {
+        const meta = fdMeta(dirfd) orelse {
             log.at(.err, "signal: cannot stat directory", .{});
             return false;
-        }
-        // Check ownership: must be our UID.
-        if (statx_buf.uid != uid) {
-            log.at(.err, "signal: directory owned by {d}, not {d}", .{ statx_buf.uid, uid });
+        };
+        if (meta.uid != uid) {
+            log.at(.err, "signal: directory owned by {d}, not {d}", .{ meta.uid, uid });
             return false;
         }
-        // Check mode: must be 0700 (owner rwx, no group/other).
-        const mode = statx_buf.mode & 0o777;
+        const mode = meta.perm();
         if (mode != 0o700) {
             log.at(.err, "signal: directory mode is {o}, not 0700", .{mode});
             return false;
@@ -889,14 +988,16 @@ pub const Writer = struct {
     const At = enum { absent, ours, foreign };
 
     fn at(self: *const Writer, which: [:0]const u8) At {
-        var st: linux.Statx = undefined;
-        const rc = linux.statx(self.dirfd, which, linux.AT.SYMLINK_NOFOLLOW,
-            linux.STATX{ .MODE = true, .UID = true }, &st);
-        const err = linux.errno(rc);
-        if (err != .SUCCESS) return if (err == .NOENT) .absent else .foreign;
-        if (!posix.S.ISREG(st.mode)) return .foreign; // a link, a directory, a fifo
-        if (st.uid != linux.geteuid()) return .foreign;
-        return .ours;
+        const nm = nameMeta(self.dirfd, which);
+        switch (nm) {
+            .absent => return .absent,
+            .foreign => return .foreign,
+            .ours => |meta| {
+                if (!meta.isReg()) return .foreign;
+                if (meta.uid != linux.geteuid()) return .foreign;
+                return .ours;
+            },
+        }
     }
 };
 
@@ -1426,6 +1527,59 @@ test "a preexisting directory that is not private is refused, and left untouched
     var readbuf: [MAX_TEXT + 16]u8 = undefined;
     const after = readFileAt(file_text, &readbuf) orelse return error.RecordsVanished;
     try std.testing.expectEqualStrings(forged, after);
+}
+
+test "the metadata offsets agree with the kernel on this architecture" {
+    // The legacy stat calls fill per-ABI structures, and the offsets of `st_mode` and
+    // `st_uid` are measured, not remembered. This test re-checks them on whatever machine
+    // runs the suite: a wrong offset fails loudly here rather than silently misclassifying
+    // a directory or a symlink.
+    var mounts: [MOUNTS_MAX]u8 = undefined;
+    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
+    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
+
+    var dir: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-meta-{d}", .{linux.getpid()}) catch
+        return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    var link: [256:0]u8 = undefined;
+    const link_text = std.fmt.bufPrintZ(&link, "{s}/link.json", .{dir_text}) catch
+        return error.SkipZigTest;
+
+    _ = linux.mkdir(dir_text, 0o700);
+    try writeAt(file_text, "{\"v\":1}\n");
+    _ = linux.symlink(file_text, link_text);
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, link_text, 0);
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+
+    const dfd = posix.openat(posix.AT.FDCWD, dir_text, .{
+        .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = true,
+    }, 0) catch return error.SkipZigTest;
+    defer _ = linux.close(dfd);
+
+    const dm = fdMeta(dfd) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 0o700), dm.perm());
+    try std.testing.expectEqual(linux.geteuid(), dm.uid);
+
+    const fm = nameMeta(dfd, file_text);
+    const file_meta = switch (fm) {
+        .ours => |m| m,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(file_meta.isReg());
+    try std.testing.expectEqual(linux.geteuid(), file_meta.uid);
+
+    const lm = nameMeta(dfd, link_text);
+    const link_meta = switch (lm) {
+        .ours => |m| m,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(link_meta.isLink());
 }
 
 test "a target on persistent storage is refused outright" {

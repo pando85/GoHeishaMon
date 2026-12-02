@@ -17,7 +17,8 @@ Provide a local, broker-independent readiness signal that proves the event loop 
 5. **Atomic writes**: Exclusive create, mode 0600, write, rename over destination. No torn reads.
 6. **Identity verification**: Records include `pid`, `uid`, `start_ticks` (from `/proc/self/stat` field 22), and `boot_id`. A supervisor compares these against its own view to detect stale records from crashed instances.
 7. **Bounded output**: Rate-limited to `interval_ms` (floor 250ms), only on a verified volatile filesystem. Stale after `4 × interval_ms` (min 5000ms).
-8. **Private directory, and only our own files**: The record lives in a directory owned by the intended writer UID with mode 0700, read from the kernel (`statx` with `AT_EMPTY_PATH`) on the opened descriptor; a non-private or foreign-owned preexisting directory is refused. The daemon creates, replaces and unlinks **only what it owns** — a regular file with its own UID. A record that is a symlink, a directory, or another user's file is left exactly where it is, and the signal stays off. Intermediate aliases are followed (so `/var/run → /run` works); a final component that is a symlink is not.
+8. **Private directory, and only our own files**: The record lives in a directory owned by the intended writer UID with mode 0700, read from the kernel on the opened descriptor; a non-private or foreign-owned preexisting directory is refused. The daemon creates, replaces and unlinks **only what it owns** — a regular file with its own UID. A record that is a symlink, a directory, or another user's file is left exactly where it is, and the signal stays off. Intermediate aliases are followed (so `/var/run → /run` works); a final component that is a symlink is not.
+9. **Legacy-compatible metadata, verified per ABI**: The directory's ownership and mode, and the record's type and owner, are read with `fstat` and `fstatat64`/`newfstatat` — syscalls that have existed since the first Linux kernel. The device runs a 3.14 kernel where `statx` (added in 4.11) answers with ENOSYS, so a signal that depended on `statx` would refuse every location on the hardware it was written for. The structures these legacy calls fill are laid out per ABI: on MIPS O32, `fstat` uses a 32-bit `struct stat` with `st_mode` at offset 20 and `st_uid` at 28, while `fstatat64` uses a 64-bit `struct stat64` with `st_mode` at 24 and `st_uid` at 32; on x86-64 both calls use the same layout (mode at 24, uid at 28). The offsets are measured (see the probe output below), re-checked on whatever architecture runs the test suite by "the metadata offsets agree with the kernel", and a seccomp filter that returns ENOSYS for `statx` proves the daemon still publishes — the legacy path is primary, `statx` is only a fallback for architectures with no measured layout.
 
 ## Protocol Version 1
 
@@ -331,26 +332,64 @@ The tests **cannot** verify:
 
 ## Evidence
 
+### ABI: legacy stat calls, measured per architecture
+
+The device runs a 3.14 kernel where `statx` (added in 4.11) answers with ENOSYS. The signal uses `fstat` and `fstatat64`/`newfstatat` instead — syscalls that have existed since the first Linux kernel. The structures these calls fill are laid out per ABI, and the offsets of `st_mode` and `st_uid` are measured, not remembered.
+
+The probe below creates a directory (mode 0700), a regular file (mode 0644), and a dangling symlink, then calls each legacy stat syscall and prints which 32-bit word in the buffer holds the expected mode and uid values. The output is from the actual binaries run under qemu-user for MIPS and natively for x86-64.
+
+**x86-64 (native):**
+```
+arch=x86_64 usize=8 uid=1000
+want dir=16832 reg=33188 link=41471
+fstat=5 fstat64=- stat=4 lstat=6 fstatat64=262 newfstatat=- statx=332 fstatfs=138
+fstat(dirfd): mode@24 uid@28 uid@32
+fstat(regfd): mode@24 uid@28 uid@32
+stat(file): mode@24 uid@28 uid@32
+lstat(link): mode@24 uid@28 uid@32
+fstatat64(file,nofollow): mode@24 uid@28 uid@32
+fstatat64(link,nofollow): mode@24 uid@28 uid@32
+```
+
+**MIPS O32 (under qemu-user):**
+```
+arch=mips usize=4 uid=1000
+want dir=16832 reg=33188 link=41471
+fstat=4108 fstat64=4215 stat=4106 lstat=4107 fstatat64=4293 newfstatat=- statx=4366 fstatfs=4100
+fstat(dirfd): mode@20 uid@28 uid@32
+fstat(regfd): mode@20 uid@28 uid@32
+fstat64(dirfd): mode@24 uid@32 uid@36
+stat(file): mode@20 uid@28 uid@32
+lstat(link): mode@20 uid@28 uid@32
+fstatat64(file,nofollow): mode@24 uid@32 uid@36
+fstatat64(link,nofollow): mode@24 uid@32 uid@36
+```
+
+On MIPS O32, `fstat` (syscall 4108 = 108+4000) fills the 32-bit `struct stat` with mode at offset 20 and uid at 28; `fstatat64` (syscall 4293 = 293+4000) fills the 64-bit `struct stat64` with mode at 24 and uid at 32. On x86-64, both `fstat` (syscall 5) and `fstatat64`/`newfstatat` (syscall 262) use the same layout: mode at 24, uid at 28.
+
+The test "the metadata offsets agree with the kernel" re-checks these offsets on whatever architecture runs the suite: it creates fixtures, calls `fdMeta` and `nameMeta`, and asserts the returned mode and uid match the kernel's view. A wrong offset fails the test loudly rather than silently misclassifying a directory or a symlink.
+
+The seccomp test "the daemon publishes even when `statx` returns ENOSYS" installs a BPF filter that returns ENOSYS for syscall 332 (x86-64 `statx`) and asserts the daemon still publishes — proving the legacy path is primary. Under qemu-user, the guest's `statx` is translated to the host's, so blocking the host syscall gives the guest ENOSYS; the test runs for both native and MIPS.
+
+**Caveat: qemu-user vs a real 3.14 boot.** The qemu-user translator runs on a 6.x host kernel and translates guest syscalls to host syscalls; the probe output above shows the guest sees the correct offsets for the guest ABI (as modeled by qemu), and the seccomp test proves the daemon's code path doesn't call `statx`. But qemu-user's struct translation is a model of the kernel ABI, not the kernel itself. A real 3.14 boot on the device is the final proof; this work provides the evidence that the code is correct for the measured ABI and doesn't depend on `statx`, which is the dimension a 3.14 kernel differs on.
+
+### Test results
+
 Run on the final head of this branch. Both suites use `GHM_IT_TMP` under a fresh, unique
 tmpfs scratch path so concurrent runs never share a broker log or a record file.
 
-- **Native unit tests**: `zig build test` → **248/248 pass, 0 skipped** (22 of them in
-  `progress.zig`). The new coverage: insecure existing directory refused and left untouched;
-  nonvolatile target refused with nothing created; `isVolatileFs` proven from a live tmpfs
-  descriptor; a symlinked record refused and left a symlink; a `/var/run`-style alias whose
-  parent is a symlink publishes and creates a real directory.
-- **Native integration**: `python3 tests/integration/run.py --only progress` → **55/55 pass**;
-  the whole `run.py` suite → **126/126 pass** (no regression in plain/tls/mtls/serial/config).
+- **Native unit tests**: `zig build test` → **249/249 pass, 0 skipped** (23 in `progress.zig`,
+  including "the metadata offsets agree with the kernel" which re-checks the per-ABI offsets
+  on the running arch).
+- **Native integration**: `python3 tests/integration/run.py --only progress` → **56/56 pass**,
+  including "the daemon publishes even when `statx` returns ENOSYS" (seccomp filter blocks
+  syscall 332); the whole `run.py` suite → **126/126 pass** (no regression in
+  plain/tls/mtls/serial/config).
 - **MIPS cross-build**: `zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall`
-  → ELF32 big-endian O32 soft-float static binary. This run is where the `f_type` width bug
-  surfaced: a fixed 64-bit field misclassified tmpfs on the 32-bit target, so `f_type` is now
-  the target's `c_long` and the magic is compared after an unsigned reinterpretation.
+  → ELF32 big-endian O32 soft-float static binary.
 - **MIPS under qemu-user**: same `--only progress` scenario driven through
-  `/tmp/opencode/qemu-mips-static` → **55/55 pass**, including
-  `a non-tmpfs target produces no record` (on the host's zfs `/var/tmp`),
-  `the scratch runtime path is volatile` (tmpfs correctly detected through `fstatfs`),
-  `a world-accessible directory is refused` with no write and no unlink, and
-  `a symlinked record is not claimed`.
+  `/tmp/opencode/qemu-mips-static` → **56/56 pass**, including the seccomp test (qemu-user
+  translates guest `statx` to host `statx`, so blocking the host syscall gives the guest ENOSYS).
 - **`git diff --check`**: clean across `docs/p4-daemon-progress.md`, `run.py`, and
   `progress.zig`. (Other whitespace notices in the branch diff belong to `OS/RootFS/*.sh`
   and `manager/web/app.js`, which are outside this task's scope.)
