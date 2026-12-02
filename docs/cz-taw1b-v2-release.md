@@ -78,6 +78,10 @@ The following are stable/cutover targets, not prerequisites for a source/build p
 | Hardware and migration | Owner authorizes spare flash; implementer verifies | Capture private encrypted backup; verify restoring Wi-Fi, MQTT/TLS, Home Assistant identifiers and approved operator keys on the spare. Prove the flash preserves Panasonic firmware and calibration and the independent fallback works. Validate actual permissions, browser trust, cold-boot entropy/time, and real JFFS2 headroom. Keep recovery AP, side-switch and GitHub fetching off unless each is independently qualified. |
 | Packaging and runtime | Implementer | Clean-build twice and compare factory kernel/SquashFS and chosen unsigned OTA bytes. Record toolchain/dependency digests, SBOM, artifact format and hashes. On spare compare startup-to-ready, peak and steady RSS/CPU, helper invocation cost and free flash using the exact candidate; repeat under serial/network disturbance. Complete a representative 168-hour hardware soak with zero unexpected restarts and no sustained memory growth. |
 
+### Offline evidence: standalone Zig watcher (commit `855ffb1`)
+
+The v2 factory image now ships `/usr/bin/goheishamon-buttons` (static MIPS32r2/O32 soft-float ELF, 128,068 B, SHA-256 `b25c3befb6ea403bc8afc78e0c6d63c7e29cd21fd6ba86d4c59a5499291ece7e`) instead of the shell handler; the legacy script is removed from the staged image only. Offline qualification of that commit passed **10/10 checks and 18/18 negative boot-wiring mutations**, including two byte-identical independent builds (rootfs 4,939,776 B, SHA-256 `c1e25e14724a476e3445f99c6014a9c3ffee86e14fb49839414bf9e2e471fd3a`, 76/101 erase blocks; kernel unchanged at 1,245,184 B). Watcher logic passed 12/12 tests on host and under MIPS/QEMU; the shipped binary's `--self-test` passed under QEMU. The watcher contains no `fwupdate`/`hostapd` action and cannot be pointed at the collector or manager (negative-tested). **Hardware GPIO colors/timing, USB, and boot remain unverified; this is not an installable release.**
+
 ## 5. Publish a source preview through CI
 
 ```text
