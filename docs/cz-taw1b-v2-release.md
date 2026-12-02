@@ -21,7 +21,39 @@ For **standalone OTA**, the collector was **857,140 B plain vs. 215,444 B packed
 
 **Important on the first update:** the current gate prices the previous copy as a second copy of the *candidate*. A small packed candidate does not make the pre-existing plain factory ELF smaller. Do not enable OTA until the privileged activation path reserves based on actual live and staged bytes, or uses the verified immutable factory copy without duplicating it in the overlay. Refuse when neither rollback path fits. Measure actual JFFS2 headroom and retest after repeated updates, not just on a clean flash.
 
-## 2. What the USB recovery path does
+## 2. Factory install and Wi-Fi recovery: operator flows
+
+These are the target instructions for an installable release, not commands to run against the preview. Stock Panasonic and existing GoHeishaMon installations need separately documented entry points into the same known-side flash procedure. Do not copy the legacy installer commands or guess the side.
+
+**Factory install (once):**
+
+```text
+Confirm CZ-TAW1B and starting firmware → verify release files
+  → Existing Go installation? Back up compatible settings off-device
+  → Prepare FAT32 media and a private, locally generated setup bundle
+  → Flash only the identified GoHeishaMon side; preserve Panasonic and calibration
+  → Boot → provision the owner and network physically → open trusted HTTPS
+  → Verify network and MQTT/Home Assistant → keep the recovery instructions
+```
+
+The initial flash recreates the writable overlay: it does not preserve settings automatically. Restore compatible Wi-Fi, MQTT/TLS, and Home Assistant identifiers from the backup; never copy legacy root passwords or `OSCommand`. The installation guide must give exact filenames, USB layout, button sequence for each entry point, LED indications, expected waits, and the stop/rollback step. First setup must establish browser trust from material verified locally; use the router's DHCP lease to find the unit if needed, not as proof of identity. After this one flash, routine signed collector updates should not replace configuration.
+
+**Wi-Fi recovery (no flash, no reset):**
+
+```text
+Still reachable by HTTPS (wired if available)?
+  Yes → Network → Apply → reconnect at new address → Confirm
+        No confirmation → automatic restore of verified prior settings
+  No  → Check DHCP leases; try temporarily restoring the old Wi-Fi if practical
+        Still unreachable → use physical USB network-only repair (to build)
+          → reconnect, verify HTTPS and confirm; retry from USB if needed
+```
+
+A previous Wi-Fi setting will not restore reachability if the router no longer offers that network. The recommended missing feature is a data-only, device-bound USB network repair that needs physical presence but does not reset the owner. It changes only network settings and preserves login, SSH keys, HTTPS identity, MQTT, and the application. Require a clear result for a rejected or unapplied bundle and verify connectivity separately in the browser. Keep destructive re-enrollment separate, for lost admin access; if the modified side does not boot, neither USB operation can run. Use the independent stock/vendor recovery route only once documented and verified for the relevant entry point.
+
+Release documentation must present installation and Wi-Fi repair as two short checklists. Simulate invalid input, interrupted applies and failed restores; record what can be observed in approved normal operation. Do not advertise physical USB repair, browser onboarding, or fallback as working until implemented, and mark hardware behavior not yet exercised as unverified.
+
+## 3. What the current USB recovery path does
 
 1. With the modified side running, insert a FAT32 USB stick carrying `goheishamon-bundle.txt` at its root. Hold **WPS + Reset** together for at least 10 seconds, then release. The watcher is separate from the collector and does not need MQTT.
 2. The script powers the port, waits for the device with a bounded probe, and mounts its own USB mount read-only with execution, device nodes and setuid disabled. It validates the bundle and its device binding. A legacy `settings.txt` is validation-only; it does not change settings.
@@ -30,7 +62,7 @@ For **standalone OTA**, the collector was **857,140 B plain vs. 215,444 B packed
 
 **Current preview limitation:** Even a valid bundle is refused before remount, witness, or import. The existing importer would write root-owned state that the unprivileged manager cannot use, so the build keeps the gate closed. Do not rely on USB to recover access in this preview. Recovery AP and button firmware-side switching are also disabled.
 
-## 3. Simulation-first preview and production gates
+## 4. Simulation-first preview and production gates
 
 For an experimental preview, require a clean reproducible build, existing native/MIPS QEMU and script checks, exact hashes, model scoping, and release notes that distinguish passing simulations from known missing features and unknown hardware behavior. Keep the stable channel on 1.2.0. Use an opt-in prerelease such as `2.0.0-preview1`; do not present its unsigned build as a stable upgrade, enable an update channel, or imply production installation is authorized. Don't publish the factory image as an installable asset while no supported first enrollment or recovery path works; a source/build preview can still be useful.
 
@@ -45,7 +77,19 @@ The following are stable/cutover targets, not prerequisites for a source/build p
 | Hardware and migration | Owner authorizes spare flash; implementer verifies | Capture private encrypted backup; verify restoring Wi-Fi, MQTT/TLS, Home Assistant identifiers and approved operator keys on the spare. Prove the flash preserves Panasonic firmware and calibration and the independent fallback works. Validate actual permissions, browser trust, cold-boot entropy/time, and real JFFS2 headroom. Keep recovery AP, side-switch and GitHub fetching off unless each is independently qualified. |
 | Packaging and runtime | Implementer | Clean-build twice and compare factory kernel/SquashFS and chosen unsigned OTA bytes. Record toolchain/dependency digests, SBOM, artifact format and hashes. On spare compare startup-to-ready, peak and steady RSS/CPU, helper invocation cost and free flash using the exact candidate; repeat under serial/network disturbance. Complete a representative 168-hour hardware soak with zero unexpected restarts and no sustained memory growth. |
 
-## 4. Publish the stable release and install only after acceptance
+## 5. GitHub release preflight
+
+The owner completes browser authorization for the release account. Git over SSH is not proof of GitHub API access. If the stored credential is invalid, reauthenticate from the publishing shell:
+
+```sh
+gh auth login --hostname github.com --web --git-protocol ssh --skip-ssh-key
+gh api --hostname github.com user --jq .login
+gh api --hostname github.com repos/pando85/GoHeishaMon --jq .permissions.push
+```
+
+Expect the intended publishing account and `true` for repository push permission; if either check fails, stop before creating tags or releases. If `GH_TOKEN` or `GITHUB_TOKEN` is configured, it may override the saved login: check which credential the publishing shell uses without printing it. The source preview does not require the device release signing key.
+
+## 6. Publish the stable release and install only after acceptance
 
 1. Review local integration, merge reviewed changes, then freeze the exact commit for `2.0.0` and reserve a monotonically increasing release counter. Run the unsigned GitHub workflow on the frozen commit and verify it agrees with the local qualified artifacts; retain the provenance and acceptance evidence. A tag or GitHub draft is not hardware qualification.
 2. Prepare a release package: model-scoped factory kernel and SquashFS, independent checksums/provenance, signed app manifest and detached signature over the exact manifest bytes plus the verified collector artifact, SBOM, migration guide, and operator rollback guide. Explain the one-time overlay reset, backup/restore, offline update, and disabled/unvalidated modes. Do not publish a reusable image containing private keys, passwords, or device-specific configuration.
