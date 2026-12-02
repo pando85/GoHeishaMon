@@ -142,13 +142,14 @@ jobs:
           shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh
           shellcheck -S warning -s sh manager/scripts/build_mbedtls.sh
 
-      - name: Build Mbed TLS (mips)
+      - name: Build Mbed TLS (native + mips)
         working-directory: manager
         env:
           MBEDTLS_DIR: ${{ env.MBEDTLS_WORK }}
         run: |
           mkdir -p "$MBEDTLS_WORK"
-          scripts/build_mbedtls.sh mips
+          # manager/build.zig requires BOTH the native (host) and mips trees.
+          scripts/build_mbedtls.sh all
 
       - name: Fetch coreMQTT 2.1.1
         run: |
@@ -231,15 +232,23 @@ jobs:
         run: |
           set -eu
           cd /tmp/bundle-a
-          # shellcheck disable=SC1091
-          . ./publish-map.txt
-          cp "$manifest" "$latest_manifest"
-          cp "$signature" "$latest_signature"
-          flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
+          # Read only the asset-name keys; do NOT source the whole file (the hosts
+          # value is a space-separated list and would be parsed as a command).
+          get() { sed -n "s/^$1=//p" publish-map.txt; }
+          artifact=$(get artifact); manifest=$(get manifest); signature=$(get signature)
+          latest_manifest=$(get latest_manifest); latest_signature=$(get latest_signature)
           # Remove the unsigned-bundle reminder so it is never uploaded as an asset.
           rm -f "$manifest.sig.REQUIRED"
+          # The "latest" names are usually identical to the versioned names; only
+          # create/upload a separate asset when they actually differ (cp onto the
+          # same file would fail).
+          extra=""
+          if [ "$latest_manifest" != "$manifest" ]; then cp "$manifest" "$latest_manifest"; extra="$extra $latest_manifest"; fi
+          if [ "$latest_signature" != "$signature" ]; then cp "$signature" "$latest_signature"; extra="$extra $latest_signature"; fi
+          flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
+          # shellcheck disable=SC2086
           gh release create "v$REL_VERSION" \
-            "$artifact" "$manifest" "$signature" "$latest_manifest" "$latest_signature" \
+            "$artifact" "$manifest" "$signature" $extra \
             SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
