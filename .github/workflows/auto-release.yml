@@ -146,7 +146,9 @@ jobs:
         working-directory: manager
         env:
           MBEDTLS_DIR: ${{ env.MBEDTLS_WORK }}
-        run: scripts/build_mbedtls.sh mips
+        run: |
+          mkdir -p "$MBEDTLS_WORK"
+          scripts/build_mbedtls.sh mips
 
       - name: Fetch coreMQTT 2.1.1
         run: |
