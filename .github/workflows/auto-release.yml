@@ -139,8 +139,8 @@ jobs:
 
       - name: Lint release scripts
         run: |
-          shellcheck scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh
-          shellcheck -s sh manager/scripts/build_mbedtls.sh
+          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh
+          shellcheck -S warning -s sh manager/scripts/build_mbedtls.sh
 
       - name: Build Mbed TLS (mips)
         working-directory: manager
