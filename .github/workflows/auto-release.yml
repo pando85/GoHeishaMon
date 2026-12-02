@@ -50,6 +50,11 @@ on:
         required: false
         type: string
         default: ''
+      notes_file:
+        description: 'Repo-relative Markdown file used as the release body (e.g. docs/releases/v2.0.0.md); overrides notes'
+        required: false
+        type: string
+        default: ''
       pack:
         description: 'Pack the standalone app with UPX 4.x'
         required: false
@@ -82,6 +87,7 @@ jobs:
           IN_PRERELEASE: ${{ inputs.prerelease }}
           IN_ALLOW_STABLE: ${{ inputs.allow_stable }}
           IN_NOTES: ${{ inputs.notes }}
+          IN_NOTES_FILE: ${{ inputs.notes_file }}
           IN_PACK: ${{ inputs.pack }}
         run: |
           set -eu
@@ -95,11 +101,11 @@ jobs:
             maj="${base%%.*}"; rest="${base#*.}"; min="${rest%%.*}"; pat="${rest#*.}"; pat="${pat%%.*}"
             case "$maj$min$pat" in *[!0-9]*) echo "::error::cannot derive counter from version"; exit 1;; esac
             counter=$(( maj*1000000 + min*10000 + pat*100 ))
-            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; pack="true"
+            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"
           else
             version="$IN_VERSION"; counter="$IN_COUNTER"
             channel="${IN_CHANNEL:-stable}"; prerelease="${IN_PRERELEASE:-true}"
-            allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; pack="${IN_PACK:-true}"
+            allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; notes_file="$IN_NOTES_FILE"; pack="${IN_PACK:-true}"
           fi
           case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid version"; exit 1;; esac
           case "$counter" in ''|*[!0-9]*) echo "::error::counter must be a positive integer"; exit 1;; esac
@@ -108,12 +114,18 @@ jobs:
             echo "::error::stable/Latest publication is gated. Set allow_stable=true only after device acceptance."
             exit 1
           fi
+          # notes_file must be a safe repo-relative path (used as the release body).
+          case "$notes_file" in
+            "") ;;
+            /*|*..*) echo "::error::notes_file must be a repo-relative path without '..'"; exit 1 ;;
+          esac
           {
             echo "REL_VERSION=$version"
             echo "REL_COUNTER=$counter"
             echo "REL_CHANNEL=$channel"
             echo "REL_PRERELEASE=$prerelease"
             echo "REL_NOTES=$notes"
+            echo "REL_NOTES_FILE=$notes_file"
             echo "REL_PACK=$pack"
           } >> "$GITHUB_ENV"
           echo "version=$version counter=$counter channel=$channel prerelease=$prerelease"
