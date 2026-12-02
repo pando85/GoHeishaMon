@@ -1,0 +1,240 @@
+name: Auto Release (signed)
+
+# Owner-authorized automatic release: CI builds the bundle reproducibly, SIGNS it
+# in CI with the repository secret GHM_RELEASE_SIGNING_KEY, verifies the signature
+# against the device trust anchor, and publishes a GitHub Release with the signed
+# artifacts. This replaces the manual "owner signs locally then uploads" step.
+#
+# Trust model: the Ed25519 private key is provisioned as the repository secret
+# GHM_RELEASE_SIGNING_KEY (see scripts/README.md). The owner-local signer
+# (scripts/sign-release.sh) and its anti-CI gates are unchanged; CI uses the
+# separate scripts/sign-release-ci.sh, whose anchor cross-check is always fatal.
+#
+# Safety while the v2 device gates are open: automatic (tag-triggered) releases are
+# published as PRERELEASE so they do not become "Latest" and are not auto-fetched by
+# devices on the stable channel. Promoting a release to stable/Latest requires an
+# explicit workflow_dispatch with allow_stable=true, which is a separate, gated
+# decision (enrollment/recovery/install qualification). See docs/cz-taw1b-v2-release.md.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, e.g. 2.0.1 or 2.0.1-rc1'
+        required: true
+        type: string
+      counter:
+        description: 'Monotonic security counter (positive integer, must exceed the last release)'
+        required: true
+        type: string
+      channel:
+        description: 'Release channel'
+        required: false
+        type: choice
+        default: stable
+        options: [stable, testing]
+      prerelease:
+        description: 'Publish as a GitHub prerelease (not Latest)'
+        required: false
+        type: boolean
+        default: true
+      allow_stable:
+        description: 'Allow a non-prerelease (Latest) publication — gated; only after device acceptance'
+        required: false
+        type: boolean
+        default: false
+      notes:
+        description: 'Release notes (<=200 printable ASCII chars, no quotes or backslashes)'
+        required: false
+        type: string
+        default: ''
+      pack:
+        description: 'Pack the standalone app with UPX 4.x'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  MBEDTLS_WORK: ${{ github.workspace }}/mbedtls-work
+
+# contents:write is required only to create the GitHub Release in the publish job.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, sign in CI, and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Resolve release parameters from either the dispatch inputs or the pushed tag.
+      # Inputs reach the shell through the environment, never as inline ${{ }} text.
+      - name: Resolve release parameters
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_COUNTER: ${{ inputs.counter }}
+          IN_CHANNEL: ${{ inputs.channel }}
+          IN_PRERELEASE: ${{ inputs.prerelease }}
+          IN_ALLOW_STABLE: ${{ inputs.allow_stable }}
+          IN_NOTES: ${{ inputs.notes }}
+          IN_PACK: ${{ inputs.pack }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid tag version"; exit 1;; esac
+            # Deterministic monotonic counter from the numeric version core. The owner
+            # must ensure it exceeds the last published counter; stable versions increase
+            # it. Tag-triggered releases are always prerelease while device gates are open.
+            base="${version%%-*}"
+            maj="${base%%.*}"; rest="${base#*.}"; min="${rest%%.*}"; pat="${rest#*.}"; pat="${pat%%.*}"
+            case "$maj$min$pat" in *[!0-9]*) echo "::error::cannot derive counter from version"; exit 1;; esac
+            counter=$(( maj*1000000 + min*10000 + pat*100 ))
+            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; pack="true"
+          else
+            version="$IN_VERSION"; counter="$IN_COUNTER"
+            channel="${IN_CHANNEL:-stable}"; prerelease="${IN_PRERELEASE:-true}"
+            allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; pack="${IN_PACK:-true}"
+          fi
+          case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid version"; exit 1;; esac
+          case "$counter" in ''|*[!0-9]*) echo "::error::counter must be a positive integer"; exit 1;; esac
+          [ "$counter" -gt 0 ] || { echo "::error::counter must be > 0"; exit 1; }
+          if [ "$prerelease" != "true" ] && [ "$allow_stable" != "true" ]; then
+            echo "::error::stable/Latest publication is gated. Set allow_stable=true only after device acceptance."
+            exit 1
+          fi
+          {
+            echo "REL_VERSION=$version"
+            echo "REL_COUNTER=$counter"
+            echo "REL_CHANNEL=$channel"
+            echo "REL_PRERELEASE=$prerelease"
+            echo "REL_NOTES=$notes"
+            echo "REL_PACK=$pack"
+          } >> "$GITHUB_ENV"
+          echo "version=$version counter=$counter channel=$channel prerelease=$prerelease"
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_VER=0.16.0
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl --fail --location --silent --show-error "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Install build/verification dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck upx qemu-user-static
+          python3 -c "import cryptography" 2>/dev/null || pip install --quiet cryptography
+
+      - name: Lint release scripts
+        run: |
+          shellcheck scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh
+          shellcheck -s sh manager/scripts/build_mbedtls.sh
+
+      - name: Build Mbed TLS (mips)
+        working-directory: manager
+        env:
+          MBEDTLS_DIR: ${{ env.MBEDTLS_WORK }}
+        run: scripts/build_mbedtls.sh mips
+
+      - name: Fetch coreMQTT 2.1.1
+        run: |
+          COREMQTT_VER=2.1.1
+          curl --fail --location --silent --show-error \
+            "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" \
+            -o /tmp/coremqtt.tar.gz
+          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  /tmp/coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/coremqtt.tar.gz -C "$MBEDTLS_WORK"
+
+      - name: Build Zig daemon (application component)
+        working-directory: zig
+        env:
+          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-3.6.2
+          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-2.1.1
+        run: |
+          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
+            -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
+          file zig-out/bin/goheishamon-zig
+
+      - name: Resolve SOURCE_DATE_EPOCH
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build bundle (pass 1)
+        run: |
+          pack=""; [ "$REL_PACK" = "true" ] && pack="--upx"
+          ./scripts/build-release-bundle.sh --version "$REL_VERSION" --counter "$REL_COUNTER" \
+            --channel "$REL_CHANNEL" --notes "$REL_NOTES" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --app-binary zig/zig-out/bin/goheishamon-zig $pack --output /tmp/bundle-a
+
+      - name: Build bundle (pass 2)
+        run: |
+          pack=""; [ "$REL_PACK" = "true" ] && pack="--upx"
+          ./scripts/build-release-bundle.sh --version "$REL_VERSION" --counter "$REL_COUNTER" \
+            --channel "$REL_CHANNEL" --notes "$REL_NOTES" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --app-binary zig/zig-out/bin/goheishamon-zig $pack --output /tmp/bundle-b
+
+      - name: Verify reproducible build
+        run: |
+          diff -r /tmp/bundle-a /tmp/bundle-b || { echo "::error::reproducible build check failed"; exit 1; }
+          echo "All artifacts are byte-identical across two builds."
+
+      - name: Verify bundle checksums and SBOM
+        run: |
+          (cd /tmp/bundle-a && sha256sum -c SHA256SUMS)
+          python3 -c "import json; d=json.load(open('/tmp/bundle-a/sbom.json')); print('sbom ok:', d['bomFormat'])"
+
+      # Sign in CI. The key comes only from the repository secret into this one step's
+      # environment; sign-release-ci.sh keeps it out of argv/files/logs and its anchor
+      # cross-check is fatal. A wrong key leaves no .sig and fails the run.
+      - name: Sign manifest in CI
+        env:
+          GHM_RELEASE_SIGNING_KEY: ${{ secrets.GHM_RELEASE_SIGNING_KEY }}
+        run: |
+          ./scripts/sign-release-ci.sh --manifest "/tmp/bundle-a/manifest-$REL_CHANNEL.json"
+
+      - name: Verify signature against the device anchor
+        run: |
+          python3 - <<'PYEOF'
+          import base64, os, sys
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          ch = os.environ["REL_CHANNEL"]
+          man = open(f"/tmp/bundle-a/manifest-{ch}.json","rb").read()
+          sig = open(f"/tmp/bundle-a/manifest-{ch}.json.sig","rb").read()
+          if len(sig) != 64:
+              print("::error::signature is not 64 bytes"); sys.exit(1)
+          line = open("manager/trust/release-signing.pub").read().split()
+          key = Ed25519PublicKey.from_public_bytes(base64.b64decode(line[1])[19:])
+          key.verify(sig, man)
+          print("published-signature anchor verification: OK")
+          PYEOF
+
+      # Publish the signed release with exactly the asset names the device expects,
+      # read from publish-map.txt (which the bundle derived from the firmware itself).
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd /tmp/bundle-a
+          # shellcheck disable=SC1091
+          . ./publish-map.txt
+          cp "$manifest" "$latest_manifest"
+          cp "$signature" "$latest_signature"
+          flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
+          # Remove the unsigned-bundle reminder so it is never uploaded as an asset.
+          rm -f "$manifest.sig.REQUIRED"
+          gh release create "v$REL_VERSION" \
+            "$artifact" "$manifest" "$signature" "$latest_manifest" "$latest_signature" \
+            SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
+            --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES" \
+            $flags
+          echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE)"

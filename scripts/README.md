@@ -8,15 +8,39 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | --- | --- | --- |
 | `build-release-bundle.sh` | host or CI | no |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
+| `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
 
 ## Release flow
 
-The signing private key lives **only** in the repository owner's `pass` store
-(password-store). CI has no access to it and never will: that is the design, not
-a gap. A compromised CI runner cannot mint a release that devices trust.
+**Two signing models coexist.** The original design keeps the private key only in the
+owner's `pass` store (`sign-release.sh`); its anti-CI gates are unchanged. The owner has
+**also authorized automatic CI signing**: the key is provisioned as the repository secret
+`GHM_RELEASE_SIGNING_KEY`, and `.github/workflows/auto-release.yml` builds the bundle
+reproducibly, signs it in CI with `sign-release-ci.sh`, verifies the signature against the
+device anchor, and publishes a GitHub Release — all in one run (on a `v*` tag or a manual
+dispatch).
+
+Trade-off accepted by the owner: because CI now holds the key, a compromised runner could
+mint a signature. The mitigations retained are that the key exists only inside the single
+signing process (never argv/file/log) and that `sign-release-ci.sh` **always** cross-checks
+the pinned device anchor fatally — a wrong-but-valid key can never leave CI. Automatic
+tag releases are published as **prerelease** (not `Latest`) while the v2 device gates are
+open; promoting to stable/Latest is a separate gated dispatch (`allow_stable=true`).
 
 ```
-build bundle (CI or host) -> owner signs locally -> owner uploads to GitHub Releases -> device fetches
+build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Release -> device fetches
+```
+
+### Provisioning the CI signing secret (owner)
+
+The secret must be the same Ed25519 key whose public half is `manager/trust/release-signing.pub`
+(`ghm-release-2026-a`); otherwise CI signing fails the anchor check and publishes nothing.
+Pipe it straight from the pass store into the repository secret — it is never written to a
+file or logged:
+
+```sh
+pass show iot/panasonic_cz-taw1b/goheishamon-release-signing \
+  | gh secret set GHM_RELEASE_SIGNING_KEY -R pando85/GoHeishaMon
 ```
 
 ### 1. Build the bundle
