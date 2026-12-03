@@ -257,7 +257,7 @@ trap remove_output_on_failure EXIT
 # the device's own view of this release: manager built for mips, asked directly
 # ---------------------------------------------------------------------------
 
-printf '==> building the manager for mips-linux-musleabi / mips32r2 / ReleaseSmall\n'
+printf '==> building the manager for mips-linux-musleabi / mips32r2 / ReleaseSafe\n'
 
 (
     cd "$repo_root/manager"
@@ -265,7 +265,7 @@ printf '==> building the manager for mips-linux-musleabi / mips32r2 / ReleaseSma
         -p zig-out-mips \
         -Dtarget=mips-linux-musleabi \
         -Dcpu=mips32r2 \
-        -Doptimize=ReleaseSmall \
+        -Doptimize=ReleaseSafe \
         -Dmbedtls-dir="$mbedtls_dir"
 ) || die "zig build failed. If it says the Mbed TLS libraries were not built from this tree's
     config header, run: manager/scripts/build_mbedtls.sh all"
@@ -622,7 +622,7 @@ commit=$(cd "$repo_root" && git rev-parse HEAD 2>/dev/null || printf 'unknown')
     fi
     printf 'manager_toolchain=zig\n'
     printf 'manager_toolchain_version=%s\n' "$zig_version"
-    printf 'manager_target=mips-linux-musleabi/mips32r2/ReleaseSmall\n'
+    printf 'manager_target=mips-linux-musleabi/mips32r2/ReleaseSafe\n'
     printf 'mbedtls_version=3.6.2\n'
     printf '\n# identity read from the device binary, not written here\n'
     sed -e 's/^/release_info: /' "$info_file"

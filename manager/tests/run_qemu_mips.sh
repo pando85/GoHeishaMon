@@ -10,7 +10,7 @@
 #
 #   zig build                                        # host: zig-out/bin
 #   zig build -p zig-out-mips \
-#       -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall
+#       -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe
 #
 # and a static qemu for the target architecture:
 #
@@ -76,7 +76,7 @@ PW='Firmware-Update-77-Cat'
 if [ ! -x "$TARGET" ]; then
     printf 'skip  no MIPS build at %s\n' "$TARGET"
     printf '        zig build -p zig-out-mips -Dtarget=mips-linux-musleabi \\\n'
-    printf '            -Dcpu=mips32r2 -Doptimize=ReleaseSmall\n'
+    printf '            -Dcpu=mips32r2 -Doptimize=ReleaseSafe\n'
     printf 'mips checks: 0 passed, 0 failed, 1 skipped\n'
     exit 0
 fi

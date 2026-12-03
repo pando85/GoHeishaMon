@@ -184,11 +184,11 @@ extract_deps() {
 # directly; checks/010 then proves the result is MIPS32r2/O32/soft-float ELF
 # without Go sections, byte-for-byte, on the artifact that went into the image.
 build_daemon() {
-	RUN "zig build: collector daemon ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
+	RUN "zig build: collector daemon ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSafe)"
 	cd "$SRC/zig"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
-		-Doptimize=ReleaseSmall \
+		-Doptimize=ReleaseSafe \
 		-Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC" \
 		--global-cache-dir "$SCRATCH/zg-cache" --cache-dir "$SCRATCH/zg-local" \
 		-p "$SCRATCH/daemon"
@@ -202,14 +202,14 @@ build_daemon() {
 # delegates to /etc/init.d/goheishamon restart. Supports --self-test for
 # factory check 060 (diagnostics only, no GPIO writes, no scripts).
 build_buttons() {
-	RUN "zig build-exe: buttons watcher ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
+	RUN "zig build-exe: buttons watcher ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, ReleaseSafe)"
 	mkdir -p "$SCRATCH/zg-cache-btn" "$SCRATCH/zg-local-btn"
 	cd "$SRC/buttons"
 	zig build-exe src/main.zig src/file_identity.c \
 		-lc -static \
 		-target "$FACTORY_MIPS_TARGET" \
 		-mcpu="$FACTORY_MIPS_CPU" \
-		-O ReleaseSmall \
+		-O ReleaseSafe -fstrip \
 		--global-cache-dir "$SCRATCH/zg-cache-btn" \
 		--cache-dir "$SCRATCH/zg-local-btn" \
 		-femit-bin="$ART/goheishamon-buttons.raw"
@@ -220,7 +220,7 @@ build_buttons() {
 # both from the same verified extraction with the shared config-digest and
 # symbol checks. Only the target manager ends up in the image.
 build_manager() {
-	RUN "zig build: manager ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSmall)"
+	RUN "zig build: manager ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSafe)"
 	mkdir -p "$SCRATCH/tools"
 	# Do not let the shared builder fetch sources if the extraction step was skipped.
 	[ -d "$DEPS/mbedtls-$MBEDTLS_VERSION/include/mbedtls" ] || die "verified Mbed TLS extraction is missing"
@@ -233,7 +233,7 @@ build_manager() {
 	cd "$SRC/manager"
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
-		-Doptimize=ReleaseSmall \
+		-Doptimize=ReleaseSafe \
 		-Dmbedtls-dir="$DEPS/mbedtls-$MBEDTLS_VERSION" \
 		--global-cache-dir "$SCRATCH/zg-cache-mgr" --cache-dir "$SCRATCH/zg-local-mgr" \
 		-p "$SCRATCH/manager"
