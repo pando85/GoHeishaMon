@@ -250,6 +250,12 @@ fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token
     return respond(scratch, code, "application/json", scratch.body[0..j.n], cookie, token, null);
 }
 
+/// The state tree is being changed by a local enrollment transaction; the request
+/// must not read or write it concurrently. Retry rather than race.
+pub fn busy(scratch: *Scratch) []const u8 {
+    return err(scratch, 503, "enrollment-busy");
+}
+
 fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
     var j = Json{ .buf = &scratch.body };
     // An error is an object like every other response. Without the braces the body is

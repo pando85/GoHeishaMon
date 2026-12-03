@@ -17,6 +17,7 @@ const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
     @cInclude("sys/vfs.h");
+    @cInclude("sys/file.h");
     @cInclude("time.h");
     @cInclude("errno.h");
     @cInclude("unistd.h");
@@ -158,6 +159,27 @@ pub fn openRead(path: []const u8) !Fd {
     return std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 }
 
+/// Managed records: do not confuse an inaccessible or malformed path with absence.
+pub fn readPrivateRecord(path: []const u8, dst: []u8) ReadFileError![]const u8 {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+    }, 0) catch |err| return if (err == error.FileNotFound) error.NotFound else error.Io;
+    defer closeFd(fd);
+    if (ghm_fd_is_regular(fd) != 1) return error.Io;
+    return dst[0..try readBounded(fd, dst)];
+}
+
+/// Absence is success; all other unlink errors and failed directory barriers are not.
+pub fn removeChecked(path: []const u8) !void {
+    const pz = pathZ(path);
+    if (!pz.ok) return error.NameTooLong;
+    if (c.unlink(pz.constPtr()) != 0 and errnoNow() != c.ENOENT) return error.Io;
+    if (!syncDirChecked(path)) return error.Io;
+}
+
 /// Read-only, never through a symlink. For anything under a world-writable directory
 /// (`/tmp`), where the difference between "the file that is there" and "the file this name
 /// points at" is the whole security argument.
@@ -177,6 +199,7 @@ pub fn rootReportOk(fd: Fd, owner: u32, group: u32, mode: u32) bool {
 }
 
 extern "c" fn ghm_root_report_ok(fd: Fd, owner: u32, group: u32, mode: u32) c_int;
+extern "c" fn ghm_fd_is_regular(fd: Fd) c_int;
 
 /// Number of lines in a regular file, or null when it is absent, oversize or
 /// unreadable. Bounded by `dst`, which is the manager's own key file limit.
@@ -292,6 +315,7 @@ pub fn syncFd(fd: Fd) bool {
 }
 
 /// Atomic replacement: write a sibling with 0600, fsync, rename, fsync dir.
+/// Directory sync errors are discarded (best-effort).
 pub fn writePrivateFileAtomic(dir: []const u8, path: []const u8, bytes: []const u8) !void {
     var tmp: [512]u8 = undefined;
     const tmp_path = std.fmt.bufPrint(&tmp, "{s}/.{s}.new", .{ dir, baseName(path) }) catch return error.NameTooLong;
@@ -303,6 +327,24 @@ pub fn writePrivateFileAtomic(dir: []const u8, path: []const u8, bytes: []const 
         return error.Io;
     }
     syncDirFor(path);
+}
+
+/// Atomic replacement with checked directory sync: write a sibling with 0600, fsync the
+/// file, rename, fsync the directory. Returns an error if any fsync fails. Use this for
+/// enrollment journal and pre-image writes where a silent fsync failure would violate the
+/// transaction invariant.
+pub fn writePrivateFileAtomicChecked(dir: []const u8, path: []const u8, bytes: []const u8) !void {
+    var tmp: [512]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp, "{s}/.{s}.new", .{ dir, baseName(path) }) catch return error.NameTooLong;
+    const tmp_z = pathZ(tmp_path);
+    if (!tmp_z.ok) return error.NameTooLong;
+    try writePrivateFile(tmp_path, bytes);
+    if (c.rename(tmp_z.constPtr(), pathZ(path).constPtr()) != 0) {
+        _ = c.unlink(tmp_z.constPtr());
+        return error.Io;
+    }
+    // Checked directory sync: fsync failure is an error, not best-effort.
+    if (!syncDirChecked(path)) return error.Io;
 }
 
 /// Write a file with mode 0644 (root-owned, world-readable). The manager reads
@@ -346,10 +388,56 @@ pub fn syncDirFor(path: []const u8) void {
     } else |_| {}
 }
 
+/// Checked directory sync: returns false if the directory cannot be opened or fsynced.
+/// Use this for transaction-critical writes where silent fsync failure would violate the
+/// durability invariant.
+pub fn syncDirChecked(path: []const u8) bool {
+    const dir = dirName(path) catch return false;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, dir, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return false;
+    defer _ = std.os.linux.close(fd);
+    return std.os.linux.fsync(fd) == 0;
+}
+
 pub fn mkdirPrivate(path: []const u8) !void {
     if (c.mkdir(pathZ(path).constPtr(), 0o700) == 0) return;
     if (errnoNow() == c.EEXIST) return;
     return error.Io;
+}
+
+// ---------------------------------------------------------------------------
+// enrollment lock
+// ---------------------------------------------------------------------------
+
+/// The fixed lock file name for enrollment serialization. Lives in the state directory
+/// so it is per-device and per-filesystem.
+pub const enroll_lock_name = ".enroll.lock";
+
+/// Try to acquire the enrollment lock. Returns the lock fd on success, or null if
+/// another process holds it. The caller must call `enrollUnlock` when done.
+///
+/// Uses flock(LOCK_EX | LOCK_NB) for non-blocking exclusive lock. The lock is advisory
+/// but honored by all enrollment paths (CLI import-bundle, re-enroll, and startup recovery).
+pub fn enrollTryLock(state_dir: []const u8) ?Fd {
+    var buf: [512]u8 = undefined;
+    const path = joinInto(&buf, state_dir, enroll_lock_name) catch return null;
+    const fd = std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true },
+        0o600,
+    ) catch return null;
+    // Non-blocking exclusive lock.
+    if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) {
+        _ = std.os.linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+/// Release the enrollment lock. Closes the fd, which also releases the flock.
+pub fn enrollUnlock(fd: Fd) void {
+    _ = c.flock(fd, c.LOCK_UN);
+    _ = std.os.linux.close(fd);
 }
 
 /// Create a directory with mode 0755 (root-owned, world-readable). Used for the
@@ -921,4 +1009,15 @@ test "ipv4 parse and format" {
     try std.testing.expect(isIpv4Literal("192.168.4.1:8443"));
     try std.testing.expect(!isIpv4Literal("attacker.example"));
     try std.testing.expectEqualStrings("evil.example", stripPort("evil.example:8443").?);
+}
+
+test "enrollment lock name is fixed" {
+    // The lock file name is a compile-time constant.
+    try std.testing.expectEqualStrings(".enroll.lock", enroll_lock_name);
+}
+
+test "readPrivateRecord absent is NotFound" {
+    var buf: [64]u8 = undefined;
+    const r = readPrivateRecord("/tmp/opencode/definitely-absent-xyz/state", &buf);
+    try std.testing.expectError(error.NotFound, r);
 }

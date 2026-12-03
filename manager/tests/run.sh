@@ -2566,6 +2566,7 @@ else
     # R11 without a browser, a session or a network: the next import (or the next start-up, which
     # runs the same recovery) finishes the work the journal describes. Here the stick is writable,
     # so the outstanding credential goes to it and the journal closes.
+    state_after_reenrol=$(digest_of "$USB_ST/state")
     rc=$(usb_import "$WORK/usb_retry.out" "$NS_MGR" "$WORK/usb_reenrol.bundle" \
         --witness "$WORK/usb.witness" --export "$WORK/handout")
     check "usb: the next import on a writable stick completes it" 0 "$rc"
@@ -2586,6 +2587,11 @@ else
     else
         ok "usb: and a completed import closes the journal"
     fi
+    # A delivery-only retry must not execute another enrollment: the generation and the
+    # verifier are exactly what the first (interrupted) activation left, not a fresh rotation.
+    has "usb: the retry did not move the generation again" "$WORK/usb_retry.out" \
+        "generation=$((gen_import + 1))"
+    check "usb: the retry left the verifier byte-identical" "$state_after_reenrol" "$(digest_of "$USB_ST/state")"
 
     # The state tree belonging to somebody else is the exact failure the privilege gate used to
     # cover by construction. A namespace cannot produce it - every uid it maps, it maps to this
@@ -2747,6 +2753,33 @@ rc=$(p "$WORK/y9" --path /api/network --header "Cookie: ghm_session=$(cookie_of 
 check "reset: unauthenticated settings reads stay closed" 401 "$(status_of "$WORK/y9")"
 stop_serve "$PORT7B"
 PORT=$PORT_SAVE
+
+# ---------------------------------------------------------------------------
+# R11 journal boundary: a crash at `begun` never restores over or deletes live state.
+# Scratch (non-deployed) tree, so the recovery path runs without root.
+# ---------------------------------------------------------------------------
+JB=$WORK/journal-begun
+rm -rf "$JB"; mkdir -p -m 700 "$JB/id" "$JB/st"
+printf 'aabbccddeeff00112233445566778899\n' >"$JB/id/device-id"
+"$PY" "$TESTS/mkbundle.py" --device aabbccddeeff00112233445566778899 \
+    --password 'First-Owner-Pass-1' --keys 1 --seed 31 >"$JB/b1"
+"$MANAGER" enroll --identity-dir "$JB/id" --state-dir "$JB/st" --bundle "$JB/b1" \
+    --kdf-iters 2000 >"$JB/e1" 2>&1
+check "journal: first enrol ok" 0 $?
+jb_state=$(digest_of "$JB/st/state")
+jb_keys=$(digest_of "$JB/st/authorized_keys")
+# A journal stopped at begun, with the live owner intact and no pre-images yet.
+printf 'ghm-enroll v=1\nstep=begun\nintent=enrol\nfrom_generation=1\nto_generation=2\nhad_state=1\nhad_keys=1\nhandout=none\nprovision_network=0\nprovision_mqtt=0\ndevice=aabbccddeeff00112233445566778899\nwrites=1\n' \
+    >"$JB/st/enroll-journal"
+"$MANAGER" enroll --identity-dir "$JB/id" --state-dir "$JB/st" --bundle "$JB/b1" \
+    --kdf-iters 2000 >"$JB/e2" 2>&1
+check "journal: begun recovery left the state byte-identical" "$jb_state" "$(digest_of "$JB/st/state")"
+check "journal: begun recovery left the keys byte-identical" "$jb_keys" "$(digest_of "$JB/st/authorized_keys")"
+if [ -e "$JB/st/enroll-journal" ]; then
+    bad "journal: a begun journal survived recovery"
+else
+    ok "journal: the begun journal was cleaned without touching live state"
+fi
 
 
 printf '\n%d checks: %d passed, %d failed, %d skipped\n' "$((pass + fail))" "$pass" "$fail" "$skip"

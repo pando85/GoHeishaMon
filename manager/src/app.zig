@@ -473,6 +473,10 @@ pub const upload_key_file_name = "upload-client-key.pem";
 /// The physically-gated witness the button handler leaves behind (tmpfs: its
 /// existence proves this boot, which is the whole point).
 pub const witness_path = "/tmp/gh-recovery-witness";
+/// The only directory a deployed import may hand a recovery credential to: the
+/// mount usb_recovery.sh owns and verified. An arbitrary --export path is not
+/// physical authorization.
+pub const usb_mount_path = "/mnt/gh-recovery";
 
 /// Where the recovery AP is configured. These live under /tmp (tmpfs) on purpose:
 /// a recovery network must never be a persisted service, so nothing here can

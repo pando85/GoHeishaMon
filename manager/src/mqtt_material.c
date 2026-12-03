@@ -49,6 +49,12 @@ static int fd_meta(int fd, struct ghm_fd_meta *meta) {
 
 /* Compare the open objects, not their names or the /proc/PID/exe link text.
  * Keeping both descriptors open pins both inodes across concurrent renames. */
+int ghm_fd_is_regular(int fd) {
+    struct ghm_fd_meta meta;
+    if (fd_meta(fd, &meta)) return 0;
+    return S_ISREG(meta.mode) ? 1 : 0;
+}
+
 int ghm_same_regular_file(int a, int b) {
     struct ghm_fd_meta first, second;
     if (fd_meta(a, &first) || fd_meta(b, &second)) return 0;
