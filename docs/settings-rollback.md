@@ -50,7 +50,7 @@ flash, not on one it hopes for:
 | absent, with a live capture this boot | staged against the capture (§2.1) | unchanged |
 | present, does not parse as the manager's own schema | refused: `known-file-invalid` | proceeds (unchanged) |
 | present, parses, fails `validate()` | refused: `known-file-invalid` | proceeds (unchanged) |
-| present and usable | copied to rollback, digested, staged | same as before |
+| present and usable | the fresh live capture supplies both rollback and omitted candidate fields | copied to rollback |
 
 The copy is then read back from the state directory, re-validated and digested before
 the record is written; if that fails the rollback slot is removed and the reason is
@@ -61,12 +61,9 @@ Syntactic validity is not proof that the live device matches the file, and this 
 claim it is. The manager has a live observation channel (`/tmp/gh-effective-network`,
 surfaced in the view as `effective`) but it carries interface, address, state, carrier,
 hostname and link quality — not ssid, psk, netmask, gateway or dns — so it cannot confirm
-a rollback target. Proving liveness needs the helper to report UCI back through a channel
-the manager owns, which does not exist yet. The response is to refuse rather than trust:
-**this build consumes no baseline file and ships no capture.** The earlier
-`baseline-network` mechanism was removed for exactly that reason — with no approved
-producer it was speculative code reading a file nothing could write safely, and its
-capture was lossy enough to put a device somewhere its owner never chose.
+a rollback target. The root helper's separate baseline report (§2.1) supplies the UCI state. If that
+report is missing, untrusted or not restorable, the installed service refuses the
+change even when its own historical record looks valid.
 
 ### 2.1 The live capture: what `absent` stopped meaning (W4, R09)
 
@@ -99,10 +96,9 @@ was. Four things have to hold before adoption:
 
 Nothing else changes shape. MQTT has no live observation channel, so a capture never reaches it
 (`liveNetwork` answers null for that kind, and the MQTT path is byte-for-byte the old one).
-`no-known-configuration` survives, for the case it was always honest about: a device nobody could
-describe, because the helper is unreachable or UCI says something the record cannot hold. And an
-adopted capture is not promoted to `known-network` — it is a rollback target and nothing more, and
-it is deleted with the rest of an owner's material when ownership changes (R11).
+The installed service returns `baseline-unavailable` if the helper cannot provide a
+restorable capture. An adopted capture is not promoted to `known-network`: it is the
+rollback target and the base for omitted form fields, not a confirmed change.
 
 ## 3. What is proven
 

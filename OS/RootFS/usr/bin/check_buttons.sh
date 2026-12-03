@@ -336,6 +336,10 @@ write_atomic() {
         return 1
     fi
     chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if [ -n "${3:-}" ] && ! chgrp "$3" "$_wa_tmp" 2>/dev/null; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
     if ! mv -f "$_wa_tmp" "$_wa_target"; then
         rm -f "$_wa_tmp"
         return 1

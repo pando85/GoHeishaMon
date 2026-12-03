@@ -87,6 +87,9 @@ pub const Engine = struct {
     /// there is no stored record, the capture is the only truthful rollback target; when there
     /// is one and the device disagrees with it, the capture is the better one.
     live: ?settings.Network = null,
+    /// A device must not substitute old manager history when a fresh UCI capture failed.
+    /// Host fixtures that have no UCI can still exercise the stored-record transaction.
+    require_live_network: bool = false,
 
     // -----------------------------------------------------------------------
     // files
@@ -283,6 +286,10 @@ pub const Engine = struct {
     /// touches the network stack.
     pub fn stage(self: *Engine, kind: txn.Kind, fields: []const http.QueryField, now: u64) Stage {
         var s = Stage{ .kind = kind };
+        if (kind == .network and self.require_live_network and self.live == null) {
+            s.reason = "baseline-unavailable";
+            return s;
+        }
         const known = self.readKnown();
 
         var net_candidate: settings.Network = .{};
@@ -291,12 +298,10 @@ pub const Engine = struct {
 
         switch (kind) {
             .network => {
-                // W4 (R09): the record a submitted form is merged *against* is what "leave the
-                // passphrase alone" actually means. With a stored known-good, unchanged. With
-                // none, a live capture takes its place: the device does have a configuration,
-                // the manager simply never wrote it, and a form that changes the SSID must not
-                // silently drop the passphrase the access point is still using.
-                const base = known.net orelse self.live;
+                // R09: omissions preserve what is live, not what the manager last wrote.
+                // Otherwise a hostname-only change could restore old Wi-Fi settings as the
+                // candidate, even though its rollback correctly reflects current UCI.
+                const base = self.live orelse known.net;
                 net_candidate = mergeNetwork(base, fields) catch |e| {
                     s.reason = settings.reasonOf(e);
                     return s;
@@ -594,6 +599,22 @@ pub const Engine = struct {
         d.reason = "awaiting-confirmation";
         d.rec = rec;
         return d;
+    }
+
+    /// Physical repair is authorized at the device and needs no browser confirmation.
+    /// A crash before this commit still leaves the ordinary staged rollback intent.
+    pub fn finishPhysicalRepair(self: *Engine, st: *const Stage, actor: Actor, applied_ok: bool, now: u64) []const u8 {
+        if (st.kind != .network or st.action == null) return st.reason;
+        if (!applied_ok) return self.finishApply(st, actor, false, now).reason;
+        var rec = st.rec;
+        rec.phase = .committed;
+        rec.outcome = .confirmed;
+        rec.applied_ms = now;
+        rec.confirmed_at_ms = now;
+        txn.setBoot(&rec, self.boot);
+        self.saveRecord(&rec) catch return "storage-error";
+        self.promote(.network) catch return "known-good-update-failed";
+        return "applied";
     }
 
     /// candidate -> known-good, then drop the candidate file.
@@ -1323,25 +1344,39 @@ pub fn mqttFromBundle(host: []const u8, port: u16, topic: []const u8) settings.E
     return m;
 }
 
-/// Write the known-good file for a provisioned setting set. Returns a fixed
-/// reason string ("staged" on success) because the CLI has to report what it did
-/// without ever printing the secret it just wrote.
-pub fn stageKnownNetwork(dir: []const u8, sc: *Scratch, n: *const settings.Network) []const u8 {
+/// Stage a physical provisioning payload separately from web candidates and known-good.
+pub fn stageProvisionNetwork(dir: []const u8, sc: *Scratch, n: *const settings.Network) []const u8 {
     var dst: [app.max_settings_file_bytes]u8 = undefined;
     const text = settings.renderNetwork(&dst, n) catch return "settings-invalid";
     var e = Engine{ .dir = dir, .sc = sc };
-    const p = e.path(&sc.path, app.known_network_file_name) orelse return "storage-error";
+    const p = e.path(&sc.path, app.provision_network_file_name) orelse return "storage-error";
     sys.writePrivateFileAtomic(dir, p, text) catch return "storage-error";
     return "staged";
 }
 
-pub fn stageKnownMqtt(dir: []const u8, sc: *Scratch, m: *const settings.Mqtt) []const u8 {
+pub fn stageProvisionMqtt(dir: []const u8, sc: *Scratch, m: *const settings.Mqtt) []const u8 {
     var dst: [app.max_settings_file_bytes]u8 = undefined;
     const text = settings.renderMqtt(&dst, m) catch return "settings-invalid";
     var e = Engine{ .dir = dir, .sc = sc };
-    const p = e.path(&sc.path2, app.known_mqtt_file_name) orelse return "storage-error";
+    const p = e.path(&sc.path2, app.provision_mqtt_file_name) orelse return "storage-error";
     sys.writePrivateFileAtomic(dir, p, text) catch return "storage-error";
     return "staged";
+}
+
+/// Publish only a payload the helper has actually applied. Replay after a process
+/// interruption either sees the pending input or the already-promoted record.
+pub fn promoteProvisioning(dir: []const u8, sc: *Scratch, kind: txn.Kind) !void {
+    var e = Engine{ .dir = dir, .sc = sc };
+    const from = e.path(&sc.path, if (kind == .network) app.provision_network_file_name else app.provision_mqtt_file_name) orelse return error.NameTooLong;
+    const to = e.path(&sc.path2, if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name) orelse return error.NameTooLong;
+    var from_z: [512:0]u8 = undefined;
+    var to_z: [512:0]u8 = undefined;
+    @memcpy(from_z[0..from.len], from);
+    @memcpy(to_z[0..to.len], to);
+    from_z[from.len] = 0;
+    to_z[to.len] = 0;
+    if (std.c.rename(&from_z, &to_z) != 0) return error.Io;
+    sys.syncDirFor(to);
 }
 
 /// W4 (R09): adopt a live capture as a rollback target.
@@ -2597,10 +2632,29 @@ test "baseline: where the device disagrees with the stored record, the device wi
     const roll = try td.read(app.rollback_network_file_name, &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, roll, "ssid=LabNet") != null);
     try std.testing.expect(std.mem.indexOf(u8, roll, "ip=192.0.2.50") == null);
+    var cbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const cand = try td.read(app.candidate_network_file_name, &cbuf);
+    try std.testing.expect(std.mem.indexOf(u8, cand, "ssid=LabNet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cand, "psk=Passw0rd-for-the-lab-network") != null);
     // The known-good is the manager's own history and is not rewritten by an observation.
     var kbuf: [app.max_settings_file_bytes]u8 = undefined;
     const known = try td.read(app.known_network_file_name, &kbuf);
     try std.testing.expectEqualStrings(known_fixture, known);
+}
+
+test "baseline: installed service refuses unavailable live capture despite a stored record" {
+    var td: TestDir = .{};
+    try td.init("live-required");
+    defer td.clean();
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .require_live_network = true };
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("baseline-unavailable", st.reason);
+    try std.testing.expect(st.action == null);
+    try std.testing.expect(!td.exists(app.rollback_network_file_name));
+    try std.testing.expect(!td.exists(app.candidate_network_file_name));
+    try std.testing.expect(!td.exists(txn.Kind.network.fileName()));
 }
 
 test "baseline: a capture is a network fact and never an MQTT one" {

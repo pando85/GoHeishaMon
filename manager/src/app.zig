@@ -430,7 +430,7 @@ pub const default_log_path = "/tmp/log/messages";
 /// path would appear to work — it would restart a collector that kept reading its old
 /// file, and report `ok` for a change nobody has.
 pub const default_config_path = "/etc/config/goheishamon.toml";
-pub const default_helper_socket = "/run/goheishamon-helper.sock";
+pub const default_helper_socket = "/var/run/goheishamon-manager/helper.sock";
 pub const default_app_init_script = "/etc/init.d/goheishamon";
 pub const default_reboot_program = "/sbin/reboot";
 pub const default_sync_program = "/bin/sync";
@@ -460,6 +460,8 @@ pub const known_network_file_name = "known-network";
 pub const known_mqtt_file_name = "known-mqtt";
 pub const candidate_network_file_name = "candidate-network";
 pub const candidate_mqtt_file_name = "candidate-mqtt";
+pub const provision_network_file_name = "provision-network";
+pub const provision_mqtt_file_name = "provision-mqtt";
 pub const rollback_network_file_name = "rollback-network";
 pub const rollback_mqtt_file_name = "rollback-mqtt";
 /// The credential the recovery AP's WPA2-AES passphrase is derived from.

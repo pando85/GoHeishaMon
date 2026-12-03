@@ -523,6 +523,7 @@ baseline_setup() { # baseline_setup NAME [LAYOUT]: gh_settings.sh with the basel
     . "$SCRIPTS/gh_settings.sh"
     settings_common
     uci_layout "${2:-shipped}"
+    printf 'network.wlan.proto=dhcp\n' >>"$UCI_DB"
     BASELINE_FILE=$W/baseline
     BOOT_ID_FILE=$W/boot_id
     # Group membership is the whole point of the publish, and the host running this suite has no
@@ -594,6 +595,25 @@ case_baseline_apply_consumes() {
     t_present "the change itself still happened" "$TX" "uci set network.lan.proto=dhcp"
 }
 
+case_provisioning_dispatch() (
+    t_start "settings: provisioning uses its own fixed files"
+    W=$WORK/provisioning-dispatch
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    id() { printf '0\n'; }
+    do_network() { printf 'network %s %s\n' "$1" "$2" >>"$TX"; }
+    do_mqtt() { printf 'mqtt %s %s\n' "$1" "$2" >>"$TX"; }
+    main provision-network
+    t_eq "network provisioning dispatches" 0 "$?"
+    main provision-mqtt
+    t_eq "broker provisioning dispatches" 0 "$?"
+    t_present "the network reader gets its durable provisioning file" "$TX" 'network provision-network provision-network'
+    t_present "the broker reader gets its durable provisioning file" "$TX" 'mqtt provision-mqtt provision-mqtt'
+    t_absent "no browser candidate is used" "$TX" 'candidate-'
+)
+
 case_baseline_restore_consumes() {
     t_start "settings: restoring the network consumes the baseline too"
     baseline_setup bl_restore
@@ -612,7 +632,7 @@ case_baseline_restore_consumes() {
 # authority of having been called a baseline.
 case_baseline_refusals() {
     t_start "settings: a device the record cannot describe is not reported"
-    for _case in ambiguous ap-mode open-station multi-dns static-partial disabled foreign-proto; do
+    for _case in ambiguous ap-mode open-station multi-dns static-partial disabled static-station foreign-proto; do
         case $_case in
             ambiguous) _layout=ambiguous ;;
             ap-mode) _layout=ap-mode ;;
@@ -645,6 +665,11 @@ case_baseline_refusals() {
             disabled)
                 printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
                 printf 'wireless.@wifi-iface[0].disabled=1\n' >>"$UCI_DB"
+                ;;
+            static-station)
+                printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+                sed 's/^network.wlan.proto=dhcp$/network.wlan.proto=static/' "$UCI_DB" >"$W/db.new"
+                mv "$W/db.new" "$UCI_DB"
                 ;;
             foreign-proto)
                 # `none` and `static` are not the same sentence about an interface, and a record
@@ -971,12 +996,8 @@ case_settings_missing() {
 
 case_settings_reload_fail() {
     t_start "settings: committed but the stack would not reload"
-    W=$WORK/reloadfail
-    setup "$W"
-    TX=$W/uci
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_settings.sh"
-    settings_common
+    baseline_setup reloadfail
+    : >"$BASELINE_FILE"
     reload_network() {
         printf 'reload_network failed\n' >>"$TX"
         return 1
@@ -987,6 +1008,8 @@ case_settings_reload_fail() {
     t_eq "report result" "failed" "$(t_kv "$W/report" result)"
     t_eq "report detail" "reload-failed" "$(t_kv "$W/report" detail)"
     t_has_key "the effective file still says what the device has" "$W/effective" interface
+    [ ! -e "$BASELINE_FILE" ] && t_ok "a stale capture is gone even if reload fails" ||
+        t_bad "a stale capture survived a partial apply"
 }
 
 case_settings_restore() {
@@ -2630,6 +2653,15 @@ usb_run_setup() {
             *remount,rw*) _opts=rw,noexec,nodev,nosuid ;;
             *remount,ro*) _opts=ro,noexec,nodev,nosuid ;;
         esac
+        case "$_all" in
+            *uid=423,gid=423,fmask=0177,dmask=0077*)
+                _opts=$_opts,uid=423,gid=423,fmask=0177,dmask=0077 ;;
+            *remount*)
+                case "$(fake_mount_at "$_mp")" in
+                    *uid=423,gid=423,fmask=0177,dmask=0077*)
+                        _opts=$_opts,uid=423,gid=423,fmask=0177,dmask=0077 ;;
+                esac ;;
+        esac
         # MOUNT_OPTS makes the fake kernel ignore what was asked for: the case where a
         # filesystem accepts the mount and not the flags.
         if [ -n "${MOUNT_OPTS:-}" ]; then
@@ -2820,6 +2852,20 @@ case_usb_bundle_applied() {
     t_eq "in the format the manager parses" "ghm-witness v=1" "$_wline"
 }
 
+case_usb_incomplete_import() {
+    t_start "usb: incomplete enrollment never signals success"
+    usb_run_setup "$WORK/usb_enrol_incomplete"
+    stick_present
+    stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    apply_bundle() { return 9; }
+    ( main )
+    t_eq "incomplete recovery signals failure to the LED handler" 6 "$?"
+    t_present "the operator is told to retry" "$TX" 'OUTSTANDING'
+    t_absent "no completed recovery is reported" "$TX" 'USB recovery completed'
+    t_present "cleanup still unmounted the stick" "$TX" 'umount '
+}
+
 case_usb_bundle_import_gated() {
     t_start "usb: an image that shuts the path shuts it before any side effect"
     usb_run_setup "$WORK/usb_enrol_gated"
@@ -2951,7 +2997,7 @@ case_usb_adopt_leftover() {
     _mp=$W/mnt/gh-recovery
     mkdir -p "$_mp"
     printf '%s\n' 'SSID=GHM-Lab' 'KEY=A-Secret-Passphrase-1' >"$_mp/settings.txt"
-    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,loop
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,uid=423,gid=423,fmask=0177,dmask=0077
 
     ( main )
     _rc=$?
@@ -2995,15 +3041,21 @@ case_export_needs_owned_mount() {
     t_eq "remounting it read-write is refused" 1 "$?"
     t_absent "and no remount is even attempted" "$TX" "mount -o remount"
 
-    # Now the same mount, adopted by this run because the source and flags match.
+    # An otherwise hardened mount with the wrong uid is not adoptable.
     fake_mount_remove "$_mp"
-    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,uid=9,gid=423,fmask=0177,dmask=0077
+    usb_mount
+    t_eq "a mount owned by the wrong uid is refused" 1 "$?"
+    t_eq "and this invocation does not own it" 0 "$USB_MOUNT_OWNED"
+
+    fake_mount_remove "$_mp"
+    fake_mount_add "$USB_DEV" "$_mp" vfat ro,noexec,nodev,nosuid,uid=423,gid=423,fmask=0177,dmask=0077
     USB_MOUNT_OWNED=1
     prepare_export_dir
     t_eq "an owned mount is made writable for the handout" 0 "$?"
     t_present "with the hardening flags kept in the request" "$TX" "remount,rw,noexec,nodev,nosuid"
     _line=$(fake_mount_at "$_mp")
-    t_eq "and the table now says read-write" "$USB_DEV rw,noexec,nodev,nosuid" "$_line"
+    t_eq "and the table confirms read-write with restricted ownership" "$USB_DEV rw,noexec,nodev,nosuid,uid=423,gid=423,fmask=0177,dmask=0077" "$_line"
 
     # And a remount the kernel accepted without the flags is not believed.
     fake_mount_remove "$_mp"
@@ -4679,6 +4731,7 @@ run_case case_usb_cleanup
 run_case case_usb_import_cannot_happen
 run_case case_usb_settings_not_applied
 run_case case_usb_bundle_applied
+run_case case_usb_incomplete_import
 run_case case_usb_bundle_import_gated
 run_case case_usb_bundle_no_drop
 run_case case_usb_bundle_read_only
@@ -4708,6 +4761,7 @@ run_case case_dropbear_refuses_loose_mode
 run_case case_dropbear_refuses_foreign_owner
 run_case case_baseline_snapshot
 run_case case_baseline_apply_consumes
+run_case case_provisioning_dispatch
 run_case case_baseline_restore_consumes
 run_case case_baseline_refusals
 run_case case_baseline_no_boot_id

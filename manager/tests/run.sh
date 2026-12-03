@@ -980,7 +980,7 @@ done
 # compromised manager holding this socket still cannot get root to touch the SSH server, because
 # none of these commands ever names it.
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
-restore-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status'
+restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -2437,7 +2437,11 @@ else
     has "usb: the Wi-Fi reached the known-good" "$USB_ST/known-network" "ssid=LabNet"
     has "usb: with the address the bundle named" "$USB_ST/known-network" "ip=192.0.2.10"
     has "usb: and the broker with it" "$USB_ST/known-mqtt" "host=10.1.1.2"
-    has "usb: the helper was asked to apply the network" "$WORK/usbhelper.log" "apply-network"
+    has "usb: the provision-network helper was called" "$WORK/usbhelper.log" "provision-network"
+    has "usb: the provision-mqtt helper was called" "$WORK/usbhelper.log" "provision-mqtt"
+    [ ! -e "$USB_ST/provision-network" ] && [ ! -e "$USB_ST/provision-mqtt" ] &&
+        ok "usb: acknowledged provisioning payloads were promoted" ||
+        bad "usb: acknowledged provisioning remains pending"
     # R04 already proved the binary contains no dropbear path; this is the same claim from the
     # other side - an initial import reports no SSH installation outside its own tree, so the
     # owner's preseeded key file cannot be displaced by a factory flow.

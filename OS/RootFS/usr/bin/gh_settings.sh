@@ -141,6 +141,10 @@ write_atomic() {
         return 1
     fi
     chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if [ -n "${3:-}" ] && ! chgrp "$3" "$_wa_tmp" 2>/dev/null; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
     if ! mv -f "$_wa_tmp" "$_wa_target"; then
         rm -f "$_wa_tmp"
         return 1
@@ -776,20 +780,18 @@ do_network() {
         log "$_op: candidate refused before any write (rc $_rc)"
         return 1
     fi
+    # The first commit may change UCI even if a later commit or the reload fails.
+    # The pre-change report stops being suitable for reuse before that boundary.
+    consume_baseline
     commit_network
     _rc=$?
     if [ "$_rc" -ne 0 ]; then
         report "$_op" failed reload-failed
-        log "$_op: committed but the network service did not come back"
+        log "$_op: commit or network reload failed"
         write_effective
         return 1
     fi
     write_effective
-    # W4 (R09): the baseline was true until this moment. The manager has already copied it
-    # into $STATE_DIR/rollback-<kind>, which is the durable record of what to go back to; a
-    # second copy sitting in /tmp describing a configuration the device no longer runs is the
-    # stale-baseline case this file exists to prevent.
-    consume_baseline
     if [ "$_op" = "restore-network" ]; then
         report "$_op" restored none
     else
@@ -1219,6 +1221,9 @@ write_baseline() {
             *) return 1 ;;
         esac
         if [ -n "$_bl_ssid" ]; then
+            # The apply/restore path always configures the station as a DHCP client.
+            # A static station configuration cannot round-trip through this schema.
+            [ "$(uci -q get "network.$WLAN_NET.proto" 2>/dev/null)" = dhcp ] || return 1
             _bl_psk=$(uci -q get "$WLAN_SECTION.key" 2>/dev/null)
             # An SSID with no WPA2 key is not a configuration this manager can hold or write
             # back: reporting it would either refuse the whole capture downstream or, worse,
@@ -1267,12 +1272,7 @@ publish_baseline() {
     # rejects but whose presence the shell reads as "the device was described" — and every caller
     # reaches here after a refusal, so the refusal has to stay one.
     [ -n "$1" ] || return 1
-    printf '%s\n' "$1" | write_atomic "$BASELINE_FILE" 640 || return 1
-    if ! chgrp "$MGR_GID" "$BASELINE_FILE" 2>/dev/null; then
-        rm -f "$BASELINE_FILE"
-        return 1
-    fi
-    return 0
+    printf '%s\n' "$1" | write_atomic "$BASELINE_FILE" 640 "$MGR_GID"
 }
 
 consume_baseline() {
@@ -1324,8 +1324,10 @@ main() {
         restore-network) do_network rollback-network restore-network ;;
         apply-mqtt) do_mqtt candidate-mqtt apply-mqtt ;;
         restore-mqtt) do_mqtt rollback-mqtt restore-mqtt ;;
+        provision-network) do_network provision-network provision-network ;;
+        provision-mqtt) do_mqtt provision-mqtt provision-mqtt ;;
         *)
-            echo "usage: gh_settings.sh snapshot-network|apply-network|restore-network|apply-mqtt|restore-mqtt" >&2
+            echo "usage: gh_settings.sh snapshot-network|apply-network|restore-network|apply-mqtt|restore-mqtt|provision-network|provision-mqtt" >&2
             return 2
             ;;
     esac
