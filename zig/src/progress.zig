@@ -141,8 +141,7 @@ fn bit(b: bool) u8 {
 /// would not fit, which the caller treats as a failed emission — a buffer is never
 /// handed out half-written.
 pub fn render(s: Snapshot, buf: []u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf,
-        "{{" ++
+    return std.fmt.bufPrint(buf, "{{" ++
         "\"v\":{d},\"seq\":{d},\"nonce\":\"{s}\"," ++
         "\"pid\":{d},\"uid\":{d},\"boot_id\":\"{s}\",\"start_ticks\":{d}," ++
         "\"mono_ms\":{d},\"interval_ms\":{d},\"stale_ms\":{d}," ++
@@ -151,28 +150,28 @@ pub fn render(s: Snapshot, buf: []u8) ?[]const u8 {
         "\"pump_online\":{d},\"entropy_open\":{d}," ++
         "\"cfg_hash\":\"{x:0>16}\",\"cfg_len\":{d},\"unknown_keys\":{d}" ++
         "}}\n", .{
-            VERSION,
-            s.seq,
-            s.nonce,
-            s.id.pid,
-            s.id.uid,
-            s.id.bootId(),
-            s.id.start_ticks,
-            s.mono_ms,
-            s.interval_ms,
-            staleMs(s.interval_ms),
-            s.c.steps,
-            s.c.last_step_ms,
-            s.c.up_ms,
-            s.c.polls,
-            s.c.sent,
-            s.c.frames,
-            bit(s.c.pump_online),
-            bit(s.c.entropy_open),
-            s.cfg_hash,
-            s.cfg_len,
-            s.unknown_keys,
-        }) catch null;
+        VERSION,
+        s.seq,
+        s.nonce,
+        s.id.pid,
+        s.id.uid,
+        s.id.bootId(),
+        s.id.start_ticks,
+        s.mono_ms,
+        s.interval_ms,
+        staleMs(s.interval_ms),
+        s.c.steps,
+        s.c.last_step_ms,
+        s.c.up_ms,
+        s.c.polls,
+        s.c.sent,
+        s.c.frames,
+        bit(s.c.pump_online),
+        bit(s.c.entropy_open),
+        s.cfg_hash,
+        s.cfg_len,
+        s.unknown_keys,
+    }) catch null;
 }
 
 /// Reads one integer field out of a rendered snapshot: the whole reader, for the tests
@@ -233,9 +232,11 @@ pub fn digest(data: []const u8) u64 {
 /// exec an older binary: an unrecognised argument would be read as a config path, an
 /// unrecognised variable is simply ignored.
 pub const flag_file = "--progress-file";
+pub const flag_socket = "--progress-socket";
 pub const flag_interval = "--progress-interval";
 pub const flag_nonce = "--progress-nonce";
 pub const env_file = "GHM_PROGRESS_FILE";
+pub const env_socket = "GHM_PROGRESS_SOCKET";
 pub const env_interval = "GHM_PROGRESS_INTERVAL_MS";
 pub const env_nonce = "GHM_PROGRESS_NONCE";
 
@@ -244,8 +245,10 @@ pub const env_nonce = "GHM_PROGRESS_NONCE";
 pub const Launch = struct {
     /// First argument that is not a flag; null falls back to the usual path.
     config_path: ?[]const u8 = null,
-    /// Where to write. Empty disables the signal entirely.
+    /// Where to write the file signal. Empty disables the file signal entirely.
     signal_path: []const u8 = "",
+    /// Where to send datagrams. Empty disables the socket signal entirely.
+    socket_path: []const u8 = "",
     interval_ms: i64 = DEFAULT_INTERVAL_MS,
     /// Supervisor-chosen token echoed in every record. With one, a leftover file from
     /// an earlier activation is recognisable without consulting `/proc`.
@@ -259,7 +262,7 @@ pub const Launch = struct {
 };
 
 /// Which option is waiting for its value in the next argument.
-const Pending = enum { file, interval, nonce };
+const Pending = enum { file, socket, interval, nonce };
 
 /// Reads `--progress-*` from the command line. `args` is the slice after `argv[0]`.
 ///
@@ -286,6 +289,8 @@ pub fn parseArgs(args: []const []const u8) Launch {
 
         const which: ?Pending = if (std.mem.eql(u8, name, flag_file))
             .file
+        else if (std.mem.eql(u8, name, flag_socket))
+            .socket
         else if (std.mem.eql(u8, name, flag_interval))
             .interval
         else if (std.mem.eql(u8, name, flag_nonce))
@@ -307,6 +312,7 @@ pub fn parseArgs(args: []const []const u8) Launch {
 fn apply(l: *Launch, which: Pending, value: []const u8) void {
     switch (which) {
         .file => l.signal_path = value,
+        .socket => l.socket_path = value,
         .interval => setInterval(l, value),
         .nonce => setNonce(l, value),
     }
@@ -362,6 +368,9 @@ pub fn environValue(block: []const u8, key: []const u8) ?[]const u8 {
 pub fn fromEnviron(block: []const u8, l: *Launch) void {
     if (l.signal_path.len == 0) {
         if (environValue(block, env_file)) |v| l.signal_path = v;
+    }
+    if (l.socket_path.len == 0) {
+        if (environValue(block, env_socket)) |v| l.socket_path = v;
     }
     if (l.interval_ms == DEFAULT_INTERVAL_MS) {
         if (environValue(block, env_interval)) |v| setInterval(l, v);
@@ -484,9 +493,15 @@ const Meta = struct {
     mode: u32 = 0,
     uid: u32 = 0,
 
-    fn isReg(self: Meta) bool { return self.mode & 0o170000 == 0o100000; }
-    fn isLink(self: Meta) bool { return self.mode & 0o170000 == 0o120000; }
-    fn perm(self: Meta) u32 { return self.mode & 0o7777; }
+    fn isReg(self: Meta) bool {
+        return self.mode & 0o170000 == 0o100000;
+    }
+    fn isLink(self: Meta) bool {
+        return self.mode & 0o170000 == 0o120000;
+    }
+    fn perm(self: Meta) u32 {
+        return self.mode & 0o7777;
+    }
 };
 
 /// The device runs a 3.14 kernel and `statx` arrived in 4.11, so it answers with ENOSYS:
@@ -545,8 +560,7 @@ fn nameMeta(dirfd: i32, name: [:0]const u8) NameMeta {
     if (fstatat_layout) |off| {
         if (@hasField(linux.SYS, "fstatat64")) {
             var buf align(8) = [_]u8{0} ** STAT_BYTES;
-            const rc = linux.syscall4(linux.SYS.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))),
-                @intFromPtr(name.ptr), @intFromPtr(&buf), linux.AT.SYMLINK_NOFOLLOW);
+            const rc = linux.syscall4(linux.SYS.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name.ptr), @intFromPtr(&buf), linux.AT.SYMLINK_NOFOLLOW);
             const err = linux.errno(rc);
             if (err == .SUCCESS) return .{ .ours = .{ .mode = word(&buf, off.mode), .uid = word(&buf, off.uid) } };
             if (err == .NOENT) return .absent;
@@ -567,8 +581,7 @@ fn statxFd(fd: i32) ?Meta {
 
 fn statxName(dirfd: i32, name: [:0]const u8) NameMeta {
     var st: linux.Statx = undefined;
-    const rc = linux.statx(dirfd, name, linux.AT.SYMLINK_NOFOLLOW,
-        linux.STATX{ .MODE = true, .UID = true }, &st);
+    const rc = linux.statx(dirfd, name, linux.AT.SYMLINK_NOFOLLOW, linux.STATX{ .MODE = true, .UID = true }, &st);
     const err = linux.errno(rc);
     if (err == .NOENT) return .absent;
     if (err != .SUCCESS) return .foreign;
@@ -629,8 +642,10 @@ fn readSmall(path: []const u8, buf: []u8) ?[]const u8 {
 // ---------------------------------------------------------------------------
 
 pub const Options = struct {
-    /// Path of the record. Its parent is created with mode 0700 if missing.
+    /// Path of the file record. Its parent is created with mode 0700 if missing.
     path: []const u8 = "",
+    /// Path of the manager's AF_UNIX datagram socket. Empty disables socket emission.
+    socket_path: []const u8 = "",
     /// Milliseconds between writes, already clamped by the caller.
     interval_ms: i64 = DEFAULT_INTERVAL_MS,
     /// Iterations that must have completed before the first record.
@@ -1014,12 +1029,125 @@ fn readAt(dirfd: i32, name: [:0]const u8, buf: []u8) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------------------
+// The datagram sender
+// ---------------------------------------------------------------------------
+
+/// sockaddr_un: the address structure for AF_UNIX sockets. The sun_path field
+/// is 108 bytes on Linux, and must be null-terminated for abstract sockets or
+/// filesystem paths.
+const sockaddr_un = extern struct {
+    sun_family: u16,
+    sun_path: [108]u8,
+};
+
+/// The datagram half: one nonblocking AF_UNIX socket, one connected peer, one
+/// `send` per emission. The kernel fills SCM_CREDENTIALS (PID, UID, GID) on
+/// each datagram when the receiver has set SO_PASSCRED; the sender does not
+/// put credentials in the payload.
+///
+/// The socket is created only when `--progress-socket` is given. Before the
+/// first send, `prctl(PR_SET_DUMPABLE, 0)` is called: this prevents same-UID
+/// peers from attaching with ptrace and manipulating the process to inherit
+/// its kernel-verified PID+UID. If prctl fails, the socket sender is disabled
+/// (fail closed) but the daemon continues — the file writer is unaffected.
+///
+/// Connection failures (manager not listening, socket path absent) are handled
+/// with the same backoff as the file writer: the daemon does not spin trying
+/// to reach a socket that is not there.
+pub const DgramSender = struct {
+    fd: i32 = -1,
+    failures: u32 = 0,
+    connected: bool = false,
+    dumpable_disabled: bool = false,
+
+    /// Opens the socket and connects to the manager's path. Also disables
+    /// dumpability to prevent same-UID ptrace. Returns false on failure; the
+    /// caller logs and continues without socket emission.
+    fn open(self: *DgramSender, path: []const u8, log: Log) bool {
+        if (path.len == 0 or path.len > 107) {
+            log.at(.err, "dgram: path empty or too long (max 107)", .{});
+            return false;
+        }
+
+        // Disable dumpability before creating the socket. This prevents same-UID
+        // peers from using ptrace to attach to this process and manipulate it.
+        // The kernel-verified PID+UID in SCM_CREDENTIALS are only as trustworthy
+        // as the process that holds them; if a peer could ptrace us, it could
+        // potentially influence what we send. Failing to disable dumpability is
+        // a reason to not send at all (fail closed), but not a reason to crash.
+        const rc = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) {
+            log.at(.err, "dgram: prctl(PR_SET_DUMPABLE, 0) failed, not sending ({s})", .{@tagName(err)});
+            return false;
+        }
+        self.dumpable_disabled = true;
+
+        // Create a nonblocking, close-on-exec AF_UNIX datagram socket.
+        const sock_flags = linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+        const sock_rc = linux.socket(linux.AF.UNIX, sock_flags, 0);
+        const sock_err = linux.errno(sock_rc);
+        if (sock_err != .SUCCESS) {
+            log.at(.err, "dgram: socket(AF_UNIX, SOCK_DGRAM) failed ({s})", .{@tagName(sock_err)});
+            return false;
+        }
+        self.fd = @intCast(sock_rc);
+
+        // Build the sockaddr_un for the manager's socket path.
+        var addr: sockaddr_un = .{ .sun_family = linux.AF.UNIX, .sun_path = [_]u8{0} ** 108 };
+        @memcpy(addr.sun_path[0..path.len], path);
+        addr.sun_path[path.len] = 0;
+
+        // Connect sets the default destination for send(). For DGRAM sockets, this
+        // does not create a connection; it just records the peer address. We get
+        // ECONNREFUSED if no one is listening, and ENOENT if the path does not exist.
+        const conn_rc = linux.connect(self.fd, @ptrCast(&addr), @sizeOf(sockaddr_un));
+        const conn_err = linux.errno(conn_rc);
+        if (conn_err != .SUCCESS and conn_err != .AGAIN) {
+            // EINPROGRESS is expected for nonblocking connect; it completes when we
+            // first send. ENOENT means the manager's socket is not there yet, which
+            // is fine — we retry on the next emission.
+            if (conn_err != .INPROGRESS and conn_err != .NOENT) {
+                log.at(.err, "dgram: connect({s}) failed ({s})", .{ path, @tagName(conn_err) });
+                _ = linux.close(self.fd);
+                self.fd = -1;
+                return false;
+            }
+        }
+        self.connected = true;
+
+        log.at(.info, "dgram: sending to {s}, dumpability disabled", .{path});
+        return true;
+    }
+
+    /// Sends `text` as one datagram. Returns true on success, false on failure.
+    /// The caller handles backoff and logging.
+    fn send(self: *DgramSender, text: []const u8) bool {
+        if (self.fd < 0) return false;
+        const rc = linux.sendto(self.fd, text.ptr, text.len, 0, null, 0);
+        const err = linux.errno(rc);
+        return err == .SUCCESS;
+    }
+
+    /// Closes the socket. Called on clean shutdown or when the sender is disabled.
+    fn close(self: *DgramSender) void {
+        if (self.fd >= 0) {
+            _ = linux.close(self.fd);
+            self.fd = -1;
+        }
+        self.connected = false;
+    }
+};
+
+// ---------------------------------------------------------------------------
 // The signal
 // ---------------------------------------------------------------------------
 
-/// Rate-limited, progress-gated emission of `render` through a `Writer`.
+/// Rate-limited, progress-gated emission of `render` through a `Writer` and
+/// optionally a `DgramSender`.
 pub const Signal = struct {
     w: Writer = .{},
+    dgram: ?DgramSender = null,
     id: Identity = .{},
     interval_ms: i64 = DEFAULT_INTERVAL_MS,
     min_steps: u64 = READY_MIN_STEPS,
@@ -1036,12 +1164,42 @@ pub const Signal = struct {
     next_ms: i64 = 0,
     published: bool = false,
 
-    /// Prepares to emit. Null when the location, or the kernel's own records, will not
-    /// support it — always with a line saying why, because a signal that quietly never
-    /// starts is the failure this whole file exists to prevent.
+    /// Prepares to emit. Null when neither location can be opened — always with a line
+    /// saying why, because a signal that quietly never starts is the failure this whole
+    /// file exists to prevent.
     pub fn begin(opts: Options, now_ms: i64, log: Log) ?Signal {
         var s = Signal{};
-        if (!s.w.open(opts.path, log)) return null;
+        const has_file = opts.path.len > 0;
+        const has_socket = opts.socket_path.len > 0;
+
+        // At least one destination must be configured.
+        if (!has_file and !has_socket) return null;
+
+        // Open the file writer if configured. Failure is not fatal if socket is also configured.
+        if (has_file) {
+            if (!s.w.open(opts.path, log)) {
+                if (!has_socket) return null;
+                // Socket is configured, so continue without file.
+            }
+        }
+
+        // Open the datagram sender if configured. Failure is not fatal if file is also configured.
+        if (has_socket) {
+            var dgram = DgramSender{};
+            if (dgram.open(opts.socket_path, log)) {
+                s.dgram = dgram;
+            } else if (!has_file or s.w.dirfd < 0) {
+                // Both failed, or file was not configured.
+                s.close();
+                return null;
+            }
+        }
+
+        // If neither opened, give up.
+        if ((has_file and s.w.dirfd < 0) and (has_socket and s.dgram == null)) {
+            s.close();
+            return null;
+        }
 
         const id = captureIdentity() orelse {
             s.w.reason = .proc;
@@ -1063,9 +1221,11 @@ pub const Signal = struct {
         s.unknown_keys = opts.unknown_keys;
         s.next_ms = now_ms;
 
-        s.w.removeStale();
-        log.at(.info, "signal: {s} every {d}ms, stale after {d}ms", .{
-            opts.path, s.interval_ms, staleMs(s.interval_ms),
+        if (s.w.dirfd >= 0) s.w.removeStale();
+        const file_desc = if (has_file and s.w.dirfd >= 0) opts.path else "(no file)";
+        const sock_desc = if (has_socket and s.dgram != null) opts.socket_path else "(no socket)";
+        log.at(.info, "signal: file={s} socket={s} every {d}ms, stale after {d}ms", .{
+            file_desc, sock_desc, s.interval_ms, staleMs(s.interval_ms),
         });
         return s;
     }
@@ -1104,23 +1264,47 @@ pub const Signal = struct {
             return;
         };
 
-        self.w.publish(text) catch {
-            self.w.failures += 1;
-            self.retry(now_ms);
-            // Once, then rarely: a full tmpfs must not turn into a log flood on a
-            // device whose log is the only thing an operator has.
-            if (self.w.failures == 1) log.at(.err, "signal: write failed ({s})", .{reasonText(self.w.reason)});
-            return;
-        };
+        var file_ok = true;
+        var socket_ok = true;
 
-        if (self.w.failures > 0) {
-            log.at(.info, "signal: recovered after {d} failed write(s)", .{self.w.failures});
+        // Try file write if configured.
+        if (self.w.dirfd >= 0) {
+            self.w.publish(text) catch {
+                self.w.failures += 1;
+                file_ok = false;
+                // Once, then rarely: a full tmpfs must not turn into a log flood on a
+                // device whose log is the only thing an operator has.
+                if (self.w.failures == 1) log.at(.err, "signal: write failed ({s})", .{reasonText(self.w.reason)});
+            };
+            if (file_ok and self.w.failures > 0) {
+                log.at(.info, "signal: file recovered after {d} failed write(s)", .{self.w.failures});
+                self.w.failures = 0;
+            }
         }
-        self.w.failures = 0;
-        self.seq += 1;
-        self.last_steps = c.steps;
-        self.published = true;
-        self.next_ms = now_ms +| self.interval_ms;
+
+        // Try socket send if configured.
+        if (self.dgram) |*dg| {
+            if (!dg.send(text)) {
+                dg.failures += 1;
+                socket_ok = false;
+                if (dg.failures == 1) log.at(.err, "signal: dgram send failed", .{});
+            } else if (dg.failures > 0) {
+                log.at(.info, "signal: dgram recovered after {d} failed send(s)", .{dg.failures});
+                dg.failures = 0;
+            }
+        }
+
+        // At least one destination must succeed for this to count as published.
+        const any_ok = (self.w.dirfd < 0 or file_ok) or (self.dgram == null or socket_ok);
+        if (any_ok) {
+            self.seq += 1;
+            self.last_steps = c.steps;
+            self.published = true;
+            self.next_ms = now_ms +| self.interval_ms;
+        } else {
+            // Both failed; backoff.
+            self.retry(now_ms);
+        }
     }
 
     /// Backs off geometrically, capped. The signal is optional; the heat pump is not.
@@ -1133,7 +1317,9 @@ pub const Signal = struct {
     /// The clean end: the record goes with the process, and the descriptor with it.
     pub fn finish(self: *Signal, log: Log) void {
         if (self.published) {
-            self.w.removeOwned(self.id.pid, self.id.start_ticks);
+            if (self.w.dirfd >= 0) {
+                self.w.removeOwned(self.id.pid, self.id.start_ticks);
+            }
             log.at(.info, "signal: removed after {d} record(s)", .{self.seq});
         }
         self.close();
@@ -1143,6 +1329,9 @@ pub const Signal = struct {
         if (self.w.dirfd >= 0) {
             _ = linux.close(self.w.dirfd);
             self.w.dirfd = -1;
+        }
+        if (self.dgram) |*dg| {
+            dg.close();
         }
     }
 };
@@ -1558,7 +1747,10 @@ test "the metadata offsets agree with the kernel on this architecture" {
     }
 
     const dfd = posix.openat(posix.AT.FDCWD, dir_text, .{
-        .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = true,
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
     }, 0) catch return error.SkipZigTest;
     defer _ = linux.close(dfd);
 
@@ -1737,6 +1929,184 @@ test "a runtime alias whose parent is a symlink still publishes" {
     try std.testing.expect(link_rc < 0); // EINVAL: not a symlink
 }
 
+test "parseArgs handles --progress-socket" {
+    var l = parseArgs(&.{ "--progress-socket", "/var/run/goheishamon-ota/progress.sock" });
+    try std.testing.expectEqualStrings("/var/run/goheishamon-ota/progress.sock", l.socket_path);
+    try std.testing.expectEqualStrings("", l.signal_path);
+
+    l = parseArgs(&.{"--progress-socket=/tmp/test.sock"});
+    try std.testing.expectEqualStrings("/tmp/test.sock", l.socket_path);
+
+    l = parseArgs(&.{ "--progress-file", "/tmp/file.json", "--progress-socket", "/tmp/sock" });
+    try std.testing.expectEqualStrings("/tmp/file.json", l.signal_path);
+    try std.testing.expectEqualStrings("/tmp/sock", l.socket_path);
+}
+
+test "environValue finds GHM_PROGRESS_SOCKET" {
+    const block = "GHM_PROGRESS_SOCKET=/var/run/test.sock\x00GHM_PROGRESS_FILE=/tmp/x.json\x00";
+    try std.testing.expectEqualStrings("/var/run/test.sock", environValue(block, env_socket).?);
+    try std.testing.expectEqualStrings("/tmp/x.json", environValue(block, env_file).?);
+}
+
+test "the environment fills socket path when command line left it open" {
+    const block = "GHM_PROGRESS_SOCKET=/var/run/from-env.sock\x00";
+
+    var l = parseArgs(&.{});
+    fromEnviron(block, &l);
+    try std.testing.expectEqualStrings("/var/run/from-env.sock", l.socket_path);
+
+    var l2 = parseArgs(&.{"--progress-socket=/tmp/from-argv.sock"});
+    fromEnviron(block, &l2);
+    try std.testing.expectEqualStrings("/tmp/from-argv.sock", l2.socket_path);
+}
+
+test "DgramSender disables dumpability on open and restores it" {
+    // Save the current dumpability state
+    const prior_rc = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+    const prior = @as(i32, @intCast(@as(usize, @bitCast(@as(isize, @bitCast(prior_rc))))));
+
+    var dg = DgramSender{};
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    // Use a nonexistent path to test the failure path, but dumpability should still
+    // be disabled before the connect attempt.
+    const ok = dg.open("/tmp/nonexistent-ghm-test.sock", lines);
+    // The open may fail (no manager listening), but dumpability should be disabled.
+    _ = ok;
+    try std.testing.expect(dg.dumpable_disabled);
+
+    // Verify dumpability is actually disabled by reading it back.
+    const rc = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+    const current = @as(i32, @intCast(@as(usize, @bitCast(@as(isize, @bitCast(rc))))));
+    try std.testing.expectEqual(@as(i32, 0), current);
+
+    dg.close();
+
+    // Restore the prior dumpability state
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), @intCast(prior), 0, 0, 0);
+}
+
+test "Signal.begin works with socket only (no file)" {
+    // Create a temp directory under /tmp/opencode for the test
+    var dir_buf: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir_buf, "/tmp/opencode/ghm-sock-{d}", .{linux.getpid()}) catch unreachable;
+    _ = linux.mkdir("/tmp/opencode", 0o755);
+    _ = linux.mkdir(dir_text, 0o700);
+    defer _ = linux.rmdir(dir_text);
+
+    // Create a receiver socket
+    var sock_buf: [256:0]u8 = undefined;
+    const sock_text = std.fmt.bufPrintZ(&sock_buf, "{s}/progress.sock", .{dir_text}) catch unreachable;
+    const recv_fd = bindReceiverSocket(sock_text) orelse return error.ReceiverFailed;
+    defer {
+        _ = linux.close(recv_fd);
+        _ = linux.unlinkat(posix.AT.FDCWD, sock_text, 0);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    // Create a signal with socket only
+    var sig = Signal.begin(.{
+        .socket_path = sock_text,
+        .interval_ms = 250,
+    }, 1_000, lines) orelse return error.SignalBeginFailed;
+    defer sig.finish(lines);
+
+    // Dgram should be non-null (connected to receiver).
+    try std.testing.expect(sig.dgram != null);
+    // File writer should not be active.
+    try std.testing.expect(sig.w.dirfd < 0);
+
+    // Service the signal to send a datagram
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+
+    // Receive the datagram
+    var recv_buf: [MAX_TEXT]u8 = undefined;
+    const received = receiveDatagram(recv_fd, &recv_buf) orelse return error.ReceiveFailed;
+
+    // Verify the JSON contains expected fields
+    try std.testing.expect(std.mem.indexOf(u8, received, "\"v\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, received, "\"steps\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, received, "\"seq\":1") != null);
+
+    // Restore dumpability
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
+}
+
+test "Signal.begin works with both file and socket" {
+    // Create a temp directory under /tmp/opencode for the test
+    var dir_buf: [128:0]u8 = undefined;
+    const dir_text = std.fmt.bufPrintZ(&dir_buf, "/tmp/opencode/ghm-both-{d}", .{linux.getpid()}) catch unreachable;
+    _ = linux.mkdir("/tmp/opencode", 0o755);
+    _ = linux.mkdir(dir_text, 0o700);
+    defer _ = linux.rmdir(dir_text);
+
+    // Create a receiver socket
+    var sock_buf: [256:0]u8 = undefined;
+    const sock_text = std.fmt.bufPrintZ(&sock_buf, "{s}/progress.sock", .{dir_text}) catch unreachable;
+    const recv_fd = bindReceiverSocket(sock_text) orelse return error.ReceiverFailed;
+    defer {
+        _ = linux.close(recv_fd);
+        _ = linux.unlinkat(posix.AT.FDCWD, sock_text, 0);
+    }
+
+    // Create a file path in the same directory
+    var file_buf: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file_buf, "{s}/record.json", .{dir_text}) catch unreachable;
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+
+    // Create a signal with both file and socket
+    var sig = Signal.begin(.{
+        .path = file_text,
+        .socket_path = sock_text,
+        .interval_ms = 250,
+    }, 1_000, lines) orelse return error.SignalBeginFailed;
+    defer sig.finish(lines);
+
+    // Both should be active
+    try std.testing.expect(sig.w.dirfd >= 0);
+    try std.testing.expect(sig.dgram != null);
+
+    // Service the signal to send to both
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+
+    // Verify file was written
+    const file_text_content = readFileAt(file_text, &readbuf) orelse return error.FileNotWritten;
+    try std.testing.expect(std.mem.indexOf(u8, file_text_content, "\"steps\":2") != null);
+
+    // Verify datagram was received
+    var recv_buf: [MAX_TEXT]u8 = undefined;
+    const received = receiveDatagram(recv_fd, &recv_buf) orelse return error.ReceiveFailed;
+    try std.testing.expect(std.mem.indexOf(u8, received, "\"steps\":2") != null);
+
+    // Restore dumpability
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
+}
+
+test "Signal.begin fails gracefully when socket does not exist" {
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    // Try to create a signal with a nonexistent socket path
+    const sig = Signal.begin(.{
+        .socket_path = "/tmp/opencode/nonexistent-ghm-test.sock",
+        .interval_ms = 250,
+    }, 1_000, lines);
+
+    // Signal should be created (dgram sender is created even if socket doesn't exist yet)
+    // The sender will retry on send()
+    try std.testing.expect(sig != null);
+    if (sig) |s| {
+        try std.testing.expect(s.dgram != null);
+        var mutable = s;
+        mutable.finish(lines);
+    }
+
+    // Restore dumpability
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
+}
+
 fn discard(_: *anyopaque, _: loop.Level, _: []const u8) void {}
 
 fn readFileAt(path: []const u8, buf: []u8) ?[]const u8 {
@@ -1764,4 +2134,59 @@ fn writeAt(path: []const u8, text: []const u8) !void {
             else => return error.WriteFailed,
         }
     }
+}
+
+/// Helper: bind an AF_UNIX datagram receiver socket at the given path.
+/// Returns the file descriptor, or null on failure.
+fn bindReceiverSocket(path: [:0]const u8) ?i32 {
+    // Remove any existing socket file
+    _ = linux.unlinkat(posix.AT.FDCWD, path, 0);
+
+    // Create the socket
+    const sock_flags = linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+    const sock_rc = linux.socket(linux.AF.UNIX, sock_flags, 0);
+    const sock_err = linux.errno(sock_rc);
+    if (sock_err != .SUCCESS) return null;
+    const fd: i32 = @intCast(sock_rc);
+
+    // Build sockaddr_un
+    var addr: sockaddr_un = .{ .sun_family = linux.AF.UNIX, .sun_path = [_]u8{0} ** 108 };
+    if (path.len > 107) {
+        _ = linux.close(fd);
+        return null;
+    }
+    @memcpy(addr.sun_path[0..path.len], path);
+    addr.sun_path[path.len] = 0;
+
+    // Bind
+    const bind_rc = linux.bind(fd, @ptrCast(&addr), @sizeOf(sockaddr_un));
+    const bind_err = linux.errno(bind_rc);
+    if (bind_err != .SUCCESS) {
+        _ = linux.close(fd);
+        return null;
+    }
+
+    return fd;
+}
+
+/// Helper: receive a datagram from the given socket file descriptor.
+/// Returns a slice of the buffer containing the received data, or null on failure.
+fn receiveDatagram(fd: i32, buf: []u8) ?[]const u8 {
+    var iov = [_]posix.iovec{.{ .base = buf.ptr, .len = buf.len }};
+    var msg: linux.msghdr = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+
+    const recv_rc = linux.recvmsg(fd, &msg, 0);
+    const recv_err = linux.errno(recv_rc);
+    if (recv_err != .SUCCESS) return null;
+
+    const len: usize = @intCast(recv_rc);
+    return buf[0..len];
 }

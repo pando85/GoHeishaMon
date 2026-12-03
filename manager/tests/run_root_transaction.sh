@@ -42,6 +42,7 @@ refuses() {
 absent() { [ ! -e "$1" ]; }
 put_evidence
 check test -s "$work/stage/stage-evidence"
+check run root-guard
 refuses activate Input
 check cmp "$work/factory" "$work/live/goheishamon"
 check absent "$work/root/pending"
@@ -76,6 +77,8 @@ check test -s "$work/root/pending"
 refuses activate Pending
 refuses commit-unhealthy NotHealthy
 check absent "$work/root/committed"
+# An unhealthy commit must NOT publish a counter.
+check absent "$work/counter"
 # Manager-side mutation cannot affect a live file copied into trusted storage.
 printf 'changed after activation\n' > "$work/stage/stage-app"
 check cmp "$asset" "$work/live/goheishamon"
@@ -96,6 +99,14 @@ check run activate
 check run commit-healthy
 check test -s "$work/root/committed"
 check absent "$work/root/pending"
+# After a successful commit, the counter is published for the manager.
+check test -s "$work/counter"
+# The published counter must be mode 0644 (manager-readable, not manager-writable).
+check test "$(stat -c '%a' "$work/counter")" = "644"
+# The published counter content must exactly match the durable committed record.
+check cmp "$work/root/committed" "$work/counter"
+# nlink must be 1 (atomic rename, not a hard link).
+check test "$(stat -c '%h' "$work/counter")" = "1"
 # Simulate loss after the counter rename but before removing pending.
 cp "$work/root/committed" "$work/root/pending"
 check run commit-unhealthy
@@ -104,6 +115,41 @@ refuses activate SignatureOrPolicy
 check run restore
 check cmp "$work/factory" "$work/live/goheishamon"
 refuses activate SignatureOrPolicy
+# A missing pending marker cannot make arbitrary live bytes bootable.
+printf 'unexpected overlay executable\n' > "$work/live/goheishamon"
+check run recover
+check cmp "$work/factory" "$work/live/goheishamon"
+check test -s "$work/root/committed"
+# Boot recovery re-publishes the counter when committed exists.
+check test -s "$work/counter"
+check cmp "$work/root/committed" "$work/counter"
+# Simulate a power cut between durable commit and publish: delete counter, keep committed.
+rm "$work/counter"
+check absent "$work/counter"
+check run recover
+# Recovery must re-publish the counter from the durable committed record.
+check test -s "$work/counter"
+check cmp "$work/root/committed" "$work/counter"
+# Start a new independent device snapshot to exercise the all-in-one trial.
+rm "$work/root/committed"
+rm -f "$work/counter"
+refuses trial-unhealthy NotHealthy
+check absent "$work/root/committed"
+check absent "$work/root/pending"
+# An unhealthy trial must NOT publish a counter.
+check absent "$work/counter"
+check cmp "$work/factory" "$work/live/goheishamon"
+check run trial-healthy
+check test -s "$work/root/committed"
+check absent "$work/root/pending"
+# Trial commit also publishes the counter.
+check test -s "$work/counter"
+check cmp "$work/root/committed" "$work/counter"
+check test "$(stat -c '%a' "$work/counter")" = "644"
+check cmp "$asset" "$work/live/goheishamon"
+check run recover
+check cmp "$asset" "$work/live/goheishamon"
+refuses trial-healthy SignatureOrPolicy
 if [ -n "$qemu" ]; then
     if grep -E 'Unknown syscall|ENOSYS|getrandom|statx|openat2|copy_file_range|memfd_create|renameat2|clock_gettime64' "$work/all.trace"; then
         echo 'Unexpected syscall in Linux 3.14 transaction path' >&2
