@@ -45,6 +45,8 @@ pub const Op = enum {
     // manifest can therefore never reach an argument.
     update_activate,
     update_restore,
+    update_commit,
+    update_status,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -63,6 +65,8 @@ pub const Op = enum {
             .factory_reset => "factory-reset",
             .update_activate => "update-activate",
             .update_restore => "update-restore",
+            .update_commit => "update-commit",
+            .update_status => "update-status",
         };
     }
 
@@ -70,8 +74,7 @@ pub const Op = enum {
     /// whole uci/netifd cycle, so they get the longer runtime limit.
     pub fn isScripted(self: Op) bool {
         return switch (self) {
-            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset,
-            .update_activate, .update_restore => true,
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset, .update_activate, .update_restore, .update_commit => true,
             else => false,
         };
     }
@@ -206,6 +209,16 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.update, "restore", null, null },
             .label = "update-restore",
             .op = .update_restore,
+        },
+        .update_commit => Exec{
+            .argv = .{ paths.update, "commit", null, null },
+            .label = "update-commit",
+            .op = .update_commit,
+        },
+        .update_status => Exec{
+            .argv = .{ paths.update, "status", null, null },
+            .label = "update-status",
+            .op = .update_status,
         },
     };
 }

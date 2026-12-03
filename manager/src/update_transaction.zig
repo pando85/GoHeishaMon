@@ -29,12 +29,16 @@ pub const Paths = struct {
     stage_dir: [:0]const u8,
     factory: []const u8,
     stage_uid: u32,
+    /// Optional path where root publishes the committed record for the manager to read.
+    /// Empty string means no publish (keeps existing fixture calls working).
+    counter_path: [:0]const u8 = "",
 };
 
 const Txn = struct {
     root: sys.Fd,
     live: sys.Fd,
     owner: u32,
+    counter_path: []const u8,
 
     fn open(paths: Paths) Error!Txn {
         const owner = sys.uidSelf();
@@ -45,7 +49,7 @@ const Txn = struct {
         if (std.os.linux.flock(root, 2 | 4) != 0) return error.Busy;
         const live = ghm_open_update_directory(paths.live_dir, owner, 0);
         if (live < 0) return error.UnsafeDirectory;
-        return .{ .root = root, .live = live, .owner = owner };
+        return .{ .root = root, .live = live, .owner = owner, .counter_path = paths.counter_path };
     }
 
     fn close(self: Txn) void {
@@ -85,6 +89,18 @@ fn matches(fd: sys.Fd, record: *const verify.Record) bool {
     return actual.size == record.size and std.mem.eql(u8, digest, record.digestText());
 }
 
+/// Publish the committed record to the manager-readable counter path.
+/// Atomic: write sibling temp 0644, fsync, rename, fsync dir.
+/// Best-effort: a failure here does not roll back the durable commit.
+fn publishCounter(counter_path: []const u8, record: *const verify.Record) void {
+    if (counter_path.len == 0) return;
+    var buf: [512]u8 = undefined;
+    const text = verify.formatRecord(record, &buf) catch return;
+    // For relative paths without a directory component, use "." as the dir.
+    const dir = sys.dirName(counter_path) catch ".";
+    sys.writePublicFileAtomic(dir, counter_path, text) catch {};
+}
+
 fn openLive(tx: Txn) ?sys.Fd {
     const fd = ghm_open_update_live(tx.live, live_name, tx.owner);
     return if (fd < 0) null else fd;
@@ -110,6 +126,10 @@ fn releaseRecord(m: *const manifest.Manifest) verify.Record {
 pub fn activate(paths: Paths, policy: manifest.Policy) Error!void {
     const tx = try Txn.open(paths);
     defer tx.close();
+    try activateLocked(tx, paths, policy);
+}
+
+fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     if (try tx.read(pending_name) != null) return error.Pending;
     const committed = try tx.read(counter_name);
     var p = policy;
@@ -158,9 +178,15 @@ pub fn activate(paths: Paths, policy: manifest.Policy) Error!void {
 
 /// The callback must measure root-owned, exact supervised process evidence while
 /// this transaction is locked. No production caller is wired until that exists.
-pub fn commit(paths: Paths, context: *anyopaque, healthy: *const fn (*anyopaque, sys.Fd) bool) Error!void {
+pub const HealthCheck = *const fn (*anyopaque, sys.Fd) bool;
+
+pub fn commit(paths: Paths, context: *anyopaque, healthy: HealthCheck) Error!void {
     const tx = try Txn.open(paths);
     defer tx.close();
+    try commitLocked(tx, context, healthy);
+}
+
+fn commitLocked(tx: Txn, context: *anyopaque, healthy: HealthCheck) Error!void {
     const pending = try tx.read(pending_name) orelse return error.NoPending;
     const previous = try tx.read(counter_name);
     // If a cut happened after the counter rename, boot reconciliation can
@@ -174,6 +200,8 @@ pub fn commit(paths: Paths, context: *anyopaque, healthy: *const fn (*anyopaque,
             if (!sys.syncFd(tx.root)) return error.Io;
             try remove(tx.root, pending_name);
             if (!sys.syncFd(tx.root)) return error.Io;
+            // Re-publish the counter so the manager sees the committed record.
+            publishCounter(tx.counter_path, &pending);
             return;
         }
         if (pending.counter <= old.counter) return error.Corrupt;
@@ -182,10 +210,45 @@ pub fn commit(paths: Paths, context: *anyopaque, healthy: *const fn (*anyopaque,
     try tx.write(counter_name, &pending);
     try remove(tx.root, pending_name);
     if (!sys.syncFd(tx.root)) return error.Io;
+    // Publish the committed record to the manager-readable counter path.
+    publishCounter(tx.counter_path, &pending);
 }
 
-/// Restore is deliberately to the immutable factory collector, not necessarily
-/// the prior update. The committed counter stays monotonic across this action.
+pub const TrialHooks = struct {
+    context: *anyopaque,
+    restart: *const fn (*anyopaque) bool,
+    healthy: HealthCheck,
+};
+
+/// The manager cannot split the trial into actions or select its health
+/// predicate. Keep the same root lock through restart, evidence and commit.
+/// If publication happened but the trial did not commit, restore offline.
+pub fn trial(paths: Paths, policy: manifest.Policy, hooks: TrialHooks) Error!void {
+    const tx = try Txn.open(paths);
+    defer tx.close();
+    // Do not mistake someone else's interrupted transaction for our own.
+    if (try tx.read(pending_name) != null) return error.Pending;
+    activateLocked(tx, paths, policy) catch |err| {
+        if (try tx.read(pending_name) != null) try restoreAndRestart(tx, paths, hooks);
+        return err;
+    };
+    if (!hooks.restart(hooks.context)) {
+        try restoreAndRestart(tx, paths, hooks);
+        return error.NotHealthy;
+    }
+    commitLocked(tx, hooks.context, hooks.healthy) catch |err| {
+        // If a counter rename became visible before an fsync error, never
+        // delete or decrease it. Restore still returns to immutable v2.
+        try restoreAndRestart(tx, paths, hooks);
+        return err;
+    };
+}
+
+fn restoreAndRestart(tx: Txn, paths: Paths, hooks: TrialHooks) Error!void {
+    try restoreLocked(tx, paths.factory);
+    if (!hooks.restart(hooks.context)) return error.Io;
+}
+
 pub fn restore(paths: Paths) Error!void {
     const tx = try Txn.open(paths);
     defer tx.close();
@@ -198,13 +261,25 @@ pub fn restore(paths: Paths) Error!void {
 pub fn recoverInterrupted(paths: Paths) Error!void {
     const tx = try Txn.open(paths);
     defer tx.close();
+    const accepted = try tx.read(counter_name);
     const pending = try tx.read(pending_name) orelse {
+        // Missing pending is not permission to run arbitrary overlay bytes.
+        // A reboot may leave either the signed committed app or the immutable
+        // factory app live (including after a deliberate factory restore).
+        if (openLive(tx)) |fd| {
+            defer sys.closeFd(fd);
+            if (!(if (accepted) |committed| matches(fd, &committed) else false) and
+                !matchesFactory(fd, paths.factory)) try restoreLocked(tx, paths.factory);
+        } else try restoreLocked(tx, paths.factory);
         try remove(tx.root, snapshot_name);
         try remove(tx.root, record_temp);
         if (!sys.syncFd(tx.root)) return error.Io;
+        // Re-publish the committed record so the manager sees it after a power cut
+        // between the durable commit and the publish.
+        if (accepted) |committed| publishCounter(tx.counter_path, &committed);
         return;
     };
-    if (try tx.read(counter_name)) |committed| {
+    if (accepted) |committed| {
         if (committed.counter == pending.counter and committed.size == pending.size and
             std.mem.eql(u8, committed.digestText(), pending.digestText()))
         {
@@ -214,6 +289,8 @@ pub fn recoverInterrupted(paths: Paths) Error!void {
                     if (!sys.syncFd(tx.root)) return error.Io;
                     try remove(tx.root, pending_name);
                     if (!sys.syncFd(tx.root)) return error.Io;
+                    // Re-publish the committed record after healing the interrupted transaction.
+                    publishCounter(tx.counter_path, &committed);
                     return;
                 }
             }
@@ -222,13 +299,23 @@ pub fn recoverInterrupted(paths: Paths) Error!void {
     try restoreLocked(tx, paths.factory);
 }
 
+fn matchesFactory(live: sys.Fd, factory: []const u8) bool {
+    const fd = sys.openRead(factory) catch return false;
+    defer sys.closeFd(fd);
+    if (std.c.lseek(live, 0, std.os.linux.SEEK.SET) < 0) return false;
+    const built_in = verify.streamHashBounded(fd, null, app.max_artifact_bytes) orelse return false;
+    const actual = verify.streamHashBounded(live, null, built_in.size) orelse return false;
+    return actual.size == built_in.size and std.mem.eql(u8, &built_in.digest, &actual.digest);
+}
+
 fn restoreLocked(tx: Txn, factory: []const u8) Error!void {
     const in = sys.openRead(factory) catch return error.Input;
     defer sys.closeFd(in);
     const out = try create(tx.live, restore_temp);
     defer sys.closeFd(out);
     defer remove(tx.live, restore_temp) catch {};
-    _ = verify.streamHash(in, out) orelse return error.Input;
+    const copied = verify.streamHashBounded(in, out, app.max_artifact_bytes) orelse return error.Input;
+    if (copied.size == 0) return error.Input;
     if (std.c.fchmod(out, 0o755) != 0 or !sys.syncFd(out)) return error.Io;
     if (std.c.renameat(tx.live, restore_temp, tx.live, live_name) != 0 or !sys.syncFd(tx.live)) return error.Io;
     try remove(tx.root, pending_name);

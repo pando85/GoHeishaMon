@@ -175,6 +175,11 @@ pub fn build(b: *std.Build) void {
     const txn_install = b.addInstallArtifact(txn_probe, .{});
     b.step("transaction-fixture", "Build the offline update transaction fixture (not installed by default)").dependOn(&txn_install.step);
 
+    const update_probe = buildExe(b, "update-probe", "src/update_probe.zig", target, optimize, mb, options);
+    update_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
+    const update_probe_install = b.addInstallArtifact(update_probe, .{});
+    b.step("update-probe", "Build the offline root-reader diagnostic (not installed by default)").dependOn(&update_probe_install.step);
+
     // Native unit tests always run on the host with the native Mbed TLS tree.
     const native = mbedtlsFor(base, @as(?[]const u8, null), b, b.graph.host.result.cpu.arch);
     const test_exe = b.addTest(.{

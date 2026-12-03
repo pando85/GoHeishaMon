@@ -285,6 +285,39 @@ pub fn writePrivateFileAtomic(dir: []const u8, path: []const u8, bytes: []const 
     syncDirFor(path);
 }
 
+/// Write a file with mode 0644 (root-owned, world-readable). The manager reads
+/// published evidence but must not write it; 0644 lets uid 423 read, not modify.
+pub fn writePublicFile(path: []const u8, bytes: []const u8) !void {
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    errdefer _ = std.os.linux.close(fd);
+    try writeAll(fd, bytes);
+    if (std.os.linux.fsync(fd) != 0) return error.Io;
+    _ = std.os.linux.close(fd);
+    // Re-assert the mode: an existing file keeps its old mode on O_TRUNC.
+    if (c.chmod(pathZ(path).constPtr(), 0o644) != 0) return error.Io;
+    syncDirFor(path);
+}
+
+/// Atomic replacement with mode 0644: write a sibling, fsync, rename, fsync dir.
+/// Used to publish root evidence the manager reads (counter, committed record).
+pub fn writePublicFileAtomic(dir: []const u8, path: []const u8, bytes: []const u8) !void {
+    var tmp: [512]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp, "{s}/.{s}.new", .{ dir, baseName(path) }) catch return error.NameTooLong;
+    const tmp_z = pathZ(tmp_path);
+    if (!tmp_z.ok) return error.NameTooLong;
+    try writePublicFile(tmp_path, bytes);
+    if (c.rename(tmp_z.constPtr(), pathZ(path).constPtr()) != 0) {
+        _ = c.unlink(tmp_z.constPtr());
+        return error.Io;
+    }
+    syncDirFor(path);
+}
+
 pub fn syncDirFor(path: []const u8) void {
     const dir = dirName(path) catch return;
     if (std.posix.openat(std.posix.AT.FDCWD, dir, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
@@ -295,6 +328,14 @@ pub fn syncDirFor(path: []const u8) void {
 
 pub fn mkdirPrivate(path: []const u8) !void {
     if (c.mkdir(pathZ(path).constPtr(), 0o700) == 0) return;
+    if (errnoNow() == c.EEXIST) return;
+    return error.Io;
+}
+
+/// Create a directory with mode 0755 (root-owned, world-readable). Used for the
+/// parent of root-published evidence the manager reads but must not write.
+pub fn mkdirPublic(path: []const u8) !void {
+    if (c.mkdir(pathZ(path).constPtr(), 0o755) == 0) return;
     if (errnoNow() == c.EEXIST) return;
     return error.Io;
 }

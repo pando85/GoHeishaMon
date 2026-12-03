@@ -958,6 +958,11 @@ pub const Report = struct {
     result: OpResult = .pending,
     detail: []const u8 = "none",
     sequence: u64 = 0,
+    /// Fields from update-status reports: root evidence of a committed release.
+    counter: u64 = 0,
+    has_counter: bool = false,
+    digest: []const u8 = "",
+    version: []const u8 = "",
 
     /// Fixed tokens only: a report is written by a root script but read by an
     /// unprivileged process, so nothing in it may be reflected anywhere unless it
@@ -1001,6 +1006,10 @@ const report_details = [_][]const u8{
     // Until an immutable verifier is qualified, activation refuses with this token.
     "verify-unqualified",
     "rollback-unverified",
+    // Wired updater vocabulary: the manager binary now performs the privileged work.
+    "activation-failed",
+    "restore-failed",
+    "commit-failed",
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {
@@ -1037,6 +1046,22 @@ pub fn parseReport(store: []u8, text: []const u8) ?Report {
             r.detail = val;
         } else if (std.mem.eql(u8, key, "sequence")) {
             r.sequence = ct.parseU64Strict(val, std.math.maxInt(u64)) orelse return null;
+        } else if (std.mem.eql(u8, key, "counter")) {
+            r.counter = ct.parseU64Strict(val, std.math.maxInt(u64)) orelse return null;
+            r.has_counter = true;
+        } else if (std.mem.eql(u8, key, "digest")) {
+            // Lowercase hex, exactly 64 chars (SHA-256).
+            if (val.len != 64) return null;
+            for (val) |ch| {
+                switch (ch) {
+                    '0'...'9', 'a'...'f' => {},
+                    else => return null,
+                }
+            }
+            r.digest = val;
+        } else if (std.mem.eql(u8, key, "version")) {
+            if (val.len == 0 or val.len > 64) return null;
+            r.version = val;
         } else return null;
     }
     if (!header or !have_op or !have_result) return null;

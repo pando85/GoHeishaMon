@@ -69,6 +69,17 @@ release_lock() {
 # --------------------------------------------------------------------------
 
 do_activate() {
+    if [ -x /usr/bin/goheishamon-manager ]; then
+        if /usr/bin/goheishamon-manager update-activate; then
+            report update-activate ok none
+            log "activate complete"
+            return 0
+        fi
+        report update-activate failed activation-failed
+        log "activate refused or failed"
+        return 1
+    fi
+    # Fallback for test environments without the manager binary
     report update-activate failed verify-unqualified
     log "activate refused: no independent verifier qualified"
     return 1
@@ -79,6 +90,17 @@ do_activate() {
 # --------------------------------------------------------------------------
 
 do_restore() {
+    if [ -x /usr/bin/goheishamon-manager ]; then
+        if /usr/bin/goheishamon-manager update-restore; then
+            report update-restore ok none
+            log "restore complete"
+            return 0
+        fi
+        report update-restore failed restore-failed
+        log "restore failed"
+        return 1
+    fi
+    # Fallback for test environments without the manager binary
     # Factory file must exist and be readable.
     if [ ! -f "$FACTORY_PATH" ] || [ ! -r "$FACTORY_PATH" ]; then
         report update-restore failed factory-missing
@@ -124,7 +146,7 @@ do_restore() {
 
 do_activate_check() {
     if [ "$#" -ne 1 ]; then
-        echo "usage: gh_update.sh activate|restore" >&2
+        echo "usage: gh_update.sh activate|restore|commit|status" >&2
         return 2
     fi
     if ! acquire_lock; then
@@ -140,7 +162,7 @@ do_activate_check() {
 
 do_restore_check() {
     if [ "$#" -ne 1 ]; then
-        echo "usage: gh_update.sh activate|restore" >&2
+        echo "usage: gh_update.sh activate|restore|commit|status" >&2
         return 2
     fi
     if ! acquire_lock; then
@@ -152,6 +174,51 @@ do_restore_check() {
     _rc=$?
     release_lock
     return $_rc
+}
+
+# --------------------------------------------------------------------------
+# commit
+# --------------------------------------------------------------------------
+
+do_commit() {
+    if [ -x /usr/bin/goheishamon-manager ]; then
+        if /usr/bin/goheishamon-manager update-commit; then
+            report update-commit ok none
+            log "commit complete"
+            return 0
+        fi
+        report update-commit failed commit-failed
+        log "commit failed"
+        return 1
+    fi
+    # Fallback for test environments without the manager binary
+    report update-commit failed verify-unqualified
+    log "commit refused: no manager binary"
+    return 1
+}
+
+do_commit_check() {
+    if [ "$#" -ne 1 ]; then
+        echo "usage: gh_update.sh activate|restore|commit|status" >&2
+        return 2
+    fi
+    if ! acquire_lock; then
+        report update-commit failed busy
+        log "refused: another operation is in progress"
+        return 1
+    fi
+    do_commit
+    _rc=$?
+    release_lock
+    return $_rc
+}
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+do_status() {
+    /usr/bin/goheishamon-manager update-status
 }
 
 # --------------------------------------------------------------------------
@@ -175,8 +242,10 @@ main() {
     case "$1" in
         activate) do_activate_check "$@" ;;
         restore)  do_restore_check "$@" ;;
+        commit)   do_commit_check "$@" ;;
+        status)   do_status ;;
         *)
-            echo "usage: gh_update.sh activate|restore" >&2
+            echo "usage: gh_update.sh activate|restore|commit|status" >&2
             return 2
             ;;
     esac

@@ -430,6 +430,8 @@ echo '# Host wrapper for manager/tests/run_update.sh'
 echo ". \"$WORK/gh_update_source.sh\" || exit 3"
 echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
 echo 'do_activate() { fixture_activate; }'
+echo 'do_commit() { fixture_commit; }'
+echo 'do_status() { fixture_status; }'
 echo "STATE_DIR=\"$ST\""
 echo "STAGE_DIR=\"$STAGE\""
 echo "STAGED_FILE=\"$STAGE/stage-app\""
@@ -443,6 +445,8 @@ echo "LOCK_DIR=\"$WORK/gh-update.lock\""
 echo 'case "$1" in'
 echo '    activate) do_activate_check "$@" ;;'
 echo '    restore)  do_restore_check "$@" ;;'
+echo '    commit)   do_commit_check "$@" ;;'
+echo '    status)   do_status ;;'
 echo '    *)        exit 2 ;;'
 echo 'esac'
 } >"$WORK/gh_update_host.sh"
@@ -1476,6 +1480,8 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
     echo ". \"$WORK/gh_update_source.sh\" || exit 3"
     echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
     echo 'do_activate() { fixture_activate; }'
+    echo 'do_commit() { fixture_commit; }'
+    echo 'do_status() { fixture_status; }'
     echo "STATE_DIR=\"$ST\""
     echo "STAGE_DIR=\"$STAGE\""
     echo "STAGED_FILE=\"$STAGE/stage-app\""
@@ -1496,6 +1502,8 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
         echo '        exit $rc ;;'
     fi
     echo '    restore)  do_restore_check "$@" ;;'
+    echo '    commit)   do_commit_check "$@" ;;'
+    echo '    status)   do_status ;;'
     echo '    *)        exit 2 ;;'
     echo 'esac'
     } >"$out"

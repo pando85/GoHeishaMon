@@ -400,6 +400,49 @@ active_text etc/rc.local | grep -q 'check_buttons.sh' && { echo "rc.local still 
 active_text etc/rc.local | grep -q 'device_identity.sh' && { echo "rc.local still generates identity as root, after the manager has started"; exit 1; }
 [ ! -e etc/gh/identity ] || { echo "the image ships etc/gh/identity; the boot path must create it"; exit 1; }
 [ ! -e etc/gh/manager ] || { echo "the image ships etc/gh/manager; the boot path must create it"; exit 1; }
+[ ! -e etc/gh/root-txn ] || { echo "the image ships a preexisting collector update transaction directory"; exit 1; }
+
+# Exercise the packaged S22 boot function without touching the actual /usr/bin.
+# Runtime restart is deliberately not this path: the root trial owns it.
+_col_boot="$WB/collector-boot"
+sed 's@/usr/bin/goheishamon-manager recover-collector-at-boot@recover_at_boot recover-collector-at-boot@' \
+	etc/init.d/goheishamon > "$_col_boot"
+(
+	start() { printf 'start\n'; }
+	logger() { :; }
+	mkdir() { command mkdir "$@"; }
+	chown() { :; }
+	chmod() { command chmod "$@"; }
+	recover_at_boot() { printf '%s\n' "$1"; return "$_recovery_rc"; }
+	. "$_col_boot"
+	OTA_DIR="$WB/ota-gating"
+	_recovery_rc=1
+	if _trace=$(boot); then echo 'collector boot succeeded after recovery failed'; exit 1; fi
+	[ "$_trace" = 'recover-collector-at-boot' ] || { echo 'collector start was not gated by recovery'; exit 1; }
+	_recovery_rc=0
+	_trace=$(boot) || exit 1
+	[ "$_trace" = "$(printf '%s\n' recover-collector-at-boot start)" ] || { echo 'collector did not start after recovery'; exit 1; }
+) || exit 1
+# boot() creates the OTA progress directory root:collector 0750 before starting.
+# Override OTA_DIR AFTER sourcing (the script sets it at top level) and stub the
+# privileged chown; the mkdir/chmod stubs run the real commands on the scratch path.
+(
+	start() { printf 'registered\n'; }
+	logger() { :; }
+	mkdir() { command mkdir "$@"; }
+	chown() { :; }
+	chmod() { command chmod "$@"; }
+	recover_at_boot() { return 0; }
+	. "$_col_boot"
+	OTA_DIR="$WB/ota-parent"
+	boot > "$WB/ota-parent.result" || exit 1
+	[ "$(cat "$WB/ota-parent.result")" = registered ] || exit 1
+	[ -d "$OTA_DIR" ] || { echo 'boot did not create the OTA progress directory'; exit 1; }
+	[ "$(stat -c '%a' "$OTA_DIR")" = 750 ] || { echo 'OTA progress directory is not 0750'; exit 1; }
+) || exit 1
+_col_command=$(active_text etc/init.d/goheishamon | tr '\n' ' ' | tr '\\' ' ')
+printf '%s\n' "$_col_command" | grep -q 'procd_open_instance collector' || { echo 'collector has no fixed supervised instance'; exit 1; }
+printf '%s\n' "$_col_command" | grep -q -- '--progress-socket "$OTA_DIR/progress.sock" --progress-interval 500 "$CONF"' || { echo 'collector does not emit authenticated progress'; exit 1; }
 
 # The button service needs only goheishamon-buttons: no collector, no manager, no
 # identity. That is the point of a physical recovery path.

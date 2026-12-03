@@ -46,6 +46,8 @@ test {
     _ = manifest;
     _ = update;
     _ = update_verify;
+    _ = @import("update_progress.zig");
+    _ = @import("update_supervisor.zig");
     _ = https;
     _ = settings;
     _ = config;

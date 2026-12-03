@@ -191,6 +191,40 @@ pub const Runtime = struct {
     pub fn reconcileUpdate(self: *Runtime) void {
         const e = self.updater();
         const now = sys.monotonicMs();
+
+        // Consult root status before trusting journal.
+        // Try to read the root counter file directly.
+        const verify = @import("update_verify.zig");
+        var counter_buf: [512]u8 = undefined;
+        if (sys.readSmallFile(verify.counter_path, &counter_buf)) |root_status| {
+            // File exists: parse it.
+            if (verify.parseRecord(root_status)) |root_rec| {
+                // If root counter > known.counter, adopt root evidence (root wins).
+                if (root_rec.counter > e.known.counter) {
+                    e.known.counter = root_rec.counter;
+                    if (root_rec.version_len > 0) {
+                        _ = e.known.version.set(root_rec.versionText());
+                    }
+                    if (root_rec.digest_len > 0) {
+                        _ = e.known.digestSet(root_rec.digestText());
+                    }
+                    e.known.factory = false;
+                    // Save the adopted known-good record.
+                    e.saveKnown() catch {};
+                    sys.logMsg("update", "adopted root evidence");
+                }
+            } else |_| {
+                // File exists but is corrupt: fail closed.
+                self.upd_reconciled = true;
+                self.upd_reconcile_action = "corrupt";
+                self.upd_reconcile_reason = "root-status-corrupt";
+                sys.logMsg("update", "root status corrupt; refusing updates");
+                return;
+            }
+        } else |_| {
+            // File doesn't exist: factory state or test environment, proceed normally.
+        }
+
         const r = update.reconcile(e, now, e.liveIsCandidate());
         self.upd_reconciled = true;
         switch (r) {

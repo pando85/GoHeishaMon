@@ -9,6 +9,10 @@ fn sample(ctx: *anyopaque, _: sys.Fd) bool {
     return @as(*const bool, @ptrCast(ctx)).*;
 }
 
+fn restart(_: *anyopaque) bool {
+    return true;
+}
+
 pub export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {
     if (sys.uidSelf() == 0 or argc != 3) return 2;
     const dir = std.mem.span(argv[1]);
@@ -17,11 +21,17 @@ pub export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {
         if (!std.ascii.isAlphanumeric(c) and c != '-') return 2;
     }
     if (chdir(argv[1]) != 0) return 2;
-    const paths = tx.Paths{ .root_dir = "root", .live_dir = "live", .stage_dir = "stage", .factory = "factory", .stage_uid = sys.uidSelf() };
+    const paths = tx.Paths{ .root_dir = "root", .live_dir = "live", .stage_dir = "stage", .factory = "factory", .stage_uid = sys.uidSelf(), .counter_path = "counter" };
     const op = std.mem.span(argv[2]);
-    var healthy = std.mem.eql(u8, op, "commit-healthy");
+    var healthy = std.mem.eql(u8, op, "commit-healthy") or std.mem.eql(u8, op, "trial-healthy");
+    const policy = @import("manifest.zig").Policy{ .target = "mips-linux-musleabi-mips32r2", .model = "cz-taw1b" };
+    // Compile the actual fixed-path runner on both targets and verify its
+    // unprivileged guard; do not make test paths callable by the shipped CLI.
+    if (std.mem.eql(u8, op, "root-guard")) return if (@import("update_root.zig").runTrial()) 1 else 0;
     const result = if (std.mem.eql(u8, op, "activate"))
-        tx.activate(paths, .{ .target = "mips-linux-musleabi-mips32r2", .model = "cz-taw1b" })
+        tx.activate(paths, policy)
+    else if (std.mem.eql(u8, op, "trial-healthy") or std.mem.eql(u8, op, "trial-unhealthy"))
+        tx.trial(paths, policy, .{ .context = &healthy, .restart = restart, .healthy = sample })
     else if (std.mem.eql(u8, op, "restore"))
         tx.restore(paths)
     else if (std.mem.eql(u8, op, "recover"))

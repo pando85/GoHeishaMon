@@ -1,0 +1,66 @@
+#!/bin/sh
+# Real kernel socket credentials, executable inode and monotonic-progress
+# readers. The sender and supervisor PID sources are injected here; this does
+# NOT qualify the packaged procd. Everything runs in a private user namespace
+# (mapped root) so the root-owned 0750 socket parent and the peer credentials
+# are exercised without touching the host. No host escalation.
+#
+# Usage: run_update_progress.sh NATIVE_PROBE [MIPS_PROBE]
+# The probe uses its own executable as the "live" reference: the sender child is
+# a fork of the probe, so its exe is the same inode. On real hardware the
+# collector runs natively and the transaction hands probation the verified
+# collector fd instead.
+set -eu
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || exit 2
+GHM_PROBE=$(realpath "$1")
+GHM_MIPS=${2:+$(realpath "$2")}
+export GHM_PROBE GHM_MIPS
+exec unshare --user --map-root-user sh <<'INNER'
+set -eu
+probe=$GHM_PROBE
+mips=${GHM_MIPS:-}
+qemu=""
+if [ -n "$mips" ]; then
+    qemu=$(command -v qemu-mips-static || command -v qemu-mips)
+fi
+work=$(mktemp -d /tmp/opencode/ghm-probe-XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/ota"
+chmod 0750 "$work/ota"
+printf 'different bytes\n' > "$work/other"
+run_native() { "$probe" "$work" "$1"; }
+run_mips() { "$qemu" -strace "$mips" "$work" "$1" 2>"$work/trace"; }
+# fstat64 dev/inode identity ABI (the primitive production probation uses for
+# exe identity), proven without /proc/exe which qemu-user remaps.
+expect_rc() { want=$1; shift; if "$@"; then got=0; else got=$?; fi; [ "$got" = "$want" ] || { echo "samefile: want rc=$want got=$got for: $*" >&2; exit 1; }; }
+expect_rc 0 "$probe" samefile "$probe" "$probe"
+expect_rc 1 "$probe" samefile "$probe" "$work/other"
+printf "native: fstat64 same-file identity accepted / different-file refused\n"
+run_native socket-probe
+printf "native: kernel credentials + exe inode + start ticks + advancing progress accepted\n"
+run_native socket-missing-supervisor
+printf "native: missing supervisor continuity refused\n"
+if [ -n "$mips" ]; then
+    # fstat64 identity ABI on MIPS big-endian (no /proc/exe dependency).
+    expect_rc 0 "$qemu" "$mips" samefile "$mips" "$mips"
+    expect_rc 1 "$qemu" "$mips" samefile "$mips" "$work/other"
+    "$qemu" -strace "$mips" samefile "$mips" "$mips" 2>"$work/samefile.trace"
+    grep -q "fstat64" "$work/samefile.trace" || { echo "MIPS samefile did not use fstat64" >&2; exit 1; }
+    if grep -E "statx|openat2|Unknown syscall" "$work/samefile.trace"; then echo "MIPS samefile used post-3.14 syscall" >&2; exit 1; fi
+    printf "MIPS/QEMU: fstat64 same-file identity accepted / different-file refused (3.14 ABI)\n"
+    # qemu-user remaps /proc/<own-pid>/exe across fork, so exe-inode equality is
+    # native-qualified; on MIPS prove credentials + ticks + progress + the 3.14
+    # syscall path (fstat64 ABI is proven by the root-transaction suite).
+    run_mips socket-creds-probe
+    # clock_gettime64 is allowed: musl __clock_gettime falls back to the old
+    # clock_gettime on ENOSYS (Linux 3.14), proven in libc/musl/src/time. Reject
+    # only syscalls with no such fallback. The root-transaction path avoids
+    # time64 entirely and is audited more strictly.
+    if grep -E "Unknown syscall|ENOSYS|statx|openat2|copy_file_range|memfd_create|renameat2" "$work/trace"; then
+        echo "MIPS trace used a post-3.14 syscall without fallback" >&2; exit 1
+    fi
+    printf "MIPS/QEMU: kernel credentials + start ticks + advancing progress accepted (3.14 syscalls)\n"
+    run_mips socket-creds-missing-supervisor
+    printf "MIPS/QEMU: missing supervisor continuity refused\n"
+fi
+INNER

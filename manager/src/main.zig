@@ -343,12 +343,39 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return app.Exit.usage;
     };
 
+    // This must run at S22 before the collector is registered, independent
+    // of management enrollment, TLS, entropy and the manager journal.
+    if (eq(command, "recover-collector-at-boot")) {
+        if (it.next() != null) return app.Exit.usage;
+        return if (@import("update_root.zig").recoverBoot()) app.Exit.ok else app.Exit.update;
+    }
+
     // Internal fixed-argument copy used by the privileged MQTT settings helper.
     if (eq(command, "mqtt-material")) {
         const kind = it.next() orelse return app.Exit.usage;
         if (it.next() != null) return app.Exit.usage;
         return if (@import("mqtt_material.zig").copyToStdout(kind)) app.Exit.ok else app.Exit.usage;
     }
+
+    // Root-only updater commands: these dispatch to update_root.zig using fixed paths.
+    // All refuse non-root (uid!=0 → exit nonzero). No request args.
+    if (eq(command, "update-activate")) {
+        if (it.next() != null) return app.Exit.usage;
+        return cmdUpdateActivate();
+    }
+    if (eq(command, "update-commit")) {
+        if (it.next() != null) return app.Exit.usage;
+        return cmdUpdateCommit();
+    }
+    if (eq(command, "update-restore")) {
+        if (it.next() != null) return app.Exit.usage;
+        return cmdUpdateRestore();
+    }
+    if (eq(command, "update-status")) {
+        if (it.next() != null) return app.Exit.usage;
+        return cmdUpdateStatus();
+    }
+
     const a = parseArgs(&it) catch {
         printLine(usage);
         return app.Exit.usage;
@@ -472,12 +499,7 @@ fn releaseInfoText(out: []u8) ?[]const u8 {
         @memcpy(hosts[hosts_len..][0..h.len], h);
         hosts_len += h.len;
     }
-    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n"
-        ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n"
-        ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n"
-        ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n"
-        ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n"
-        ++ "anchor_extra={d}\n";
+    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n" ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n" ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n" ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n" ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n" ++ "anchor_extra={d}\n";
     const text = std.fmt.bufPrint(out, fmt, .{
         app.target_id,
         app.release_path_prefix,
@@ -908,6 +930,128 @@ fn cmdFactoryReset(a: Args) u8 {
             return app.Exit.config;
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Root-only updater commands
+// ---------------------------------------------------------------------------
+
+const update_root = @import("update_root.zig");
+const tx = @import("update_transaction.zig");
+const progress = @import("update_progress.zig");
+const supervisor = @import("update_supervisor.zig");
+const verify = @import("update_verify.zig");
+
+/// Refuse unless running as root. Returns true if non-root (caller should exit).
+fn refuseNonRoot() bool {
+    if (sys.uidSelf() != 0) {
+        printLine("refused: must run as root (uid 0)\n");
+        return true;
+    }
+    return false;
+}
+
+/// update-activate: activate the staged candidate using fixed paths.
+fn cmdUpdateActivate() u8 {
+    if (refuseNonRoot()) return app.Exit.config;
+    const paths: tx.Paths = .{
+        .root_dir = verify.root_dir,
+        .live_dir = "/usr/bin",
+        .stage_dir = app.default_state_dir,
+        .stage_uid = 423,
+        .factory = app.default_app_factory_path,
+        .counter_path = verify.counter_path,
+    };
+    var base_buf: [64]u8 = undefined;
+    const base_raw = sys.readSmallFile("/rom/etc/gh/base-version", &base_buf) catch "none";
+    const base = std.mem.trim(u8, base_raw, " \r\n");
+    const policy = manifest.Policy{
+        .target = app.target_id,
+        .model = "cz-taw1b",
+        .base_version = base,
+        .manager_version = app.manager_version,
+    };
+    tx.activate(paths, policy) catch |err| {
+        const line = std.fmt.bufPrint(&out_buf, "update-activate: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
+        printLine(line);
+        return app.Exit.update;
+    };
+    printLine("update-activate: ok\n");
+    return app.Exit.ok;
+}
+
+/// update-commit: commit the pending transaction after health check.
+fn cmdUpdateCommit() u8 {
+    if (refuseNonRoot()) return app.Exit.config;
+    const paths: tx.Paths = .{
+        .root_dir = verify.root_dir,
+        .live_dir = "/usr/bin",
+        .stage_dir = app.default_state_dir,
+        .stage_uid = 423,
+        .factory = app.default_app_factory_path,
+        .counter_path = verify.counter_path,
+    };
+    var unused: u8 = 0;
+    tx.commit(paths, &unused, healthCheck) catch |err| {
+        const line = std.fmt.bufPrint(&out_buf, "update-commit: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
+        printLine(line);
+        return app.Exit.update;
+    };
+    printLine("update-commit: ok\n");
+    return app.Exit.ok;
+}
+
+/// Health check for commit: uses progress.probation with supervisor.supervisedPid.
+fn healthCheck(_: *anyopaque, live: sys.Fd) bool {
+    return progress.probation(live, supervisor.supervisedPid, 422, 422);
+}
+
+/// update-restore: restore the factory application.
+fn cmdUpdateRestore() u8 {
+    if (refuseNonRoot()) return app.Exit.config;
+    const paths: tx.Paths = .{
+        .root_dir = verify.root_dir,
+        .live_dir = "/usr/bin",
+        .stage_dir = app.default_state_dir,
+        .stage_uid = 423,
+        .factory = app.default_app_factory_path,
+        .counter_path = verify.counter_path,
+    };
+    tx.restore(paths) catch |err| {
+        const line = std.fmt.bufPrint(&out_buf, "update-restore: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
+        printLine(line);
+        return app.Exit.update;
+    };
+    printLine("update-restore: ok\n");
+    return app.Exit.ok;
+}
+
+/// update-status: print committed record fields or `factory` when none.
+fn cmdUpdateStatus() u8 {
+    if (refuseNonRoot()) return app.Exit.config;
+    const counter_path = verify.counter_path;
+    var buf: [512]u8 = undefined;
+    const text = sys.readSmallFile(counter_path, &buf) catch {
+        // No counter file means factory state.
+        printLine("status=factory\n");
+        return app.Exit.ok;
+    };
+    const rec = verify.parseRecord(text) catch {
+        printLine("status=corrupt\n");
+        return app.Exit.update;
+    };
+    // Machine-parseable fixed keys.
+    var n: usize = 0;
+    const line1 = std.fmt.bufPrint(out_buf[n..], "status=committed\n", .{}) catch return app.Exit.config;
+    n += line1.len;
+    const line2 = std.fmt.bufPrint(out_buf[n..], "counter={d}\n", .{rec.counter}) catch return app.Exit.config;
+    n += line2.len;
+    const line3 = std.fmt.bufPrint(out_buf[n..], "version={s}\n", .{rec.versionText()}) catch return app.Exit.config;
+    n += line3.len;
+    const line4 = std.fmt.bufPrint(out_buf[n..], "digest={s}\n", .{rec.digestText()}) catch return app.Exit.config;
+    n += line4.len;
+    printLine(out_buf[0..n]);
+    return app.Exit.ok;
 }
 
 fn cmdIdentity(a: Args) u8 {

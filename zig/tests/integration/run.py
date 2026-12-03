@@ -1249,6 +1249,135 @@ def _record(report, group, label, passed, detail=""):
     return passed
 
 
+def scenario_progress_socket(report, binary, runner):
+    """The datagram half of the progress contract: a real AF_UNIX receiver with
+    SO_PASSCRED reads the collector's emissions and the kernel's SCM_CREDENTIALS.
+    This proves the socket sender (prctl dumpability, arch-aware sockaddr_un,
+    sendto) on the shipped binary, native and under qemu-user. The manager's root
+    probation reads exactly these credentials; here we assert they name the
+    process the supervisor started."""
+    import socket as S
+    import struct
+    slow = 4.0 if runner else 1.0
+    wd = H.workdir_for("progress_socket")
+    rt = H.volatile_workdir("progress_socket")
+    if rt is None:
+        _record(report, "signal-socket", "a volatile home for the socket", False,
+                "statfs found no tmpfs or ramfs; SCRATCH=%s" % H.SCRATCH)
+        return
+    sock_dir = os.path.join(rt, "sock")
+    os.makedirs(sock_dir, exist_ok=True)
+    os.chmod(sock_dir, 0o750)
+    sock_path = os.path.join(sock_dir, "progress.sock")
+    port = H.free_port()
+    cfg = _signal_config(wd, port)
+    procs = []
+
+    def spawn(args, tag="daemon"):
+        log = open(os.path.join(wd, "%s.out" % tag), "wb")
+        procs.append(log)
+        return subprocess.Popen(list(runner) + [binary] + args, stdout=log,
+                                stderr=subprocess.STDOUT)
+
+    def log_of(tag):
+        try:
+            with open(os.path.join(wd, "%s.out" % tag), "r", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def check(label, passed, detail=""):
+        return _record(report, "signal-socket", label, passed, detail)
+
+    rx = S.socket(S.AF_UNIX, S.SOCK_DGRAM)
+    live = None
+    try:
+        rx.bind(sock_path)
+        os.chmod(sock_path, 0o620)
+        rx.setsockopt(S.SOL_SOCKET, S.SO_PASSCRED, 1)
+        rx.settimeout(0.5 * slow)
+        ucred_sz = struct.calcsize("3i")
+
+        live = spawn(["--progress-socket", sock_path, "--progress-interval", "250",
+                      "--progress-nonce", "sock-1", cfg], tag="socket")
+        # Collect several emissions; the daemon needs a few steps before it publishes.
+        samples = []
+        creds = []
+        deadline = time.monotonic() + 25.0 * slow
+        while time.monotonic() < deadline and len(samples) < 5:
+            try:
+                data, anc, _flags, _addr = rx.recvmsg(4096, S.CMSG_SPACE(ucred_sz))
+            except S.timeout:
+                if live.poll() is not None:
+                    break
+                continue
+            try:
+                rec = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            samples.append(rec)
+            for level, ctype, cdata in anc:
+                if level == S.SOL_SOCKET and ctype == S.SCM_CREDENTIALS and len(cdata) >= ucred_sz:
+                    creds.append(struct.unpack("3i", cdata[:ucred_sz]))
+        check("socket emissions arrive with no broker and no pump", len(samples) >= 3,
+              "got %d samples; %s" % (len(samples), log_of("socket")[-200:]))
+        if len(samples) < 3:
+            return
+        first = samples[0]
+        check("every v1 key is present in the datagram", all(k in first for k in SIGNAL_KEYS),
+              "missing %s" % [k for k in SIGNAL_KEYS if k not in first])
+        check("version is 1 and the nonce came back", first["v"] == 1 and first["nonce"] == "sock-1",
+              json.dumps(first)[:160])
+        check("datagram pid names the process the supervisor started", first["pid"] == live.pid,
+              "record=%s spawned=%s" % (first["pid"], live.pid))
+        check("datagram uid is the running uid", first["uid"] == os.getuid(),
+              "record=%s self=%s" % (first["uid"], os.getuid()))
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            check("boot id matches this boot", first["boot_id"] == fh.read().strip(),
+                  "record=%s" % first["boot_id"])
+        kernel_ticks = _kernel_starttime(live.pid)
+        if runner:
+            check("start time matches the kernel's (qemu-user: ±2 tick tolerance)",
+                  kernel_ticks is not None and abs(first["start_ticks"] - kernel_ticks) <= 2,
+                  "record=%s kernel=%s" % (first["start_ticks"], kernel_ticks))
+        else:
+            check("start time matches the kernel's", first["start_ticks"] == kernel_ticks,
+                  "record=%s kernel=%s" % (first["start_ticks"], kernel_ticks))
+        check("kernel SCM_CREDENTIALS name the supervised process",
+              len(creds) >= 3 and all(c[0] == live.pid for c in creds),
+              "creds=%s spawned=%s" % (creds[:3], live.pid))
+        check("kernel credentials carry the running uid",
+              len(creds) >= 3 and all(c[1] == os.getuid() for c in creds),
+              "creds=%s self=%s" % (creds[:3], os.getuid()))
+        seqs = [s["seq"] for s in samples]
+        steps = [s["steps"] for s in samples]
+        check("sequence advances strictly", all(b > a for a, b in zip(seqs, seqs[1:])),
+              "seqs=%s" % seqs)
+        check("steps advance strictly (fresh work, not a replay)",
+              all(b > a for a, b in zip(steps, steps[1:])), "steps=%s" % steps)
+        check("readiness was not declared before real steps", first["steps"] >= 2,
+              "steps=%s" % first["steps"])
+        check("the daemon disabled dumpability before sending",
+              "dumpability disabled" in log_of("socket"), log_of("socket")[-200:])
+        check("fresh right now, by the record's own rule",
+              _mono_ms() - first["mono_ms"] <= first["stale_ms"],
+              "age=%.0fms" % (_mono_ms() - first["mono_ms"]))
+    finally:
+        if live is not None:
+            live.terminate()
+            try:
+                live.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                live.kill()
+        rx.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        for fh in procs:
+            fh.close()
+
+
 SCENARIOS = {
     "plain": scenario_plain,
     "readonly": scenario_readonly,
@@ -1260,6 +1389,7 @@ SCENARIOS = {
     "serial": scenario_serial_faults,
     "config": scenario_config_errors,
     "progress": scenario_progress,
+    "progress_socket": scenario_progress_socket,
 }
 
 

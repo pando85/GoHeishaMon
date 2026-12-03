@@ -211,7 +211,7 @@ const Text = struct {
     buf: [64]u8 = [_]u8{0} ** 64,
     len: usize = 0,
 
-    fn set(self: *Text, s: []const u8) bool {
+    pub fn set(self: *Text, s: []const u8) bool {
         if (s.len > self.buf.len) return false;
         @memcpy(self.buf[0..s.len], s);
         self.len = s.len;
@@ -262,7 +262,10 @@ pub const Record = struct {
     pub fn digestSet(self: *Record, hex: []const u8) bool {
         if (hex.len != hex_len) return false;
         for (hex) |ch| {
-            switch (ch) { '0'...'9', 'a'...'f' => {}, else => return false }
+            switch (ch) {
+                '0'...'9', 'a'...'f' => {},
+                else => return false,
+            }
         }
         @memcpy(self.digest[0..], hex);
         self.digest_len = hex_len;
@@ -321,7 +324,10 @@ pub const KnownGood = struct {
     pub fn digestSet(self: *KnownGood, hex: []const u8) bool {
         if (hex.len != hex_len) return false;
         for (hex) |ch| {
-            switch (ch) { '0'...'9', 'a'...'f' => {}, else => return false }
+            switch (ch) {
+                '0'...'9', 'a'...'f' => {},
+                else => return false,
+            }
         }
         @memcpy(self.digest[0..], hex);
         self.digest_len = hex_len;
@@ -347,7 +353,7 @@ const Writer = struct {
     out: []const u8 = "",
 
     fn line(self: *Writer, comptime fmt: []const u8, args: anytype) Error!void {
-        const s = std.fmt.bufPrint(self.buf[self.at ..], fmt ++ "\n", args) catch return error.NoSpace;
+        const s = std.fmt.bufPrint(self.buf[self.at..], fmt ++ "\n", args) catch return error.NoSpace;
         self.at += s.len;
         self.out = self.buf[0..self.at];
     }
@@ -465,7 +471,7 @@ pub fn parseRecord(store: []u8, text: []const u8) Error!Record {
         if (line.len == 0) continue;
         if (!header) {
             if (!std.mem.startsWith(u8, line, "ghm-upd v=")) return error.Corrupt;
-            const v = ct.parseU64Strict(line["ghm-upd v=".len ..], 255) orelse return error.Corrupt;
+            const v = ct.parseU64Strict(line["ghm-upd v=".len..], 255) orelse return error.Corrupt;
             // No forward compatibility: a record from a future schema may describe a
             // candidate this version cannot interpret.
             if (v != app.update_schema) return error.Corrupt;
@@ -510,8 +516,16 @@ pub fn parseRecord(store: []u8, text: []const u8) Error!Record {
                 if (!rec.boot.set(val)) return error.Corrupt;
             },
             .reason => rec.reason = reasonFromName(val) orelse return error.Corrupt,
-            .counter, .size, .received, .created_ms, .staged_ms, .approved_ms,
-            .activated_ms, .deadline_ms, .next_ms, .writes,
+            .counter,
+            .size,
+            .received,
+            .created_ms,
+            .staged_ms,
+            .approved_ms,
+            .activated_ms,
+            .deadline_ms,
+            .next_ms,
+            .writes,
             => {
                 const n = ct.parseU64Strict(val, std.math.maxInt(u64)) orelse return error.Corrupt;
                 switch (k) {
@@ -550,7 +564,10 @@ pub fn parseRecord(store: []u8, text: []const u8) Error!Record {
 fn validHexLower(s: []const u8, max: usize) bool {
     if (s.len == 0 or s.len > max or s.len % 2 != 0) return false;
     for (s) |ch| {
-        const ok = switch (ch) { '0'...'9', 'a'...'f' => true, else => false };
+        const ok = switch (ch) {
+            '0'...'9', 'a'...'f' => true,
+            else => false,
+        };
         if (!ok) return false;
     }
     return true;
@@ -560,7 +577,10 @@ fn validHexLower(s: []const u8, max: usize) bool {
 /// a verified manifest always round-trips through a record.
 pub fn validReleaseToken(s: []const u8, max: usize) bool {
     if (s.len == 0 or s.len > max) return false;
-    const first = switch (s[0]) { 'a'...'z', 'A'...'Z', '0'...'9' => true, else => false };
+    const first = switch (s[0]) {
+        'a'...'z', 'A'...'Z', '0'...'9' => true,
+        else => false,
+    };
     if (!first) return false;
     for (s) |ch| {
         const ok = switch (ch) {
@@ -650,7 +670,7 @@ pub fn parseKnown(store: []u8, text: []const u8) Error!KnownGood {
         if (first) {
             first = false;
             if (!std.mem.startsWith(u8, line, "ghm-app v=")) return error.Corrupt;
-            const v = ct.parseU64Strict(line["ghm-app v=".len ..], 255) orelse return error.Corrupt;
+            const v = ct.parseU64Strict(line["ghm-app v=".len..], 255) orelse return error.Corrupt;
             if (v != app.app_schema) return error.Corrupt;
             continue;
         }
@@ -868,7 +888,7 @@ pub const Hooks = struct {
 /// but wedged in a serial read has a static CPU counter, and that is precisely the failure
 /// probation must catch: the manager restarts the app, the app starts, and then it hangs.
 pub fn procHealth(ctx: *anyopaque) Health {
-    const prev: *u64 = @alignCast(@ptrCast(ctx));
+    const prev: *u64 = @ptrCast(@alignCast(ctx));
     const pid = status.findDaemon(&.{app.collector_daemon}) orelse return .{ .running = false };
     var path: [64]u8 = undefined;
     const p = std.fmt.bufPrint(&path, "/proc/{d}/stat", .{pid}) catch return .{ .running = true };
@@ -1057,7 +1077,7 @@ pub const Engine = struct {
         };
     }
 
-    fn saveKnown(self: *Engine) Error!void {
+    pub fn saveKnown(self: *Engine) Error!void {
         const p = self.knownPath(&self.sc.path2) orelse return error.NoSpace;
         const bytes = formatKnown(&self.known, &self.sc.fmt) catch return error.NoSpace;
         sys.writePrivateFileAtomic(self.dir, p, bytes) catch return error.Io;
@@ -1359,11 +1379,19 @@ pub const Engine = struct {
         return self.hooks.health_ctx;
     }
 
-    /// Candidate proven. The known-good record is written FIRST: it is the durable evidence
-    /// and it carries the counter that later releases are measured against. Only then does
-    /// the update record disappear, so a kill between the two writes leaves a device that
-    /// knows what it is running.
+    /// Candidate proven. The root transaction is committed FIRST via the helper:
+    /// the root-owned counter and digest are written before the manager's known-good
+    /// record. If the root commit fails, the manager does NOT write known-app.
     pub fn commit(self: *Engine, now: u64) Error!void {
+        // The root transaction commit: this is the authoritative evidence.
+        const result = self.hooks.actor.run(.update_commit);
+        switch (result) {
+            .ok => {},
+            .denied, .failed => return self.failCommit(.helper_failed),
+        }
+        // The script reports what it did. A missing or malformed report is a failure.
+        if (!self.reportSays("update-commit")) return self.failCommit(.helper_failed);
+
         const restores = self.known.restores;
         self.known = .{};
         self.known.restores = restores;
@@ -1380,6 +1408,14 @@ pub const Engine = struct {
         // Kept in memory for the console until the next load; nothing depends on the file.
         self.rec.phase = .committed;
         self.rec.reason = .ok;
+    }
+
+    /// Root commit did not complete as claimed. The candidate is live but the root
+    /// counter was not advanced, so the manager must not write known-good.
+    fn failCommit(self: *Engine, reason: Reason) Error!void {
+        // The candidate is live but uncommitted at root. Transition to failed.
+        self.transition(.failed, reason) catch return error.Io;
+        return error.Io;
     }
 
     /// Put the factory app back. The known-good record is deliberately not rewritten, and the
@@ -1645,13 +1681,13 @@ pub const SinkCtx = struct {
         switch (self.into) {
             .manifest => {
                 if (self.e.sc.man_len + bytes.len > self.e.sc.man.len) return false;
-                @memcpy(self.e.sc.man[self.e.sc.man_len ..][0..bytes.len], bytes);
+                @memcpy(self.e.sc.man[self.e.sc.man_len..][0..bytes.len], bytes);
                 self.e.sc.man_len += bytes.len;
                 return true;
             },
             .signature => {
                 if (self.e.sc.sig_len + bytes.len > self.e.sc.sig.len) return false;
-                @memcpy(self.e.sc.sig[self.e.sc.sig_len ..][0..bytes.len], bytes);
+                @memcpy(self.e.sc.sig[self.e.sc.sig_len..][0..bytes.len], bytes);
                 self.e.sc.sig_len += bytes.len;
                 return true;
             },
@@ -1668,7 +1704,6 @@ pub const SinkCtx = struct {
             },
         }
     }
-
 };
 
 const SinkKind = enum { manifest, signature, artifact };
@@ -1925,7 +1960,6 @@ fn self_transition_failed(e: *Engine, reason: Reason) void {
     e.transition(.failed, reason) catch {};
 }
 
-
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -2007,6 +2041,11 @@ fn simRun(ctx: *anyopaque, op: helper.Op) helper.CallResult {
             if (!self.skip_report) writeRestoreReport(self) catch {};
             return .ok;
         },
+        .update_commit => {
+            // The root commit: in simulation, just write the report.
+            if (!self.skip_report) writeReport(self, "update-commit") catch {};
+            return .ok;
+        },
         else => return .ok,
     }
 }
@@ -2052,7 +2091,7 @@ const Harness = struct {
 
     fn take(self: *Harness, text: []const u8) []const u8 {
         if (self.used + text.len > self.arena.len) return "";
-        @memcpy(self.arena[self.used ..][0..text.len], text);
+        @memcpy(self.arena[self.used..][0..text.len], text);
         self.used += text.len;
         return self.arena[self.used - text.len .. self.used];
     }
@@ -2971,8 +3010,8 @@ fn swap(dst: []u8, text: []const u8, old: []const u8, new: []const u8) ![]const 
     const out_len = text.len - old.len + new.len;
     if (out_len > dst.len) return error.NoSpace;
     @memcpy(dst[0..atx], text[0..atx]);
-    @memcpy(dst[atx ..][0..new.len], new);
-    @memcpy(dst[atx + new.len ..][0..text.len - atx - old.len], text[atx + old.len ..]);
+    @memcpy(dst[atx..][0..new.len], new);
+    @memcpy(dst[atx + new.len ..][0 .. text.len - atx - old.len], text[atx + old.len ..]);
     return dst[0..out_len];
 }
 
@@ -3024,8 +3063,7 @@ fn releaseDoc(
     text = try swap(&mid, text, "\"size\":1687460", size_field);
     if (text.len > dst.len) return error.NoSpace;
     @memcpy(dst[0..text.len], text);
-    text = try swap(work, dst[0..text.len],
-        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", digest_field);
+    text = try swap(work, dst[0..text.len], "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", digest_field);
     if (text.len > dst.len) return error.NoSpace;
     @memcpy(dst[0..text.len], text);
     sig.* = try trust.signWithThrowawayKey(pair, dst[0..text.len]);

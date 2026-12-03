@@ -181,9 +181,10 @@ fn run(path: []const u8) RunError!void {
     if (state.launch.ignored != .none) {
         logAt(.warn, "ignored progress option: {s}", .{@tagName(state.launch.ignored)});
     }
-    if (state.launch.signal_path.len > 0) {
+    if (state.launch.signal_path.len > 0 or state.launch.socket_path.len > 0) {
         state.signal = progress.Signal.begin(.{
             .path = state.launch.signal_path,
+            .socket_path = state.launch.socket_path,
             .interval_ms = state.launch.interval_ms,
             .nonce = state.launch.nonce,
             .cfg_hash = progress.digest(state.config_text[0..state.config_len]),
