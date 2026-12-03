@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0-rc3
+
+- Add repo-local release skill and offline 1.2.0 migration preparation (#43)
+- Prepare v2 settings migration and close unqualified update activation
+- Add independent root-side update verification primitives
+- Rehearse signed collector transactions and protect dual-slot fallback
+- Document forward-only migration to CZ-TAW1B v2
+- Stabilize OTA simulation for release-candidate review
+- Isolate fake collector lifecycle in OTA simulation
+- Wire shipped root update path with authenticated progress probation
+
 ## 2.0.0-rc2
 
 - Enable universe so qemu-user-static installs on the runner
