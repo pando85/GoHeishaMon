@@ -2943,9 +2943,9 @@ case_update_extra_args() {
 # gh_update.sh: fail-closed gate (no independent verifier)
 # --------------------------------------------------------------------------
 
-case_update_activate_fail_closed() {
-    t_start "update: activate refuses without independent verifier (fail-closed)"
-    W=$WORK/upd_act_failclosed
+case_update_trial_fail_closed() {
+    t_start "update: trial refuses without manager binary (fail-closed)"
+    W=$WORK/upd_trial_failclosed
     setup "$W"
     # shellcheck disable=SC1091,SC1090
     . "$SCRIPTS/gh_update.sh"
@@ -2959,15 +2959,17 @@ case_update_activate_fail_closed() {
     _size=$(wc -c <"$W/stage/stage-app")
     make_txn "$W/state/update-txn" "$_digest" "$_size"
     cp "$W/bin/goheishamon" "$W/bin/goheishamon.before"
-    main activate
+    # Remove the manager binary to simulate no manager present.
+    rm -f "$W/bin/goheishamon-manager"
+    main trial
     _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "fail-closed activate exits non-zero"; else t_bad "fail-closed activate exits non-zero" "rc=$_rc"; fi
+    if [ "$_rc" -ne 0 ]; then t_ok "fail-closed trial exits non-zero"; else t_bad "fail-closed trial exits non-zero" "rc=$_rc"; fi
     t_eq "fail-closed report result" "failed" "$(t_kv "$W/report" result)"
-    t_eq "fail-closed report detail" "verify-unqualified" "$(t_kv "$W/report" detail)"
-    # Live bytes unchanged: the activation refused before touching the filesystem.
+    t_eq "fail-closed report detail" "dispatch-failed" "$(t_kv "$W/report" detail)"
+    # Live bytes unchanged: the transaction refused before touching the filesystem.
     cmp -s "$W/bin/goheishamon" "$W/bin/goheishamon.before" &&
         t_ok "fail-closed: live bytes unchanged" || t_bad "fail-closed: live bytes changed" ""
-    # The staged file still exists: the refusal happened before the swap.
+    # The staged file still exists: the refusal happened before the transaction ran.
     t_exists "fail-closed: staged file still present" "$W/stage/stage-app"
 }
 
@@ -3888,7 +3890,7 @@ run_case case_executed_guard
 run_case case_update_no_argv
 run_case case_update_unknown_verb
 run_case case_update_extra_args
-run_case case_update_activate_fail_closed
+run_case case_update_trial_fail_closed
 run_case case_update_restore_happy
 run_case case_update_restore_missing_factory
 run_case case_update_busy
