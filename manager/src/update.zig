@@ -1774,8 +1774,10 @@ fn reconcileTrial(e: *Engine, now: u64, live_matches_candidate: bool) Reconcile 
                 e.transition(.restoring, why) catch return .corrupt;
                 return .{ .needs_restore = why };
             }
-            // Nothing is live and nothing was recorded: the attempt never landed. The record stays
-            // as history, and the staged bytes stay for the operator to look at.
+            // Nothing is live and nothing was recorded: the attempt never landed. The record stays as
+            // history, and the candidate goes with it. A device with a few hundred kilobytes free
+            // cannot hold a download the manager has already given up on, and the next attempt stages
+            // whatever is current when the operator asks for one.
             e.transition(.failed, .helper_failed) catch return .corrupt;
             e.dropStaged();
             if (e.previousPath(&e.sc.path2)) |prev| sys.remove(prev);
