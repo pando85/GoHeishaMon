@@ -93,16 +93,17 @@ jobs:
       # The runner image confines /usr/sbin/mosquitto with an AppArmor profile that
       # only lets the packaged broker read the packaged config, so every scenario's
       # generated config and test certificates come back EACCES (the profile is not in
-      # the mosquitto package; it comes with this image). Put that one profile into
-      # complain mode: it stays loaded and keeps logging, it stops refusing, and it dies
-      # with the VM. A developer running the same scenarios needs none of this.
+      # the mosquitto package; it comes with this image). Remove that one profile for
+      # the disposable test broker. Do NOT install apparmor-utils for aa-complain: its
+      # postinst reloads every profile and dies on the ubuntu-24.04 runner image's
+      # duplicate firefox profile. apparmor_parser ships with the preinstalled apparmor
+      # package. A developer running the same scenarios needs none of this.
       - name: Let the test broker read its config
         run: |
-          if ! command -v aa-complain >/dev/null; then
-            sudo apt-get install -y --no-install-recommends apparmor-utils
+          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto \
+              || echo "mosquitto profile not loaded; continuing"
           fi
-          sudo aa-complain /usr/sbin/mosquitto
-          sudo aa-status 2>/dev/null | grep -i mosquitto || true
 
       - name: Fetch coreMQTT and Mbed TLS
         run: |
