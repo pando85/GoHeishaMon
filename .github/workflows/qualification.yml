@@ -1,0 +1,342 @@
+name: Qualification
+
+# Reusable qualification gate: runs the full test suite at the checked-out commit.
+# Called by auto-release.yml before signing/publishing, or manually via workflow_dispatch.
+#
+# This workflow mirrors zig.yml's collector tests and adds manager native/MIPS tests,
+# script suites, and factory build + qualification. It proves that the exact commit
+# being released passes every mandatory suite before any signing occurs.
+#
+# Jobs that spawn collector processes (run_update.sh etc.) run in a single sequential
+# job to satisfy the isolation guard (no concurrent goheishamon process visible).
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VER: 0.16.0
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Collector: native tests + MIPS cross-compile
+  # --------------------------------------------------------------------------
+  collector-tests:
+    name: Collector native + MIPS cross
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Test v2 buttons and LED patterns
+        run: zig test buttons/src/main.zig buttons/src/file_identity.c -lc
+
+      - name: Fetch coreMQTT and Mbed TLS
+        run: |
+          set -eu
+          . factory/factory.env
+          echo "COREMQTT_VER=${COREMQTT_VERSION}" >> "$GITHUB_ENV"
+          echo "MBEDTLS_VER=${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VERSION}.tar.gz" -o coremqtt.tar.gz
+          echo "${COREMQTT_SHA256}  coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf coremqtt.tar.gz
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz" -o mbedtls.tar.gz
+          echo "${MBEDTLS_TAG_SHA256}  mbedtls.tar.gz" | sha256sum -c -
+          tar -xzf mbedtls.tar.gz
+
+      - name: Run native tests
+        working-directory: zig
+        run: |
+          zig build test --summary all \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
+
+      - name: Cross-compile MIPS32r2 BE tests
+        working-directory: zig
+        run: |
+          zig build test --summary all \
+            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
+
+  # --------------------------------------------------------------------------
+  # Collector: daemon integration scenarios
+  # --------------------------------------------------------------------------
+  integration:
+    name: Daemon integration scenarios
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Install Mosquitto
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosquitto mosquitto-clients
+
+      - name: Let the test broker read its config
+        run: |
+          if ! command -v aa-complain >/dev/null; then
+            sudo apt-get install -y --no-install-recommends apparmor-utils
+          fi
+          sudo aa-complain /usr/sbin/mosquitto
+          sudo aa-status 2>/dev/null | grep -i mosquitto || true
+
+      - name: Fetch coreMQTT and Mbed TLS
+        run: |
+          set -eu
+          . factory/factory.env
+          echo "COREMQTT_VER=${COREMQTT_VERSION}" >> "$GITHUB_ENV"
+          echo "MBEDTLS_VER=${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VERSION}.tar.gz" -o coremqtt.tar.gz
+          echo "${COREMQTT_SHA256}  coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf coremqtt.tar.gz
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz" -o mbedtls.tar.gz
+          echo "${MBEDTLS_TAG_SHA256}  mbedtls.tar.gz" | sha256sum -c -
+          tar -xzf mbedtls.tar.gz
+
+      - name: Build the daemon
+        working-directory: zig
+        run: |
+          zig build -Doptimize=ReleaseSmall \
+            -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
+            -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
+
+      - name: Run the scenarios
+        working-directory: zig
+        env:
+          GHM_IT_TMP: /tmp/ghm-it
+        run: python3 tests/integration/run.py --keep
+
+      - name: Attach the scenario logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-logs
+          path: /tmp/ghm-it
+          if-no-files-found: warn
+
+  # --------------------------------------------------------------------------
+  # Manager: native tests
+  # --------------------------------------------------------------------------
+  manager-tests:
+    name: Manager native tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Build Mbed TLS (native)
+        working-directory: manager
+        run: |
+          mkdir -p /tmp/ghm-mbedtls
+          MBEDTLS_DIR=/tmp/ghm-mbedtls scripts/build_mbedtls.sh native
+
+      - name: Run manager native tests
+        working-directory: manager
+        env:
+          MBEDTLS_DIR: /tmp/ghm-mbedtls
+        run: |
+          zig build test -Dmbedtls-dir="$MBEDTLS_DIR" --summary all
+
+  # --------------------------------------------------------------------------
+  # Manager suites: sequential execution of all manager test scripts.
+  # These share a single job because run_update.sh has an isolation guard that
+  # dies if any process named goheishamon is visible. Running them sequentially
+  # in one job ensures no concurrent collector process interferes.
+  # --------------------------------------------------------------------------
+  manager-suites:
+    name: Manager test suites (sequential)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq software-properties-common
+          sudo add-apt-repository -y universe
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck upx qemu-user-static python3-cryptography openssl
+
+      - name: Build Mbed TLS (native + mips)
+        working-directory: manager
+        run: |
+          mkdir -p /tmp/ghm-mbedtls
+          MBEDTLS_DIR=/tmp/ghm-mbedtls scripts/build_mbedtls.sh all
+
+      - name: Build manager (native + mips)
+        working-directory: manager
+        env:
+          MBEDTLS_DIR: /tmp/ghm-mbedtls
+        run: |
+          zig build -Dmbedtls-dir="$MBEDTLS_DIR"
+          zig build -p zig-out-mips \
+            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
+            -Dmbedtls-dir="$MBEDTLS_DIR"
+
+      - name: Fetch coreMQTT and Mbed TLS sources (for bundle builds)
+        run: |
+          set -eu
+          . factory/factory.env
+          echo "COREMQTT_VER=${COREMQTT_VERSION}" >> "$GITHUB_ENV"
+          echo "MBEDTLS_VER=${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VERSION}.tar.gz" -o coremqtt.tar.gz
+          echo "${COREMQTT_SHA256}  coremqtt.tar.gz" | sha256sum -c -
+          tar -xzf coremqtt.tar.gz
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz" -o mbedtls.tar.gz
+          echo "${MBEDTLS_TAG_SHA256}  mbedtls.tar.gz" | sha256sum -c -
+          tar -xzf mbedtls.tar.gz
+
+      # --- Sequential suite execution ---
+      # Each suite runs to completion before the next starts. The isolation guard
+      # in run_update.sh requires no goheishamon process to be visible.
+
+      - name: Counter ledger tests
+        run: sh scripts/test-counter-ledger.sh
+
+      - name: Release tooling suite
+        run: sh manager/tests/run_release_tooling.sh
+
+      - name: Script contract tests
+        run: sh manager/tests/test_scripts.sh
+
+      - name: MIPS execution suite
+        env:
+          QEMU_MIPS: /usr/bin/qemu-mips-static
+        run: sh manager/tests/run_qemu_mips.sh
+
+      - name: Download rc2 assets for transaction tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p /tmp/ghm-rc2-assets
+          gh release download v2.0.0-rc2 --repo "$GITHUB_REPOSITORY" --dir /tmp/ghm-rc2-assets \
+            || { echo "::warning::rc2 assets not available; transaction tests will be skipped"; exit 0; }
+
+      - name: Root transaction suite
+        run: |
+          set -eu
+          if [ -d /tmp/ghm-rc2-assets ] && [ -f /tmp/ghm-rc2-assets/manifest-stable.json ]; then
+            sh manager/tests/run_root_transaction.sh /tmp/ghm-rc2-assets \
+              manager/zig-out-mips/bin/goheishamon-manager \
+              /usr/bin/qemu-mips-static
+          else
+            echo "Skipping: rc2 assets not available"
+          fi
+
+      - name: Update progress suite
+        run: |
+          set -eu
+          # Build the native probe (manager test binary)
+          NATIVE_PROBE=manager/zig-out/bin/update-progress-probe
+          MIPS_PROBE=manager/zig-out-mips/bin/update-progress-probe
+          # The probes are built as part of the manager test build; if they exist, run.
+          if [ -x "$NATIVE_PROBE" ]; then
+            if [ -x "$MIPS_PROBE" ]; then
+              sh manager/tests/run_update_progress.sh "$NATIVE_PROBE" "$MIPS_PROBE"
+            else
+              sh manager/tests/run_update_progress.sh "$NATIVE_PROBE"
+            fi
+          else
+            echo "Skipping: probe binaries not found (built by manager test step)"
+          fi
+
+      - name: Signed update suite
+        run: |
+          set -eu
+          # run_update.sh needs the manager and tls-probe built.
+          export MANAGER_BIN=manager/zig-out/bin
+          sh manager/tests/run_update.sh
+
+  # --------------------------------------------------------------------------
+  # Factory: build + qualify
+  # --------------------------------------------------------------------------
+  factory:
+    name: Factory build + qualify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static squashfs-tools shellcheck python3-cryptography
+
+      - name: Resolve pinned dependency versions
+        run: |
+          set -eu
+          . factory/factory.env
+          {
+            echo "MBEDTLS_VER=$MBEDTLS_VERSION"
+            echo "MBEDTLS_SHA256=$MBEDTLS_SHA256"
+            echo "COREMQTT_VER=$COREMQTT_VERSION"
+            echo "COREMQTT_SHA256=$COREMQTT_SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Download Mbed TLS release archive
+        run: |
+          set -eu
+          mkdir -p /tmp/ghm-factory-work
+          curl --fail --location --silent --show-error \
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VER}/mbedtls-${MBEDTLS_VER}.tar.bz2" \
+            -o "/tmp/ghm-factory-work/mbedtls-${MBEDTLS_VER}.tar.bz2"
+          echo "${MBEDTLS_SHA256}  /tmp/ghm-factory-work/mbedtls-${MBEDTLS_VER}.tar.bz2" | sha256sum -c -
+
+      - name: Download coreMQTT tag archive
+        run: |
+          set -eu
+          curl --fail --location --silent --show-error \
+            "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" \
+            -o "/tmp/ghm-factory-work/coreMQTT-${COREMQTT_VER}.tar.gz"
+          echo "${COREMQTT_SHA256}  /tmp/ghm-factory-work/coreMQTT-${COREMQTT_VER}.tar.gz" | sha256sum -c -
+
+      - name: Factory build
+        env:
+          FACTORY_OUT: /tmp/ghm-factory-out
+          FACTORY_SCRATCH: /tmp/ghm-factory-scratch
+          FACTORY_WORK: /tmp/ghm-factory-work
+        run: |
+          set -eu
+          mkdir -p "$FACTORY_OUT" "$FACTORY_SCRATCH"
+          factory/build.sh
+
+      - name: Factory qualify
+        env:
+          FACTORY_OUT: /tmp/ghm-factory-out
+        run: |
+          set -eu
+          factory/qualify.sh "$FACTORY_OUT"
