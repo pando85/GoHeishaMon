@@ -29,7 +29,11 @@
 #   operator already accepted keeps meaning something after a reset;
 #   /etc/gh/manager/state, which belongs to the manager itself (it wipes that file
 #   before asking for this one, and a reset must not be able to undo an enrollment
-#   that happened after it started).
+#   that happened after it started);
+#   /etc/gh/trial-state, /etc/gh/trial-window and /etc/gh/trial-revert-env, which are
+#   carried across the wipe so a reset device can still fall back to vendor firmware
+#   on its own. Destroying them would strand an uncommitted trial with no owner left
+#   to commit it and no serial console to fix it by hand.
 #
 # The device comes back as "needs enrollment": DHCP client on the wired port, no
 # Wi-Fi configuration, no credentials, no secrets in any root-owned file. It is never
@@ -220,6 +224,62 @@ wipe_uploads() {
     return 0
 }
 
+# --------------------------------------------------------------------------
+# The trial gate's files.
+#
+# A factory reset is an owner reset, not a firmware revert. The gate's state, its
+# window, and the 1.2.0 bootcmd/bootargs it captured are the only way a device
+# that was never committed gets back to vendor firmware, and after a reset there
+# is no owner left to write them by hand and nobody holding a serial cable. So
+# they survive: they are copied off the block being scrubbed before the wipe and
+# written back after it, whether or not the wipe reached them.
+#
+# They are kept out of the wipe by name, not by luck: `/etc/gh/mqtt-tls` is the
+# only thing under /etc/gh that goes away, and today the three files are its
+# siblings. If a future edit widens that wipe, the copy-and-restore below is what
+# keeps a reset from becoming a brick.
+TRIAL_STATE_DIR="/etc/gh"
+TRIAL_PRESERVE_DIR="/tmp/gh-trial-preserve"
+TRIAL_FILES="trial-state trial-revert-env trial-window"
+
+trial_files_preserve() {
+    _rc=0
+    rm -rf -- "$TRIAL_PRESERVE_DIR" 2>/dev/null
+    mkdir -p -m 700 -- "$TRIAL_PRESERVE_DIR" 2>/dev/null || return 1
+    for _n in $TRIAL_FILES; do
+        _f="$TRIAL_STATE_DIR/$_n"
+        [ -f "$_f" ] || continue
+        cp -p -- "$_f" "$TRIAL_PRESERVE_DIR/$_n" 2>/dev/null || _rc=1
+    done
+    return "$_rc"
+}
+
+trial_files_restore() {
+    # Idempotent, and it only ever writes back a file the wipe destroyed: a
+    # restore that ran against an intact file could roll the gate back to a
+    # state older than the one it is in.
+    _rc=0
+    [ -d "$TRIAL_PRESERVE_DIR" ] || return 0
+    for _n in $TRIAL_FILES; do
+        _saved="$TRIAL_PRESERVE_DIR/$_n"
+        [ -f "$_saved" ] || continue
+        _f="$TRIAL_STATE_DIR/$_n"
+        if [ -s "$_f" ]; then
+            continue
+        fi
+        mkdir -p -- "$TRIAL_STATE_DIR" 2>/dev/null || continue
+        if cp -- "$_saved" "$_f" 2>/dev/null; then
+            chmod 0600 -- "$_f" 2>/dev/null
+            log "restored trial-gate file destroyed by the reset: $_n"
+        else
+            _rc=1
+        fi
+    done
+    rm -rf -- "$TRIAL_PRESERVE_DIR" 2>/dev/null
+    sync
+    return "$_rc"
+}
+
 do_reset() {
     stop_recovery_ap
     _net_rc=0
@@ -229,7 +289,15 @@ do_reset() {
     _toml_rc=0
     reset_collector_config || _toml_rc=$?
     # Wipe both published TLS slots, not just the manager's upload inbox.
+    # The trial-gate files are carried across the wipe: an owner reset is not a
+    # firmware revert (see trial_files_preserve above).
+    _trial_rc=0
+    trial_files_preserve || _trial_rc=$?
     rm -rf -- "$MQTT_TLS_DIR" && sync || _toml_rc=1
+    trial_files_restore || _trial_rc=1
+    if [ "$_trial_rc" -ne 0 ]; then
+        log "WARNING: trial-gate files could not be carried across the reset"
+    fi
     # A running collector can still hold the previous owner's broker credentials.
     # Restart only with scrubbed settings; otherwise stop it.
     _collector_rc=0
