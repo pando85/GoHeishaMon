@@ -2866,9 +2866,16 @@ update_common() {
     REPORT_FILE=$W/report
     REPORT_SEQ_FILE=$W/seq
     LOCK_DIR=$W/update.lock
+    APP_INIT=$W/app_init_stub
     mkdir -p "$W/stage" "$W/state" "$W/bin" "$W/rom"
     printf '0\n' >"$W/seq"
     : >"$W/report"
+    # Create a stub app init script that the restore function can call.
+    cat >"$APP_INIT" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+    chmod 755 "$APP_INIT"
     stub_core
 }
 
@@ -2933,7 +2940,7 @@ case_update_extra_args() {
     update_common
     id() { printf '0\n'; }
     rm -f "$W/report"
-    main "activate" "extra" 2>/dev/null
+    main "trial" "extra" 2>/dev/null
     _rc=$?
     if [ "$_rc" -ne 0 ]; then t_ok "extra args exits non-zero"; else t_bad "extra args exits non-zero" "rc=$_rc"; fi
     t_not_exists "extra args writes no report" "$W/report"
@@ -3040,11 +3047,11 @@ case_update_busy() {
     update_common
     printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
     printf 'old-live' >"$W/bin/goheishamon"
-    # Pre-create the lock directory to simulate another activation in progress.
+    # Pre-create the lock directory to simulate another transaction in progress.
     mkdir -p "$W/update.lock"
     printf '99999\n' >"$W/update.lock/pid"
     id() { printf '0\n'; }
-    main "activate"
+    main "trial"
     _rc=$?
     if [ "$_rc" -ne 0 ]; then t_ok "busy exits non-zero"; else t_bad "busy exits non-zero" "rc=$_rc"; fi
     t_eq "report detail" "busy" "$(t_kv "$W/report" detail)"
