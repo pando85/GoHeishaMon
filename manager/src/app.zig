@@ -384,9 +384,6 @@ pub const default_update_program = "/usr/bin/gh_update.sh";
 pub const update_report_path = "/var/run/goheishamon-manager/gh-update-report";
 pub const max_update_report_bytes = 2 * 1024;
 
-/// Maximum daemon pid file / /proc reads during one probation sample.
-pub const max_probe_pids = 64;
-
 // ---------------------------------------------------------------------------
 // Cryptographic parameters
 // ---------------------------------------------------------------------------
