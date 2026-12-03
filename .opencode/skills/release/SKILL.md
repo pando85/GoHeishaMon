@@ -1,0 +1,93 @@
+---
+name: release
+description: Preview changelogs, cut and auto-tag GoHeishaMon releases, troubleshoot CI signing or publishing, and verify published CZ-TAW1B app artifacts. Use when asked to prepare, publish, or verify a release for this repository.
+---
+
+# GoHeishaMon release
+
+Run commands from the repository root (`git rev-parse --show-toplevel`). This skill needs no global OpenCode skill or machine-specific checkout path. For GitHub operations, use `gh` authenticated with the appropriate access to `pando85/GoHeishaMon`. Artifact verification also needs `sha256sum`, Python 3, and its `cryptography` package.
+
+## Release boundaries
+
+- The automated v2 release is an **experimental, app-only prerelease**, not a factory image or a supported stock-to-v2 upgrade. The `stable` manifest channel name is not GitHub's `Latest` status. Keep `prerelease=true` and `allow_stable=false` while enrollment/USB import, stock installation, network-only USB repair, and hardware acceptance remain open. See [CZ-TAW1B release gates](../../../docs/cz-taw1b-v2-release.md) for device qualification.
+- Keep production Go 1.2.0 and `cz-taw1b.iot.grigri` untouched. Signing and verifying an artifact do not qualify it for installation. The [legacy migration guide](../../../docs/cz-taw1b-legacy-migration.md) covers the separate one-time flash and config restore; the signed app bundle is for subsequent updates only.
+- CI signs with the existing `GHM_RELEASE_SIGNING_KEY` repository secret and must fail if its public key differs from the pinned device anchor, `manager/trust/release-signing.pub` (`ghm-release-2026-a`). Never retrieve, print, or reprovision the key during a normal release. Owner-only provisioning, if needed, is documented in [scripts/README.md](../../../scripts/README.md#provisioning-the-ci-signing-secret-owner). Do not use the owner-local signer in CI.
+
+## Preview or cut
+
+1. Fetch `main` and tags, confirm the requested version (without a leading `v`) and that its tag does not already exist. For a read-only preview, run:
+
+   ```sh
+   git fetch origin main --tags
+   scripts/generate-changelog.sh --version "$version" --until origin/main
+   ```
+
+   Add `--since "$base"` for an explicit base; otherwise the generator uses the nearest reachable tag. This prints the new section without altering the changelog.
+2. **Only when the user asks to publish that version**, dispatch the repo's [Auto Tag workflow](../../../.github/workflows/auto-tag.yml):
+
+   ```sh
+   gh workflow run auto-tag.yml --repo pando85/GoHeishaMon --ref main -f version="$version"
+   ```
+
+   Pass `-f since="$base"` only if a different changelog base is requested. The workflow commits `CHANGELOG.md` and `docs/releases/v<version>.md` to `main`, creates the annotated tag, and dispatches [Auto Release](../../../.github/workflows/auto-release.yml) at that exact tag. Auto Release builds twice, compares the bundles, signs and verifies the manifest, then publishes using the generated notes. Track both runs; a successful Auto Tag run does not mean the release is published.
+3. The default security counter is `major*1000000 + minor*10000 + patch*100`. RCs sharing the same numeric version also share the counter. They are **not** sequential OTA upgrades: the device rejects counters at or below its accepted counter. Do not infer OTA eligibility from a newer tag name or promote an RC to work around counter reuse.
+
+## Verify an existing prerelease (read-only)
+
+Set `version` to the version being verified (for example `2.0.0-rc2`). Use a trusted checkout of the repo for the anchor, not a key downloaded from the release. The following verifies the current automatic `stable`-channel app bundle; it does not sign, publish, execute the artifact, or contact the device.
+
+```sh
+(
+  set -eu
+  : "${version:?set version first (without the leading v)}"
+  repo=pando85/GoHeishaMon
+  root=$(git rev-parse --show-toplevel)
+  tag="v$version"
+  state=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease \
+    --jq '.isPrerelease and (.isDraft | not)')
+  [ "$state" = true ] || { printf '%s\n' 'Expected a published prerelease' >&2; exit 1; }
+  assets=$(mktemp -d)
+  trap 'rm -rf -- "$assets"' EXIT
+  gh release download "$tag" --repo "$repo" --dir "$assets"
+  cd "$assets"
+  sha256sum --strict --check SHA256SUMS
+  python3 - "$root/manager/trust/release-signing.pub" "$version" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+
+anchor, version = sys.argv[1:]
+manifest = Path('manifest-stable.json').read_bytes()
+signature = Path('manifest-stable.json.sig').read_bytes()
+if len(signature) != 64 or manifest.endswith(b'\n'):
+    raise SystemExit('Invalid wire format for manifest or signature')
+load_ssh_public_key(Path(anchor).read_bytes().strip()).verify(signature, manifest)
+meta = json.loads(manifest)
+expected = {
+    'ghm_release': 1, 'version': version, 'channel': 'stable', 'component': 'app',
+    'target': 'mips-linux-musleabi-mips32r2', 'models': 'cz-taw1b',
+    'artifact': 'goheishamon-mips-linux-softfloat', 'key': 'ghm-release-2026-a',
+}
+for key, value in expected.items():
+    if meta.get(key) != value:
+        raise SystemExit(f'Unexpected manifest {key}: {meta.get(key)!r}')
+if type(meta.get('counter')) is not int or meta['counter'] <= 0:
+    raise SystemExit('Invalid release counter')
+artifact = Path(expected['artifact']).read_bytes()
+if len(artifact) != meta['size'] or hashlib.sha256(artifact).hexdigest() != meta['sha256']:
+    raise SystemExit('App asset does not match signed manifest')
+print(f'v{version}: signature and app verified (counter {meta["counter"]})')
+PY
+)
+```
+
+Compare the release body to `docs/releases/v<version>.md` at the tag and report the release link, prerelease status, signature and checksum results, and any open device gates. `SHA256SUMS` checks transfer integrity; the pinned signature binds the app hash and metadata to the release key.
+
+## If CI stops
+
+- Look at the failed step with `gh run view <run-id> --repo pando85/GoHeishaMon --log-failed`. If only cleanup logs appear, get the job ID from `gh run view <run-id> --json jobs` and use `gh api repos/pando85/GoHeishaMon/actions/jobs/<job-id>/logs`. Do not dump credentials or secret-bearing logs.
+- If Auto Tag already created the tag but dispatch failed, do not delete, move, or recreate it. Confirm the tag points to the intended commit and includes the required workflow inputs. With the user's approval, dispatch Auto Release on that tag using the same parameters from Auto Tag. Do not retry on `main` and silently build different sources. The bot's tag push does not itself trigger the release workflow; its explicit dispatch needs `actions: write` and the input (`notes_file`) must exist at the tag.
+- Do not rerun an already published version without explicit approval: the publish step can overwrite existing assets and notes. New builds normally get a new tag. For CI environment and build details, use the checked-in workflow and [scripts/README.md](../../../scripts/README.md), not local path assumptions.
