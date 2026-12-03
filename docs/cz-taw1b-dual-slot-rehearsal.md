@@ -2,6 +2,10 @@
 
 **Status: NO-GO for writes.** This is a joint rehearsal plan, not flash authorization. Do not infer the active side or a writable target from examples or MTD numbers in the source. Stop if the other side is the only bootable Panasonic copy: putting v2 there would remove that fallback. Use an isolated spare or obtain a separate decision and a verified independent recovery plan before sacrificing that copy.
 
+## Forward-only migration
+
+The supported path is **1.2.0 → 2.0.0**, ending with v2 as the normal boot side. There is no downgrade feature, no reverse settings conversion, and no requirement to keep 1.2.0 supported after acceptance. Leaving the original side untouched is a precaution while writing and verifying v2, not a second operating mode. If the first v2 boot fails, stop and use the local recovery procedure; do not make a failed trial the default boot.
+
 ## Why not use the legacy installer?
 
 [`fwupdate`](../OS/RootFS/usr/sbin/fwupdate) detects the active side from `rootfs_data` and resolves the other side by label. The kernel's command line aliases the active rootfs as `rootfs`; MTD indices can move when the overlay is discovered. The vendor `fw-write` operation erases and writes the inactive kernel and rootfs, **rewrites shared `config`**, and changes persistent boot settings. Even the debug `fw-write2` path switches boot sides. The legacy `S09fw` path can consume, import and erase that shared config archive at boot. Neither legacy operation is the two-partition, write-only procedure this rehearsal needs. `apl` and `art` are distinct regions; preserve both, as well as bootloader and shared config.

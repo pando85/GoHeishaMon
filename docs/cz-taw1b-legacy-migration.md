@@ -4,7 +4,9 @@
 
 ## The one-time migration
 
-1. **Back up and verify off-device before flashing.** The 1.2.0 writable overlay is not carried through a rootfs rewrite. Keep a private, encrypted recovery backup and separately inventory the working Wi-Fi and network settings, MQTT/TLS settings and certificate files, MQTT client and topic IDs, Home Assistant discovery settings, and approved SSH public keys. Do not put credentials in the reusable factory image, logs, or release assets.
+This is a forward-only upgrade. After acceptance, 2.0.0 is the normal boot side; reverting settings or firmware to 1.2.0 is not a supported workflow. Keep the running side untouched while verifying the new side, and keep local recovery available if the first boot fails.
+
+1. **Back up and verify off-device before flashing.** The writable overlay on the side being flashed is recreated. The untouched 1.2.0 side's settings do not automatically carry over to v2. Keep a private, encrypted recovery backup and separately inventory the working Wi-Fi and network settings, MQTT/TLS settings and certificate files, MQTT client and topic IDs, Home Assistant discovery settings, and approved SSH public keys. Do not put credentials in the reusable factory image, logs, or release assets.
 2. **Prepare the compatible collector config offline.** From an existing private 1.2.0 TOML backup, run with Python 3.11 or newer:
 
    ```sh

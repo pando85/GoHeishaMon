@@ -6,6 +6,11 @@ they do not prove that the packaged system can boot, recover, or update safely. 
 isolated spare CZ-TAW1B for all destructive tests. The production unit is read-only
 for testing. Do not change `EnableCommand` on it as an interim step.
 
+The 1.2.0 migration is forward-only. Preserve the running side while proving
+v2, then select 2.0.0 as the normal boot side. Independent recovery is for a
+failed trial or an unusable device, not a supported downgrade after acceptance.
+Recovery from a failed collector or settings update stays within v2.
+
 ## 1. Freeze the candidate
 
 Record the source commit, toolchain/dependency digests, kernel and SquashFS hashes and
