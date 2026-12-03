@@ -15,7 +15,9 @@ set -eu
 GHM_PROBE=$(realpath "$1")
 GHM_MIPS=${2:+$(realpath "$2")}
 export GHM_PROBE GHM_MIPS
-exec unshare --user --map-root-user sh <<'INNER'
+# --mount gives the namespace a private mount table so the tmpfs scratch below
+# can be mounted without touching the host.
+exec unshare --user --map-root-user --mount sh <<'INNER'
 set -eu
 probe=$GHM_PROBE
 mips=${GHM_MIPS:-}
@@ -25,7 +27,13 @@ if [ -n "$mips" ]; then
 fi
 mkdir -p /tmp/opencode
 work=$(mktemp -d /tmp/opencode/ghm-probe-XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
+trap 'umount "$work" 2>/dev/null; rm -rf "$work"' EXIT
+# The progress socket parent must live on tmpfs/ramfs — the device's volatile
+# storage (ghm_progress_directory_ok checks f_type). /tmp is tmpfs on some
+# hosts but not CI runners (overlay rootfs); mount a private tmpfs inside the
+# namespace so the check is exercised identically everywhere.
+mount -t tmpfs -o mode=0755 tmpfs "$work" ||
+    { echo "cannot mount tmpfs scratch for the progress suite" >&2; exit 1; }
 mkdir "$work/ota"
 chmod 0750 "$work/ota"
 printf 'different bytes\n' > "$work/other"
