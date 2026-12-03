@@ -1010,6 +1010,12 @@ const report_details = [_][]const u8{
     "activation-failed",
     "restore-failed",
     "commit-failed",
+    // R03: the transaction dispatcher's refusals. `dispatch-failed` is a runner that never announced
+    // anything, which is a state nobody can describe, and `not-supervised` is a device where the
+    // candidate could not be judged at all. Both are refusals of the request, never a verdict on the
+    // release, and neither may be reported as committed.
+    "dispatch-failed",
+    "not-supervised",
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {

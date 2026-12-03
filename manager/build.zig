@@ -199,6 +199,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_exe.root_module.addCMacro("_FORTIFY_SOURCE", "0");
+    // The update transaction's path guards live in C (they are the ones that must survive a Zig
+    // ABI change), and `update_trial.zig` and `update_transaction.zig` call them from their own test
+    // blocks. Without this the test binary links against symbols the manager has.
+    test_exe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     linkMbedtls(b, test_exe, native);
     test_exe.root_module.addOptions("options", options);
     test_exe.root_module.addImport("web_assets", webModule(b, b.graph.host));

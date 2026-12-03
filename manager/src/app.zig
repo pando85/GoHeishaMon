@@ -317,16 +317,39 @@ pub const release_check_min_interval_ms = 60 * 1000;
 pub const release_check_interval_ms = 24 * 60 * 60 * 1000;
 pub const release_check_backoff_max_ms = 60 * 60 * 1000;
 
-/// Health probation after activation. Local only: the daemon must be running, must
-/// stay running, must be making progress (its CPU time advances) and its
-/// configuration must still be the one the manager committed. Broker reachability and
-/// a heat pump on the wire are explicitly not part of this (docs/device-management.md
-/// "Health means local daemon readiness... It does not require broker availability").
-pub const probe_ready_delay_ms = 3_000;
+/// R12: the shipped path no longer samples CPU time. Probation belongs to the root
+/// transaction, and its only health criterion is the authenticated progress sampler
+/// (update_progress.zig): kernel credentials, the supervisor's PID, the process start
+/// ticks, the executable inode of the verified snapshot, this boot, and step counters that
+/// advance inside a monotonic window. None of those is a CPU-time heuristic, and none of
+/// them needs a broker, a heat pump or a network (docs/device-management.md "Health means
+/// local daemon readiness... It does not require broker availability").
+///
+/// What is left here is the manager's *observation* budget: how often it asks root for the
+/// transaction's state, and how long it waits for root to answer before it says so out loud.
+/// The root window constants live in update_progress.zig.
 pub const probe_interval_ms = 2_000;
-pub const probe_required_samples = 3;
-pub const probe_max_restarts = 0;
-pub const probe_timeout_ms = 60_000;
+
+/// How long the whole root-owned transaction may take before the manager stops believing it
+/// will finish on its own: the sampler's window, twice (an unhealthy first window restores and
+/// restarts, which is itself a restart of the collector), plus the bounded flash of one
+/// candidate and two service restarts. It has to outlast the root's own budget or the manager
+/// would report a stall for a transaction that was still working.
+pub const trial_budget_ms = 180_000;
+
+/// How long a dispatch waits for the detached transaction to publish its first durable state.
+/// The dispatch is what a browser request is holding open; a transaction that has not claimed
+/// within this window is reported as unacknowledged, never as accepted.
+pub const trial_ack_wait_ms = 8_000;
+
+/// How many times root retries a restoration that failed before it admits recovery is needed.
+/// Bounded on purpose: an endless retry loop against a full or dying flash is worse than a
+/// state the operator can see.
+pub const trial_restore_retries = 3;
+
+/// How long root waits between restoration attempts. Short: the failure this is meant to outlast
+/// is a transient one (a busy overlay, a descriptor held by the dying collector), not a dead chip.
+pub const trial_restore_backoff_ms = 250;
 
 /// Storage gate. The device must be able to hold: the staged artifact, the live
 /// artifact, and in the keep-previous case a third copy - plus room for the config,

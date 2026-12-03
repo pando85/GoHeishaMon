@@ -791,6 +791,10 @@ pub fn runFixed(argv: [*:null]const ?[*:0]const u8, timeout_ms: u64) ?u32 {
     const pid: i32 = @bitCast(@as(u32, @truncate(pid_raw)));
     if (pid < 0) return null;
     if (pid == 0) {
+        // Own session and process group, before execve: a script is not one process. `/etc/init.d`
+        // helpers and anything they leave behind inherit this group, so the timeout below can clean
+        // the whole tree instead of orphaning the children of a killed shell.
+        _ = std.os.linux.setsid();
         // Child: no buffered I/O, no cleanup. execve failing exits 127, which the
         // parent reports as a generic error without echoing the path.
         _ = std.os.linux.execve(path, argv, &envp);
@@ -805,6 +809,10 @@ pub fn runFixed(argv: [*:null]const ?[*:0]const u8, timeout_ms: u64) ?u32 {
         if (wr < 0) return null;
         sleepMs(20);
     }
+    // Timed out. Kill the group the child leads (its script's children included), then the child
+    // itself in case setsid did not happen, then reap. A hung helper must not be able to keep the
+    // manager waiting, and must not be able to leave a root-owned process behind either.
+    _ = std.os.linux.kill(-pid, .KILL);
     _ = std.os.linux.kill(pid, .KILL);
     var status: u32 = 0;
     _ = std.os.linux.waitpid(pid, &status, 0);

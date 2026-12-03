@@ -513,8 +513,15 @@ fn updateJson(rt: *runtime.Runtime, j: *Json, now: u64) void {
     j.keyNum("pending_bytes", r.size);
     j.keyNum("received_bytes", r.received);
     j.keyStr("staged_digest", r.digestText());
-    j.keyNum("probation_remaining_ms", if (r.phase == .probation and r.deadline_ms > now) r.deadline_ms - now else null);
-    j.keyNum("probation_samples", if (r.phase == .probation) r.healthy_samples else null);
+    // R03: the transaction as the manager observes it. `trial_seq` is root's own durable sequence
+    // number, the same one /etc/gh/update-status carries, so an operator can tell a live answer from a
+    // stale one without having to trust this process; `trial_polls` counts how many times the manager
+    // asked. The window is the manager's observation budget rather than root's transaction budget: it
+    // exists to notice that root stopped answering, and it is deliberately the shorter of the two.
+    j.keyNum("trial_seq", if (r.trial_seq > 0) r.trial_seq else null);
+    j.keyNum("trial_remaining_ms", if (r.phase == .trial and r.deadline_ms > now) r.deadline_ms - now else null);
+    j.keyNum("trial_polls", if (r.phase == .trial) r.samples else null);
+    j.keyNum("restore_attempts", if (r.attempts > 0) r.attempts else null);
     j.keyStr("known_good_version", k.versionText());
     j.keyNum("known_good_counter", k.counter);
     j.keyBool("known_good_factory", k.factory);
@@ -662,10 +669,11 @@ fn apiUpdateApprove(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u
 
 fn apiUpdateDiscard(scratch: *Scratch, rt: *runtime.Runtime, now: u64) []const u8 {
     const e = rt.updater();
-    if (e.rec.phase == .probation or e.rec.phase == .activating) {
-        // A candidate that is running is not a pending download: throwing away the record
-        // would leave the device on bytes it stopped keeping evidence for. That is what
-        // restore is for.
+    if (e.rec.phase == .trial or e.rec.phase == .restoring) {
+        // R03: a candidate that is running is not a pending download. Throwing the record away would
+        // leave the device on bytes it stopped keeping evidence for, and the manager does not own the
+        // transaction well enough to cancel it either -- root holds the device until it publishes an
+        // answer. That is what restore is for.
         return err(scratch, 409, "update-is-live");
     }
     e.discard();

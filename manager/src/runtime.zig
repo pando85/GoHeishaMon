@@ -157,11 +157,10 @@ pub const Runtime = struct {
             .clock_ok = self.cfg.clock_ok,
             .stage_limit_bytes = self.cfg.stage_limit_bytes,
             .boot = self.boot(),
-            .hooks = .{
-                .actor = .{ .ptr = self, .call = helperActor },
-                .health = update.procHealth,
-                .health_ctx = &self.upd_scratch.proc_cpu,
-            },
+            // R12: no health sampler crosses this seam. The manager's only privileged capability is to
+            // ask root to run, observe or undo one transaction; whether a candidate works is decided by
+            // root's authenticated progress probe, inside the transaction, where the candidate runs.
+            .hooks = .{ .actor = .{ .ptr = self, .call = helperActor } },
             .sc = &self.upd_scratch,
         };
         self.upd_ready = true;
@@ -182,10 +181,14 @@ pub const Runtime = struct {
         return status.freeSpace(self.cfg.stage_dir);
     }
 
-    /// Runs once at startup, before anything is served: an interrupted activation is decided
-    /// here, so a device that was unplugged in the middle of an update comes back either on
-    /// the known-good application or on the candidate with a fresh probation window, never on
-    /// a binary nobody can account for.
+    /// Runs once at startup, before anything is served: what an interrupted transaction means is
+    /// decided here, so a device that was unplugged in the middle of an update comes back either on
+    /// the known-good application or still inside the root transaction that owns it, never on a
+    /// binary nobody can account for.
+    ///
+    /// Root's counter is adopted first and only upwards: it is the authority on what is installed
+    /// (docs/m4-ota.md), a value the manager cannot lower, and a record that disagrees with it means
+    /// the manager's journal is the stale one.
     pub fn reconcileUpdate(self: *Runtime) void {
         const e = self.updater();
         const now = sys.monotonicMs();
@@ -235,9 +238,18 @@ pub const Runtime = struct {
                 self.upd_reconcile_action = "pending";
                 self.upd_reconcile_reason = e.rec.reason.name();
             },
-            .reprobated => {
-                self.upd_reconcile_action = "probation";
+            .continuing => {
+                // Root still owns the transaction the manager dispatched before it restarted. The
+                // window is not reopened and the candidate is not re-judged here: that is the
+                // transaction's job, and it is still running.
+                self.upd_reconcile_action = "trial";
                 self.upd_reconcile_reason = e.rec.reason.name();
+            },
+            .settled => |why| {
+                // The transaction answered while nobody was watching. Root's published evidence closes
+                // the manager's record, which is the only reason the record existed.
+                self.upd_reconcile_action = "settled";
+                self.upd_reconcile_reason = why.name();
             },
             .aborted => |why| {
                 self.upd_reconcile_action = "aborted";
@@ -260,15 +272,16 @@ pub const Runtime = struct {
         sys.logMsg("update", self.upd_reconcile_action);
     }
 
-    /// Time-driven work for the OTA machine, run from the server idle tick: one bounded step of
-    /// a download, then the health probation that decides whether an activation stays. Neither
-    /// belongs in a request handler. A stalled network must not be able to hold up the console,
-    /// and a device nobody is looking at must still finish deciding about its own firmware.
+    /// Time-driven work for the OTA machine, run from the server idle tick: one bounded step of a
+    /// download, then one observation of the root-owned transaction. Neither belongs in a request
+    /// handler: a stalled network must not be able to hold up the console, and a device nobody is
+    /// looking at must still finish deciding about its own firmware. The observation only reads what
+    /// root published and asks root to refresh it; deciding is not done here (R12).
     /// Whether the OTA machine needs a scheduled wake-up rather than a knock.
     pub fn updateBusy(self: *Runtime) bool {
         if (!self.upd_ready) return false;
         const e = &self.upd;
-        return e.dl.active or e.rec.phase == .probation;
+        return e.dl.active or e.rec.phase == .trial or e.rec.phase == .restoring;
     }
 
     pub fn tickUpdate(self: *Runtime, now: u64) void {
@@ -278,7 +291,7 @@ pub const Runtime = struct {
             e.free_bytes = self.stageFreeBytes();
             _ = update.fetchStep(e, now);
         }
-        if (e.rec.phase == .probation) _ = e.tick(now);
+        if (e.rec.phase == .trial) _ = e.tick(now);
     }
 
     pub fn init(cfg: Config) Runtime {

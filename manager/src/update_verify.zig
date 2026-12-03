@@ -17,10 +17,13 @@
 //! streams the manager's staged file into root-owned space hashing as it goes, and only the
 //! verified root copy is ever published. After the copy, manager mutations are irrelevant.
 //!
-//! This module is the evidence layer. Wiring it into the helper's `activate`/`commit` verbs,
-//! the manager persisting the exact manifest+signature for root to re-read, and binding
-//! probation to the exact supervised candidate are the integration steps tracked in
-//! docs/cz-taw1b-migration-plan.md; until they are qualified the shipped activation refuses.
+//! This module is the evidence layer. R03 wired it as one root-owned operation: the helper's
+//! `update-trial` verb dispatches a detached runner that calls `update_transaction.trial`, which
+//! uses everything above to install, prove, commit or restore, and records the outcome durably
+//! (`update_trial.zig`). The split `activate`/`commit` verbs are gone, so there is no externally
+//! callable step that leaves a candidate installed and unowned. Downloading a candidate is still
+//! refused (R07) and the JFFS2 power-cut qualification of the committed path is still open
+//! (docs/m4-ota.md).
 
 const std = @import("std");
 const app = @import("app.zig");
@@ -37,6 +40,10 @@ pub const chunk_bytes = 8 * 1024;
 /// manager must not be able to write, replace or truncate anything root uses as evidence.
 pub const root_dir = "/etc/gh/root-txn";
 pub const counter_path = "/etc/gh/update-counter";
+/// The root-owned OTA transaction's own state, published for the manager to display (R03).
+/// Same directory and same rules as the counter: root-owned, world-readable, never
+/// manager-writable, and never the authority for a decision root has not made.
+pub const status_path = "/etc/gh/update-status";
 
 // ---------------------------------------------------------------------------
 // independent candidate verification

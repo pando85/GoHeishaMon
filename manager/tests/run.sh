@@ -964,8 +964,7 @@ done
 # compromised manager holding this socket still cannot get root to touch the SSH server, because
 # none of these commands ever names it.
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
-restore-mqtt ap-start ap-stop factory-reset update-activate update-restore update-commit
-update-status'
+restore-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4

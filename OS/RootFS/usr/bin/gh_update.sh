@@ -1,16 +1,35 @@
 #!/bin/ash
-# Fixed-argv privileged update operations. Activation is deliberately disabled:
-# a staged file and journal both controlled by the manager cannot authenticate
-# the executable. Do not read either from this script until a root-owned
-# transaction verifies the signed manifest and installs exactly those bytes.
+# Fixed-argv privileged update operations.
+#
+# R03: one root-owned transaction is the whole activation. It verifies the signed manifest and the
+# candidate against its own copies, installs exactly those bytes, restarts the application, watches
+# it, and then commits or restores and restarts again. That sequence lives in one process that holds
+# a transaction lock and a journal root owns, so it survives the helper exiting, the manager
+# restarting, and the browser tab being closed.
+#
+# There is deliberately no `activate` verb and no `commit` verb here, and they are removed rather
+# than left disabled. They used to be two requests the unprivileged manager made in order, which put
+# the ordering — the part that could be interrupted, replayed or skipped — on the wrong side of the
+# privilege boundary. An operation the manager can call in pieces is an operation the manager can get
+# halfway through.
+#
+# `trial` therefore only dispatches, and answers with the acknowledgement root durably recorded.
+# `restore` puts the factory application back and restarts for it, as one operation. `status` asks
+# root to re-derive the transaction state from its own records and republish it; it moves nothing.
 
 LIVE_PATH="/usr/bin/goheishamon"
 FACTORY_PATH="/rom/usr/bin/goheishamon"
+MANAGER="/usr/bin/goheishamon-manager"
+# The service definition the transaction restarts the application through. A rollback that replaced
+# the file and left the old process running rolled back nothing, so the restart is part of the
+# operation rather than a follow-up request.
+APP_INIT="/etc/init.d/goheishamon"
 # Factory init creates and checks this directory as root:ghmsock 0750 before
 # starting the broker. The manager can read the report but cannot replace it.
 REPORT_FILE="/var/run/goheishamon-manager/gh-update-report"
 REPORT_SEQ_FILE="/var/run/goheishamon-manager/gh-update-report.seq"
 LOCK_DIR="/var/run/goheishamon-manager/gh-update.lock"
+USAGE="usage: gh_update.sh trial|restore|status"
 
 log() {
     logger -t gh_update "$1" 2>/dev/null
@@ -58,8 +77,8 @@ read_one_line_guarded() {
 # --------------------------------------------------------------------------
 
 # The report is the only thing the manager reads back from this script, and it is
-# parsed against an allowlist: op must be update-activate or update-restore, result
-# one of ok/invalid/failed, detail one of the allowlisted tokens. Anything else is
+# parsed against an allowlist: op must be one of the update operations helper.zig knows,
+# result one of ok/invalid/failed, detail one of the allowlisted tokens. Anything else is
 # discarded, which is why nothing below ever interpolates a file path or value into
 # the report.
 
@@ -84,8 +103,10 @@ report() {
 # --------------------------------------------------------------------------
 
 # A mkdir-based lock: atomic on every POSIX filesystem, and a stale directory from
-# a crashed predecessor is the operator's problem (a second activation while one is
-# running would corrupt the live binary). The lock is released on every exit path.
+# a crashed predecessor is the operator's problem. This serialises the script's own
+# verbs; the transaction's authority is the flock inside the updater binary, which is
+# what refuses a second transaction while one owns the device. The lock is released on
+# every exit path.
 acquire_lock() {
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         return 1
@@ -101,46 +122,89 @@ release_lock() {
 }
 
 # --------------------------------------------------------------------------
-# activate
+# trial: dispatch the transaction
 # --------------------------------------------------------------------------
 
-do_activate() {
-    if [ -x /usr/bin/goheishamon-manager ]; then
-        if /usr/bin/goheishamon-manager update-activate; then
-            report update-activate ok none
-            log "activate complete"
-            return 0
-        fi
-        report update-activate failed activation-failed
-        log "activate refused or failed"
+# Exit codes are the updater's own acknowledgement of what it recorded: 0 accepted (or already
+# finished), 10 refused because a transaction owns the device, 12 refused because there is nothing
+# to supervise the candidate, 1 for anything else. `trial` never waits for the transaction: it waits
+# only long enough to know the request was durably recorded, and the answer that matters is the one
+# root publishes afterwards.
+do_trial() {
+    if [ ! -x "$MANAGER" ]; then
+        report update-trial failed dispatch-failed
+        log "trial refused: no updater binary"
         return 1
     fi
-    # Fallback for test environments without the manager binary
-    report update-activate failed verify-unqualified
-    log "activate refused: no independent verifier qualified"
-    return 1
+    "$MANAGER" update-trial
+    _rc=$?
+    case "$_rc" in
+        0 | 20)
+            report update-trial ok none
+            log "trial acknowledged"
+            _rc=0
+            ;;
+        10)
+            report update-trial failed busy
+            log "trial refused: another transaction owns the device"
+            ;;
+        12)
+            report update-trial failed not-supervised
+            log "trial refused: the application is not supervised"
+            ;;
+        *)
+            # Nothing was acknowledged. That is not a failed update, it is an update that never
+            # started, and the difference is what the operator acts on.
+            report update-trial failed dispatch-failed
+            log "trial not acknowledged"
+            _rc=1
+            ;;
+    esac
+    return "$_rc"
 }
 
 # --------------------------------------------------------------------------
 # restore
 # --------------------------------------------------------------------------
 
+# One operation, both halves of it: the bytes and the process. When the updater binary is present it
+# does the work, because that is where the transaction lock, the journal and the published state
+# live. When it is not, this script is all the device has, and it still may not do half a rollback.
 do_restore() {
-    if [ -x /usr/bin/goheishamon-manager ]; then
-        if /usr/bin/goheishamon-manager update-restore; then
-            report update-restore ok none
-            log "restore complete"
-            return 0
-        fi
-        report update-restore failed restore-failed
-        log "restore failed"
-        return 1
+    if [ -x "$MANAGER" ]; then
+        "$MANAGER" update-restore
+        _rc=$?
+        case "$_rc" in
+            0)
+                report update-restore ok none
+                log "restore complete"
+                ;;
+            10)
+                report update-restore failed busy
+                log "restore refused: a transaction owns the device"
+                ;;
+            *)
+                report update-restore failed restore-failed
+                log "restore failed"
+                _rc=1
+                ;;
+        esac
+        return "$_rc"
     fi
-    # Fallback for test environments without the manager binary
+
+    # Fallback for test environments, and for a device whose manager binary has been damaged.
     # Factory file must exist and be readable.
     if [ ! -f "$FACTORY_PATH" ] || [ ! -r "$FACTORY_PATH" ]; then
         report update-restore failed factory-missing
         log "restore refused: factory file missing or unreadable"
+        return 1
+    fi
+    if [ ! -x "$APP_INIT" ]; then
+        # Without the service script there is no way to put the restored bytes in charge of anything:
+        # the collector would keep running the candidate from memory. Refuse instead of publishing
+        # factory bytes under a process that ignores them.
+        report update-restore failed app-restart-failed
+        log "restore refused: the application cannot be restarted"
         return 1
     fi
 
@@ -165,10 +229,28 @@ do_restore() {
         report update-restore failed fsync-failed
         return 1
     fi
+    if ! "$APP_INIT" restart; then
+        # The bytes are back and the service was not restarted: that is not a completed rollback, and
+        # reporting it as one is the exact failure R03 exists to remove.
+        report update-restore failed app-restart-failed
+        log "restore incomplete: the application was not restarted"
+        return 1
+    fi
 
     report update-restore ok none
     log "restore complete"
     return 0
+}
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+# Asks root to re-derive the transaction state from its own records and republish the mirror the
+# manager displays. It writes no report of its own: a poll is not an operation, and a status request
+# must not be able to be mistaken for the acknowledgement of one.
+do_status() {
+    "$MANAGER" update-status
 }
 
 # --------------------------------------------------------------------------
@@ -180,17 +262,17 @@ do_restore() {
 # main() is purely the dispatch and root gate, matching the contract of the other
 # root scripts.
 
-do_activate_check() {
+do_trial_check() {
     if [ "$#" -ne 1 ]; then
-        echo "usage: gh_update.sh activate|restore|commit|status" >&2
+        echo "$USAGE" >&2
         return 2
     fi
     if ! acquire_lock; then
-        report update-activate failed busy
-        log "refused: another activation is in progress"
+        report update-trial failed busy
+        log "refused: another update operation is in progress"
         return 1
     fi
-    do_activate
+    do_trial
     _rc=$?
     release_lock
     return $_rc
@@ -198,63 +280,18 @@ do_activate_check() {
 
 do_restore_check() {
     if [ "$#" -ne 1 ]; then
-        echo "usage: gh_update.sh activate|restore|commit|status" >&2
+        echo "$USAGE" >&2
         return 2
     fi
     if ! acquire_lock; then
         report update-restore failed busy
-        log "refused: another activation is in progress"
+        log "refused: another update operation is in progress"
         return 1
     fi
     do_restore
     _rc=$?
     release_lock
     return $_rc
-}
-
-# --------------------------------------------------------------------------
-# commit
-# --------------------------------------------------------------------------
-
-do_commit() {
-    if [ -x /usr/bin/goheishamon-manager ]; then
-        if /usr/bin/goheishamon-manager update-commit; then
-            report update-commit ok none
-            log "commit complete"
-            return 0
-        fi
-        report update-commit failed commit-failed
-        log "commit failed"
-        return 1
-    fi
-    # Fallback for test environments without the manager binary
-    report update-commit failed verify-unqualified
-    log "commit refused: no manager binary"
-    return 1
-}
-
-do_commit_check() {
-    if [ "$#" -ne 1 ]; then
-        echo "usage: gh_update.sh activate|restore|commit|status" >&2
-        return 2
-    fi
-    if ! acquire_lock; then
-        report update-commit failed busy
-        log "refused: another operation is in progress"
-        return 1
-    fi
-    do_commit
-    _rc=$?
-    release_lock
-    return $_rc
-}
-
-# --------------------------------------------------------------------------
-# status
-# --------------------------------------------------------------------------
-
-do_status() {
-    /usr/bin/goheishamon-manager update-status
 }
 
 # --------------------------------------------------------------------------
@@ -276,12 +313,11 @@ main() {
     fi
 
     case "$1" in
-        activate) do_activate_check "$@" ;;
-        restore)  do_restore_check "$@" ;;
-        commit)   do_commit_check "$@" ;;
-        status)   do_status ;;
+        trial)   do_trial_check "$@" ;;
+        restore) do_restore_check "$@" ;;
+        status)  do_status ;;
         *)
-            echo "usage: gh_update.sh activate|restore|commit|status" >&2
+            echo "$USAGE" >&2
             return 2
             ;;
     esac

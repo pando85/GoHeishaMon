@@ -51,9 +51,13 @@ pub const Op = enum {
     // argument": the staged file, the live path, the factory path and the report path are
     // compile-time constants the script knows, never request data. A version string from a
     // manifest can therefore never reach an argument.
-    update_activate,
+    // R03: release activation is one operation. The manager asks root to run the whole transaction
+    // -- verify, install, restart, judge, commit or restore -- and root acknowledges a durable
+    // record before the helper replies. The two steps the manager used to drive itself
+    // (`update-activate`, `update-commit`) are gone: they made the process that held a browser
+    // request responsible for a device that had to outlive it.
+    update_trial,
     update_restore,
-    update_commit,
     update_status,
 
     pub fn name(self: Op) []const u8 {
@@ -68,9 +72,8 @@ pub const Op = enum {
             .ap_start => "ap-start",
             .ap_stop => "ap-stop",
             .factory_reset => "factory-reset",
-            .update_activate => "update-activate",
+            .update_trial => "update-trial",
             .update_restore => "update-restore",
-            .update_commit => "update-commit",
             .update_status => "update-status",
         };
     }
@@ -79,7 +82,14 @@ pub const Op = enum {
     /// whole uci/netifd cycle, so they get the longer runtime limit.
     pub fn isScripted(self: Op) bool {
         return switch (self) {
-            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset, .update_activate, .update_restore, .update_commit => true,
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset => true,
+            // R03: a rollback writes and then restarts, so it is a scripted operation. A dispatch
+            // is not: it waits only for root's durable acknowledgement (`app.trial_ack_wait_ms`),
+            // and the helper's own limit is what keeps a wedged dispatcher from holding the socket.
+            // A status poll re-derives evidence from files that are already open. Neither one runs
+            // the uci/netifd cycle, and both have to answer well inside the manager's tick.
+            .update_restore => true,
+            .update_trial, .update_status => false,
             else => false,
         };
     }
@@ -186,21 +196,17 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .label = "factory-reset",
             .op = .factory_reset,
         },
-        .update_activate => Exec{
-            .argv = .{ paths.update, "activate", null, null },
-            .label = "update-activate",
-            .op = .update_activate,
+        .update_trial => Exec{
+            .argv = .{ paths.update, "trial", null, null },
+            .label = "update-trial",
+            .op = .update_trial,
         },
         .update_restore => Exec{
             .argv = .{ paths.update, "restore", null, null },
             .label = "update-restore",
             .op = .update_restore,
         },
-        .update_commit => Exec{
-            .argv = .{ paths.update, "commit", null, null },
-            .label = "update-commit",
-            .op = .update_commit,
-        },
+
         .update_status => Exec{
             .argv = .{ paths.update, "status", null, null },
             .label = "update-status",

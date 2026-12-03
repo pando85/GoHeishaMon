@@ -668,7 +668,7 @@ async function loadUpdate() {
   setText('detail', d.manifest_refusal || d.github_refusal || d.download_reason || 'none');
 
   const pending = d.update_phase === 'pending';
-  const live = d.update_phase === 'probation' || d.update_phase === 'activating';
+  const live = d.update_phase === 'trial' || d.update_phase === 'restoring';
   const staging = d.update_phase === 'staging' || d.update_phase === 'staged';
   const approve = document.getElementById('approve');
   if (approve) {
@@ -686,13 +686,13 @@ async function loadUpdate() {
     setText('detail', (d.manifest_refusal || 'none') + ' — note: ' + d.release_extra_anchors + ' extra signing key(s) adopted at startup');
   }
   if (live) {
-    note('update-note', 'The candidate is running and being watched (' + (d.probation_samples || 0) +
-      ' healthy samples, ' + Math.ceil((d.probation_remaining_ms || 0) / 1000) + 's left). ' +
+    note('update-note', 'A transaction owns the device (' + (d.trial_seq || 0) +
+      ' polls so far, ' + Math.ceil((d.trial_remaining_ms || 0) / 1000) + 's left). ' +
       'If the application is not working, restore the known-good one below; otherwise this keeps itself.', 'warn');
   }
-  // Bytes arriving and probation sampling are both driven by the server's clock rather than by
-  // this page, so the only way to show the truth is to ask again. Polling stops as soon as the
-  // machine reaches a state where waiting changes nothing.
+  // Bytes arriving and the transaction's own observation are both driven by the server's clock
+  // rather than by this page, so the only way to show the truth is to ask again. Polling stops as
+  // soon as the machine reaches a state where waiting changes nothing.
   if (staging || live) startUpdatePolling();
   return d;
 }
@@ -802,7 +802,7 @@ function startUpdatePolling() {
   updateTimer = setInterval(async function () {
     const d = await loadUpdate();
     if (!d) return;
-    const quiet = d.update_phase !== 'staging' && d.update_phase !== 'probation' && d.update_phase !== 'activating';
+    const quiet = d.update_phase !== 'staging' && d.update_phase !== 'trial' && d.update_phase !== 'restoring';
     if (quiet && d.update_phase !== 'none') {
       clearInterval(updateTimer);
       updateTimer = null;
