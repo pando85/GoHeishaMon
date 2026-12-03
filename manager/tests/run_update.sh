@@ -1200,7 +1200,7 @@ CERTS="$REL/certs"
 # if they ever stop agreeing. mbedtls_x509_time_gmtime exists only when MBEDTLS_HAVE_TIME_DATE is
 # defined, so its absence would mean every date in this file is being ignored by the library rather
 # than by the device. tls-probe is the binary inspected because it links the same library tree as
-# the manager and keeps its symbol table -- the ReleaseSmall MIPS manager is stripped, and the
+# the manager and keeps its symbol table -- the ReleaseSafe MIPS manager is stripped, and the
 # guard for that one lives in build_mbedtls.sh, where the tree is built.
 check "cert: the linked library can compare certificate dates" 1 \
     "$(nm "$PROBE" 2>/dev/null | grep -c ' mbedtls_x509_time_gmtime$')"
@@ -1216,9 +1216,17 @@ from cryptography import x509
 
 crt = x509.load_pem_x509_certificate(open(sys.argv[1], "rb").read())
 now = datetime.datetime.now(datetime.timezone.utc)
-if crt.not_valid_after_utc < now:
+# cryptography >= 42 exposes the *_utc properties; ubuntu-24.04 ships 41.x,
+# where the naive properties are already UTC. Support both.
+nva = getattr(crt, "not_valid_after_utc", None)
+if nva is None:
+    nva = crt.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+nvb = getattr(crt, "not_valid_before_utc", None)
+if nvb is None:
+    nvb = crt.not_valid_before.replace(tzinfo=datetime.timezone.utc)
+if nva < now:
     print("expired")
-elif crt.not_valid_before_utc > now:
+elif nvb > now:
     print("future")
 else:
     print("valid")
