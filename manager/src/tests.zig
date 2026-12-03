@@ -12,6 +12,7 @@ const kdf = @import("kdf.zig");
 const bundle = @import("bundle.zig");
 const state = @import("state.zig");
 const txn = @import("txn.zig");
+const enroll = @import("enroll.zig");
 const trust = @import("trust.zig");
 const manifest = @import("manifest.zig");
 const update = @import("update.zig");
@@ -43,6 +44,7 @@ test {
     _ = bundle;
     _ = state;
     _ = txn;
+    _ = enroll;
     _ = trust;
     _ = manifest;
     _ = update;

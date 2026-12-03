@@ -76,6 +76,17 @@ pub const Engine = struct {
     /// CLOCK_MONOTONIC boot identifier (/proc/sys/kernel/random/boot_id).
     boot: []const u8 = "",
     window_ms: u64 = app.txn_window_ms,
+    /// W4 (R09): what the device is configured with *right now*, captured from live UCI by the
+    /// caller. Null means "nobody could ask the device" — a host without the helper, a capture
+    /// that failed its provenance or freshness checks — which is not the same as "the device
+    /// has no configuration", and the difference is why this is an option rather than a record
+    /// with empty fields.
+    ///
+    /// It is used in two places in `stage()`, both about the same problem: a stored known-good
+    /// says what this manager last wrote, which is not evidence about what is running. When
+    /// there is no stored record, the capture is the only truthful rollback target; when there
+    /// is one and the device disagrees with it, the capture is the better one.
+    live: ?settings.Network = null,
 
     // -----------------------------------------------------------------------
     // files
@@ -116,6 +127,25 @@ pub const Engine = struct {
         return (self.readKnown()).mqtt;
     }
 
+    /// The live capture, for the one kind that has one. MQTT administration is deliberately
+    /// outside the scope of R09: the broker record is not an access path, and a device that
+    /// cannot be reached is not restored by rolling back a hostname.
+    fn liveNetwork(self: *Engine, kind: txn.Kind) ?settings.Network {
+        if (kind != .network) return null;
+        return self.live;
+    }
+
+    /// Put the live capture in the rollback slot. Same atomic-replace discipline as `copyFile`,
+    /// and rendered through the settings writer rather than copied as text: the capture arrived
+    /// as a file the root side wrote, and what goes into the slot has to be a record *this*
+    /// program can produce, which is a thing a round trip proves and a byte copy does not.
+    /// The caller resolves the path: the scratch buffers are already holding two of them here.
+    fn writeLiveRollback(self: *Engine, to: []const u8, n: *const settings.Network) Error!void {
+        var dst: [app.max_settings_file_bytes]u8 = undefined;
+        const text = settings.renderNetwork(&dst, n) catch return error.Storage;
+        sys.writePrivateFileAtomic(self.dir, to, text) catch return error.Storage;
+    }
+
     fn copyFile(self: *Engine, from: []const u8, to: []const u8) Error!void {
         var buf: [app.max_settings_file_bytes]u8 = undefined;
         const text = sys.readSmallFile(from, &buf) catch return error.Io;
@@ -147,14 +177,22 @@ pub const Engine = struct {
     /// is the failure the rollback exists to prevent. Presence and validity are
     /// different claims, and only the second one earns a `previous_known_good`.
     ///
-    /// What this deliberately does not claim: that the live device still matches
-    /// the file. Nothing in the manager can prove that without reading UCI back
-    /// through the helper, which is a separate step this build does not have. It
-    /// is why a first network change over the API is refused rather than trusted,
-    /// and why initial provisioning stays on the physically gated path.
-    pub fn rollbackUsable(self: *Engine, kind: txn.Kind) bool {
+    /// What this deliberately does not claim: that the live device still matches the file.
+     /// `fileIsRollback` proves a file is *usable as* a rollback target; it cannot prove the
+     /// device is currently configured that way. W4 (R09) closes that gap at the one point it
+     /// matters — before a first remote change — by asking the root side to report live UCI
+     /// (`gh_settings.sh snapshot-network`) and adopting that capture, cross-checked against
+     /// the effective-state file, instead of trusting a stored record. See
+     /// `Runtime.captureLiveNetwork` and docs/settings-rollback.md §2.
+     pub fn rollbackUsable(self: *Engine, kind: txn.Kind) bool {
         const known_name = if (kind == .network) app.known_network_file_name else app.known_mqtt_file_name;
         return self.fileIsRollback(kind, known_name);
+    }
+
+    /// Same question, asked of a file by name. Public because the baseline capture is written
+    /// to the rollback slot first, and a rollback target that cannot be read back is not one.
+    pub fn rollbackUsableFile(self: *Engine, kind: txn.Kind, name: []const u8) bool {
+        return self.fileIsRollback(kind, name);
     }
 
     /// The same question asked of a file by name, so the copy in the rollback slot
@@ -253,7 +291,13 @@ pub const Engine = struct {
 
         switch (kind) {
             .network => {
-                net_candidate = mergeNetwork(if (known.net) |k| k else null, fields) catch |e| {
+                // W4 (R09): the record a submitted form is merged *against* is what "leave the
+                // passphrase alone" actually means. With a stored known-good, unchanged. With
+                // none, a live capture takes its place: the device does have a configuration,
+                // the manager simply never wrote it, and a form that changes the SSID must not
+                // silently drop the passphrase the access point is still using.
+                const base = known.net orelse self.live;
+                net_candidate = mergeNetwork(base, fields) catch |e| {
                     s.reason = settings.reasonOf(e);
                     return s;
                 };
@@ -310,41 +354,70 @@ pub const Engine = struct {
         //    gated change with nothing verified to go back to is refused here,
         //    with nothing written, rather than staged and left unrecoverable.
         //
-        //    a. A known-good exists and is usable (it parses and validates):
-        //    copy it to rollback. Normal case after a confirmed change.
-        //    b. A known-good exists but cannot be trusted as a restore target:
-        //    refuse. Copying it anyway would record a `previous_known_good` the
-        //    shell cannot apply, and a later restore would fail on the device
-        //    instead of failing here where the operator can still act.
-        //    c. No known-good at all: refuse. Reaching this over the API means
-        //    initial provisioning, which is the physically gated flow (USB
-        //    recovery, WPS, console factory reset) — see docs/device-management.md
-        //    and docs/settings-rollback.md.
+        //    a. A known-good exists, and either there is no live capture or the capture says
+        //    the same thing: copy it to rollback. Normal case after a confirmed change.
+        //    b. A known-good exists but cannot be trusted as a restore target: refuse. Copying
+        //    it anyway would record a `previous_known_good` the shell cannot apply, and a later
+        //    restore would fail on the device instead of failing here where the operator can
+        //    still act.
+        //    c. No known-good and no live capture: refuse. Reaching this over the API means
+        //    provisioning a device whose current configuration nobody can report, so there is
+        //    nothing honest to write in the slot — see docs/device-management.md and
+        //    docs/settings-rollback.md.
+        //    d. W4 (R09): no known-good, but the caller captured what the device is running
+        //    now. The capture becomes the rollback target and the change is allowed. This is
+        //    the case a device-specific preseed produces: the manager has never written a
+        //    configuration, the device nevertheless has one, and "you may not change anything
+        //    until a stick has changed something first" was the old, untrue reason to refuse.
+        //    e. W4 (R09): a known-good exists and the device disagrees with it, because UCI was
+        //    edited on the console or a confirmed change did not survive. The capture wins: the
+        //    slot's job is to be able to return the device to where it actually was, and a
+        //    stored record the device stopped matching is not where it was.
         //
-        //    MQTT has no window and must never roll back administration, so it
-        //    keeps its existing behaviour: a known-good is copied when there is
-        //    one, and its absence is not a reason to refuse.
+        //    MQTT has no window and must never roll back administration, so it keeps its
+        //    existing behaviour: a known-good is copied when there is one, and its absence is
+        //    not a reason to refuse. `liveNetwork` answers null for it, so nothing below changes
+        //    the MQTT path.
+        const live = self.liveNetwork(kind);
         if (self.hasFile(known_name)) {
             if (kind.gatesAccess() and !self.rollbackUsable(kind)) {
                 s.reason = "known-file-invalid";
                 return s;
             }
-            const from = self.path(&self.sc.path, known_name) orelse {
+            const to = self.path(&self.sc.path2, roll_name) orelse {
                 s.reason = "storage-error";
+                return s;
+            };
+            if (live) |lv| {
+                self.writeLiveRollback(to, &lv) catch {
+                    s.reason = "storage-error";
+                    return s;
+                };
+            } else {
+                const from = self.path(&self.sc.path, known_name) orelse {
+                    s.reason = "storage-error";
+                    return s;
+                };
+                self.copyFile(from, to) catch {
+                    s.reason = "storage-error";
+                    return s;
+                };
+            }
+            s.had_previous = true;
+        } else if (kind.gatesAccess()) {
+            const lv = live orelse {
+                s.reason = "no-known-configuration";
                 return s;
             };
             const to = self.path(&self.sc.path2, roll_name) orelse {
                 s.reason = "storage-error";
                 return s;
             };
-            self.copyFile(from, to) catch {
+            self.writeLiveRollback(to, &lv) catch {
                 s.reason = "storage-error";
                 return s;
             };
             s.had_previous = true;
-        } else if (kind.gatesAccess()) {
-            s.reason = "no-known-configuration";
-            return s;
         }
 
         // Whether the rollback slot now holds a configuration the restore path can
@@ -1186,21 +1259,47 @@ pub fn credentialFingerprint(dir: []const u8, sc: *Scratch, dst: []u8) ?[]const 
 /// A network candidate from the bundle's fields. There is no base to merge onto:
 /// this is the configuration the device gets on the way up, so an SSID with no
 /// passphrase is refused here exactly as it is in the web path.
-pub fn networkFromBundle(ssid: []const u8, psk: []const u8, hostname: []const u8) settings.Error!settings.Network {
+/// Everything a provisioning bundle says about the network, in the shapes the bundle parser
+/// accepted. Address fields stay as text because the record that validates them is
+/// settings.Network: re-deriving an address struct here would give the manager two
+/// definitions of one address, and a half-static record is precisely what must not reach a
+/// device that then cannot be reached.
+pub const Provisioning = struct {
+    ssid: []const u8 = "",
+    psk: []const u8 = "",
+    hostname: []const u8 = "",
+    ip: []const u8 = "",
+    netmask: []const u8 = "",
+    gateway: []const u8 = "",
+    dns: []const u8 = "",
+};
+
+pub fn networkFromProvisioning(p: Provisioning) settings.Error!settings.Network {
     var n = settings.Network{};
-    n.protocol = .dhcp;
+    // An address in the bundle is the operator asking for a static configuration. Without
+    // one the device keeps what the DHCP server offers, exactly as before W4: the presence
+    // of an address is the selection, so a bundle cannot ask for static and get dhcp.
+    n.protocol = if (p.ip.len > 0 or p.netmask.len > 0) .static else .dhcp;
     n.protocol_set = true;
-    if (ssid.len > n.ssid.len or psk.len > n.psk.len or hostname.len > n.hostname.len) return error.TooLarge;
-    @memcpy(n.ssid[0..ssid.len], ssid);
-    n.ssid_len = ssid.len;
-    @memcpy(n.psk[0..psk.len], psk);
-    n.psk_len = psk.len;
-    if (hostname.len > 0) {
-        @memcpy(n.hostname[0..hostname.len], hostname);
-        n.hostname_len = hostname.len;
-    }
+    try putField(&n.ssid, &n.ssid_len, p.ssid);
+    try putField(&n.psk, &n.psk_len, p.psk);
+    try putField(&n.hostname, &n.hostname_len, p.hostname);
+    try putField(&n.ip, &n.ip_len, p.ip);
+    try putField(&n.netmask, &n.netmask_len, p.netmask);
+    try putField(&n.gw, &n.gw_len, p.gateway);
+    try putField(&n.dns, &n.dns_len, p.dns);
     try n.validate();
     return n;
+}
+
+fn putField(dst: []u8, len: *usize, src: []const u8) settings.Error!void {
+    if (src.len > dst.len) return error.TooLarge;
+    @memcpy(dst[0..src.len], src);
+    len.* = src.len;
+}
+
+pub fn networkFromBundle(ssid: []const u8, psk: []const u8, hostname: []const u8) settings.Error!settings.Network {
+    return networkFromProvisioning(.{ .ssid = ssid, .psk = psk, .hostname = hostname });
 }
 
 pub fn mqttFromBundle(host: []const u8, port: u16, topic: []const u8) settings.Error!settings.Mqtt {
@@ -1245,6 +1344,108 @@ pub fn stageKnownMqtt(dir: []const u8, sc: *Scratch, m: *const settings.Mqtt) []
     return "staged";
 }
 
+/// W4 (R09): adopt a live capture as a rollback target.
+///
+/// It goes into the rollback slot, not the known-good slot. The distinction is the claim
+/// being made: known-good means "a configuration this manager produced and someone
+/// confirmed", and a capture is only "what the device was running when we looked". A
+/// network transaction consumes the rollback file either way, which is what a first remote
+/// change needs and does not pretend the manager authored state it merely observed.
+///
+/// Verified by reading it back through the same predicate `stage()` applies to its own copy.
+/// A rollback file that cannot be parsed and validated after the write is not a way back, and
+/// adopting one would be worse than refusing.
+pub fn adoptRollbackNetwork(dir: []const u8, sc: *Scratch, n: *const settings.Network) []const u8 {
+    var dst: [app.max_settings_file_bytes]u8 = undefined;
+    const text = settings.renderNetwork(&dst, n) catch return "baseline-invalid";
+    var e = Engine{ .dir = dir, .sc = sc };
+    const p = e.path(&sc.path2, app.rollback_network_file_name) orelse return "storage-error";
+    sys.writePrivateFileAtomic(dir, p, text) catch return "storage-error";
+    if (!e.rollbackUsableFile(.network, app.rollback_network_file_name)) return "rollback-unverified";
+    return "baseline";
+}
+
+
+
+/// W4 (R09): put the manager's own known-good where a restore can find it, and prove it
+/// survived the trip.
+///
+/// `stage()` does this as part of a transaction. This exists for the physically gated repair,
+/// which is not a transaction — nobody is able to confirm it — and so needs the same guarantee
+/// by other means: the file the restore path consumes must be one that can be read back and
+/// applied, checked after the write rather than assumed from the write succeeding.
+pub fn copyKnownToRollback(dir: []const u8, sc: *Scratch) []const u8 {
+    var e = Engine{ .dir = dir, .sc = sc };
+    const from = e.path(&sc.path, app.known_network_file_name) orelse return "storage-error";
+    const to = e.path(&sc.path2, app.rollback_network_file_name) orelse return "storage-error";
+    e.copyFile(from, to) catch return "storage-error";
+    if (!e.rollbackUsableFile(.network, app.rollback_network_file_name)) return "rollback-unverified";
+    return "baseline";
+}
+
+/// W4 (R09): the envelope the root side writes for the manager, and the rules for believing it.
+///
+/// The file is two records in one: a provenance header this function owns, then the payload in
+/// exactly the `ghm-net v=1` form `settings.parseNetwork` accepts. That is deliberate. The
+/// thing being adopted as a rollback target *is* a network record, so it is parsed and validated
+/// by the same code as a candidate submitted through the API: a baseline gets no exemption from
+/// the rules about open networks and unusable static blocks, because restoring a device to a
+/// configuration nobody chose is exactly the failure this file is supposed to prevent.
+///
+/// `boot` is this boot's identifier, empty on a host where /proc has none — the binding is then
+/// skipped and the age bound alone decides currency. `now_ms` is the same monotonic clock the
+/// transaction records use, so the two ages mean the same thing.
+///
+/// What this does *not* claim is that the capture is complete: `ghm-net v=1` carries the fields
+/// the manager owns, and the root side refuses to report a device whose live configuration
+/// touches anything else (docs/settings-rollback.md §4.3). A partial baseline is worse than no
+/// baseline only when it is silent, and the refusal is on the producer's side for that reason.
+pub fn parseBaselineCapture(store: []u8, text: []const u8, boot: []const u8, now_ms: u64) ?settings.Network {
+    if (text.len > store.len or text.len > app.max_baseline_capture_bytes) return null;
+    const owned = sys.own(store, text);
+    // The payload is found by its header line rather than read as "the rest of the file after
+    // the first line that starts with it": the record continues for however many options the
+    // device has, and only settings.parseNetwork gets to decide what those mean.
+    const at = std.mem.indexOf(u8, owned, "\nghm-net v=") orelse return null;
+    const head = owned[0..at];
+    const body = owned[at + 1 ..];
+
+    var boot_seen: []const u8 = "";
+    var captured_ms: ?u64 = null;
+    var lines = std.mem.splitScalar(u8, head, '\n');
+    var i: usize = 0;
+    while (lines.next()) |raw| : (i += 1) {
+        const line = std.mem.trim(u8, raw, "\r");
+        if (i == 0) {
+            if (!std.mem.startsWith(u8, line, "ghm-netbase v=")) return null;
+            const v = ct.parseU64Strict(line["ghm-netbase v=".len..], 255) orelse return null;
+            if (v != app.baseline_schema) return null;
+            continue;
+        }
+        if (line.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return null;
+        const key = line[0..eq];
+        const val = line[eq + 1 ..];
+        if (std.mem.eql(u8, key, "boot")) {
+            // A repeated provenance key is not a hint about which one to believe.
+            if (boot_seen.len != 0) return null;
+            boot_seen = val;
+        } else if (std.mem.eql(u8, key, "captured_ms")) {
+            if (captured_ms != null) return null;
+            captured_ms = ct.parseU64Strict(val, std.math.maxInt(u64)) orelse return null;
+        } else return null; // an unknown provenance key is a version lie, not a hint
+    }
+    const got = captured_ms orelse return null;
+    // Currency: this boot, and recent. A capture from a previous boot is a stale baseline
+    // wearing a fresh envelope, which is the one case §4.4 says must not be trusted. The
+    // binding is skipped only where the manager has no boot id to compare against (a host
+    // without /proc), and the age bound still applies.
+    if (boot.len > 0 and !std.mem.eql(u8, boot, boot_seen)) return null;
+    if (got > now_ms or now_ms - got > app.baseline_max_age_ms) return null;
+    const n = settings.parseNetwork(store, body) catch return null;
+    n.validate() catch return null;
+    return n;
+}
 // ---------------------------------------------------------------------------
 // views for the API
 // ---------------------------------------------------------------------------
@@ -2317,4 +2518,171 @@ test "an unconfirmed mqtt change is committed by the apply, not by a window" {
     var buf: [app.max_settings_file_bytes]u8 = undefined;
     const known = try td.read(app.known_mqtt_file_name, &buf);
     try std.testing.expect(std.mem.indexOf(u8, known, "host=10.1.1.2") != null);
+}
+
+// ---------------------------------------------------------------------------
+// W4 (R09): the live network baseline
+// ---------------------------------------------------------------------------
+
+/// A capture of a device that was configured on the console rather than by this manager: WPA2 on
+/// the station, dhcp on the wire, a hostname somebody chose. This is the preseed's first boot and
+/// every device that has had Wi-Fi set up by hand, and until W4 the manager had no way to know
+/// any of it.
+fn lab_capture() settings.Network {
+    return networkFromProvisioning(.{
+        .ssid = "LabNet",
+        .psk = "Passw0rd-for-the-lab-network",
+        .hostname = "ghm-stock",
+    }) catch unreachable;
+}
+
+const good_capture =
+    \\ghm-netbase v=1
+    \\boot=cd0e1234-5678-4abc-8def-0123456789ab
+    \\captured_ms=1234560
+    \\ghm-net v=1
+    \\protocol=static
+    \\ip=192.0.2.44
+    \\netmask=255.255.255.0
+    \\gateway=192.0.2.1
+    \\dns=192.0.2.53
+    \\hostname=ghm-live
+    \\
+;
+
+test "baseline: a live capture is adopted as the way back for a first remote change" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("live-first");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1", .live = lab_capture() };
+
+    // Exactly the request the no-baseline case above refuses. What changed is not the request; it
+    // is that somebody can now say what the device would be restored to.
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    try std.testing.expect(st.had_previous);
+    try std.testing.expect(st.rec.previous_known_good);
+
+    var rbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const roll = try td.read(app.rollback_network_file_name, &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, roll, "ssid=LabNet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, roll, "psk=Passw0rd-for-the-lab-network") != null);
+
+    // And the candidate is merged *against* the capture: the form asked for dhcp and a new name,
+    // not for the passphrase to be forgotten. Dropping it here is how a device leaves a network
+    // it was never told to leave.
+    var cbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const cand = try td.read(app.candidate_network_file_name, &cbuf);
+    try std.testing.expect(std.mem.indexOf(u8, cand, "protocol=dhcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cand, "hostname=applied-host") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cand, "ssid=LabNet") != null);
+}
+
+test "baseline: where the device disagrees with the stored record, the device wins" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("live-contradicts");
+    defer td.clean();
+    // The manager's record says static, no Wi-Fi. The capture says the device is on LabNet with
+    // dhcp. Restoring the first would put the device somewhere it has not been for months.
+    try td.write(app.known_network_file_name, known_fixture);
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1", .live = lab_capture() };
+
+    const st = e.stage(.network, &net_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    var rbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const roll = try td.read(app.rollback_network_file_name, &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, roll, "ssid=LabNet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, roll, "ip=192.0.2.50") == null);
+    // The known-good is the manager's own history and is not rewritten by an observation.
+    var kbuf: [app.max_settings_file_bytes]u8 = undefined;
+    const known = try td.read(app.known_network_file_name, &kbuf);
+    try std.testing.expectEqualStrings(known_fixture, known);
+}
+
+test "baseline: a capture is a network fact and never an MQTT one" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("live-mqtt");
+    defer td.clean();
+    var sc = Scratch{};
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1", .live = lab_capture() };
+
+    // R09 is about the access path. A broker change is not one, and letting an observed network
+    // record stand in for a rollback the manager never wrote would put a passphrase-shaped
+    // assumption into a kind that has no confirmation window at all.
+    const st = e.stage(.mqtt, &mqtt_fields, 1_000);
+    try std.testing.expectEqualStrings("ok", st.reason);
+    try std.testing.expect(!st.had_previous);
+    try std.testing.expect(!td.exists(app.rollback_mqtt_file_name));
+    try std.testing.expect(!td.exists(app.rollback_network_file_name));
+}
+
+test "baseline: only a fresh capture of this boot is an observation" {
+    if (!entropy.initForTests()) return;
+    const boot = "cd0e1234-5678-4abc-8def-0123456789ab";
+    var store: [app.max_baseline_capture_bytes]u8 = undefined;
+
+    const n = parseBaselineCapture(&store, good_capture, boot, 1_234_560 + 1_000) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(settings.Protocol.static, n.protocol);
+    var ibuf: [app.max_settings_file_bytes]u8 = undefined;
+    const rendered = try settings.renderNetwork(&ibuf, &n);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "ip=192.0.2.44") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "hostname=ghm-live") != null);
+
+    // Each of these is the good capture with one thing wrong, and each has to be refused: an
+    // adopted baseline becomes the configuration a restore writes, so "close enough" here is a
+    // device returned to something nobody chose.
+    const Case = struct { body: []const u8, why: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "ghm-netbase v=2\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=1\nprotocol=dhcp\n", .why = "schema" },
+        .{ .body = "ghm-net v=1\nprotocol=dhcp\n", .why = "no envelope" },
+        .{ .body = "ghm-netbase v=1\nboot=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ncaptured_ms=1234560\nghm-net v=1\nprotocol=dhcp\n", .why = "another boot" },
+        .{ .body = "ghm-netbase v=1\ncaptured_ms=1234560\nghm-net v=1\nprotocol=dhcp\n", .why = "no boot" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\nghm-net v=1\nprotocol=dhcp\n", .why = "no timestamp" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=999999999999\nghm-net v=1\nprotocol=dhcp\n", .why = "from the future" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=nonsense\nghm-net v=1\nprotocol=dhcp\n", .why = "unreadable timestamp" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=1\nprotocol=dhcp\n", .why = "two boots" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nssid=Smuggled\nghm-net v=1\nprotocol=dhcp\n", .why = "extra provenance key" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\n", .why = "no payload" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=1\nprotocol=dhcp\nssid=Open-Lab\n", .why = "open network" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=1\nprotocol=static\nip=192.0.2.44\n", .why = "static without a netmask" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=1\nprotocol=static\nip=999.1.1.1\nnetmask=255.255.255.0\n", .why = "not an address" },
+        .{ .body = "ghm-netbase v=1\nboot=" ++ boot ++ "\ncaptured_ms=1234560\nghm-net v=2\nprotocol=dhcp\n", .why = "payload schema" },
+    };
+    for (cases) |case| {
+        var buf: [app.max_baseline_capture_bytes]u8 = undefined;
+        if (parseBaselineCapture(&buf, case.body, boot, 1_234_560 + 1_000) != null) {
+            std.debug.print("baseline accepted: {s}\n", .{case.why});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Age is the other half of currency: the manager asks immediately before a change, so a
+    // capture older than the bound is an answer to a question asked at a different time.
+    var stale: [app.max_baseline_capture_bytes]u8 = undefined;
+    try std.testing.expect(parseBaselineCapture(&stale, good_capture, boot, 1_234_560 + app.baseline_max_age_ms + 1) == null);
+}
+
+test "baseline: an adopted capture is verified by reading it back" {
+    if (!entropy.initForTests()) return;
+    var td: TestDir = .{};
+    try td.init("adopt");
+    defer td.clean();
+    var sc = Scratch{};
+    var cap = lab_capture();
+    try std.testing.expectEqualStrings("baseline", adoptRollbackNetwork(td.path(), &sc, &cap));
+    var e = Engine{ .dir = td.path(), .sc = &sc, .boot = "boot-1" };
+    try std.testing.expect(e.rollbackUsableFile(.network, app.rollback_network_file_name));
+    // And a record that cannot be read back as one the shell could apply is not adopted, whatever
+    // the caller believed about it. This is an inconsistent record built by hand rather than one
+    // that came from the parser: an SSID with its passphrase removed renders as an open network,
+    // which is exactly what a rollback target must never be.
+    var broken = lab_capture();
+    broken.psk_len = 0;
+    try std.testing.expectEqualStrings("rollback-unverified", adoptRollbackNetwork(td.path(), &sc, &broken));
 }

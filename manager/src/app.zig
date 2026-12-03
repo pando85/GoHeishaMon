@@ -34,8 +34,15 @@ pub const state_schema = 1;
 /// credential, network and MQTT provisioning). v1 is still accepted for a FIRST
 /// enrolment only — the validated migration path docs/device-management.md asks
 /// for — and can never replace an existing owner's credentials.
-pub const bundle_schema = 2;
+///
+/// W4 (R02/R08) adds v3: the `repair-network` intent, which changes the access path
+/// and nothing else, and the static-address fields that let a provisioning bundle
+/// describe a device that was found on a static configuration. A v3-only key in an
+/// older file is refused exactly as a v2 key in a v1 file is: a bundle that needs a
+/// rule an older schema does not have has to say which schema it means.
+pub const bundle_schema = 3;
 pub const bundle_schema_legacy = 1;
+pub const bundle_schema_previous = 2;
 /// Transaction records (src/txn.zig) and candidate settings files
 /// (src/settings.zig) have their own version lines: a settings file written by a
 /// future manager must not be applied by this one.
@@ -473,6 +480,73 @@ pub const ap_dhcp_conf_path = "/tmp/gh-recovery-udhcpd.conf";
 pub const ap_pid_dir = "/tmp/gh-recovery-ap";
 pub const boot_id_path = "/proc/sys/kernel/random/boot_id";
 pub const effective_network_path = "/tmp/gh-effective-network";
+
+/// W4 (R09): the live network baseline, in two places with two lifetimes.
+///
+/// `baseline_capture_path` is what the root side reports about the device *right now*:
+/// a tmpfs file written by `gh_settings.sh baseline-network`, group-owned by the manager
+/// so that uid can read a file that holds a passphrase, and gone at the next boot. Its
+/// existence is the freshness proof — the alternative, a durable "last observed" file, is
+/// exactly the stale baseline docs/settings-rollback.md §4.4 says must not be trusted.
+///
+/// `baseline_network_file_name` is the manager's own durable copy of that capture, made
+/// only after it has parsed, validated and cross-checked it, and only ever for a device
+/// whose live state the manager can actually represent (`apply_network_uci` refuses what
+/// the capture could not round-trip). It is what a first remote change is allowed to roll
+/// back to, and a factory reset or an owner replacement deletes it: a rotated PSK must not
+/// outlive the ownership change that made it meaningless (docs/settings-rollback.md §4.5).
+pub const baseline_capture_path = "/tmp/gh-baseline-network";
+pub const baseline_network_file_name = "baseline-network";
+pub const max_baseline_capture_bytes = 4 * 1024;
+/// The capture's own header version. Separate from `settings_schema` on purpose: the payload
+/// inside is a `ghm-net` record and is validated by the settings parser, but the envelope that
+/// says who observed it and when is a different contract with a different lifetime.
+pub const baseline_schema = 1;
+/// How old a live capture may be when the manager adopts it. The manager asks for the capture
+/// itself, immediately before the change, so anything older than this is not an answer to the
+/// question "what is the device configured with right now" — it is an answer to a question
+/// asked earlier, which is precisely the stale-baseline failure docs/settings-rollback.md §4.4
+/// says must not be trusted.
+pub const baseline_max_age_ms = 30 * 1000;
+
+/// The service account the manager runs as, and the group the root side uses to hand a
+/// group-readable report to it. Both come from `factory/factory.env` (`MGR_UID`/`MGR_GID`)
+/// and are asserted by the factory build; naming them here is what lets the unprivileged
+/// importer state the invariant it is checking instead of comparing against a literal.
+///
+/// The invariant `import-bundle` enforces is that this process *is* that uid and owns its
+/// own state and identity trees. A root-run import would write records the running service
+/// cannot read, which is not a failure the operator can see: the device accepts a new
+/// password and then ignores it.
+pub const manager_uid: u32 = 423;
+pub const manager_gid: u32 = 423;
+
+/// W4 (R11): the enrollment transaction's own durable records, in the state directory
+/// at 0600 under the manager uid.
+///
+/// `enroll-journal` says which step of a credential replacement the device was in when it
+/// stopped writing; `state-previous` and `keys-previous` are the pre-images the journal
+/// promises to put back. They exist so an interrupted enrolment resolves to *one* owner —
+/// the previous one or the new one — rather than to whatever mix of files survived. The
+/// names are fixed constants and the journal is deleted on completion: absence is the
+/// normal state, and a device that leaves one behind has unfinished work to report.
+pub const enroll_journal_file_name = "enroll-journal";
+pub const previous_state_file_name = "state-previous";
+pub const previous_keys_file_name = "keys-previous";
+pub const max_enroll_journal_bytes = 2 * 1024;
+pub const enroll_journal_schema = 1;
+
+/// Free bytes the state filesystem must have before an enrolment destroys anything, and
+/// before a re-enrolment writes its handout. The numbers are the transaction's own worst
+/// case, not a guess: state (8 KiB) + its pre-image (8 KiB) + keys (8 KiB) + pre-image
+/// (8 KiB) + journal (2 KiB) + known/rollback/candidate settings (3 x 8 KiB) + two
+/// transaction records (2 x 4 KiB), rounded up. Refusing at this reserve is what makes
+/// "the credential is half-replaced because the flash filled mid-write" a case the device
+/// never enters, rather than one it recovers from.
+pub const enroll_reserve_bytes = 96 * 1024;
+/// The same question for the stick the handout lands on: one bounded export file plus the
+/// vfat cluster a partial write would leave behind.
+pub const enroll_handout_reserve_bytes = 8 * 1024;
 
 /// The privileged helper's M3 programs. All are operator-supplied absolute paths
 /// fixed when the helper starts; no request data ever reaches them.

@@ -1014,7 +1014,7 @@ fn apiRecovery(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u
 fn apiNetworkApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
     const fields = decodeForm(scratch, req) orelse return err(scratch, 400, "expected-form-encoded");
     if (scratch.form_dropped != 0) return err(scratch, 413, "field-too-large");
-    var e = rt.engine();
+    var e = rt.engineForNetwork();
     const st = e.stage(.network, fields, now);
     const action = st.action orelse return err(scratch, settingsStatus(st.reason), st.reason);
 

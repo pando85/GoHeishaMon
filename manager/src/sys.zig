@@ -158,6 +158,26 @@ pub fn openRead(path: []const u8) !Fd {
     return std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
 }
 
+/// Read-only, never through a symlink. For anything under a world-writable directory
+/// (`/tmp`), where the difference between "the file that is there" and "the file this name
+/// points at" is the whole security argument.
+pub fn openReadNoFollow(path: []const u8) !Fd {
+    return std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    }, 0);
+}
+
+/// True when `fd` is a regular, unlinked-onto file written by `owner` for `group` to read
+/// at exactly `mode`. See the C comment: this is the provenance test a report has to pass
+/// before the manager treats it as a fact about the device.
+pub fn rootReportOk(fd: Fd, owner: u32, group: u32, mode: u32) bool {
+    return ghm_root_report_ok(fd, owner, group, mode) == 1;
+}
+
+extern "c" fn ghm_root_report_ok(fd: Fd, owner: u32, group: u32, mode: u32) c_int;
+
 /// Number of lines in a regular file, or null when it is absent, oversize or
 /// unreadable. Bounded by `dst`, which is the manager's own key file limit.
 pub fn countLines(path: []const u8, dst: []u8) ?usize {
@@ -776,6 +796,35 @@ pub fn pidSelf() c_int {
 pub fn uidSelf() u32 {
     return std.c.getuid();
 }
+
+pub fn gidSelf() u32 {
+    return std.c.getgid();
+}
+
+/// True when `path` is a real directory (never a symlink), owned by `owner`, mode 0700.
+/// This is the check the unprivileged importer makes about the trees it is about to
+/// write into, and it is deliberately made through a descriptor rather than a path-based
+/// stat: the point is that the object *this* process will write to is the one that was
+/// approved. Backed by the same C `fd_meta` the update handoff uses, because `struct
+/// stat` has a different layout on the two shipped ABIs and this must not guess.
+pub fn directoryOwnedPrivate(path: []const u8, owner: u32) bool {
+    return ghm_state_directory_ok(pathZ(path).constPtr(), owner) == 1;
+}
+
+extern "c" fn ghm_state_directory_ok(path: [*:0]const u8, owner: u32) c_int;
+
+/// True when `path` is absent (the caller will create it as its own) or is a real directory,
+/// reached without following a symlink, owned by `owner`. The mode is deliberately not part of
+/// this question: what has to be true for every verb that writes owner material is that the
+/// account which will read those records back owns the tree, and the suites build their own
+/// scratch state directories at the host's default mode. A tree owned by somebody else is a
+/// refusal, because writing into it produces exactly the device R02 describes: it accepts a
+/// password, and then the service ignores it because it cannot read the verifier.
+pub fn directoryOwned(path: []const u8, owner: u32) bool {
+    return ghm_directory_owned_by(pathZ(path).constPtr(), owner) == 1;
+}
+
+extern "c" fn ghm_directory_owned_by(path: [*:0]const u8, owner: u32) c_int;
 
 // ---------------------------------------------------------------------------
 // process helpers (privileged helper only; argv always compile-time fixed)
