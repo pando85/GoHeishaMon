@@ -108,28 +108,49 @@ shipped binary (`busybox stat … → stat: applet not found`), and `factory.env
 declares `stat` (with `hostname`, `su`, `runuser`, `setpriv`) in `BOOT_TOOLS_ABSENT`,
 which check 090 enforces against every boot-path script.
 
-### USB enrollment: refused, not repaired
+### USB enrollment: privilege-separated, not gated off
 
-`usb_recovery.sh` runs as root. The manager it would invoke therefore writes its
-records as root into the state tree the running service owns as `ghmmanager`; the
-service cannot read them, and the device keeps answering with the password the operator
-lost while the LED says the recovery succeeded. A root shell cannot arrange that
-correctly — closing the gap needs a manager command that runs as `ghmmanager` and owns
-its writes end to end, which is a `manager/src` change and a different owner's files.
+`usb_recovery.sh` runs as root, and root was the problem this path used to refuse. A manager
+invited to import a bundle from here wrote its records as uid 0 into `/etc/gh/manager`, the tree
+the running service owns as `ghmmanager` (uid 423). The service could not read them, so the
+device kept answering with the password the operator had lost while the LED said the recovery had
+succeeded. `USB_ENROLL_PRIVILEGE_GATE` used to shut the whole operation down for exactly that
+reason, and this README called it an integration blocker.
 
-So this build refuses instead of pretending. `USB_ENROLL_PRIVILEGE_GATE` (set by
-default) makes `apply_bundle` return non-zero *before* `prepare_export_dir`, *before*
-`write_usb_witness`, and *before* the manager runs: the stick is not remounted
-writable, no witness is recorded for the boot, no credential is destroyed, no state
-file is touched. The run exits 6 ("a bundle was found and not imported"), which the
-button handler and the boot log report as a failure rather than a green light. This is
-a hard cutover gate, listed under integration blockers; the branch it lives on is not
-flashable while it stands.
+It is a precondition now, not a constant. `goheishamon-manager import-bundle` refuses to run as
+uid 0, and refuses any state or identity directory that is not its own euid's at `0700`
+(`refusePrivilegeMismatch`, `src/sys.zig: directoryOwnedPrivate`) — checked on the descriptor it
+will write through, not with a path-based `stat` that a rename could move underneath. The script
+hands the import to the service account before the process exists:
 
-The bundle rules that do exist are untouched and still enforced: the physical witness
-(`/tmp/gh-recovery-witness`, matching this boot) and, for a re-enrolment bundle,
-`intent=re-enrol` with `confirm_wipe=yes` plus the device binding. Removing either
-would be a security regression.
+```sh
+/sbin/start-stop-daemon -S -c "$MGR_USER:$MGR_GROUP" -x /usr/bin/goheishamon-manager -- \
+    import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
+```
+
+`-S` is exec, not fork: the process that becomes the manager is the one the script started, so the
+import's exit status is the recovery run's own and a partial result cannot be lost in a child that
+already exited. `checks/060-qemu.sh` proves that half against the image's own busybox — pid
+continuity through the `/sbin` symlink shape the boot scripts use — and it says there that the
+*drop* is the part qemu-user cannot show, which is why it is not trusted here: `import-bundle`
+refuses uid 0 outright, so a `-c` that silently did nothing is a refused import and not an owner
+the service cannot read. `checks/090-boot-wiring.sh` asserts the invocation against the script, and
+`checks-negative` catches the two ways to undo it quietly (dropping `-c`, or running the manager
+without the wrapper at all).
+
+What the script still owns, because it is the only thing root can do here: the mount, the export
+directory it remounts writable on purpose, the `ghm-witness v=1` file recording that someone
+physically held this stick during this boot, and the log. What it never does: write in the
+manager's tree, change ownership of anything recursively, or execute code from the stick.
+`USB_ENROLL_PRIVILEGE_GATE` remains as an explicit kill switch — set it and the path refuses
+before any side effect, as before — but it is no longer set by default, and the privilege
+assertions are what make the path safe.
+
+Bundle schema v3 is the other half of R08: `intent=repair-network` is a data-only change to the
+access path that carries no credential at all, is device-bound, and must change something. The
+root-side pre-check refuses a repair bundle naming `admin_password` or `ssh_key` before the
+manager ever sees it, so "the USB repair preserved the owner, their keys and their broker" is
+enforced twice rather than asserted once.
 
 ### Helper socket
 
@@ -459,30 +480,12 @@ docs/m3-config-recovery.md §14 and are not resolved by this PR.
    approved spare, observe the actual boot and verify the manager, button
    service and `rc.local` run in the packaged order before considering production.
 
-2. **USB re-enrollment is refused by design.** `usb_recovery.sh` runs as root, so a
-   manager it invokes writes state the running `ghmmanager` service cannot read; the
-   alternative — a silent success that leaves the lost password in place — is worse.
-   `USB_ENROLL_PRIVILEGE_GATE` makes `apply_bundle` fail before any side effect and
-   makes the run exit 6. Opening it needs a manager command that runs as `ghmmanager`
-   and owns its writes end to end, which is a change in `manager/src` under a
-   different owner.
-
-   The smallest shape that would close it, for whoever owns the manager: one
-   subcommand, invoked through the existing privilege drop so the process is uid 423
-   before it opens anything —
-
-   ```sh
-   /sbin/start-stop-daemon -S -c "$MGR_USER:$MGR_GROUP" -x /usr/bin/goheishamon-manager -- \
-       import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
-   ```
-
-   with the same arguments `enroll` and `re-enroll` take today, the same witness and
-   `confirm_wipe` checks, and state/identity writes made under `mkdirPrivate` and
-   `writePrivateFile` as that uid. The root caller then owns nothing it writes: it hands
-   over paths on tmpfs and the bundle file. Clearing
-   `USB_ENROLL_PRIVILEGE_GATE` is the only change needed on the shell side, and
-   `checks/090` plus `checks-negative/boot-wiring-mutations.sh` are what stop it being
-   cleared quietly.
+2. **USB re-enrollment: the design gap is closed, the hardware is not.** The import runs as
+   `ghmmanager` through `start-stop-daemon -S`, and `import-bundle` refuses to be anything else
+   (see "USB enrollment: privilege-separated" above). What has not been done is running it on a
+   board: the shipped busybox's `-S -c` behaviour, the permissions a real vfat stick gives uid
+   423, and VBUS timing are asserted against the image's applet set and against script text, not
+   against a device. The gate that keeps this unqualified is the hardware one, not the code path.
 
 3. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
@@ -495,9 +498,13 @@ docs/m3-config-recovery.md §14 and are not resolved by this PR.
    has no such code, but the collector's own boundary is a Go change
    needing the owner's approval.
 
-6. **The first change has no rollback baseline.** The transaction records
-   previous=none on a device's first network change. Shipping a baseline
-   alongside the first boot is a release decision.
+6. **The first change has no rollback baseline: closed in source, unconfirmed on hardware.**
+   `gh_settings.sh snapshot-network` publishes `/tmp/gh-baseline-network` — the live UCI
+   configuration, `0640 root:ghmmanager`, bound to this boot, and refused rather than guessed
+   when the device holds something the manager's record cannot express. A first remote network
+   change adopts that capture instead of recording `previous=none`, and a physically gated repair
+   refuses outright when no baseline can be obtained. Provenance, boot binding, age and the
+   refusal cases are tested without root; reading live UCI is the QEMU half.
 
 ## Files
 
