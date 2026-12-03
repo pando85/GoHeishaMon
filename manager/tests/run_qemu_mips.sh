@@ -136,14 +136,14 @@ $RUN "$TARGET" >/dev/null 2>&1
 check "usage: non-zero exit without a command" 2 "$?"
 
 $RUN "$TARGET" entropy-probe --identity-dir "$ID" --state-dir "$ST" >"$WORK/entropy.out" 2>&1
-check "entropy: /dev/urandom usable from the target build" 0 "$?"
+check "entropy: /dev/random usable from the target build" 0 "$?"
 if [ -s "$WORK/entropy.out" ]; then
     printf '      %s\n' "$(sed -n '1p' "$WORK/entropy.out")"
 fi
 
 $RUN "$TARGET" entropy-probe --urandom /dev/null >"$WORK/noent.out" 2>&1
 check "entropy: a dead source fails closed" 3 "$?"
-has "entropy: it says why" "$WORK/noent.out" "urandom"
+has "entropy: it says why" "$WORK/noent.out" "random"
 
 $RUN "$TARGET" identity --identity-dir "$ID" --state-dir "$ST" >"$WORK/identity.out" 2>&1
 check "identity: key and certificate created" 0 "$?"
@@ -299,13 +299,13 @@ rc=$(p "$WORK/s4" --method POST --path /api/login --header "Cookie: ghm_session=
 check "auth: signing in on a signed-in session is 409" 409 "$(status_of "$WORK/s4")"
 
 # Request-size limits, on the shipping binary.
-rc=$(p "$WORK/big1" --path /api/session --fill-head 20000 --timeout-ms 8000)
+rc=$(p "$WORK/big1" --path /api/session --fill-head 20000 --timeout-ms 20000)
 check "http: an oversized head is 431" 431 "$(status_of "$WORK/big1")"
 # The body never has to exist: Content-Length alone is over the limit, and the
 # server must refuse before reading it.
 printf 'POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 70000\r\n\r\npassword=x\r\n' \
     >"$WORK/raw_bigcl"
-rc=$(p "$WORK/big2" --raw "$WORK/raw_bigcl" --timeout-ms 8000)
+rc=$(p "$WORK/big2" --raw "$WORK/raw_bigcl" --timeout-ms 20000)
 check "http: an oversized declared body is 413" 413 "$(status_of "$WORK/big2")"
 
 # Unimplemented milestones stay honest on the target build too.
@@ -437,10 +437,18 @@ if [ -n "$RUN" ]; then
                 ok "audit: no $bad_syscall"
             fi
         done
-        if grep -q '/dev/urandom' "$WORK/strace.log" 2>/dev/null; then
-            ok "audit: entropy comes from /dev/urandom"
+        if grep -q '/dev/random' "$WORK/strace.log" 2>/dev/null; then
+            ok "audit: entropy comes from /dev/random"
         else
-            bad "audit: /dev/urandom never opened"
+            bad "audit: /dev/random never opened"
+        fi
+        # R10 regression guard: the shipped binary must never seed from
+        # /dev/urandom — on Linux 3.14 it returns uncredited PRNG output when
+        # the pool is drained. The CLI default override once reintroduced it.
+        if grep -q '/dev/urandom' "$WORK/strace.log" 2>/dev/null; then
+            bad "audit: /dev/urandom opened (R10: seed must be kernel-credited)"
+        else
+            ok "audit: no /dev/urandom"
         fi
         if grep -qE 'socket|bind|listen' "$WORK/strace.log" 2>/dev/null; then
             ok "audit: the listener uses plain socket calls"

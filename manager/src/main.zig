@@ -57,7 +57,9 @@ const usage =
     \\  --identity-dir DIR   (default /etc/gh/identity)
     \\  --state-dir DIR      (default /etc/gh/manager)
     \\  --hostname NAME      (default goheishamon)
-    \\  --urandom PATH       entropy device (default /dev/urandom)
+    \\  --urandom PATH       entropy device (default /dev/random; flag name kept
+    \\                       for operator compatibility — R10 requires the
+    \\                       kernel-credited source on Linux 3.14)
     \\  --min-entropy BITS   required pool bits (default 256)
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
@@ -90,7 +92,7 @@ const Args = struct {
     dest: []const u8 = "",
     socket: []const u8 = app.default_helper_socket,
     op: []const u8 = "",
-    urandom: []const u8 = "/dev/urandom",
+    urandom: []const u8 = "/dev/random",
     min_entropy: u64 = 256,
     kdf_iters: u32 = app.kdf_default_iters,
     target_ms: u64 = 400,
