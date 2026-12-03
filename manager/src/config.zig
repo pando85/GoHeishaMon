@@ -869,16 +869,16 @@ pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField, stored: 
         }
         m.keepalive_set = true;
     }
-    // Certificate material: presence of a PEM body means "uploaded", the literal
-    // "clear" means remove, anything else (including the mask) means keep.
-    m.ca = pemAction(fields, "ca_pem", m.ca);
-    m.client_cert = pemAction(fields, "cert_pem", m.client_cert);
-    m.client_key = pemAction(fields, "key_pem", m.client_key);
+    // These are per-request instructions, not inherited upload actions. The
+    // helper resolves keep against the live slot, never against the upload inbox.
+    m.ca = pemAction(fields, "ca_pem");
+    m.client_cert = pemAction(fields, "cert_pem");
+    m.client_key = pemAction(fields, "key_pem");
     if (m.tls) {
-        // Either uploaded by this request, or already on the device and kept. A
-        // client certificate is mutual TLS on top of a trust anchor, never a
-        // substitute for one: without it nothing verifies the broker.
-        const anchor = m.ca == .uploaded or (m.ca == .keep and stored.ca);
+        // The helper verifies the live slot even if an old record or staged
+        // inbox makes a CA appear to exist here.
+        const had_ca = if (base) |previous| previous.tls else false;
+        const anchor = m.ca == .uploaded or (m.ca == .keep and (stored.ca or had_ca));
         if (!anchor) return error.MqttTlsInvalid;
         if (m.ca == .clear) return error.MqttTlsInvalid;
     }
@@ -900,10 +900,10 @@ pub const Material = struct {
     client_key: bool = false,
 };
 
-fn pemAction(fields: []const http.QueryField, name: []const u8, current: settings.PemAction) settings.PemAction {
-    const v = find(fields, name) orelse return current;
+fn pemAction(fields: []const http.QueryField, name: []const u8) settings.PemAction {
+    const v = find(fields, name) orelse return .keep;
     if (std.mem.eql(u8, v, "clear")) return .clear;
-    if (settings.keepSubmitted(v)) return current;
+    if (settings.keepSubmitted(v)) return .keep;
     return .uploaded;
 }
 
@@ -996,6 +996,11 @@ const report_details = [_][]const u8{
     "live-not-writable",
     "fsync-failed",
     "busy",
+    // The activation script has no independent verifier: the manager's journal is not
+    // a trust anchor (the same process wrote both the staged file and the journal).
+    // Until an immutable verifier is qualified, activation refuses with this token.
+    "verify-unqualified",
+    "rollback-unverified",
 };
 
 pub fn parseReport(store: []u8, text: []const u8) ?Report {
@@ -1551,6 +1556,15 @@ test "certificate material actions are explicit" {
     var g = [_]http.QueryField{field("ca_pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")};
     const rg = try mergeMqtt(base, &g, Material{});
     try std.testing.expect(rg.ca == .uploaded);
+}
+
+test "changing broker settings keeps published TLS material instead of replaying the upload" {
+    const base = settings.Mqtt{ .tls = true, .ca = .uploaded, .client_cert = .uploaded, .client_key = .uploaded };
+    const r = try mergeMqtt(base, &.{field("host", "broker.example")}, .{});
+    try std.testing.expect(r.tls);
+    try std.testing.expectEqual(settings.PemAction.keep, r.ca);
+    try std.testing.expectEqual(settings.PemAction.keep, r.client_cert);
+    try std.testing.expectEqual(settings.PemAction.keep, r.client_key);
 }
 
 test "op reports are allowlisted in both directions" {

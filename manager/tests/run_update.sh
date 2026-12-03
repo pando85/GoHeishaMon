@@ -384,11 +384,15 @@ check "fixtures: the private key is not readable by the group" "600" "$(mode_of 
 has "fixtures: the anchor is an ssh ed25519 line" "$REL/anchor.pub" "ssh-ed25519 "
 
 # The privileged half: the packaged script's own code, with this test's paths.
+# Activation is simulated by a host fixture (the packaged do_activate always
+# reports verify-unqualified); restore uses the real packaged code.
 cp "$SCRIPTS/gh_update.sh" "$WORK/gh_update_source.sh"
 {
 echo '#!/bin/sh'
 echo '# Host wrapper for manager/tests/run_update.sh'
 echo ". \"$WORK/gh_update_source.sh\" || exit 3"
+echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
+echo 'do_activate() { fixture_activate; }'
 echo "STATE_DIR=\"$ST\""
 echo "STAGE_DIR=\"$STAGE\""
 echo "STAGED_FILE=\"$STAGE/stage-app\""
@@ -1439,9 +1443,10 @@ check "and it still knows the release it committed" "$(rel_of next version)" \
     "$(jf "$WORK/c2-boot" known_good_version)"
 free_port c2b "$PORT" || die "crash2: c2b would not exit"
 
-# The wrappers for the two activation crashes: the packaged activate code, run by the real helper,
-# with the manager killed either before or after the switch is performed. This is how the suite
-# reaches a state no orderly request can produce.
+# The wrappers for the two activation crashes: the fixture activation (the
+# packaged do_activate always refuses), run by the real helper, with the
+# manager killed either before or after the switch is performed. This is how
+# the suite reaches a state no orderly request can produce.
 kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real activation
     name=$1
     when=$2
@@ -1449,6 +1454,8 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
     {
     echo '#!/bin/sh'
     echo ". \"$WORK/gh_update_source.sh\" || exit 3"
+    echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
+    echo 'do_activate() { fixture_activate; }'
     echo "STATE_DIR=\"$ST\""
     echo "STAGE_DIR=\"$STAGE\""
     echo "STAGED_FILE=\"$STAGE/stage-app\""

@@ -44,6 +44,9 @@
 # start a service without it). Resetting any other path would leave the owner's broker
 # credentials and certificate references exactly where they were, and report success.
 COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
+COLLECTOR_GID=422
+COLLECTOR_INIT="/etc/init.d/goheishamon"
+MQTT_TLS_DIR="/etc/gh/mqtt-tls"
 DROPBEAR_KEYS="/etc/dropbear/authorized_keys"
 REPORT_FILE="/tmp/gh-op-report"
 RECOVERY_AP_SCRIPT=/usr/bin/gh_recovery_ap.sh
@@ -164,13 +167,17 @@ reset_network_config() {
 # values, everything else (device path, log level, intervals, Home Assistant
 # discovery) stays exactly as it is, because those are not credentials and a reset
 # that lost an operator's topic layout would be a worse device.
-reset_collector_config() {
+reset_collector_config() (
+    umask 077
+    [ ! -L "$COLLECTOR_CONFIG" ] || return 1
     if [ ! -f "$COLLECTOR_CONFIG" ]; then
         return 0
     fi
-    _tmp="$COLLECTOR_CONFIG.reset"
+    _tmp=$(mktemp "$COLLECTOR_CONFIG.reset.XXXXXX") || return 1
+    trap 'rm -f -- "$_tmp"' 0
+    trap 'exit 1' HUP INT TERM
     # Exit 1 from grep -v just means the file held nothing but managed keys.
-    grep -v "$MANAGED_KEYS" "$COLLECTOR_CONFIG" >"$_tmp" 2>/dev/null
+    grep -iv "$MANAGED_KEYS" "$COLLECTOR_CONFIG" >"$_tmp" 2>/dev/null
     _rc=$?
     [ "$_rc" -le 1 ] || return 1
     {
@@ -189,10 +196,18 @@ reset_collector_config() {
         # so the heat pump is not writable before the new owner asks for it.
         printf 'Readonly = true\n'
         printf 'EnableCommand = false\n'
-    } >>"$_tmp"
-    chmod 600 "$_tmp" 2>/dev/null
-    mv "$_tmp" "$COLLECTOR_CONFIG" || return 1
-    return 0
+    } >>"$_tmp" || return 1
+    chgrp "$COLLECTOR_GID" "$_tmp" && chmod 0640 "$_tmp" || return 1
+    sync && mv -f "$_tmp" "$COLLECTOR_CONFIG" && sync
+)
+
+reload_reset_collector() {
+    [ -x "$COLLECTOR_INIT" ] || return 0
+    if [ "$1" -ne 0 ]; then
+        "$COLLECTOR_INIT" stop >/dev/null 2>&1
+    else
+        "$COLLECTOR_INIT" restart >/dev/null 2>&1
+    fi
 }
 
 wipe_uploads() {
@@ -213,6 +228,12 @@ do_reset() {
     wipe_ssh || _ssh_rc=$?
     _toml_rc=0
     reset_collector_config || _toml_rc=$?
+    # Wipe both published TLS slots, not just the manager's upload inbox.
+    rm -rf -- "$MQTT_TLS_DIR" && sync || _toml_rc=1
+    # A running collector can still hold the previous owner's broker credentials.
+    # Restart only with scrubbed settings; otherwise stop it.
+    _collector_rc=0
+    reload_reset_collector "$_toml_rc" || _collector_rc=$?
     wipe_uploads
     # The witness is removed with the network it unlocked: after a reset, the next
     # destructive operation has to be a new physical gesture, not one left over from
@@ -229,6 +250,11 @@ do_reset() {
     if [ "$_ssh_rc" -ne 0 ] || [ "$_toml_rc" -ne 0 ]; then
         report failed file-missing
         log "reset destroyed the credentials; ssh_rc=$_ssh_rc toml_rc=$_toml_rc"
+        return 0
+    fi
+    if [ "$_collector_rc" -ne 0 ]; then
+        report failed app-restart-failed
+        log "reset scrubbed the collector settings but could not reload the service"
         return 0
     fi
     report ok none

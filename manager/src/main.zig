@@ -343,6 +343,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return app.Exit.usage;
     };
 
+    // Internal fixed-argument copy used by the privileged MQTT settings helper.
+    if (eq(command, "mqtt-material")) {
+        const kind = it.next() orelse return app.Exit.usage;
+        if (it.next() != null) return app.Exit.usage;
+        return if (@import("mqtt_material.zig").copyToStdout(kind)) app.Exit.ok else app.Exit.usage;
+    }
     const a = parseArgs(&it) catch {
         printLine(usage);
         return app.Exit.usage;

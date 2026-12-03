@@ -1177,7 +1177,8 @@ fn kindField(scratch: *Scratch, req: *const http.Request) ?txn.Kind {
 /// or both supplied. "clear" is a value the merge understands, and anything that is
 /// not a real body (the mask, empty) means keep.
 fn sameIntent(cert: []const u8, key: []const u8) bool {
-    return std.mem.eql(u8, cert, "clear") == std.mem.eql(u8, key, "clear");
+    return std.mem.eql(u8, cert, "clear") == std.mem.eql(u8, key, "clear") and
+        settings.keepSubmitted(cert) == settings.keepSubmitted(key);
 }
 
 /// Store, remove or ignore one uploaded PEM field. Null means "nothing to report".

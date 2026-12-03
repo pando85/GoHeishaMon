@@ -356,7 +356,7 @@ pub const default_model_file = "/tmp/sysinfo/model";
 pub const default_update_program = "/usr/bin/gh_update.sh";
 /// What the update script reports back, in the same allowlisted shape as the other
 /// root scripts (/tmp/gh-op-report): never a path or a value from a request.
-pub const update_report_path = "/tmp/gh-update-report";
+pub const update_report_path = "/var/run/goheishamon-manager/gh-update-report";
 pub const max_update_report_bytes = 2 * 1024;
 
 /// Maximum daemon pid file / /proc reads during one probation sample.
