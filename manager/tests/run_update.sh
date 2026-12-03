@@ -396,8 +396,8 @@ printf '%s\n' "$DEV" >"$ID/device-id"
 # ---------------------------------------------------------------------------
 
 # The "application" is any executable the manager can restart. A process whose comm is the
-# collector's name is what probation looks for, and one that burns CPU is what "making progress"
-# means, so the fake daemon is a renamed busy loop rather than a sleep.
+# collector's name is what the progress sampler watches, and one that burns CPU is what "making
+# progress" means, so the fake daemon is a renamed busy loop rather than a sleep.
 BUSY=$(command -v yes || command -v dd)
 [ -n "$BUSY" ] || die "no busy-loop helper (yes/dd) to stand in for the collector"
 cp "$BUSY" "$WORK/bin/goheishamon"
@@ -421,16 +421,16 @@ check "fixtures: the private key is not readable by the group" "600" "$(mode_of 
 has "fixtures: the anchor is an ssh ed25519 line" "$REL/anchor.pub" "ssh-ed25519 "
 
 # The privileged half: the packaged script's own code, with this test's paths.
-# Activation is simulated by a host fixture (the packaged do_activate always
-# reports verify-unqualified); restore uses the real packaged code.
+# R03: the transaction is simulated by a host fixture. The packaged do_trial always
+# reports dispatch-failed (no manager binary in test). Restore uses the real packaged code.
 cp "$SCRIPTS/gh_update.sh" "$WORK/gh_update_source.sh"
 {
 echo '#!/bin/sh'
 echo '# Host wrapper for manager/tests/run_update.sh'
 echo ". \"$WORK/gh_update_source.sh\" || exit 3"
 echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
-echo 'do_activate() { fixture_activate; }'
-echo 'do_commit() { fixture_commit; }'
+echo 'do_trial() { fixture_trial; }'
+echo 'do_restore() { fixture_restore; }'
 echo 'do_status() { fixture_status; }'
 echo "STATE_DIR=\"$ST\""
 echo "STAGE_DIR=\"$STAGE\""
@@ -442,12 +442,12 @@ echo "UPDATE_TXN=\"$ST/update-txn\""
 echo "REPORT_FILE=\"$WORK/gh-update-report\""
 echo "REPORT_SEQ_FILE=\"$WORK/gh-update-report.seq\""
 echo "LOCK_DIR=\"$WORK/gh-update.lock\""
+echo "WORK=\"$WORK\""
 echo 'case "$1" in'
-echo '    activate) do_activate_check "$@" ;;'
-echo '    restore)  do_restore_check "$@" ;;'
-echo '    commit)   do_commit_check "$@" ;;'
-echo '    status)   do_status ;;'
-echo '    *)        exit 2 ;;'
+echo '    trial)   do_trial_check "$@" ;;'
+echo '    restore) do_restore_check "$@" ;;'
+echo '    status)  do_status ;;'
+echo '    *)       exit 2 ;;'
 echo 'esac'
 } >"$WORK/gh_update_host.sh"
 chmod 755 "$WORK/gh_update_host.sh"
@@ -826,8 +826,8 @@ check "upload: the machine is pending" "pending" "$(jf "$WORK/m-fin" update_phas
 check "upload: the digest matches the manifest's promise" "$ARTIFACT_SHA" "$(jf "$WORK/m-fin" staged_digest)"
 check "upload: and the version is the one the manifest named" "9.9.1" "$(jf "$WORK/m-fin" pending_version)"
 
-# Approve is the only step that changes what runs. It is synchronous: the helper runs, the
-# report is read, the live file is the candidate, and probation starts.
+# Approve is the only step that changes what runs. It is synchronous: the helper runs the
+# transaction, the report is read, the live file is the candidate, and the manager enters trial.
 start_app
 ok "daemon: the fake collector is running with the right comm"
 
@@ -835,23 +835,23 @@ ls -la "$STAGE/" >"$WORK/stage-before-approve" 2>&1
 p "$WORK/m-appr" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 ls -la "$STAGE/" >"$WORK/stage-after-approve" 2>&1
 check "upload: approve is 200" 200 "$(status_of "$WORK/m-appr")"
-check "upload: the machine is in probation" "probation" "$(jf "$WORK/m-appr" update_phase)"
+check "upload: the machine is in trial" "trial" "$(jf "$WORK/m-appr" update_phase)"
 check "upload: the live file is the candidate" "$ARTIFACT_SHA" "$(sha_of "$WORK/app-live")"
-has "upload: the activation report says ok" "$WORK/gh-update-report" "op=update-activate"
+has "upload: the trial report says ok" "$WORK/gh-update-report" "op=update-trial"
 has "upload: and no detail" "$WORK/gh-update-report" "detail=none"
 has "upload: the init script was called" "$WORK/restarts.log" "restart"
 
-# Probation: 3 s delay + 3 samples at 2 s = ~9 s. A request wakes the server; the server's tick
-# drives the sampler. Poll until the phase changes or the 60 s timeout expires.
+# Trial: the manager's tick reads the mirror the transaction published and closes the record.
+# Poll until the phase changes or the 60 s timeout expires.
 i=0
-phase=probation
-while [ "$phase" = probation ] && [ "$i" -lt 60 ]; do
+phase=trial
+while [ "$phase" = trial ] && [ "$i" -lt 60 ]; do
     sleep 1
     p "$WORK/m-pol-$i" --path /api/update --header "$SESS" >/dev/null
     phase=$(jf "$WORK/m-pol-$i" update_phase)
     i=$((i + 1))
 done
-check "upload: probation completes within a minute" "committed" "$phase"
+check "upload: trial completes within a minute" "committed" "$phase"
 # The loop left `i` one past the response it saw the answer in.
 last=$((i - 1))
 check "upload: the known-good version is the new one" "9.9.1" "$(jf "$WORK/m-pol-$last" known_good_version)"
@@ -882,7 +882,7 @@ p "$WORK/m-old" --method POST --path /api/update/manifest --header "$SESS" --hea
 check "replay: an older release is refused" 400 "$(status_of "$WORK/m-old")"
 has "replay: naming the downgrade, not the signature" "$WORK/m-old" '"manifest_refusal":"downgrade-rejected"'
 
-# The daemon is still running; probation has nothing more to say.
+# The daemon is still running; the trial has nothing more to say.
 stop_app
 
 # ---------------------------------------------------------------------------
@@ -992,7 +992,7 @@ start_app
 p "$WORK/f-approve" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "fetch: the downloaded release activates" 200 "$(status_of "$WORK/f-approve")"
 if wait_phase committed f 60; then
-    ok "fetch: probation passes and the release is committed"
+    ok "fetch: trial completes and the release is committed"
 else
     bad "fetch: the download never reached committed (phase $(jf "$WORK/f-poll-$i" update_phase))"
 fi
@@ -1475,11 +1475,11 @@ check "and it still knows the release it committed" "$(rel_of next version)" \
     "$(jf "$WORK/c2-boot" known_good_version)"
 free_port c2b "$PORT" || die "crash2: c2b would not exit"
 
-# The wrappers for the two activation crashes: the fixture activation (the
-# packaged do_activate always refuses), run by the real helper, with the
-# manager killed either before or after the switch is performed. This is how
+# The wrappers for the two transaction crashes: the fixture transaction (the
+# packaged do_trial always refuses), run by the real helper, with the
+# manager killed either before or after the transaction runs. This is how
 # the suite reaches a state no orderly request can produce.
-kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real activation
+kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real transaction
     name=$1
     when=$2
     out="$WORK/gh_update_$name.sh"
@@ -1487,8 +1487,8 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
     echo '#!/bin/sh'
     echo ". \"$WORK/gh_update_source.sh\" || exit 3"
     echo ". \"$TESTS/host_update_fixture.sh\" || exit 3"
-    echo 'do_activate() { fixture_activate; }'
-    echo 'do_commit() { fixture_commit; }'
+    echo 'do_trial() { fixture_trial; }'
+    echo 'do_restore() { fixture_restore; }'
     echo 'do_status() { fixture_status; }'
     echo "STATE_DIR=\"$ST\""
     echo "STAGE_DIR=\"$STAGE\""
@@ -1500,19 +1500,19 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
     echo "REPORT_FILE=\"$WORK/gh-update-report\""
     echo "REPORT_SEQ_FILE=\"$WORK/gh-update-report.seq\""
     echo "LOCK_DIR=\"$WORK/gh-update.lock\""
+    echo "WORK=\"$WORK\""
     echo 'kp=$(sed -n "1p" "'"$WORK/kill.pid"'")'
     echo 'case "$1" in'
     if [ "$when" = before ]; then
-        echo '    activate) [ -n "$kp" ] && kill -9 "$kp" 2>/dev/null; exit 0 ;;'
+        echo '    trial) [ -n "$kp" ] && kill -9 "$kp" 2>/dev/null; exit 0 ;;'
     else
-        echo '    activate) do_activate_check "$@"; rc=$?'
+        echo '    trial) do_trial_check "$@"; rc=$?'
         echo '        [ -n "$kp" ] && kill -9 "$kp" 2>/dev/null'
         echo '        exit $rc ;;'
     fi
-    echo '    restore)  do_restore_check "$@" ;;'
-    echo '    commit)   do_commit_check "$@" ;;'
-    echo '    status)   do_status ;;'
-    echo '    *)        exit 2 ;;'
+    echo '    restore) do_restore_check "$@" ;;'
+    echo '    status)  do_status ;;'
+    echo '    *)       exit 2 ;;'
     echo 'esac'
     } >"$out"
     chmod 755 "$out"
@@ -1533,7 +1533,7 @@ use_helper() { # use_helper NAME SCRIPT: restart the privileged helper with a di
     [ -S "$SOCK" ] || die "use_helper: no socket after switching to $2"
 }
 
-# 7c. Killed at the moment of activation, before the switch. The record says `activating` and the
+# 7c. Killed at the moment of dispatch, before the transaction runs. The record says `trial` and the
 # live file says otherwise. The only honest answer is a failed attempt with the old release intact.
 kill_wrapper killbefore before >/dev/null
 use_helper killbefore "$WORK/gh_update_killbefore.sh"
@@ -1551,9 +1551,9 @@ printf '%s\n' "$pid" >"$WORK/kill.pid"
 p "$WORK/c3-ap" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 died_within "$pid" 20 || true
 if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-        ok "crash3: the manager died while the record said activating"
+        ok "crash3: the manager died while the record said trial"
 else
-    bad "crash3: the manager survived (pid $pid), so the crash was not in activating"
+    bad "crash3: the manager survived (pid $pid), so the crash was not in trial"
 fi
 start_serve c3 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash3: the manager did not come back"
@@ -1595,8 +1595,8 @@ start_serve c4 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash4: the manager did not come back"
 relogin c4
 p "$WORK/c4-after" --path /api/update --header "$SESS" >/dev/null
-check "crash4: boot finds the candidate running and reopens the window" "probation" "$(jf "$WORK/c4-after" reconcile)"
-check "crash4: and the machine is watching, not guessing" "probation" "$(jf "$WORK/c4-after" update_phase)"
+check "crash4: boot finds the candidate running and reopens the window" "continuing" "$(jf "$WORK/c4-after" reconcile)"
+check "crash4: and the machine is watching, not guessing" "trial" "$(jf "$WORK/c4-after" update_phase)"
 if wait_phase committed c4 120; then
     p "$WORK/c4-fin" --path /api/update --header "$SESS" >/dev/null
     check "crash4: the interrupted update finishes as committed" "$(rel_of last version)" "$(jf "$WORK/c4-fin" known_good_version)"
@@ -1647,8 +1647,8 @@ p "$WORK/rb-ap" --method POST --path /api/update/approve --header "$SESS" --head
 check "restore: the switch itself succeeds" 200 "$(status_of "$WORK/rb-ap")"
 check "restore: and the candidate is live" "$(rel_of rolled sha256)" "$(sha_of "$WORK/app-live")"
 i=0
-phase=probation
-while [ "$phase" = probation ] && [ "$i" -lt 60 ]; do
+phase=trial
+while [ "$phase" = trial ] && [ "$i" -lt 60 ]; do
     sleep 1
     p "$WORK/rb-w-$i" --path /api/update --header "$SESS" >/dev/null
     phase=$(jf "$WORK/rb-w-$i" update_phase)
