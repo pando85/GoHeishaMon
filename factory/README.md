@@ -204,8 +204,8 @@ negative suite needs write access to its scratch copy and nothing else.
 The build requires:
 - Zig 0.16.0 (pinned)
 - mksquashfs >= 4.5 (for SOURCE_DATE_EPOCH support)
-- Mbed TLS 3.6.2 release archive (digest verified, no source tree fallback)
-- coreMQTT 2.1.1 release archive (digest verified, no source tree fallback)
+- Mbed TLS 3.6.8 release archive (digest verified, no source tree fallback)
+- coreMQTT 2.3.1 release archive (digest verified, no source tree fallback)
 - cmake, make (for Mbed TLS build)
 
 The build never downloads anything and never consults a pre-existing source

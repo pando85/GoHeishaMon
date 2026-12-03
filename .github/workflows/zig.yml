@@ -8,8 +8,8 @@ on:
 
 env:
   ZIG_VER: 0.16.0
-  COREMQTT_VER: 2.1.1
-  MBEDTLS_VER: 3.6.2
+  # COREMQTT_VER / MBEDTLS_VER are resolved from factory/factory.env (the single
+  # source of truth for the C dependency pins) by each job's fetch step.
 
 jobs:
   zig-test:
@@ -38,11 +38,14 @@ jobs:
       # anything in this tree.
       - name: Fetch coreMQTT and Mbed TLS
         run: |
-          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" -o coremqtt.tar.gz
-          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  coremqtt.tar.gz" | sha256sum -c -
+          . factory/factory.env
+          echo "COREMQTT_VER=${COREMQTT_VERSION}" >> "$GITHUB_ENV"
+          echo "MBEDTLS_VER=${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VERSION}.tar.gz" -o coremqtt.tar.gz
+          echo "${COREMQTT_SHA256}  coremqtt.tar.gz" | sha256sum -c -
           tar -xzf coremqtt.tar.gz
-          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VER}.tar.gz" -o mbedtls.tar.gz
-          echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  mbedtls.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz" -o mbedtls.tar.gz
+          echo "${MBEDTLS_TAG_SHA256}  mbedtls.tar.gz" | sha256sum -c -
           tar -xzf mbedtls.tar.gz
 
       - name: Run native tests
@@ -103,11 +106,14 @@ jobs:
 
       - name: Fetch coreMQTT and Mbed TLS
         run: |
-          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" -o coremqtt.tar.gz
-          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  coremqtt.tar.gz" | sha256sum -c -
+          . factory/factory.env
+          echo "COREMQTT_VER=${COREMQTT_VERSION}" >> "$GITHUB_ENV"
+          echo "MBEDTLS_VER=${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VERSION}.tar.gz" -o coremqtt.tar.gz
+          echo "${COREMQTT_SHA256}  coremqtt.tar.gz" | sha256sum -c -
           tar -xzf coremqtt.tar.gz
-          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VER}.tar.gz" -o mbedtls.tar.gz
-          echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  mbedtls.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz" -o mbedtls.tar.gz
+          echo "${MBEDTLS_TAG_SHA256}  mbedtls.tar.gz" | sha256sum -c -
           tar -xzf mbedtls.tar.gz
 
       - name: Build the daemon

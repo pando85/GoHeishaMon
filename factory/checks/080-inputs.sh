@@ -54,8 +54,8 @@ probe refuse-bad-coremqtt "coremqtt archive.*digest" "$QSCRATCH/bad2-work" prefl
 
 # --- 3. adjacent modified trees are never consulted ---------------------------
 # A valid archive pair PLUS poisoned source trees with the exact directory
-# names the build used to trust (mbedtls-3.6.2/, coremqtt-2.1.1/,
-# coreMQTT-2.1.1/). The build must succeed (it needs only the archives) and its
+# names the build used to trust (mbedtls-3.6.8/, coremqtt-2.3.1/,
+# coreMQTT-2.3.1/). The build must succeed (it needs only the archives) and its
 # extracted deps must contain none of the poison.
 PW=$QSCRATCH/poison-work
 mkdir -p "$PW/mbedtls-$MBEDTLS_VERSION" "$PW/coremqtt-$COREMQTT_VERSION" "$PW/coreMQTT-$COREMQTT_VERSION"

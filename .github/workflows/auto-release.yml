@@ -77,6 +77,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # C dependency pins come from factory/factory.env, the single source of
+      # truth shared with the factory build and manager/scripts/build_mbedtls.sh.
+      - name: Resolve pinned dependency versions
+        run: |
+          . factory/factory.env
+          echo "MBEDTLS_VER=$MBEDTLS_VERSION" >> "$GITHUB_ENV"
+          echo "COREMQTT_VER=$COREMQTT_VERSION" >> "$GITHUB_ENV"
+          echo "COREMQTT_SHA256=$COREMQTT_SHA256" >> "$GITHUB_ENV"
+
       # Resolve release parameters from either the dispatch inputs or the pushed tag.
       # Inputs reach the shell through the environment, never as inline ${{ }} text.
       - name: Resolve release parameters
@@ -163,20 +172,19 @@ jobs:
           # manager/build.zig requires BOTH the native (host) and mips trees.
           scripts/build_mbedtls.sh all
 
-      - name: Fetch coreMQTT 2.1.1
+      - name: Fetch coreMQTT (pinned in factory.env)
         run: |
-          COREMQTT_VER=2.1.1
           curl --fail --location --silent --show-error \
             "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" \
             -o /tmp/coremqtt.tar.gz
-          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  /tmp/coremqtt.tar.gz" | sha256sum -c -
+          echo "${COREMQTT_SHA256}  /tmp/coremqtt.tar.gz" | sha256sum -c -
           tar -xzf /tmp/coremqtt.tar.gz -C "$MBEDTLS_WORK"
 
       - name: Build Zig daemon (application component)
         working-directory: zig
         env:
-          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-3.6.2
-          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-2.1.1
+          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-${{ env.MBEDTLS_VER }}
+          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-${{ env.COREMQTT_VER }}
         run: |
           zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
             -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
@@ -190,7 +198,7 @@ jobs:
           pack=""; [ "$REL_PACK" = "true" ] && pack="--upx"
           ./scripts/build-release-bundle.sh --version "$REL_VERSION" --counter "$REL_COUNTER" \
             --channel "$REL_CHANNEL" --notes "$REL_NOTES" \
-            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-$MBEDTLS_VER" \
             --app-binary zig/zig-out/bin/goheishamon-zig $pack --output /tmp/bundle-a
 
       - name: Build bundle (pass 2)
@@ -198,7 +206,7 @@ jobs:
           pack=""; [ "$REL_PACK" = "true" ] && pack="--upx"
           ./scripts/build-release-bundle.sh --version "$REL_VERSION" --counter "$REL_COUNTER" \
             --channel "$REL_CHANNEL" --notes "$REL_NOTES" \
-            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-$MBEDTLS_VER" \
             --app-binary zig/zig-out/bin/goheishamon-zig $pack --output /tmp/bundle-b
 
       - name: Verify reproducible build
