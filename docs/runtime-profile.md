@@ -44,9 +44,10 @@ buttons 4.3 MB — debug symbols). The build graphs therefore set
 
 ## Safety evidence
 
-- Native unit suites pass with safety checks active: manager 208/208 and
-  collector 343/347 (4 justified skips: `tls_handshake_test` requires
-  `MBEDTLS_SSL_SRV_C`, omitted by the client-only config) in ReleaseSafe,
+- Native unit suites pass with safety checks active: manager 216/216 and
+  collector 345/351 (6 justified skips: 4 `tls_handshake_test` cases require
+  `MBEDTLS_SSL_SRV_C`, omitted by the client-only config; 2 R01 progress-writer
+  cases need a tmpfs CWD, proven 107/107 from a disk CWD run) in ReleaseSafe,
   same results as Debug. No safety panic in any covered path.
 - The C components (Mbed TLS, coreMQTT, `mqtt_material.c`, `file_identity.c`)
   compile `-Os -DNDEBUG` as before: C `assert()` is off by design (a firing
