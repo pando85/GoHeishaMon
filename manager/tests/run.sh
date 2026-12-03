@@ -205,6 +205,22 @@ p() {
     echo $?
 }
 mode_of() { stat -c '%a' "$1" 2>/dev/null; }
+# R02 makes the USB import a question about *who* runs the manager, so the suite has to be able to
+# be somebody else without escalating. A user namespace is the only way to hold a uid the kernel
+# agrees with on an unprivileged host: inside it the process really is 423, and the directory this
+# script created really is 423's, which is the pair of facts import-bundle checks. The mapping is
+# one-way for permission checks (they still use the outer uid), so nothing here needs or gains
+# access it did not already have.
+if command -v unshare >/dev/null 2>&1 &&
+    unshare --user --map-user=423 --map-group=423 -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+    NS_MGR="unshare --user --map-user=423 --map-group=423 --"
+    # A namespace that is somebody else: inside it, this script's directories belong to nobody,
+    # which is what "the state tree is not yours" looks like without the ability to chown.
+    NS_OTHER="unshare --user --map-user=1 --map-group=1 --"
+else
+    NS_MGR=""
+    NS_OTHER=""
+fi
 digest_of() { "$PY" -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null; }
 status_of() { sed -n 's/^HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' "$1" 2>/dev/null | head -1; }
 cookie_of() { sed -n 's/.*ghm_session=\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
@@ -2249,6 +2265,438 @@ fi
 grep -qF -- "$NEW_CRED" "$WORK/x7.out" && bad "re-enrol: the secret was printed" ||
     ok "re-enrol: the secret was never printed"
 has "re-enrol: the handout's fingerprint matches the console's" "$WORK/stick/goheishamon-recovery.txt" "$FP2"
+
+# ---------------------------------------------------------------------------
+# the rollback does not need anything to be listening (R09, R16)
+# ---------------------------------------------------------------------------
+#
+# R16 puts owner management behind the factory firewall on `lan`/`wlan`, which means a device can
+# be unreachable at exactly the moment it needs to undo itself. The finding this covers is the
+# reading of "the manager restores it" as a sentence about the API: if unconfirmed work is only
+# ever noticed by a page, a blocked or broken page leaves the device running a configuration
+# nobody confirmed. So the case below makes the listener impossible and shows the restore happens
+# anyway.
+#
+# It is deterministic and local, and it needs no firewall, no QEMU and no race: the state on disk
+# is the exact shape `mkrecord.py` was validated against in the crash section above, and the port
+# is held by a process that is not the manager, so `serve` reconciles and then fails to bind. The
+# failure to bind is the point, not an obstacle: it is the proof that no request was served.
+
+NL_ST="$WORK/st_nolisten"
+NL_PORT=$((PORT + 20))
+rm -rf "$NL_ST"
+mkdir -p -m 700 "$NL_ST"
+for _f in state authorized_keys known-network rollback-network recovery-credential; do
+    [ -f "$ST12/$_f" ] && cp "$ST12/$_f" "$NL_ST/$_f"
+done
+# The candidate is a configuration the device was told to move to and never confirmed. Written
+# here in the manager's own `ghm-net v=1` vocabulary; only its digest has to be right, because a
+# restore never reads the candidate's contents - it reads the rollback's.
+printf 'ghm-net v=1\nprotocol=dhcp\nhostname=ghm-unreachable\n' >"$NL_ST/candidate-network"
+"$PY" "$TESTS/mkrecord.py" --out "$NL_ST/txn-network" --kind network --phase staged \
+    --boot "$(tr -d ' \n' </proc/sys/kernel/random/boot_id)" \
+    --previous "$(digest_of "$NL_ST/rollback-network")" \
+    --candidate "$(digest_of "$NL_ST/candidate-network")" --deadline 0 >/dev/null 2>&1
+has "nolisten: the state is a dispatched change nobody voted for" "$NL_ST/txn-network" 'phase=staged'
+
+# A helper of this section's own, so "the device was asked to go back" is not counted from some
+# other section's traffic on $MSOCK.
+NL_SOCK="$WORK/nl.sock"
+start_to nlh "$WORK/nlh.log" "$MANAGER" helper --socket "$NL_SOCK" --allow-uid "$UID_SELF" --dry-run
+sleep 0.4
+# The decoy: an ordinary listener on the port the manager is about to want. It answers nothing; it
+# only makes that socket impossible to bind. It says so by leaving a file, because a suite that
+# assumed the bind worked would be asserting a failure that never happened.
+"$PY" -c 'import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(1); open(sys.argv[3], "w").write("up"); time.sleep(float(sys.argv[2]))' "$NL_PORT" 60 "$WORK/nl.decoy" >/dev/null 2>&1 &
+DECOY=$!
+PIDS="$PIDS $DECOY"
+i=0
+while [ "$i" -lt 40 ] && [ ! -s "$WORK/nl.decoy" ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+if [ ! -s "$WORK/nl.decoy" ]; then
+    skipped "nolisten: could not occupy port $NL_PORT, so the bind failure was not run"
+else
+"$MANAGER" serve --bind 127.0.0.1 --port "$NL_PORT" --identity-dir "$ID12" --state-dir "$NL_ST" \
+    --log-path "$WORK/manager_nolisten.log" --socket "$NL_SOCK" --hostname goheishamon \
+    --kdf-iters 2000 >"$WORK/nolisten.out" 2>&1
+_nl=$?
+check "nolisten: the instance exits because it cannot bind" 6 "$_nl"
+has "nolisten: and says so rather than pretending to be up" "$WORK/nolisten.out" "cannot bind or load identity"
+if "$PROBE" --host 127.0.0.1 --port "$NL_PORT" --path /api/session --timeout-ms 300 >/dev/null 2>&1; then
+    bad "nolisten: something served a management API on that port"
+else
+    ok "nolisten: no management API was reachable at any point"
+fi
+# The claim R16 needs: the work was undone by the device, in the run where no client could have
+# asked for it. Restored on disk, requested from the helper, and the candidate is gone.
+has "nolisten: the unconfirmed change is restored anyway" "$NL_ST/txn-network" 'phase=restored'
+has "nolisten: the helper was asked to put the old configuration back" "$WORK/nlh.log" "restore-network"
+[ -e "$NL_ST/candidate-network" ] && bad "nolisten: the unconfirmed candidate survived" ||
+    ok "nolisten: the candidate nobody confirmed is gone"
+has "nolisten: what it went back to is still on flash" "$NL_ST/rollback-network" 'hostname=ghm-before'
+hasnt "nolisten: and the record was not written off as work that never happened" "$NL_ST/txn-network" 'phase=aborted'
+# Order matters as much as the outcome: the restore is boot work that precedes the listener, so a
+# future refactor that moves reconciliation behind `Server.start` would leave this suite unable to
+# say a blocked device can still recover itself.
+_n_restore=$(grep -m1 -n 'unconfirmed configuration restored' "$WORK/nolisten.out" | cut -d: -f1)
+_n_bind=$(grep -m1 -n 'cannot bind or load identity' "$WORK/nolisten.out" | cut -d: -f1)
+if [ -n "$_n_restore" ] && [ -n "$_n_bind" ] && [ "$_n_restore" -lt "$_n_bind" ]; then
+    ok "nolisten: it restored before it ever tried to bind"
+else
+    bad "the restore did not precede the bind failure" "restored=$_n_restore bind=$_n_bind"
+fi
+fi
+
+# ---------------------------------------------------------------------------
+# the USB import path (R02 privilege, R08 intents, R11 journal)
+# ---------------------------------------------------------------------------
+#
+# Everything enrolled so far went through `enroll`, which runs inside the service's own process.
+# The USB path is a different one: root's recovery script hands the bundle to a manager process
+# that has been dropped to the service account. `import-bundle` is that process, and the two
+# things it has to get right are who it is running as, and what a bundle that could not finish
+# leaves behind.
+#
+# These cases use their own identity and state copies: an import writes credentials, and the
+# sections after this one depend on $ST10 holding exactly what the re-enrolment put there.
+
+USB_ID="$WORK/usb-id"
+USB_ST="$WORK/usb-st"
+rm -rf "$USB_ID" "$USB_ST"
+mkdir -p -m 700 "$USB_ST"
+cp -R "$ID" "$USB_ID"
+chmod 700 "$USB_ID"
+
+# The repair has to reach the device to count as one, and a suite host has no root helper. This one
+# is started with the suite's own uid allowed, which is what SO_PEERCRED reports for a namespaced
+# client (see the boundary section), so `apply` really goes over the socket.
+start_to "usbhelper" "$WORK/usbhelper.log" "$MANAGER" helper --socket "$WORK/usb.sock" \
+    --allow-uid "$UID_SELF" --dry-run
+sleep 0.4
+
+# The precondition that replaced USB_ENROLL_PRIVILEGE_GATE, asserted as behaviour rather than as a
+# comment: a manager that is still root refuses to import anything. The suite runs as an ordinary
+# user, so uid 0 is reached the same way R02 reaches uid 423 - in a namespace, where the kernel
+# agrees - and the refusal has to come before the state tree is read or the bundle is opened. In
+# checks/090 the same property is asserted as the shape of the invocation root actually uses.
+"$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$DEV" \
+    --extra 'intent=re-enrol' --extra 'confirm_wipe=yes' --password 'Usb-Stick-Kettle-17' \
+    --keys 1 --seed 21 >"$WORK/usb_reenrol.bundle"
+if command -v unshare >/dev/null 2>&1 &&
+    unshare --user --map-user=0 --map-group=0 -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+    unshare --user --map-user=0 --map-group=0 -- "$MANAGER" import-bundle \
+        --identity-dir "$USB_ID" --state-dir "$USB_ST" --bundle "$WORK/usb_reenrol.bundle" \
+        --kdf-iters 2000 >"$WORK/usb_root.out" 2>&1
+    check "usb: import-bundle refuses to run as root" 4 "$?"
+    has "usb: and names the drop the caller forgot" "$WORK/usb_root.out" "must not run as root"
+    if [ -e "$USB_ST/state" ] || [ -e "$USB_ST/enroll-journal" ]; then
+        bad "usb: a refused import wrote something"
+    else
+        ok "usb: a refused import wrote nothing at all"
+    fi
+else
+    skipped "usb: no uid-0 namespace here, so the root refusal was not run"
+fi
+
+if [ -z "$NS_MGR" ]; then
+    skipped "usb: the namespace cases need unshare with user namespaces"
+else
+    usb_import() { # usb_import OUT NS BUNDLE [EXTRA...]
+        _out=$1
+        _ns=$2
+        _b=$3
+        shift 3
+        # shellcheck disable=SC2086  # the namespace prefix is deliberately two words
+        $_ns "$MANAGER" import-bundle --identity-dir "$USB_ID" --state-dir "$USB_ST" \
+            --bundle "$_b" --socket "$WORK/usb.sock" --kdf-iters 2000 "$@" >"$_out" 2>&1
+        echo $?
+    }
+
+    # A device-specific bundle is the factory's first boot: no owner, no gesture, one operation.
+    # R02's acceptance is that it carries the whole configuration - password, SSH key, Wi-Fi,
+    # broker - and that nothing about it needs a person to confirm anything on the device.
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$DEV" --extra 'intent=enrol' \
+        --hostname ghm-usb --password 'Usb-Stick-Kettle-17' --keys 1 --seed 22 \
+        --extra 'network_ssid=LabNet' --extra 'network_psk=Passw0rd-for-the-lab-network' \
+        --extra 'ip=192.0.2.10' --extra 'netmask=255.255.255.0' --extra 'gateway=192.0.2.1' \
+        --extra 'dns=192.0.2.53' --extra 'mqtt_host=10.1.1.2' --extra 'mqtt_port=1883' \
+        >"$WORK/usb_enrol.bundle"
+    rc=$(usb_import "$WORK/usb_enrol.out" "$NS_MGR" "$WORK/usb_enrol.bundle")
+    check "usb: an unowned device enrols from the stick with no gesture" 0 "$rc"
+    has "usb: it reports the intent it honoured" "$WORK/usb_enrol.out" "intent=enrol"
+    has "usb: the key the bundle carried is installed" "$WORK/usb_enrol.out" "keys=1"
+    has "usb: the configuration was applied, not only staged" "$WORK/usb_enrol.out" "network=applied"
+    has "usb: as was the broker" "$WORK/usb_enrol.out" "mqtt=applied"
+    [ -s "$USB_ST/state" ] || bad "usb: the import left no state file"
+    check "usb: the state file is the manager's own at 600" "600" "$(mode_of "$USB_ST/state")"
+    hasnt "usb: the password is not in it" "$USB_ST/state" "Usb-Password-One-Two"
+    check "usb: one key installed" "1" "$(grep -c '^ssh-' "$USB_ST/authorized_keys")"
+    check "usb: the key file is 600" "600" "$(mode_of "$USB_ST/authorized_keys")"
+    has "usb: the Wi-Fi reached the known-good" "$USB_ST/known-network" "ssid=LabNet"
+    has "usb: with the address the bundle named" "$USB_ST/known-network" "ip=192.0.2.10"
+    has "usb: and the broker with it" "$USB_ST/known-mqtt" "host=10.1.1.2"
+    has "usb: the helper was asked to apply the network" "$WORK/usbhelper.log" "apply-network"
+    # R04 already proved the binary contains no dropbear path; this is the same claim from the
+    # other side - an initial import reports no SSH installation outside its own tree, so the
+    # owner's preseeded key file cannot be displaced by a factory flow.
+    hasnt "usb: the import claims nothing outside its state dir" "$WORK/usb_enrol.out" "/etc/dropbear"
+
+    gen_import=$(sed -n 's/.*generation=\([0-9][0-9]*\).*/\1/p' "$WORK/usb_enrol.out" | head -1)
+    state_sum=$(digest_of "$USB_ST/state")
+    keys_sum=$(digest_of "$USB_ST/authorized_keys")
+    mqtt_sum=$(digest_of "$USB_ST/known-mqtt")
+
+    # The same stick again: a plain enrol never displaces a live owner, witness or no witness.
+    rc=$(usb_import "$WORK/usb_enrol2.out" "$NS_MGR" "$WORK/usb_enrol.bundle")
+    check "usb: a plain enrol cannot take over a device that has an owner" 7 "$rc"
+    has "usb: and the refusal is the documented token" "$WORK/usb_enrol2.out" "already-enrolled"
+    check "usb: the credential is untouched by it" "$state_sum" "$(digest_of "$USB_ST/state")"
+
+    # A v1 bundle - the shape the pre-R02 tooling produced - is refused on an enrolled device by
+    # the same token, not by a schema complaint: the file's real problem is the device, not itself.
+    "$PY" "$TESTS/mkbundle.py" --device "$DEV" --password 'Legacy-Tool-Kettle-9' --keys 1 \
+        >"$WORK/usb_v1.bundle"
+    rc=$(usb_import "$WORK/usb_v1.out" "$NS_MGR" "$WORK/usb_v1.bundle")
+    check "usb: a v1 bundle cannot displace an owner" 7 "$rc"
+    has "usb: refused as already-enrolled, not as malformed" "$WORK/usb_v1.out" "already-enrolled"
+
+    # R08: the access repair. No credential in the file at all, so the only way it could change the
+    # owner is by being something other than what it says. Without the witness it is refused: a
+    # repair reconfigures the device's network from a stick, and that is a physically gated
+    # operation like the re-enrolment, not a network one.
+    make_witness "$WORK/usb.witness" usb-present "$DEV_BOOT" "$DEV_UPTIME_MS"
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$DEV" \
+        --extra 'intent=repair-network' --extra 'network_ssid=RepairNet' \
+        --extra 'network_psk=Passw0rd-for-the-repair-network' >"$WORK/usb_repair.bundle"
+    rc=$(usb_import "$WORK/usb_repair_nowit.out" "$NS_MGR" "$WORK/usb_repair.bundle")
+    check "usb: a repair without the physical witness is refused" 7 "$rc"
+    # The token is the takeover one, and deliberately: the device answers "this device already has
+    # credentials" before it reads further into a file that could only have come from the stick in
+    # this hand. `witness-required` is the second gate, for a bundle whose intent itself replaces.
+    has "usb: refusing as already enrolled, before reading further" \
+        "$WORK/usb_repair_nowit.out" "already-enrolled"
+    check "usb: nothing was staged by the refusal" "$state_sum" "$(digest_of "$USB_ST/state")"
+
+    rc=$(usb_import "$WORK/usb_repair.out" "$NS_MGR" "$WORK/usb_repair.bundle" \
+        --witness "$WORK/usb.witness")
+    check "usb: a device-bound repair runs with the witness" 0 "$rc"
+    has "usb: and reports the repair intent" "$WORK/usb_repair.out" "intent=repair-network"
+    has "usb: applied to the device" "$WORK/usb_repair.out" "network=applied"
+    # The point of the finding, stated as data: after a repair the owner is still the owner.
+    check "usb: the owner's credential survived the repair" "$state_sum" "$(digest_of "$USB_ST/state")"
+    check "usb: the owner's SSH keys survived it" "$keys_sum" "$(digest_of "$USB_ST/authorized_keys")"
+    check "usb: the broker survived it" "$mqtt_sum" "$(digest_of "$USB_ST/known-mqtt")"
+    has "usb: the generation did not move" "$WORK/usb_repair.out" "generation=$gen_import"
+    has "usb: and the network is what the bundle said" "$USB_ST/known-network" "ssid=RepairNet"
+    # R09's half in the repair path: the way back is recorded before the change, so a repair that
+    # loses the network is a repair an operator can undo.
+    if [ -s "$USB_ST/rollback-network" ]; then
+        ok "usb: the repair recorded a rollback before changing anything"
+        has "usb: and it is the configuration being replaced" "$USB_ST/rollback-network" "ssid=LabNet"
+    else
+        bad "usb: the repair ran without a way back"
+    fi
+    hasnt "usb: a repair writes no recovery handout" "$WORK/usb_repair.out" "handout=written"
+
+    # A "repair" that carries a password is a takeover wearing the wrong name, and it is refused
+    # before the first write, by the schema check rather than by policy at the point of use.
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$DEV" \
+        --extra 'intent=repair-network' --extra 'network_ssid=RepairNet' \
+        --password 'Sneaky-Owner-Kettle-3' >"$WORK/usb_bad_repair.bundle"
+    rc=$(usb_import "$WORK/usb_bad_repair.out" "$NS_MGR" "$WORK/usb_bad_repair.bundle" \
+        --witness "$WORK/usb.witness")
+    check "usb: a repair that carries a credential is refused" 7 "$rc"
+    check "usb: and the owner's credential is untouched" "$state_sum" "$(digest_of "$USB_ST/state")"
+
+    # A repair that changes nothing is a no-op pretending to be a recovery.
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$DEV" \
+        --extra 'intent=repair-network' --hostname ghm-usb >"$WORK/usb_noop.bundle"
+    rc=$(usb_import "$WORK/usb_noop.out" "$NS_MGR" "$WORK/usb_noop.bundle" --witness "$WORK/usb.witness")
+    check "usb: a repair that changes nothing is refused" 7 "$rc"
+
+    # A repair written for another device never touches this one.
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device 'ffffffffffffffffffffffffffffffff' \
+        --extra 'intent=repair-network' --extra 'network_ssid=OtherNet' \
+        >"$WORK/usb_foreign.bundle"
+    rc=$(usb_import "$WORK/usb_foreign.out" "$NS_MGR" "$WORK/usb_foreign.bundle" \
+        --witness "$WORK/usb.witness")
+    check "usb: a bundle for another device is refused" 7 "$rc"
+    has "usb: and this device still has the network the last repair set" "$USB_ST/known-network" \
+        "ssid=RepairNet"
+
+    # R11: the destructive intent, with its witness. The export directory is a read-only stick
+    # here, which is the case the finding is about: the credential must still be replaced
+    # correctly, and the missing operator copy must be recorded rather than lost.
+    rm -rf "$WORK/handout"
+    mkdir -p -m 555 "$WORK/handout"
+    rc=$(usb_import "$WORK/usb_reenrol.out" "$NS_MGR" "$WORK/usb_reenrol.bundle" \
+        --witness "$WORK/usb.witness" --export "$WORK/handout")
+    chmod 755 "$WORK/handout"
+    check "usb: a re-enrolment on a read-only stick finishes and says so" 9 "$rc"
+    has "usb: naming the outstanding handout" "$WORK/usb_reenrol.out" "handout=pending"
+    has "usb: and what to do about it" "$WORK/usb_reenrol.out" "re-run this bundle"
+    if [ "$(digest_of "$USB_ST/state")" = "$state_sum" ]; then
+        bad "usb: the re-enrolment did not replace the credential"
+    else
+        ok "usb: the verifier really was replaced"
+    fi
+    check "usb: exactly the new owner's key remains" 1 "$(grep -c '^ssh-' "$USB_ST/authorized_keys")"
+    if grep -qF 'Sneaky-Owner-Kettle-3' "$USB_ST/authorized_keys" 2>/dev/null; then
+        bad "usb: a refused bundle's secret appears in the key file"
+    else
+        ok "usb: and no refused bundle left a trace in it"
+    fi
+    has "usb: the generation moved forward" "$WORK/usb_reenrol.out" "generation=$((gen_import + 1))"
+    # The durable half: an outstanding handout is work recorded on disk, and it survives the
+    # process that noticed it. Nothing else in this state says the operator has no credential.
+    if [ -s "$USB_ST/enroll-journal" ]; then
+        ok "usb: an incomplete handout leaves work recorded on disk"
+        has "usb: the journal says which step it stopped at" "$USB_ST/enroll-journal" "handout=pending"
+        has "usb: and what the transaction was" "$USB_ST/enroll-journal" "intent=re-enrol"
+    else
+        bad "usb: nothing on disk records the missing handout"
+    fi
+
+    # R11 without a browser, a session or a network: the next import (or the next start-up, which
+    # runs the same recovery) finishes the work the journal describes. Here the stick is writable,
+    # so the outstanding credential goes to it and the journal closes.
+    rc=$(usb_import "$WORK/usb_retry.out" "$NS_MGR" "$WORK/usb_reenrol.bundle" \
+        --witness "$WORK/usb.witness" --export "$WORK/handout")
+    check "usb: the next import on a writable stick completes it" 0 "$rc"
+    has "usb: and hands over the credential it owed" "$WORK/usb_retry.out" "handout=written"
+    has "usb: the retry reports what it recovered first" "$WORK/usb_retry.out" \
+        "recovered=handout-delivered"
+    if [ -s "$WORK/handout/goheishamon-recovery.txt" ]; then
+        ok "usb: the handout is on the media the operator is holding"
+        check "usb: written private to the stick" "600" "$(mode_of "$WORK/handout/goheishamon-recovery.txt")"
+        has "usb: the handout is itself a bundle this device accepts" \
+            "$WORK/handout/goheishamon-recovery.txt" "intent=re-enrol"
+    else
+        bad "usb: no handout file was written"
+        ls -l "$WORK/handout" >&2 || true
+    fi
+    if [ -e "$USB_ST/enroll-journal" ]; then
+        bad "usb: a completed import left its journal behind"
+    else
+        ok "usb: and a completed import closes the journal"
+    fi
+
+    # The state tree belonging to somebody else is the exact failure the privilege gate used to
+    # cover by construction. A namespace cannot produce it - every uid it maps, it maps to this
+    # script's own - so the foreign tree is a directory that genuinely is not ours. The import has
+    # to refuse to write there rather than discover at close that the service cannot read it.
+    # shellcheck disable=SC2086  # the namespace prefix is deliberately two words
+    $NS_OTHER "$MANAGER" import-bundle --identity-dir "$USB_ID" --state-dir /etc \
+        --bundle "$WORK/usb_repair.bundle" --witness "$WORK/usb.witness" --kdf-iters 2000 \
+        >"$WORK/usb_foreign_tree.out" 2>&1
+    rc=$?
+    check "usb: a state tree this uid does not own is refused" 4 "$rc"
+    has "usb: and it names the tree, not the bundle" "$WORK/usb_foreign_tree.out" \
+        "state directory is not this uid's"
+    # The same claim one step narrower: an owned directory that is not private. Mode is checked on
+    # the descriptor the import writes through, so a group-writable state tree is a refusal even
+    # though nothing about the bundle is wrong.
+    USB_LOOSE="$WORK/usb-loose"
+    rm -rf "$USB_LOOSE"
+    mkdir -p -m 755 "$USB_LOOSE"
+    # shellcheck disable=SC2086  # the namespace prefix is deliberately two words
+    $NS_MGR "$MANAGER" import-bundle --identity-dir "$USB_ID" --state-dir "$USB_LOOSE" \
+        --bundle "$WORK/usb_enrol.bundle" --kdf-iters 2000 >"$WORK/usb_loose.out" 2>&1
+    rc=$?
+    check "usb: a world-readable state tree is refused" 4 "$rc"
+    if [ -e "$USB_LOOSE/state" ]; then
+        bad "usb: it wrote into a tree it had refused"
+    else
+        ok "usb: and nothing was written into it"
+    fi
+
+    # Capacity is measured before anything is destroyed, not assumed: on JFFS2 a full overlay is
+    # an ordinary case, and the transaction that discovers ENOSPC between the verifier write and
+    # the key write is the failure R11 is about. The rule and its boundary are unit-tested
+    # (enroll.capacityVerdict); this is the same code asking a real filesystem. A loop device or a
+    # sized tmpfs would need privileges this suite does not have, so the full medium here is
+    # procfs, which reports no free blocks: an honest `export-full` with nothing to set up.
+    _st_before=$(digest_of "$USB_ST/state")
+    _keys_before=$(digest_of "$USB_ST/authorized_keys")
+    rc=$(usb_import "$WORK/usb_full.out" "$NS_MGR" "$WORK/usb_reenrol.bundle" \
+        --witness "$WORK/usb.witness" --export /proc)
+    check "usb: a medium with no room for the handout is refused" 7 "$rc"
+    has "usb: and names the medium, not the bundle" "$WORK/usb_full.out" "export-full"
+    if [ "$_st_before" = "$(digest_of "$USB_ST/state")" ] &&
+        [ "$_keys_before" = "$(digest_of "$USB_ST/authorized_keys")" ]; then
+        ok "usb: refusing on capacity replaced no credential"
+    else
+        bad "usb: an import that refused on capacity still wrote credentials"
+    fi
+    if [ -e "$USB_ST/enroll-journal" ]; then
+        bad "usb: a refusal that came before the first write left a journal"
+    else
+        ok "usb: and it came before the journal could exist"
+    fi
+    # The measured state filesystem has to hold the whole transaction, handout included, which is
+    # what the reserve in src/app.zig adds up. An import on a filesystem that can answer the
+    # question still proceeds: the floor is a refusal, not a gate on real devices only.
+    rc=$(usb_import "$WORK/usb_room.out" "$NS_MGR" "$WORK/usb_reenrol.bundle" \
+        --witness "$WORK/usb.witness" --export "$WORK/handout")
+    check "usb: with room on the medium the same import goes through" 0 "$rc"
+    has "usb: and it reports the credential it handed over" "$WORK/usb_room.out" "handout=written"
+    if [ -e "$USB_ST/enroll-journal" ]; then
+        bad "usb: a completed transaction left a journal"
+    else
+        ok "usb: no journal remains from any completed import"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# the console verbs refuse a state tree they cannot read back (R02)
+# ---------------------------------------------------------------------------
+#
+# `import-bundle` refuses uid 0 and a tree that is not its own at 0700, because its caller is
+# root by construction. The console verbs are the same question in a different shape: they are
+# the operation an operator runs over the owner-key SSH channel, and a root-run `enroll` would
+# write records the running service cannot read. The rule is the same one, minus the mode:
+# ownership is the part with no excuse.
+#
+# The suites build their own state directories at the umask of whoever runs them, so the
+# assertion here is not about mode at all - it is about a tree that is owned by somebody else.
+# `/etc` is the simplest honest fixture: owned by root, this suite runs as an ordinary user,
+# and any write into it would be a root-owned record the service cannot read.
+
+"$MANAGER" enroll --identity-dir "$WORK/brand_new_id" --state-dir /etc \
+    --bundle "$WORK/v1.bundle" --kdf-iters 2000 >"$WORK/con_e.out" 2>&1
+check "console: enroll refuses a state tree that belongs to another account" 4 "$?"
+has "console: and names the ownership, not the mode" "$WORK/con_e.out" "state directory belongs to another account"
+
+"$MANAGER" re-enroll --identity-dir "$WORK/brand_new_id" --state-dir /etc \
+    --bundle "$WORK/v1.bundle" --witness "$WORK/witness" --kdf-iters 2000 >"$WORK/con_r.out" 2>&1
+check "console: re-enroll refuses the same way" 4 "$?"
+has "console: with the same reason" "$WORK/con_r.out" "state directory belongs to another account"
+
+"$MANAGER" factory-reset --identity-dir "$WORK/brand_new_id" --state-dir /etc \
+    --confirm ERASE >"$WORK/con_f.out" 2>&1
+check "console: factory-reset refuses the same way" 4 "$?"
+has "console: and the factory reset is not an exception" "$WORK/con_f.out" "state directory belongs to another account"
+
+# The other side of the same rule: a state tree that does not exist yet is not a mismatch,
+# because the verb is the one that creates it, and the first boot of a device-specific preseed
+# reaches this path with nothing on disk. The suite's own uid is what the new tree belongs to.
+# The identity dir is created by the boot path on a real device, so we pre-create it here.
+rm -rf "$WORK/brand_new_id" "$WORK/brand_new_st"
+mkdir -p -m 700 "$WORK/brand_new_id"
+printf '%s\n' "$DEV" >"$WORK/brand_new_id/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" --keys 1 --seed 41 >"$WORK/bn.bundle"
+"$MANAGER" enroll --identity-dir "$WORK/brand_new_id" --state-dir "$WORK/brand_new_st" \
+    --bundle "$WORK/bn.bundle" --kdf-iters 2000 >"$WORK/con_n.out" 2>&1
+check "console: a state tree that does not exist yet is created, not refused" 0 "$?"
+if [ -d "$WORK/brand_new_st" ] && [ "$(stat -c '%u' "$WORK/brand_new_st")" = "$UID_SELF" ]; then
+    ok "console: and the new tree belongs to the account that will read it back"
+else
+    bad "console: the new tree was not owned by the caller" "$(stat -c '%u' "$WORK/brand_new_st" 2>/dev/null)"
+fi
+[ -e "$WORK/brand_new_st/state" ] && ok "console: the enrolment wrote the verifier" ||
+    bad "console: the enrolment did not write the verifier"
 
 # --- factory reset from the console ---------------------------------------
 

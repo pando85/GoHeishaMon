@@ -505,6 +505,279 @@ uptime_ms"
 }
 
 # --------------------------------------------------------------------------
+# gh_settings.sh: the live network baseline (R09)
+# --------------------------------------------------------------------------
+#
+# The finding this section exists for is that a device's first remote change had nothing to go back
+# to: the transaction recorded previous=none because the manager had never written a configuration,
+# even though the device was sitting on somebody's Wi-Fi. The baseline is that missing fact,
+# published by root for the manager to read. What is tested here is both halves of the promise: it
+# is published when the device can be described, and it is *not* published when it cannot, because
+# an adopted baseline is exactly what a restore writes.
+
+baseline_setup() { # baseline_setup NAME [LAYOUT]: gh_settings.sh with the baseline paths redirected
+    W=$WORK/$1
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    uci_layout "${2:-shipped}"
+    BASELINE_FILE=$W/baseline
+    BOOT_ID_FILE=$W/boot_id
+    # Group membership is the whole point of the publish, and the host running this suite has no
+    # gid 423 to give anybody. The stub's argument list is the assertion: `chown` appears nowhere,
+    # because this script's job is to hand one file to the manager's group, not to move a tree.
+    chgrp() {
+        printf 'chgrp %s\n' "$*" >>"$TX"
+        return "${CHGRP_RC:-0}"
+    }
+    logger() {
+        printf 'log %s\n' "$*" >>"$TX"
+    }
+}
+
+case_baseline_snapshot() {
+    t_start "settings: snapshot-network publishes the live configuration for rollback"
+    baseline_setup bl_ok
+    printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+    do_snapshot
+    t_eq "snapshot exits 0" 0 "$?"
+    if [ -f "$BASELINE_FILE" ]; then
+        t_ok "a baseline was published"
+    else
+        t_bad "no baseline was published" "$(tr '\n' '|' <"$TX")"
+    fi
+    t_eq "the record's own header" "ghm-netbase v=1" "$(sed -n '1p' "$BASELINE_FILE")"
+    t_eq "bound to this boot" "boot=cd0e1234-5678-4abc-8def-0123456789ab" "$(sed -n '2p' "$BASELINE_FILE")"
+    t_eq "with the clock the age bound is measured against" "captured_ms=1234560" \
+        "$(sed -n '3p' "$BASELINE_FILE")"
+    t_eq "and the payload the manager parses" "ghm-net v=1" "$(sed -n '4p' "$BASELINE_FILE")"
+    t_present "the protocol is what the device has" "$BASELINE_FILE" "protocol=dhcp"
+    t_present "the station's SSID is carried" "$BASELINE_FILE" "ssid=GHM-Lab"
+    t_present "with its passphrase" "$BASELINE_FILE" "psk=Station-Passphrase-2"
+    t_present "and the hostname" "$BASELINE_FILE" "hostname=ghm-orig"
+    # These are settings.Network's own keys. Anything else parses to nothing downstream, which is a
+    # rollback that does not exist, discovered only when somebody needs it.
+    t_keys_are "the baseline uses only the two records' keys" "$BASELINE_FILE" \
+        "ghm-netbase v=1
+boot
+captured_ms
+ghm-net v=1
+protocol
+ssid
+psk
+hostname"
+    t_present "published to the manager's group" "$TX" "chgrp 423"
+    t_eq "and at a mode only that group can read" "640" "$(stat -c '%a' "$BASELINE_FILE" 2>/dev/null)"
+    t_absent "the baseline is never a chown away from home" "$TX" "chown"
+    t_absent "a read-only operation writes no configuration" "$TX" "uci set"
+    t_absent "and touches nothing dangerous" "$TX" "DANGER"
+    # The report says ok either way: the effective half is true on its own, and it is the manager
+    # that decides what a missing capture means for a change.
+    t_eq "the snapshot is reported" "snapshot-network" "$(t_kv "$W/report" op)"
+    t_eq "with an ok result" "ok" "$(t_kv "$W/report" result)"
+}
+
+case_baseline_apply_consumes() {
+    t_start "settings: applying the network consumes the baseline"
+    baseline_setup bl_consume
+    printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+    net_candidate "$W/state/candidate-network" "protocol=dhcp" "hostname=ghm-new"
+    do_network candidate-network apply-network
+    t_eq "apply exits 0" 0 "$?"
+    if [ -e "$BASELINE_FILE" ]; then
+        t_bad "the baseline outlived the change it described" "$(ls -l "$BASELINE_FILE")"
+    else
+        t_ok "a changed network makes the capture false, so it is gone"
+    fi
+    t_present "the change itself still happened" "$TX" "uci set network.lan.proto=dhcp"
+}
+
+case_baseline_restore_consumes() {
+    t_start "settings: restoring the network consumes the baseline too"
+    baseline_setup bl_restore
+    printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+    printf 'ghm-net v=1\nprotocol=static\nip=192.0.2.7\nnetmask=255.255.255.0\nhostname=ghm-known\n' \
+        >"$W/state/rollback-network"
+    do_network rollback-network restore-network
+    t_eq "restore exits 0" 0 "$?"
+    [ -e "$BASELINE_FILE" ] && t_bad "a stale baseline survived a restore" ||
+        t_ok "a restore retires the capture it replaced"
+    t_present "and the rollback was written back" "$TX" "uci set network.lan.proto=static"
+}
+
+# Each refusal below is one device state, and the point of listing them is that none of them
+# produces a file. A capture that guesses becomes the configuration a restore writes, on the
+# authority of having been called a baseline.
+case_baseline_refusals() {
+    t_start "settings: a device the record cannot describe is not reported"
+    for _case in ambiguous ap-mode open-station multi-dns static-partial disabled foreign-proto; do
+        case $_case in
+            ambiguous) _layout=ambiguous ;;
+            ap-mode) _layout=ap-mode ;;
+            *) _layout=shipped ;;
+        esac
+        baseline_setup "bl_refuse_$_case" "$_layout"
+        case $_case in
+            ambiguous | ap-mode)
+                # Nothing to assert about the lan side: the station is the part that cannot be
+                # named, and the capture stops there.
+                ;;
+            open-station)
+                # An SSID whose passphrase was never written (open, or enterprise): the record has
+                # no way to say that, and inventing one would turn the restore into an encrypted
+                # network the device was never on.
+                printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+                _db=$(sed -e 's/^\(wireless\.@wifi-iface\[0\]\.encryption=\).*/\1none/' "$UCI_DB")
+                printf '%s\n' "$_db" >"$UCI_DB"
+                ;;
+            multi-dns)
+                # `uci get` answers a list option one value per line. Keeping the first would make
+                # the way back a different network than the one in use.
+                ;;
+            static-partial)
+                # A static interface with no netmask is a real configuration and an unusable
+                # record: restoring it leaves the device on a link it cannot address.
+                printf 'network.lan.proto=static\n' >>"$UCI_DB"
+                printf 'network.lan.ipaddr=192.0.2.7\n' >>"$UCI_DB"
+                ;;
+            disabled)
+                printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+                printf 'wireless.@wifi-iface[0].disabled=1\n' >>"$UCI_DB"
+                ;;
+            foreign-proto)
+                # `none` and `static` are not the same sentence about an interface, and a record
+                # that flattens them promises a restore to a configuration that never existed.
+                printf 'network.lan.proto=none\n' >>"$UCI_DB"
+                ;;
+        esac
+        if [ "$_case" = "multi-dns" ]; then
+            # A per-case `uci` is the only honest fixture here: the shared stub reads one value per
+            # key, which is what a list option does not look like.
+            uci() {
+                printf 'uci %s\n' "$*" >>"$TX"
+                if [ "$1" = "-q" ] && [ "$2" = "get" ]; then
+                    case "$3" in
+                        network.lan.dns)
+                            printf '192.0.2.53\n192.0.2.54\n'
+                            return 0
+                            ;;
+                        network.lan.proto)
+                            printf 'static\n'
+                            return 0
+                            ;;
+                        network.lan.ipaddr)
+                            printf '192.0.2.7\n'
+                            return 0
+                            ;;
+                        network.lan.netmask)
+                            printf '255.255.255.0\n'
+                            return 0
+                            ;;
+                        *) return 1 ;;
+                    esac
+                fi
+                return 0
+            }
+        fi
+        _bl=$(write_baseline)
+        if [ -n "$_bl" ]; then
+            t_bad "baseline refused for $_case" "$(printf '%s' "$_bl" | tr '\n' '|')"
+        else
+            t_ok "no baseline for $_case"
+        fi
+        if publish_baseline "$_bl"; then
+            t_bad "an empty capture was published for $_case"
+        else
+            t_ok "and nothing was published for $_case"
+        fi
+        if [ -e "$BASELINE_FILE" ]; then
+            t_bad "a baseline file exists after refusing $_case"
+        else
+            t_ok "no file left behind for $_case"
+        fi
+    done
+}
+
+case_baseline_no_boot_id() {
+    t_start "settings: a baseline needs this boot, named"
+    baseline_setup bl_boot
+    printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+    # No boot id means no way to bind the capture to the moment it was taken. The manager's
+    # provenance check would reject the file anyway, so publishing one here would only be a lie
+    # with a longer lifetime.
+    rm -f "$BOOT_ID_FILE"
+    _bl=$(write_baseline)
+    t_eq "an unreadable boot id is not a baseline" "" "$_bl"
+    BOOT_ID_FILE=$W/sys
+    _bl=$(write_baseline)
+    t_eq "nor is a directory" "" "$_bl"
+    BOOT_ID_FILE=$W/boot_id
+    printf 'cd0e1234-5678-4abc-8def-0123456789ab\n' >"$BOOT_ID_FILE"
+    _bl=$(write_baseline)
+    if [ -n "$_bl" ]; then
+        t_ok "the same content as a regular file is a boot id"
+        printf '%s\n' "$_bl" >"$W/bl_text"
+        t_present "and it is the value the record carries" "$W/bl_text" \
+            "boot=cd0e1234-5678-4abc-8def-0123456789ab"
+    else
+        t_bad "a readable boot id produced no baseline" "$(tr '\n' '|' <"$TX")"
+    fi
+    # A name in /proc that is not this boot's identifier has to be refused on shape, because the
+    # manager compares the two as text and a longer string would be a different claim.
+    printf 'not a boot id at all\n' >"$BOOT_ID_FILE"
+    _bl=$(write_baseline)
+    t_eq "an identifier with letters outside the alphabet is refused" "" "$_bl"
+}
+
+case_baseline_chgrp_fails() {
+    t_start "settings: an unpublished baseline is removed, not left lying"
+    baseline_setup bl_chgrp
+    printf 'network.lan.proto=dhcp\n' >>"$UCI_DB"
+    # 0640 root:423 is a claim about who can read a passphrase. If the group cannot be given, the
+    # claim is false; the manager's provenance check would reject the file regardless, so the
+    # honest outcome is no file at all rather than one that misrepresents its own access.
+    CHGRP_RC=1
+    if publish_baseline 'ghm-netbase v=1
+boot=cd0e1234-5678-4abc-8def-0123456789ab
+captured_ms=1234560
+ghm-net v=1
+protocol=dhcp'; then
+        t_bad "a baseline was published without its group"
+    else
+        t_ok "the publish fails when the group cannot be given"
+    fi
+    if [ -e "$BASELINE_FILE" ]; then
+        t_bad "and the file was left behind" "$(ls -l "$BASELINE_FILE")"
+    else
+        t_ok "with nothing standing where it claimed to be"
+    fi
+    # The snapshot as a whole degrades rather than fails: the effective report is still true, and
+    # it is the manager that turns an absent baseline into a refused change. CHGRP_RC is still 1,
+    # so this is the same broken group seen from the subcommand an operator actually runs.
+    : >"$TX"
+    do_snapshot
+    t_eq "a snapshot still reports" 0 "$?"
+    t_eq "with an ok result" "ok" "$(t_kv "$W/report" result)"
+    t_present "and the log says the baseline is what is missing" "$TX" "baseline not reportable"
+    if [ -e "$BASELINE_FILE" ]; then
+        t_bad "a snapshot left the refused capture standing" "$(ls -l "$BASELINE_FILE")"
+    else
+        t_ok "and the snapshot removes it too"
+    fi
+    # The other side of the same branch, so the assertion above is not just proving a stub broken:
+    # give the group and the baseline is published, and the log says so.
+    CHGRP_RC=0
+    : >"$TX"
+    do_snapshot
+    t_eq "with the group given, the snapshot succeeds" 0 "$?"
+    t_present "and reports both halves" "$TX" "reported the live interface and the baseline"
+    t_present "by publishing a baseline" "$BASELINE_FILE" "ghm-netbase v=1"
+}
+
+
+# --------------------------------------------------------------------------
 # gh_settings.sh: apply-network
 # --------------------------------------------------------------------------
 
@@ -1879,6 +2152,259 @@ case_usb_apply_missing_manager() {
 }
 
 # --------------------------------------------------------------------------
+# usb_recovery.sh: the import runs as the service account (R02)
+# --------------------------------------------------------------------------
+#
+# check 090 asserts the shape of the invocation against the staged file; these cases run it. The
+# difference matters because a shape assertion cannot see a side effect that happens first: the
+# old bug was not that the manager ran as root, it was that the stick had already been remounted
+# writable and the physical witness already recorded when it did. So each refusal below is checked
+# twice - nothing was imported, and nothing else happened either.
+
+case_usb_import_privilege() {
+    t_start "usb: the import is handed to the manager's own uid"
+    W=$WORK/usb_import
+    usb_run_setup "$W"
+    # The stand-ins are for the two programs root would otherwise run: start-stop-daemon, which is
+    # the privilege drop, and the manager it would exec. Recording the full argument vector is the
+    # point - `-c` and `-S` are what make this an import by the service account rather than by the
+    # script, and either one can go missing in an edit that looks harmless.
+    run_manager() {
+        printf 'run_manager %s\n' "$*" >>"$TX"
+        return 0
+    }
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 0
+    }
+    write_usb_witness() {
+        printf 'write_usb_witness\n' >>"$TX"
+        return 0
+    }
+    MANAGER_BIN=$W/bin/goheishamon-manager
+    SSD_BIN=$W/bin/start-stop-daemon
+    printf '#!/bin/sh\nexit 0\n' >"$MANAGER_BIN"
+    printf '#!/bin/sh\nexit 0\n' >"$SSD_BIN"
+    chmod +x "$MANAGER_BIN" "$SSD_BIN"
+
+    _intent=re-enrol
+    apply_bundle "$W/bundle.txt"
+    t_eq "a witnessed re-enrolment succeeds" 0 "$?"
+    _line=$(grep -m1 '^run_manager ' "$TX")
+    t_present "the import goes through start-stop-daemon" "$TX" \
+        "run_manager $SSD_BIN -S -c ghmmanager:ghmmanager -x $MANAGER_BIN"
+    t_present "with the subcommand the privilege checks belong to" "$TX" " -- import-bundle"
+    t_present "and the bundle it was asked to read" "$TX" "--bundle $W/bundle.txt"
+    t_present "and the witness this boot recorded" "$TX" "--witness $WITNESS_FILE"
+    t_present "and the stick to hand the credential back on" "$TX" "--export $USB_MOUNT"
+    t_eq "exactly one program was asked to run" "1" "$(grep -c '^run_manager ' "$TX")"
+    # The order is the contract: the export directory has to exist before the import can use it,
+    # and the witness has to exist before the import can read it. A witness written afterwards
+    # would make the physical gate a report about the import's result.
+    _n_export=$(grep -n '^prepare_export_dir$' "$TX" | cut -d: -f1)
+    _n_witness=$(grep -n '^write_usb_witness$' "$TX" | cut -d: -f1)
+    _n_manager=$(grep -n '^run_manager ' "$TX" | cut -d: -f1)
+    if [ -n "$_n_export" ] && [ -n "$_n_witness" ] && [ -n "$_n_manager" ] &&
+        [ "$_n_export" -lt "$_n_witness" ] && [ "$_n_witness" -lt "$_n_manager" ]; then
+        t_ok "export directory, then witness, then the import"
+    else
+        t_bad "the side effects came in the wrong order" "export=$_n_export witness=$_n_witness manager=$_n_manager"
+    fi
+
+    # A plain enrol has no credential to hand back, so it must not make the recovery medium
+    # writable. That remount is the one thing here an operator would not have guessed at.
+    : >"$TX"
+    _intent=enrol
+    apply_bundle "$W/bundle.txt"
+    t_eq "a first enrolment succeeds" 0 "$?"
+    t_absent "and a plain enrol never remounts the stick" "$TX" "prepare_export_dir"
+    t_present "it is still witnessed" "$TX" "write_usb_witness"
+
+    # A repair changes data only, so the stick stays read-only here too - which is the same
+    # statement R08 makes about the bundle: nothing in it is meant to leave the device.
+    : >"$TX"
+    _intent=repair-network
+    apply_bundle "$W/bundle.txt"
+    t_eq "a repair succeeds" 0 "$?"
+    t_absent "a repair writes nothing back to the stick" "$TX" "prepare_export_dir"
+    t_present "and it logs what the operation preserves" "$TX" "access path only"
+
+    # --- the refusals, each before any side effect --------------------------------
+    # No privilege drop available means no correct import exists. This is the case the old
+    # build-time gate covered by construction; it has to stay covered by an argument.
+    : >"$TX"
+    rm -f "$SSD_BIN"
+    _intent=re-enrol
+    apply_bundle "$W/bundle.txt"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then t_ok "a missing start-stop-daemon refuses the import"
+    else t_bad "an import ran with no way to drop privilege" "rc=$_rc"; fi
+    t_absent "and no manager was invoked" "$TX" "run_manager"
+    t_absent "no witness was recorded for a run that cannot honour it" "$TX" "write_usb_witness"
+    t_absent "and the stick was not made writable" "$TX" "prepare_export_dir"
+
+    printf '#!/bin/sh\nexit 0\n' >"$SSD_BIN"
+    chmod +x "$SSD_BIN"
+    # A read-only stick cannot carry the credential away. Refusing is the safe half of R11: an
+    # import would still be recoverable with the journal, but an operator who walks away with
+    # nothing in their hand has no way back if the new password does not suit them.
+    : >"$TX"
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 1
+    }
+    apply_bundle "$W/bundle.txt"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then t_ok "an unwritable stick refuses a re-enrolment up front"
+    else t_bad "a re-enrolment ran with nowhere to put the credential" "rc=$_rc"; fi
+    t_absent "so nothing was imported" "$TX" "run_manager"
+    t_absent "and no witness was recorded" "$TX" "write_usb_witness"
+
+    # The manager is not there: the bundle is validated and reported, never applied.
+    : >"$TX"
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 0
+    }
+    rm -f "$MANAGER_BIN"
+    apply_bundle "$W/bundle.txt"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then t_ok "no manager installed means no import"
+    else t_bad "an import was claimed without a manager" "rc=$_rc"; fi
+    t_absent "and no witness was recorded for it" "$TX" "write_usb_witness"
+
+    # The kill switch stays a switch: an image that wants this path shut can shut it, and the
+    # refusal still comes before the mount is touched.
+    : >"$TX"
+    MANAGER_BIN=$W/bin/goheishamon-manager
+    printf '#!/bin/sh\nexit 0\n' >"$MANAGER_BIN"
+    chmod +x "$MANAGER_BIN"
+    USB_ENROLL_PRIVILEGE_GATE=yes
+    apply_bundle "$W/bundle.txt"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then t_ok "USB_ENROLL_PRIVILEGE_GATE still refuses"
+    else t_bad "the kill switch no longer switches" "rc=$_rc"; fi
+    t_absent "refusing before the export directory" "$TX" "prepare_export_dir"
+    t_absent "before the witness" "$TX" "write_usb_witness"
+    t_absent "and before the manager" "$TX" "run_manager"
+    USB_ENROLL_PRIVILEGE_GATE=
+
+    # The manager's own exit status is the script's: `-S` execs rather than forks, and a partial
+    # import that reported success upward is how a locked-out device ends up looking recovered.
+    : >"$TX"
+    printf '#!/bin/sh\nexit 0\n' >"$SSD_BIN"
+    chmod +x "$SSD_BIN"
+    run_manager() {
+        printf 'run_manager %s\n' "$*" >>"$TX"
+        return 9
+    }
+    apply_bundle "$W/bundle.txt"
+    t_eq "the manager's status reaches the caller" 9 "$?"
+}
+
+# --------------------------------------------------------------------------
+# usb_recovery.sh: what the bundle pre-check refuses (R02, R08)
+# --------------------------------------------------------------------------
+#
+# These are the refusals an operator reads at the device, so they are asserted as reason text and
+# not only as a non-zero status. Each accepted case differs from the refused one beside it by one
+# key: the rule has to be about that key.
+
+case_usb_bundle_v3() {
+    t_start "usb: the bundle pre-check knows schema v3"
+    W=$WORK/usb_v3
+    usb_run_setup "$W"
+    log_msg() {
+        printf 'log_msg %s\n' "$*" >>"$TX"
+    }
+    IDENTITY_DIR=$W/identity
+    mkdir -p "$IDENTITY_DIR"
+    printf 'aabbccddeeff00112233445566778899\n' >"$IDENTITY_DIR/device-id"
+    _b=$W/bundle.txt
+    _good_device='device=aabbccddeeff00112233445566778899'
+
+    bundle_case() { # bundle_case DESC EXPECT_RC HEADER LINES...
+        # `_bc_` and not `_desc`/`_want`/`_rc`: check_bundle uses the same short names as its own
+        # globals (`_want` is the device's id), and a sourced script shares this shell's variables.
+        _bc_desc=$1
+        _bc_want=$2
+        _bc_hdr=$3
+        shift 3
+        printf '%s\n' "$_bc_hdr" >"$_b"
+        for _l in "$@"; do
+            printf '%s\n' "$_l" >>"$_b"
+        done
+        : >"$TX"
+        check_bundle "$_b"
+        _bc_rc=$?
+        if [ "$_bc_rc" = "$_bc_want" ]; then
+            t_ok "$_bc_desc"
+        else
+            t_bad "$_bc_desc" "rc=$_bc_rc want=$_bc_want: $(tr '\n' '|' <"$TX")"
+        fi
+    }
+
+    bundle_case "a v3 enrolment with static provisioning is accepted" 0 'ghm-bundle v=3' \
+        "$_good_device" 'intent=enrol' 'admin_password=CorrectHorseBatteryStaple1' \
+        'ssh_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm key' \
+        'network_ssid=LabNet' 'network_psk=Passw0rd-for-the-lab-network' \
+        'ip=192.0.2.10' 'netmask=255.255.255.0' 'gateway=192.0.2.1' 'dns=192.0.2.53'
+    bundle_case "a v3 repair is accepted with no credential in it" 0 'ghm-bundle v=3' \
+        "$_good_device" 'intent=repair-network' 'network_ssid=OtherNet' \
+        'network_psk=Passw0rd-for-the-other-network'
+    bundle_case "and one that only changes the address" 0 'ghm-bundle v=3' \
+        "$_good_device" 'intent=repair-network' 'ip=192.0.2.44' 'netmask=255.255.255.0'
+    bundle_case "a v2 re-enrolment still works" 0 'ghm-bundle v=2' "$_good_device" \
+        'intent=re-enrol' 'confirm_wipe=yes' 'admin_password=CorrectHorseBatteryStaple1'
+    bundle_case "a v3 re-enrolment too" 0 'ghm-bundle v=3' "$_good_device" \
+        'intent=re-enrol' 'confirm_wipe=yes' 'admin_password=CorrectHorseBatteryStaple1'
+
+    # R08's whole claim is that a repair is not an owner change. A bundle that says one and does
+    # the other is refused here, before the manager ever sees it, so the claim does not depend on
+    # the manager remembering to check.
+    bundle_case "a repair that carries a password is refused" 1 'ghm-bundle v=3' \
+        "$_good_device" 'intent=repair-network' 'admin_password=CorrectHorseBatteryStaple1' \
+        'network_ssid=OtherNet'
+    t_present "named as a credential in a repair" "$TX" "repair-network must not carry a credential"
+    bundle_case "and one that carries an SSH key" 1 'ghm-bundle v=3' "$_good_device" \
+        'intent=repair-network' \
+        'ssh_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm key' \
+        'network_ssid=OtherNet'
+    bundle_case "and one that changes nothing at all" 1 'ghm-bundle v=3' "$_good_device" \
+        'intent=repair-network' 'hostname=ghm-lab'
+    t_present "named as doing nothing" "$TX" "changes nothing"
+    # An older file cannot mean a newer intent: intent=repair-network did not exist in v1 or v2,
+    # so accepting it there would be reading a bundle by a schema it does not have.
+    bundle_case "a v2 file cannot claim a repair" 1 'ghm-bundle v=2' "$_good_device" \
+        'intent=repair-network' 'network_ssid=OtherNet'
+    t_present "and says which schema it needs" "$TX" "needs schema v3"
+    # The device binding is what distinguishes this stick from any stick. A repair changes the
+    # access path on the strength of being plugged in, so it needs it as much as a wipe does.
+    bundle_case "a repair must name a device" 1 'ghm-bundle v=3' 'intent=repair-network' \
+        'network_ssid=OtherNet'
+    t_present "and says so" "$TX" "must name the device"
+    bundle_case "a repair for another device is refused outright" 2 'ghm-bundle v=3' \
+        'device=ffffffffffffffffffffffffffffffff' 'intent=repair-network' 'network_ssid=OtherNet'
+    t_present "as belonging to another device" "$TX" "written for another device"
+    bundle_case "a v1 file still cannot re-enrol" 1 'ghm-bundle v=1' "$_good_device" \
+        'intent=re-enrol' 'confirm_wipe=yes' 'admin_password=CorrectHorseBatteryStaple1'
+    t_present "because v1 cannot say what it destroys" "$TX" "re-enrol needs schema v2 or v3"
+    bundle_case "confirm_wipe=no is not a confirmation" 1 'ghm-bundle v=3' "$_good_device" \
+        'intent=re-enrol' 'confirm_wipe=no' 'admin_password=CorrectHorseBatteryStaple1'
+    bundle_case "an invented intent is refused by name" 1 'ghm-bundle v=3' "$_good_device" \
+        'intent=takeover' 'admin_password=CorrectHorseBatteryStaple1'
+    t_present "with the list of real ones" "$TX" "intent must be enrol, re-enrol or repair-network"
+    # The field list here has to agree with src/bundle.zig, and `dhcp=` is exactly what somebody
+    # hand-editing a bundle reaches for.
+    bundle_case "an unknown key is still a hard refusal" 1 'ghm-bundle v=3' "$_good_device" \
+        'intent=enrol' 'admin_password=CorrectHorseBatteryStaple1' 'dhcp=yes'
+    t_present "naming the key" "$TX" "dhcp"
+    bundle_case "and a v4 header is not read as a v3 one" 1 'ghm-bundle v=4' "$_good_device" \
+        'intent=enrol' 'admin_password=CorrectHorseBatteryStaple1'
+}
+
+
+# --------------------------------------------------------------------------
 # usb_recovery.sh: power sequencing, the bound, and what a run may claim
 # --------------------------------------------------------------------------
 
@@ -2111,6 +2637,11 @@ usb_run_setup() {
         fi
         case "$_all" in
             *remount*)
+                # A stick that will not take rw: the table keeps the options it already had,
+                # because a kernel that refuses the remount changes nothing about the mount.
+                if [ -n "${REMOUNT_RC:-}" ]; then
+                    return "$REMOUNT_RC"
+                fi
                 fake_mount_remove "$_mp"
                 fake_mount_add "$_dev" "$_mp" vfat "$_opts"
                 return 0
@@ -2245,50 +2776,133 @@ case_usb_settings_not_applied() {
 case_usb_bundle_applied() {
     t_start "usb: exit 0 means an actually imported bundle, not a validated one"
     usb_run_setup "$WORK/usb_enrol"
-    # Exercise the legacy dispatch only with a stub importer. The image's actual
-    # refusal is covered separately below and by factory/checks/090-boot-wiring.sh.
-    USB_ENROLL_PRIVILEGE_GATE=
+    # R02 closed the gap this case used to stub around: the import is a real manager subcommand now,
+    # so the stand-ins here are the two programs the path needs - start-stop-daemon (the privilege
+    # drop, which is the whole point) and the manager it execs. Both record their arguments instead
+    # of doing anything, because what is asserted is the command line a root script is willing to
+    # run: an import that reaches the manager without the drop is the failure this finding is about,
+    # and it looks like a success.
     stick_present
-    MANAGER_BIN=$W/bin/manager
-    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "enroll: ok"' \
-        >"$W/bin/manager"
-    chmod 755 "$W/bin/manager"
     GHM_TX=$W/uci
     export GHM_TX
-    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'intent=enrol' "device=$DEV_ID" \
+    MANAGER_BIN=$W/bin/goheishamon-manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "import-bundle: ok"' \
+        >"$MANAGER_BIN"
+    SSD_BIN=$W/bin/start-stop-daemon
+    printf '%s\n' '#!/bin/sh' 'printf "ssd %s\n" "$*" >>"$GHM_TX"' \
+        '_bin=' 'while [ "$#" -gt 0 ]; do' \
+        '    case "$1" in' \
+        '        -x) _bin=$2; shift 2 ;;' \
+        '        --) shift; break ;;' \
+        '        *) shift ;;' \
+        '    esac' \
+        'done' '[ -x "$_bin" ] || exit 127' '"$_bin" "$@"' >"$SSD_BIN"
+    chmod 755 "$MANAGER_BIN" "$SSD_BIN"
+    stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=enrol' "device=$DEV_ID" \
         'hostname=ghm-test' \
         'ssh_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm ghm@laptop'
     ( main )
     _rc=$?
     t_eq "a bundle the manager accepted is success" 0 "$_rc"
-    t_present "the manager was asked to import it" "$TX" "manager enroll --bundle"
+    t_present "the manager was asked to import it" "$TX" "manager import-bundle --bundle"
+    t_present "and only behind the drop to the service account" "$TX" \
+        "ssd -S -c ghmmanager:ghmmanager -x $MANAGER_BIN"
     t_present "the log names the file it imported" "$TX" "Bundle imported from ghm-bundle.txt"
     t_present "and says the device changed" "$TX" "a provisioning bundle was imported"
     _n=$(grep -c '^mount -o remount' "$TX")
     t_eq "an enrol bundle never needs a writable stick" 0 "$_n"
     t_present "cleanup unmounted the stick" "$TX" "umount "
+    # The witness is what makes the operation physical, so an import that ran without one would be
+    # a network-reachable reconfiguration. Its absence here is the bug; its presence is asserted as
+    # a file, written before the manager ran.
+    t_exists "the run recorded that somebody was standing here" "$W/witness"
+    _wline=$(sed -n '1p' "$W/witness")
+    t_eq "in the format the manager parses" "ghm-witness v=1" "$_wline"
 }
 
 case_usb_bundle_import_gated() {
-    t_start "usb: the factory gate refuses before dispatching to an installed importer"
+    t_start "usb: an image that shuts the path shuts it before any side effect"
     usb_run_setup "$WORK/usb_enrol_gated"
     stick_present
     MANAGER_BIN=$W/bin/manager
     printf '%s\n' '#!/bin/sh' 'printf "manager invoked\n" >>"$GHM_TX"' >"$MANAGER_BIN"
     chmod 755 "$MANAGER_BIN"
+    SSD_BIN=$W/bin/start-stop-daemon
+    printf '%s\n' '#!/bin/sh' 'printf "ssd invoked\n" >>"$GHM_TX"' >"$SSD_BIN"
+    chmod 755 "$SSD_BIN"
     GHM_TX=$TX
     export GHM_TX
-    stick_put ghm-bundle.txt 'ghm-bundle v=2' 'intent=re-enrol' 'confirm_wipe=yes' \
+    stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=re-enrol' 'confirm_wipe=yes' \
         "device=$DEV_ID" "admin_password=$DEV_PW"
+    # The switch is off by default now, so a run that gets this far imports. The case is about the
+    # switch itself: an image (or a qualification run) that wants the destructive path closed sets
+    # it and gets the old refusal, with the stick left exactly as it was found.
+    USB_ENROLL_PRIVILEGE_GATE=yes
     ( main )
     _rc=$?
     t_eq "the run signals a refused import" 6 "$_rc"
     t_present "the gate explains the refusal" "$TX" "disabled in this build"
     t_absent "no success is reported" "$TX" "completed"
     t_absent "the importer was never called" "$TX" "manager invoked"
+    t_absent "nor was the privilege drop" "$TX" "ssd invoked"
     t_absent "the stick was never remounted writable" "$TX" "mount -o remount"
     t_not_exists "no witness was emitted" "$W/witness"
     t_present "cleanup unmounted the stick" "$TX" "umount "
+}
+
+case_usb_bundle_no_drop() {
+    t_start "usb: with no way to drop privilege, a re-enrolment does not run as root"
+    usb_run_setup "$WORK/usb_enrol_nodrop"
+    stick_present
+    MANAGER_BIN=$W/bin/manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager invoked\n" >>"$GHM_TX"' 'echo "import-bundle: ok"' \
+        >"$MANAGER_BIN"
+    chmod 755 "$MANAGER_BIN"
+    # The image's own start-stop-daemon is not on a build host, which is precisely the situation the
+    # refusal exists for: importing here would write the new owner's records as uid 0 into a tree the
+    # service cannot read, and hand the operator a password the device ignores.
+    SSD_BIN=$W/bin/no-start-stop-daemon
+    GHM_TX=$TX
+    export GHM_TX
+    stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    ( main )
+    _rc=$?
+    t_eq "the run fails rather than importing as root" 6 "$_rc"
+    t_present "and says why, in terms of the account" "$TX" "cannot run as the manager account"
+    t_absent "the manager was never invoked" "$TX" "manager invoked"
+    t_absent "so the stick was never made writable" "$TX" "mount -o remount"
+    t_not_exists "and no physical witness was recorded for a run that refused" "$W/witness"
+    t_absent "no success is claimed" "$TX" "completed"
+    t_present "cleanup unmounted the stick" "$TX" "umount "
+}
+
+case_usb_bundle_read_only() {
+    t_start "usb: a stick that cannot take the credential cannot take the owner either"
+    usb_run_setup "$WORK/usb_enrol_ro"
+    stick_present
+    MANAGER_BIN=$W/bin/manager
+    printf '%s\n' '#!/bin/sh' 'printf "manager invoked\n" >>"$GHM_TX"' 'echo "import-bundle: ok"' \
+        >"$MANAGER_BIN"
+    chmod 755 "$MANAGER_BIN"
+    SSD_BIN=$W/bin/start-stop-daemon
+    printf '%s\n' '#!/bin/sh' 'printf "ssd invoked\n" >>"$GHM_TX"' >"$SSD_BIN"
+    chmod 755 "$SSD_BIN"
+    GHM_TX=$TX
+    export GHM_TX
+    # The fake kernel refuses the remount only, which is what a write-protected stick or a vfat
+    # driver without rw support does on the device. Refusing the first mount instead would test
+    # the mount path and never reach the rule here.
+    REMOUNT_RC=1
+    stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    ( main )
+    _rc=$?
+    t_eq "a re-enrolment with nowhere to hand the credential over is refused" 6 "$_rc"
+    t_present "naming the handover as the reason" "$TX" "could not be handed over"
+    t_absent "nothing was imported" "$TX" "manager invoked"
+    t_absent "the privilege drop was never reached" "$TX" "ssd invoked"
+    t_not_exists "no witness for a run that did not happen" "$W/witness"
 }
 
 # --------------------------------------------------------------------------
@@ -2724,15 +3338,30 @@ usb_apply_setup() {
     : >"$W/log"
     # The only program the mount path runs. An executable file, because apply_bundle
     # checks it is one.
-    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' 'echo "enroll: ok keys=0"' \
-        >"$W/bin/manager"
+    printf '%s\n' '#!/bin/sh' 'printf "manager %s\n" "$*" >>"$GHM_TX"' \
+        'echo "import-bundle: ok keys=0"' >"$W/bin/manager"
     chmod 755 "$W/bin/manager"
+    # The privilege drop, modelled rather than stubbed flat. busybox start-stop-daemon with -S
+    # replaces itself with the `-x BIN` program running the arguments after `--`, and both halves of
+    # that are what the import depends on: an exec, so the manager's status is the run's status, and
+    # a drop, so the write belongs to the service. Reproducing it with an argument loop is what lets
+    # this case prove the manager ran *behind* the drop rather than take the script's word for it.
+    SSD_BIN=$W/bin/start-stop-daemon
+    printf '%s\n' '#!/bin/sh' 'printf "ssd %s\n" "$*" >>"$GHM_TX"' \
+        '_bin=' 'while [ "$#" -gt 0 ]; do' \
+        '    case "$1" in' \
+        '        -x) _bin=$2; shift 2 ;;' \
+        '        --) shift; break ;;' \
+        '        *) shift ;;' \
+        '    esac' \
+        'done' '[ -x "$_bin" ] || exit 127' '"$_bin" "$@"' >"$SSD_BIN"
+    chmod 755 "$SSD_BIN"
     GHM_TX=$W/uci
     export GHM_TX
 }
 
 case_usb_apply() {
-    t_start "usb: the import step is the manager's re-enroll, not a shell on the stick"
+    t_start "usb: the import step runs as the manager account, not as a shell on the stick"
     usb_apply_setup "$WORK/usb_apply"
     # Nothing on the stick is ever executed: the only program this runs is the manager.
     printf '%s\n' 'echo pwned > /tmp/ghm-test-should-not-exist' >"$W/usb/setup.sh"
@@ -2746,7 +3375,9 @@ case_usb_apply() {
     }
     apply_bundle "$W/bundle"
     t_eq "the import succeeds" 0 "$?"
-    t_present "the manager is asked to re-enroll" "$W/uci" "manager re-enroll --bundle"
+    t_present "it went through the privilege drop" "$W/uci" \
+        "ssd -S -c ghmmanager:ghmmanager -x $W/bin/manager"
+    t_present "and the manager was asked to import the bundle" "$W/uci" "manager import-bundle --bundle"
     t_present "with the witness it wrote" "$W/uci" "--witness"
     t_present "and the export directory" "$W/uci" "--export $W/usb"
     t_present "the export was prepared before anything was destroyed" "$W/uci" \
@@ -2772,7 +3403,8 @@ case_usb_apply() {
     apply_bundle "$W/bundle"
     t_eq "a stick that cannot be written to stops the re-enrolment" 1 "$?"
     t_absent "and the manager is never asked to destroy anything" "$W/uci" \
-        "manager re-enroll"
+        "manager import-bundle"
+    t_absent "nor was the privilege drop" "$W/uci" 'ssd -S'
     t_not_exists "and no witness was left behind" "$W/witness"
 
     # A manager that fails must not be reported as success: a pipeline into a reader
@@ -2788,6 +3420,9 @@ case_usb_apply() {
     apply_bundle "$W/bundle"
     t_eq "the manager's refusal is this script's refusal" 5 "$?"
     t_present "and it is logged with its reason" "$W/log" "refused (weak-password)"
+    # The status arrives through the drop rather than from it: -S execs, so a manager that refused
+    # is a run that refused. A fork here would report success for a partial import.
+    t_present "and it reached the manager through the drop" "$W/uci" 'ssd -S -c ghmmanager'
 
     # The non-destructive path needs no writable stick and no export.
     usb_apply_setup "$WORK/usb_enrol"
@@ -2799,8 +3434,25 @@ case_usb_apply() {
     }
     apply_bundle "$W/bundle"
     t_eq "enrol on a read-only stick still works" 0 "$?"
-    t_present "the manager is asked to enrol" "$W/uci" "manager enroll --bundle"
+    t_present "the manager is asked to import it" "$W/uci" "manager import-bundle --bundle"
     t_absent "and the stick was never remounted" "$W/uci" "DANGER remount"
+
+    # No drop, no import. This is the case USB_ENROLL_PRIVILEGE_GATE used to cover by refusing
+    # everything; it now covers exactly the situation the gate was for, and names the account.
+    usb_apply_setup "$WORK/usb_nodrop"
+    rm -f "$W/bin/start-stop-daemon"
+    bundle_write "$W/bundle" 'ghm-bundle v=3' 'intent=re-enrol' 'confirm_wipe=yes' \
+        "device=$DEV_ID" "admin_password=$DEV_PW"
+    check_bundle "$W/bundle" >/dev/null 2>&1
+    prepare_export_dir() {
+        printf 'prepare_export_dir\n' >>"$TX"
+        return 0
+    }
+    apply_bundle "$W/bundle"
+    t_eq "an import with no way to drop privilege is refused" 1 "$?"
+    t_absent "the manager was never run by this user" "$W/uci" "manager import-bundle"
+    t_absent "the stick was not made writable for it" "$W/uci" "prepare_export_dir"
+    t_not_exists "and no witness was recorded for a run that refused" "$W/witness"
 }
 
 # --------------------------------------------------------------------------
@@ -4028,6 +4680,8 @@ run_case case_usb_import_cannot_happen
 run_case case_usb_settings_not_applied
 run_case case_usb_bundle_applied
 run_case case_usb_bundle_import_gated
+run_case case_usb_bundle_no_drop
+run_case case_usb_bundle_read_only
 run_case case_usb_foreign_mount
 run_case case_usb_adopt_leftover
 run_case case_usb_unhardened_mount
@@ -4052,6 +4706,14 @@ run_case case_dropbear_refuses_without_keys
 run_case case_dropbear_refuses_symlink
 run_case case_dropbear_refuses_loose_mode
 run_case case_dropbear_refuses_foreign_owner
+run_case case_baseline_snapshot
+run_case case_baseline_apply_consumes
+run_case case_baseline_restore_consumes
+run_case case_baseline_refusals
+run_case case_baseline_no_boot_id
+run_case case_baseline_chgrp_fails
+run_case case_usb_import_privilege
+run_case case_usb_bundle_v3
 run_case case_dropbear_refuses_bad_content
 run_case case_dropbear_bounds
 run_case case_dropbear_bounds_match_the_build
