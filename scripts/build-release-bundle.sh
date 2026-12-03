@@ -729,16 +729,30 @@ chmod 644 "$manifest_file.sig.REQUIRED"
 # Inventory the intended repository build profile. The bundle tool can validate
 # a supplied executable's ABI but cannot confirm the source or dependencies it
 # was built with; only the workflow or equivalent build evidence can do that.
-sbom_components=$(python3 - "$component" "$version" "$zig_version" <<'PYEOF'
+sbom_components=$(python3 - "$component" "$version" "$zig_version" "$MBEDTLS_VERSION" "$COREMQTT_VERSION" <<'PYEOF'
 import json
 import sys
 
-component, version, zig_version = sys.argv[1:4]
+component, version, zig_version, mbedtls_ver, coremqtt_ver = sys.argv[1:6]
 
 # The application component is the Zig daemon. Its dependencies are the pinned Zig
-# toolchain, coreMQTT 2.1.1, Mbed TLS 3.6.2, and musl libc (linked statically via
-# -Dtarget=mips-linux-musleabi). The manager component is also Zig-built, with the same
-# toolchain and libc.
+# toolchain, coreMQTT and Mbed TLS (versions from factory/factory.env, the single
+# source of truth), and musl libc (linked statically via -Dtarget=mips-linux-musleabi).
+# The manager component is also Zig-built and links the same Mbed TLS pin.
+mbedtls_dep = {
+    'type': 'library',
+    'name': 'Mbed TLS',
+    'version': mbedtls_ver,
+    'description': 'TLS library, pinned by digest in factory/factory.env',
+    'purl': 'pkg:generic/mbed-tls/mbedtls@' + mbedtls_ver,
+}
+musl_dep = {
+    'type': 'library',
+    'name': 'musl',
+    'version': 'target-libc',
+    'description': 'musl libc, linked statically via mips-linux-musleabi target',
+    'purl': 'pkg:generic/musl-libc/musl@target-libc',
+}
 if component == 'app':
     name = 'goheishamon-zig'
     description = 'Zig daemon for the HeatHeishaMon heat pump controller'
@@ -746,37 +760,17 @@ if component == 'app':
         {
             'type': 'library',
             'name': 'coreMQTT',
-            'version': '2.1.1',
-            'description': 'MQTT client library, pinned by digest in the workflow',
-            'purl': 'pkg:generic/freertos/coreMQTT@2.1.1',
+            'version': coremqtt_ver,
+            'description': 'MQTT client library, pinned by digest in factory/factory.env',
+            'purl': 'pkg:generic/freertos/coreMQTT@' + coremqtt_ver,
         },
-        {
-            'type': 'library',
-            'name': 'Mbed TLS',
-            'version': '3.6.2',
-            'description': 'TLS library, pinned by digest in the workflow',
-            'purl': 'pkg:generic/mbed-tls/mbedtls@3.6.2',
-        },
-        {
-            'type': 'library',
-            'name': 'musl',
-            'version': 'target-libc',
-            'description': 'musl libc, linked statically via mips-linux-musleabi target',
-            'purl': 'pkg:generic/musl-libc/musl@target-libc',
-        },
+        mbedtls_dep,
+        musl_dep,
     ]
 else:
     name = 'goheishamon-%s' % component
     description = 'Zig-built %s for the HeatHeishaMon heat pump controller' % component
-    dependencies = [
-        {
-            'type': 'library',
-            'name': 'musl',
-            'version': 'target-libc',
-            'description': 'musl libc, linked statically via mips-linux-musleabi target',
-            'purl': 'pkg:generic/musl-libc/musl@target-libc',
-        },
-    ]
+    dependencies = ([mbedtls_dep] if component == 'manager' else []) + [musl_dep]
 
 components = [
     {

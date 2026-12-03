@@ -88,7 +88,6 @@ identity read back from the device binary, and the asset map for the upload step
     --channel stable \
     --notes "serial loop fix" \
     --upx \
-    --mbedtls-dir /tmp/opencode/mbedtls-3.6.2 \
     --output /tmp/m4-bundle
 ```
 
@@ -236,7 +235,7 @@ EOF
 ## Tooling prerequisites
 
 - `zig` 0.16.0 (the version pinned by `.github/workflows/zig.yml`)
-- Mbed TLS 3.6.2 source + the mips tree, built with
+- Mbed TLS source (version pinned in `factory/factory.env`) + the mips tree, built with
   `manager/scripts/build_mbedtls.sh mips`
 - `python3` with the `cryptography` package (signing / verification)
 - `shellcheck` 0.11+ for CI lint of these scripts
