@@ -49,6 +49,31 @@ run_native socket-probe
 printf "native: kernel credentials + exe inode + start ticks + advancing progress accepted\n"
 run_native socket-missing-supervisor
 printf "native: missing supervisor continuity refused\n"
+# ---------------------------------------------------------------------------
+# The candidate a release device actually runs.
+#
+# A bundle built with `--upx` puts a self-extracting stub in front of the collector, so the process
+# probation has to accept is one whose on-disk bytes are not the code that executes. Nothing in the
+# sampler may notice the difference: the executable is still one inode, the start ticks still belong
+# to this pid, and the counters still advance. Packing this build's own probe is what makes the claim
+# about a real self-extracting binary instead of about a copy of some bytes, and the refusal cases
+# have to stay refusals: a packed collector that loses its supervisor continuity is still unsupervised.
+# ---------------------------------------------------------------------------
+upx_bin=$(command -v upx) ||
+    { echo "upx is required: a release collector is packed, and probation is what judges it" >&2; exit 1; }
+cp "$probe" "$work/probe-packed"
+chmod 700 "$work/probe-packed"
+"$upx_bin" -q "$work/probe-packed" >/dev/null ||
+    { echo "upx could not pack the probe" >&2; exit 1; }
+[ "$(stat -c '%s' "$work/probe-packed")" != "$(stat -c '%s' "$probe")" ] ||
+    { echo "upx left the probe unchanged, so nothing was packed" >&2; exit 1; }
+mkdir -p "$work/packed" "$work/packed/ota"
+chmod 0750 "$work/packed/ota"
+"$work/probe-packed" "$work/packed" socket-probe
+printf "packed: kernel credentials + exe inode + start ticks + advancing progress accepted\n"
+"$work/probe-packed" "$work/packed" socket-missing-supervisor
+printf "packed: missing supervisor continuity still refused\n"
+rm -f "$work/probe-packed"
 if [ -n "$mips" ]; then
     # fstat64 identity ABI on MIPS big-endian (no /proc/exe dependency).
     expect_rc 0 "$qemu" "$mips" samefile "$mips" "$mips"
