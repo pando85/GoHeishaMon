@@ -751,10 +751,10 @@ fn cmdServe(a: Args) u8 {
     } else if (std.mem.eql(u8, recovered, "handout-outstanding")) {
         printLine("serve: enrollment complete, recovery handout outstanding\n");
     } else {
-        // `undetermined`: the journal exists and cannot be acted on. Importing over it would
-        // stack one unresolved transaction on another, so the boot says so and the next import
-        // refuses with the same word rather than guessing at a credential.
-        printLine("serve: an enrollment journal could not be resolved; no new enrollment until it is\n");
+        // Unresolved owner (undetermined / locked / provisioning outstanding): do not
+        // serve management on a tree whose ownership or reachability is not settled.
+        printLine("serve: enrollment recovery incomplete; refusing to serve until resolved\n");
+        return app.Exit.recovery;
     }
 
     // Boot-time reconciliation, before anything is served: a candidate that was
@@ -917,7 +917,7 @@ fn cmdImportBundle(a: Args) u8 {
         printLine("import-bundle: cannot read bundle\n");
         return app.Exit.bundle;
     };
-    const physical = a.witness.len > 0 and recovery.physicalWitnessOk(a.witness, sys.monotonicMs());
+    const physical = a.witness.len > 0 and recovery.physicalWitnessFor(a.witness, sys.monotonicMs(), a.state_dir);
     const res = rt.importBundle(text, .{
         .iters = a.kdf_iters,
         // `--confirm-replace` is deliberately not honoured here. It means "a person typed this
@@ -925,7 +925,7 @@ fn cmdImportBundle(a: Args) u8 {
         // script set it would turn the witness requirement into a flag.
         .replace = false,
         .physical = physical,
-        .export_dir = a.export_dir,
+        .export_dir = recovery.exportDirFor(a.export_dir, a.state_dir),
     });
     ct.zeroBytes(&buf);
     switch (res) {
@@ -979,12 +979,12 @@ fn cmdEnroll(a: Args) u8 {
     // A bundle may replace a live owner only when the button was held for this boot
     // (intent=re-enrol) or when the operator typed --confirm-replace on the console. Neither is
     // reachable over the network.
-    const physical = a.witness.len > 0 and recovery.physicalWitnessOk(a.witness, sys.monotonicMs());
+    const physical = a.witness.len > 0 and recovery.physicalWitnessFor(a.witness, sys.monotonicMs(), a.state_dir);
     const res = rt.importBundle(text, .{
         .iters = a.kdf_iters,
         .replace = a.confirm_replace,
         .physical = physical,
-        .export_dir = a.export_dir,
+        .export_dir = recovery.exportDirFor(a.export_dir, a.state_dir),
     });
     // Plaintext is wiped by the importer; report only non-secret counts.
     ct.zeroBytes(&buf);
@@ -1033,7 +1033,7 @@ fn cmdReEnroll(a: Args) u8 {
     }
     if (refuseOwnershipMismatch("re-enroll", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
-    if (!recovery.physicalWitnessOk(a.witness, sys.monotonicMs())) {
+    if (!recovery.physicalWitnessFor(a.witness, sys.monotonicMs(), a.state_dir)) {
         printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds, or run this from usb_recovery.sh with the bundle in the slot)\n");
         return app.Exit.recovery;
     }
@@ -1044,7 +1044,7 @@ fn cmdReEnroll(a: Args) u8 {
     };
     // The handout lands next to the bundle: the same media the operator is holding, which is
     // the only place the recovery credential ever exists outside the state file.
-    const dir = if (a.export_dir.len > 0) a.export_dir else dirname(a.bundle);
+    const dir = recovery.exportDirFor(if (a.export_dir.len > 0) a.export_dir else dirname(a.bundle), a.state_dir);
     const res = rt.importBundle(text, .{
         .iters = a.kdf_iters,
         .replace = false,
@@ -1097,6 +1097,11 @@ fn cmdFactoryReset(a: Args) u8 {
     }
     if (refuseOwnershipMismatch("factory-reset", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
+    const lock_fd = sys.enrollTryLock(a.state_dir) orelse {
+        printLine("factory-reset: refused (enrollment-locked)\n");
+        return app.Exit.config;
+    };
+    defer sys.enrollUnlock(lock_fd);
     switch (rt.factoryReset(true)) {
         .ok => {
             printLine("factory-reset: ok, the device is waiting for enrolment\n");

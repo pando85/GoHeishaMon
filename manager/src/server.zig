@@ -126,7 +126,11 @@ pub const Server = struct {
         const now = sys.monotonicMs();
         var e = self.rt.engine();
         if (e.hasOpen() and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
-            _ = self.rt.reconcile(now);
+            // Do not reconcile while a local enrollment owns the state tree.
+            if (sys.enrollTryLock(self.rt.cfg.state_dir)) |fd| {
+                defer sys.enrollUnlock(fd);
+                _ = self.rt.reconcile(now);
+            }
         }
         self.rt.tickUpdate(now);
     }
@@ -284,10 +288,19 @@ pub const Server = struct {
             body_len += @intCast(r);
         }
 
-        // One bounded state read per request, so a credential replaced on the
-        // device console is live immediately instead of after a restart.
-        self.rt.refresh();
-        const response = api.handle(&self.scratch, self.rt, self.head[0..head_len], self.body[0..body_len], sys.monotonicMs(), local_ip);
+        // Serialize with local enrollment: a CLI import/recovery holds the same lock,
+        // so the API never reads a half-written credential or races a ownership change.
+        const lock_fd = sys.enrollTryLock(self.rt.cfg.state_dir);
+        if (lock_fd == null) {
+            self.send(&ssl, api.busy(&self.scratch));
+            _ = c.mbedtls_ssl_close_notify(&ssl);
+            return;
+        }
+        defer sys.enrollUnlock(lock_fd.?);
+        const response = if (self.rt.refresh())
+            api.handle(&self.scratch, self.rt, self.head[0..head_len], self.body[0..body_len], sys.monotonicMs(), local_ip)
+        else
+            api.busy(&self.scratch);
         self.send(&ssl, response);
         _ = c.mbedtls_ssl_close_notify(&ssl);
     }

@@ -527,6 +527,36 @@ and the radio's is the board's (§6.4). What the 527 checks cover, in sections 8
   to happen **before** destruction, the handout's contents and mode, the generation
   bump, and that after a reset both old passwords are refused (`503 not-enrolled`).
 
+### 10.1.1 Enrollment durability (R11)
+
+The import is one journaled transaction under an exclusive `flock` on
+`.enroll.lock`, shared by `import-bundle`, console `re-enroll`, startup recovery,
+factory reset and the HTTPS request path. The journal records `had_state` /
+`had_keys` and the staged provisioning flags **before** the first durable write,
+so a power loss at `begun` can only clean precopy state — it never restores over
+or deletes a live credential. Pre-images and every journal transition use checked
+atomic writes (`fsync` of file and directory); a failed transition halts the
+transaction and leaves the evidence for the next boot rather than advancing.
+
+Provisioning payloads (`provision-network`, `provision-mqtt`) are staged before
+activation and promoted to `known-*` only after the helper acknowledges the apply.
+An interrupted activation replays those fixed inputs forward; an incomplete apply
+returns nonzero and keeps the journal. The journal is removed durably **before**
+its pre-images, so an orphaned pre-image can never be mistaken for a live rollback.
+
+On a deployed tree (`/etc/gh/manager`, including a symlink alias) live ownership
+transfer is refused before any write (`factory-reset-required`): the manager
+cannot revoke root-owned SSH trust (R04), and the owner-approved factory reset is
+the separate operation that does. A deployed witness must be the fixed
+root-published file (`/tmp/gh-recovery-witness`, regular, single-link, root:root
+0644, this boot, recent); a handout is written only to the verified USB mount
+(`/mnt/gh-recovery`). Scratch fixtures keep parameterized paths so the suites can
+exercise the gate without root.
+
+Still open (hardware/owner-reserved): real JFFS2 power-cut interruption at each
+journal boundary, measured overlay capacity refusal, and the physical USB gesture
+end-to-end. The software invariants above are tested; the flash endurance is not.
+
 ### 10.2 The shell contracts, and the image they are checked against
 
 The three root scripts (`gh_settings.sh`, `gh_recovery_ap.sh`, `gh_factory_reset.sh`), the

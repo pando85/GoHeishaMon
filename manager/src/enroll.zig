@@ -137,6 +137,8 @@ pub const Journal = struct {
     /// step recovery cannot complete by itself (it needs the operator's media), so it is
     /// recorded instead of guessed, and the import that follows can retry it.
     handout_pending: bool = false,
+    provision_network: bool = false,
+    provision_mqtt: bool = false,
     /// Boot identifier of the boot that wrote this, for the log.
     boot: [app.max_boot_id_bytes]u8 = [_]u8{0} ** app.max_boot_id_bytes,
     boot_len: usize = 0,
@@ -206,6 +208,8 @@ pub fn format(j: *const Journal, dst: []u8) Error![]const u8 {
     try w.line("had_state={s}", .{if (j.had_state) "1" else "0"});
     try w.line("had_keys={s}", .{if (j.had_keys) "1" else "0"});
     try w.line("handout={s}", .{if (j.handout_pending) "pending" else "none"});
+    try w.line("provision_network={d}", .{@intFromBool(j.provision_network)});
+    try w.line("provision_mqtt={d}", .{@intFromBool(j.provision_mqtt)});
     if (j.boot_len > 0) try w.line("boot={s}", .{j.bootText()});
     if (j.device_len > 0) try w.line("device={s}", .{j.deviceText()});
     try w.line("writes={d}", .{j.writes});
@@ -252,6 +256,10 @@ pub fn parse(store: []u8, text: []const u8) Error!Journal {
             if (std.mem.eql(u8, val, "pending")) {
                 j.handout_pending = true;
             } else if (!std.mem.eql(u8, val, "none")) return error.Corrupt;
+        } else if (std.mem.eql(u8, key, "provision_network")) {
+            j.provision_network = bit(val) orelse return error.Corrupt;
+        } else if (std.mem.eql(u8, key, "provision_mqtt")) {
+            j.provision_mqtt = bit(val) orelse return error.Corrupt;
         } else if (std.mem.eql(u8, key, "boot")) {
             if (val.len > j.boot.len) return error.TooLarge;
             @memcpy(j.boot[0..val.len], val);
@@ -296,7 +304,7 @@ pub const Read = union(enum) {
 
 pub fn read(dir: []const u8, path_buf: []u8, store: []u8) Read {
     const p = pathInto(path_buf, dir) catch return .corrupt;
-    const text = sys.readSmallFile(p, store) catch |e| switch (e) {
+    const text = sys.readPrivateRecord(p, store) catch |e| switch (e) {
         error.NotFound => return .absent,
         else => return .corrupt,
     };
@@ -315,15 +323,16 @@ pub fn save(dir: []const u8, j: *Journal) Error!void {
     const bytes = try format(j, &out);
     var probe: [app.max_enroll_journal_bytes]u8 = undefined;
     _ = parse(&probe, bytes) catch return error.Corrupt;
-    sys.writePrivateFileAtomic(dir, p, bytes) catch |e| {
+    sys.writePrivateFileAtomicChecked(dir, p, bytes) catch |e| {
         sys.logMsg("enroll", if (e == error.NameTooLong) "path too long" else "journal write failed");
         return error.Io;
     };
 }
 
-pub fn remove(dir: []const u8) void {
+pub fn remove(dir: []const u8) Error!void {
     var pbuf: [512]u8 = undefined;
-    if (pathInto(&pbuf, dir)) |p| sys.remove(p) else |_| {}
+    const p = try pathInto(&pbuf, dir);
+    sys.removeChecked(p) catch return error.Io;
 }
 
 // ---------------------------------------------------------------------------
@@ -341,10 +350,12 @@ pub fn previousKeysPath(dst: []u8, dir: []const u8) Error![]const u8 {
 /// The pre-images are removed as the last act of a completed transaction. Leftovers with
 /// no journal are a stopped run whose journal was already cleared: removing them is the
 /// only reading that cannot destroy a live credential.
-pub fn clearPreImages(dir: []const u8) void {
+pub fn clearPreImages(dir: []const u8) Error!void {
     var pbuf: [512]u8 = undefined;
-    if (previousStatePath(&pbuf, dir)) |p| sys.remove(p) else |_| {}
-    if (previousKeysPath(&pbuf, dir)) |p| sys.remove(p) else |_| {}
+    const state_path = try previousStatePath(&pbuf, dir);
+    sys.removeChecked(state_path) catch return error.Io;
+    const keys_path = try previousKeysPath(&pbuf, dir);
+    sys.removeChecked(keys_path) catch return error.Io;
 }
 
 // ---------------------------------------------------------------------------

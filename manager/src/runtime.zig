@@ -363,35 +363,33 @@ pub const Runtime = struct {
     /// a second writer cannot know what this one has seen. The file is replaced
     /// atomically, so the read sees either the whole old version or the whole new
     /// one; the cost is one bounded 8 KiB read per request.
-    pub fn refresh(self: *Runtime) void {
+    pub fn refresh(self: *Runtime) bool {
         var pbuf: [512]u8 = undefined;
-        const p = state.joinInto(&pbuf, self.cfg.state_dir, app.state_file_name) catch return;
-        var read: [app.max_state_file_bytes]u8 = undefined;
-        const text = sys.readSmallFile(p, &read) catch |e| {
-            if (e != error.NotFound or !self.st.enrolled) return;
-            // Credentials were destroyed while we were running: fail closed.
-            self.st.enrolled = false;
-            self.st.verifier = null;
-            self.st.has_password = false;
+        const parsed = state.load(self.cfg.state_dir, &pbuf, &self.refresh_buf) catch |err| {
             self.store.dropAll();
-            sys.logMsg("runtime", "state file gone; enrollment cleared");
-            return;
+            if (err != error.NotFound) return false;
+            self.st = .{};
+            self.throttle = .{};
+            self.releasePendingHostname();
+            return true;
         };
-        // Parse into a private buffer and copy only value-typed fields: every
-        // slice the parser returns points into that buffer, so none of them may
-        // end up in self.st.
-        var parsed = state.parse(&self.refresh_buf, text) catch return;
-        if (parsed.writes == self.st.writes and parsed.generation == self.st.generation) return;
-        const invalidated = parsed.generation != self.st.generation or
-            parsed.enrolled != self.st.enrolled;
-        self.st.enrolled = parsed.enrolled;
-        self.st.verifier = parsed.verifier;
-        self.st.has_password = parsed.has_password;
-        self.st.generation = parsed.generation;
-        self.st.writes = parsed.writes;
-        parsed = .{}; // nothing above borrowed from it
-        if (invalidated) self.store.dropAll();
+        if (parsed.writes == self.st.writes and parsed.generation == self.st.generation and
+            parsed.enrolled == self.st.enrolled) return true;
+        const invalidated = parsed.generation != self.st.generation or parsed.enrolled != self.st.enrolled;
+        // Reload through the persistent backing buffer; no field may retain a slice into refresh_buf.
+        self.st = state.load(self.cfg.state_dir, &pbuf, &self.state_buf) catch {
+            self.store.dropAll();
+            return false;
+        };
+        if (invalidated) {
+            self.store.dropAll();
+            self.throttle = .{};
+            self.throttle.restore(self.st.failed_attempts, self.st.locked, sys.monotonicMs());
+            self.releasePendingHostname();
+            self.tls_dirty = true;
+        }
         sys.logMsg("runtime", "state reloaded");
+        return true;
     }
 
     fn persist(self: *Runtime) !void {
@@ -676,29 +674,27 @@ pub const Runtime = struct {
     /// mid-import therefore comes back answering to one owner, and the journal says which.
     pub fn importBundle(self: *Runtime, text: []const u8, opts: ImportOptions) ImportOutcome {
         var out = Import{};
-        // R11, first act: an import cannot start on top of an unresolved one. This is also
-        // what makes the path recoverable without a browser or a network — the same call runs
-        // at start-up, and the journal is the only state it needs.
-        out.recovered = self.recoverEnrollment(opts.export_dir);
+        const lock_fd = sys.enrollTryLock(self.cfg.state_dir) orelse return .{ .refused = "enrollment-locked" };
+        defer sys.enrollUnlock(lock_fd);
+        // Fresh state under the lock: a concurrent CLI/console write must not be parsed against.
+        if (!self.refresh()) return .{ .refused = "state-invalid" };
+        const export_dir = if (opts.physical) opts.export_dir else "";
+        out.recovered = self.recoverEnrollmentLocked(export_dir);
         if (std.mem.eql(u8, out.recovered, "undetermined")) return .{ .refused = "enrollment-undetermined" };
-        if (std.mem.eql(u8, out.recovered, "handout-outstanding")) {
-            // There is an enrollment whose only copy of the recovery credential is still on this
-            // device, and this bundle cannot be the one that delivers it. Writing a second
-            // transaction over the journal would destroy the evidence of the first, which is how
-            // a re-enrolment quietly becomes a lockout: the operator believes the credential left
-            // with them, and the state directory is the only place that knows it did not.
-            sys.logMsg("enroll", "import refused while a recovery handout is outstanding");
-            return .{ .refused = "enrollment-outstanding" };
+        if (std.mem.eql(u8, out.recovered, "handout-outstanding")) return .{ .refused = "enrollment-outstanding" };
+        if (std.mem.eql(u8, out.recovered, "provisioning-outstanding")) return .{ .refused = "provisioning-outstanding" };
+        // A delivery-only retry: recovery just handed over the owed credential and closed the
+        // transaction. Running the bundle again would rotate a second time; the operator asked
+        // for delivery, not a new enrollment.
+        if (std.mem.eql(u8, out.recovered, "handout-delivered")) {
+            out.generation = self.st.generation;
+            out.hostname = self.st.hostname;
+            out.handout = "written";
+            return .{ .ok = out };
         }
 
         const was_enrolled = self.enrolled();
-        // Asked before the bundle is parsed, because this is the answer an operator holding a
-        // bundle from the wrong device needs first, and it is the token the console
-        // documentation and the suites quote: "the device has credentials". Deciding it after
-        // parsing would report a schema complaint about a file whose real problem is the device.
         if (was_enrolled and !opts.replace and !opts.physical) return .{ .refused = "already-enrolled" };
-        // The parse buffer lives for the whole transaction: the bundle's fields are slices
-        // into it, and the handout and the provisioning step both read them.
         var store: [app.max_bundle_file_bytes]u8 = undefined;
         const res = bundle.import(&store, text, self.device_id, opts.iters, !was_enrolled or opts.replace) catch |e| {
             const why = bundle.reasonOf(e);
@@ -711,124 +707,139 @@ pub const Runtime = struct {
         out.generation = self.st.generation;
         self.device_id = res.device_id;
 
-        // R08: the repair intent is a different transaction and touches none of the credential
-        // machinery. Dispatching it here, before the first write below, is what guarantees the
-        // claim "the USB repair preserves the owner, their keys and their broker".
         if (res.isRepair()) {
             const r = self.repairNetwork(&res, opts.physical);
             ct.zeroBytes(&store);
             return r;
         }
-
         if (res.replaces_owner and !opts.physical) {
             ct.zeroBytes(&store);
             return .{ .refused = "witness-required" };
         }
-        // R11: capacity is measured, not assumed. "The credential is half-replaced because the
-        // overlay filled at the wrong moment" is the failure this finding is about, and on
-        // JFFS2 it is an ordinary case rather than an exotic one.
-        const cap = self.enrollCapacityOk(opts.export_dir, res.replaces_owner);
+        // Live ownership transfer on a deployed tree cannot revoke root-owned SSH trust from
+        // the manager side (R04). Refuse before any write; the owner-approved factory reset is
+        // the separate operation that revokes it. Scratch fixtures may still exercise rotation.
+        if (was_enrolled and res.replaces_owner and recovery.deployedState(self.cfg.state_dir)) {
+            ct.zeroBytes(&store);
+            sys.logMsg("enroll", "ownership transfer refused: factory reset required first");
+            return .{ .refused = "factory-reset-required" };
+        }
+        const cap = self.enrollCapacityOk(export_dir, res.replaces_owner);
         if (!std.mem.eql(u8, cap, "ok")) {
             ct.zeroBytes(&store);
             return .{ .refused = cap };
         }
 
+        var sbuf: [512]u8 = undefined;
+        var kbuf: [512]u8 = undefined;
+        var record: [app.max_state_file_bytes]u8 = undefined;
+        const state_path = sys.joinInto(&sbuf, self.cfg.state_dir, app.state_file_name) catch return .{ .refused = "path-error" };
+        const keys_path = sys.joinInto(&kbuf, self.cfg.state_dir, app.authkeys_file_name) catch return .{ .refused = "path-error" };
+        const state_text = sys.readPrivateRecord(state_path, &record) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return .{ .refused = "storage-error" },
+        };
+        const had_state = state_text != null;
+        if (had_state != was_enrolled) return .{ .refused = "state-invalid" };
+        if (state_text) |stext| {
+            const persisted = state.parse(&self.refresh_buf, stext) catch return .{ .refused = "state-invalid" };
+            if (!persisted.enrolled) return .{ .refused = "state-invalid" };
+        }
+        var key_record: [app.max_authkeys_bytes]u8 = undefined;
+        const had_keys = blk: {
+            _ = sys.readPrivateRecord(keys_path, &key_record) catch |err| {
+                if (err == error.NotFound) break :blk false;
+                return .{ .refused = "storage-error" };
+            };
+            break :blk true;
+        };
+
         var j = enroll.Journal{
-            .step = .begun,
-            .intent = journalIntent(res.intent),
+            .step = .begun, .intent = journalIntent(res.intent),
             .from_generation = if (was_enrolled) self.st.generation else 0,
             .to_generation = if (was_enrolled) self.st.generation + 1 else 1,
+            .had_state = had_state, .had_keys = had_keys,
         };
-        if (!self.bindJournal(&j)) {
-            ct.zeroBytes(&store);
-            return .{ .refused = "identity-unavailable" };
-        }
-        // The journal is the first write, and nothing destructive happens until it is durable.
-        if (enroll.save(self.cfg.state_dir, &j)) |_| {} else |_| {
-            ct.zeroBytes(&store);
+        if (!self.bindJournal(&j) or !self.commitJournal(&j)) return .{ .refused = "storage-error" };
+
+        // Stage the fixed provisioning payloads before activation so a crash can replay them.
+        const prov = self.provisionFromBundle(res);
+        j.provision_network = std.mem.eql(u8, prov.network, "staged");
+        j.provision_mqtt = std.mem.eql(u8, prov.mqtt, "staged");
+        const prov_ok = (std.mem.eql(u8, prov.network, "staged") or std.mem.eql(u8, prov.network, "none")) and
+            (std.mem.eql(u8, prov.mqtt, "staged") or std.mem.eql(u8, prov.mqtt, "none"));
+        if (!prov_ok or !self.commitJournal(&j)) {
+            self.discardProvisioning();
+            if (!self.finishJournal()) return .{ .refused = "storage-error" };
             return .{ .refused = "storage-error" };
         }
 
         if (!self.savePreImages(&j)) {
-            // Nothing has been replaced, and nothing was copied far enough to matter.
             ct.zeroBytes(&store);
             return .{ .refused = self.undo(&j, "storage-error") };
         }
         j.step = .previous_saved;
-        if (enroll.save(self.cfg.state_dir, &j)) |_| {} else |_| {
+        if (!self.commitJournal(&j)) {
             ct.zeroBytes(&store);
             return .{ .refused = self.undo(&j, "storage-error") };
         }
 
         self.activateCredential(&res, was_enrolled) catch |e| {
-            // The previous owner's files are still the live ones: refusing here is meant to be
-            // the same outcome as never having started, which is what the pre-images are for.
             const why = enrollmentReason(e);
             ct.zeroBytes(&store);
             return .{ .refused = self.undo(&j, why) };
         };
         j.step = .activated;
-        self.commitJournal(&j);
+        if (!self.commitJournal(&j)) {
+            ct.zeroBytes(&store);
+            return .{ .refused = "storage-error" };
+        }
         out.generation = self.st.generation;
         out.hostname = self.st.hostname;
 
-        // Destroying what the previous owner left comes before anything new is created from
-        // this import, so that "the owner's material is gone" has one meaning here and one
-        // implementation: `clearOwnerMaterial` removes the recovery credential along with the
-        // passphrases and broker records, and rotating after it means the credential left on
-        // disk is the new owner's, always. A device that loses power between the two has a new
-        // owner and no recovery credential, which is a regenerable condition — `finishForward`
-        // makes one and records the handout as outstanding.
         if (res.replaces_owner or was_enrolled) self.clearOwnerMaterial();
-
         if (res.replaces_owner) {
             const cred = self.rotateCredential();
             out.setFingerprint(cred.fingerprint());
             if (!cred.ok) {
-                // The new owner is live and the recovery-AP credential is not. That is a fact
-                // to report, and not a reason to roll back a finished activation: the person
-                // holding the stick can already reach the device.
                 j.handout_pending = true;
-                self.commitJournal(&j);
+                if (!self.commitJournal(&j)) { ct.zeroBytes(&store); return .{ .refused = "storage-error" }; }
                 out.handout = "unavailable";
-                sys.logMsg("enroll", "re-enrolled without a recovery credential");
                 ct.zeroBytes(&store);
                 return .{ .ok = out };
             }
             j.step = .credential_rotated;
-            self.commitJournal(&j);
-            if (opts.export_dir.len > 0 and self.writeHandout(opts.export_dir, self.st.hostname)) {
+            if (!self.commitJournal(&j)) { ct.zeroBytes(&store); return .{ .refused = "storage-error" }; }
+            if (export_dir.len > 0 and self.writeHandout(export_dir, self.st.hostname)) {
                 j.step = .handout_written;
-                self.commitJournal(&j);
+                if (!self.commitJournal(&j)) { ct.zeroBytes(&store); return .{ .refused = "storage-error" }; }
                 out.handout = "written";
             } else {
-                // R11: a media problem must not become an irreversible lockout. The credential
-                // is durable in the state directory and the journal says its only copy is
-                // missing, so the next import onto a writable stick delivers it.
                 j.handout_pending = true;
-                self.commitJournal(&j);
+                if (!self.commitJournal(&j)) { ct.zeroBytes(&store); return .{ .refused = "storage-error" }; }
                 out.handout = "pending";
             }
         }
-        // R09: a bundle that provisions the device has to leave it provisioned *and*
-        // reachable. "staged" is where the old code stopped, which is how a device ends up
-        // shipped with a Wi-Fi configuration nobody ever applied.
-        const p = self.provisionFromBundle(res);
-        const a = self.applyProvisioning(p);
+
+        const a = self.applyProvisioning(.{
+            .network = if (j.provision_network) "staged" else "none",
+            .mqtt = if (j.provision_mqtt) "staged" else "none",
+        });
         out.network = a.network;
         out.mqtt = a.mqtt;
+        const applied = (std.mem.eql(u8, a.network, "applied") or std.mem.eql(u8, a.network, "none")) and
+            (std.mem.eql(u8, a.mqtt, "applied") or std.mem.eql(u8, a.mqtt, "none"));
+        if (!applied) {
+            ct.zeroBytes(&store);
+            return .{ .refused = a.network };
+        }
         j.step = .finalized;
-        self.commitJournal(&j);
-        // The pre-images always go: they hold the displaced owner's verifier and key list, and
-        // keeping them past a completed import is precisely the "rotated credential outlived the
-        // ownership change" case R11 is about. The journal itself goes only when there is nothing
-        // left to report. A handout that never reached the stick is recorded there, and is the
-        // one part of this transaction the operator cannot see from the device.
-        enroll.clearPreImages(self.cfg.state_dir);
+        if (!self.commitJournal(&j)) { ct.zeroBytes(&store); return .{ .refused = "storage-error" }; }
         if (j.handout_pending) {
             sys.logMsg("enroll", "handout outstanding; the journal stays for the next import");
-        } else {
-            enroll.remove(self.cfg.state_dir);
+        } else if (!self.finishJournal()) {
+            ct.zeroBytes(&store);
+            return .{ .refused = "storage-error" };
         }
         sys.logMsg("enroll", if (was_enrolled) "credentials replaced" else "bundle imported");
         ct.zeroBytes(&store);
@@ -912,16 +923,24 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Best effort: past `activated` the transaction cannot be stopped by a journal write
-    /// failing, and quietly proceeding as if it had succeeded would be worse. The failure is
-    /// logged, because it means the next boot has less to work with.
-    fn commitJournal(self: *Runtime, j: *enroll.Journal) void {
-        enroll.save(self.cfg.state_dir, j) catch sys.logMsg("enroll", "journal not durable");
+    /// Persist the journal transition. Returns whether the write succeeded.
+    /// Past `activated` the transaction cannot be stopped by a journal write failing,
+    /// and quietly proceeding as if it had succeeded would be worse. The caller must
+    /// check the result and halt destructive work if it fails.
+    fn commitJournal(self: *Runtime, j: *enroll.Journal) bool {
+        enroll.save(self.cfg.state_dir, j) catch {
+            sys.logMsg("enroll", "journal not durable");
+            return false;
+        };
+        return true;
     }
 
-    fn finishJournal(self: *Runtime) void {
-        enroll.clearPreImages(self.cfg.state_dir);
-        enroll.remove(self.cfg.state_dir);
+    /// The journal outlives the pre-images: if removal stops midway, a later pass
+    /// sees a completed journal, not an orphaned pre-image that could erase live state.
+    fn finishJournal(self: *Runtime) bool {
+        enroll.remove(self.cfg.state_dir) catch return false;
+        enroll.clearPreImages(self.cfg.state_dir) catch return false;
+        return true;
     }
 
     fn hasPreImages(self: *Runtime) bool {
@@ -933,28 +952,82 @@ pub const Runtime = struct {
     /// copy, and that is recorded as `had_state=no` rather than as an empty file, because the
     /// correct rollback for it is removal: an interrupted first enrolment must not leave a
     /// device that looks enrolled with a half-written verifier.
-    fn savePreImages(self: *Runtime, j: *enroll.Journal) bool {
+    ///
+    /// Uses atomic writes so a power loss during the copy does not leave a truncated pre-image.
+    /// Treats non-NotFound read errors as failures: a file that exists but cannot be read is
+    /// not the same as a file that does not exist, and proceeding with wrong had_state/had_keys
+    /// flags would corrupt the rollback.
+    fn savePreImages(self: *Runtime, j: *const enroll.Journal) bool {
         var buf: [app.max_state_file_bytes]u8 = undefined;
         var src: [512]u8 = undefined;
         var dst: [512]u8 = undefined;
         const live = sys.joinInto(&src, self.cfg.state_dir, app.state_file_name) catch return false;
         const prev = enroll.previousStatePath(&dst, self.cfg.state_dir) catch return false;
-        if (sys.readSmallFile(live, &buf)) |text| {
-            sys.writePrivateFile(prev, text) catch return false;
-            j.had_state = true;
-        } else |_| {
-            j.had_state = false;
+        // Verify the file existence matches what the journal claims. If it doesn't, the
+        // filesystem changed between the probe and the copy, which is a failure.
+        const state_exists = blk: {
+            _ = sys.readPrivateRecord(live, &buf) catch |err| {
+                if (err == error.NotFound) break :blk false;
+                return false;
+            };
+            break :blk true;
+        };
+        if (state_exists != j.had_state) {
+            sys.logMsg("enroll", "state file existence changed during transaction");
+            return false;
         }
+        if (j.had_state) {
+            const text = sys.readPrivateRecord(live, &buf) catch |e| switch (e) {
+                error.NotFound => {
+                    // File disappeared between existence check and read.
+                    sys.logMsg("enroll", "state file vanished during pre-image capture");
+                    return false;
+                },
+                else => {
+                    // Io or TooLarge: treat as failure, not "file doesn't exist".
+                    sys.logMsg("enroll", "state file unreadable during pre-image capture");
+                    return false;
+                },
+            };
+            // Atomic write with checked directory sync: write-to-temp, fsync, rename, fsync dir.
+            // The checked variant ensures fsync failures are not silently discarded.
+            sys.writePrivateFileAtomicChecked(self.cfg.state_dir, prev, text) catch {
+                sys.logMsg("enroll", "state pre-image write failed");
+                return false;
+            };
+        }
+
         var kbuf: [app.max_authkeys_bytes]u8 = undefined;
         var src2: [512]u8 = undefined;
         var dst2: [512]u8 = undefined;
         const keys_live = sys.joinInto(&src2, self.cfg.state_dir, app.authkeys_file_name) catch return false;
         const keys_prev = enroll.previousKeysPath(&dst2, self.cfg.state_dir) catch return false;
-        if (sys.readSmallFile(keys_live, &kbuf)) |text| {
-            sys.writePrivateFile(keys_prev, text) catch return false;
-            j.had_keys = true;
-        } else |_| {
-            j.had_keys = false;
+        const keys_exists = blk: {
+            _ = sys.readPrivateRecord(keys_live, &kbuf) catch |err| {
+                if (err == error.NotFound) break :blk false;
+                return false;
+            };
+            break :blk true;
+        };
+        if (keys_exists != j.had_keys) {
+            sys.logMsg("enroll", "keys file existence changed during transaction");
+            return false;
+        }
+        if (j.had_keys) {
+            const text = sys.readPrivateRecord(keys_live, &kbuf) catch |e| switch (e) {
+                error.NotFound => {
+                    sys.logMsg("enroll", "keys file vanished during pre-image capture");
+                    return false;
+                },
+                else => {
+                    sys.logMsg("enroll", "keys file unreadable during pre-image capture");
+                    return false;
+                },
+            };
+            sys.writePrivateFileAtomicChecked(self.cfg.state_dir, keys_prev, text) catch {
+                sys.logMsg("enroll", "keys pre-image write failed");
+                return false;
+            };
         }
         return true;
     }
@@ -968,6 +1041,16 @@ pub const Runtime = struct {
     /// would send the operator to look at the media when the device is the problem. The journal
     /// and the pre-images stay in place on that path precisely so the next boot says so too.
     fn undo(self: *Runtime, j: *enroll.Journal, why: []const u8) []const u8 {
+        // R11: the begun branch only cleans precopy state (the journal and any partial
+        // pre-images). It never restores or deletes live files, because at begun nothing has
+        // been activated yet and the live files are still the previous owner's.
+        if (j.step == .begun) {
+            self.discardProvisioning();
+            if (!self.finishJournal()) return "rollback-failed";
+            sys.logMsg("enroll", "begun branch: cleaned precopy state");
+            return why;
+        }
+        // For previous_saved and later, restore the previous owner from pre-images.
         if (self.restorePrevious(j)) return why;
         sys.logMsg("enroll", "rollback failed; the journal is kept for an operator");
         return "rollback-failed";
@@ -980,10 +1063,10 @@ pub const Runtime = struct {
         const s = sys.joinInto(&live, self.cfg.state_dir, app.state_file_name) catch return false;
         const sp = enroll.previousStatePath(&prev, self.cfg.state_dir) catch return false;
         if (!j.had_state) {
-            sys.remove(s);
+            sys.removeChecked(s) catch return false;
         } else {
-            const text = sys.readSmallFile(sp, &buf) catch return false;
-            sys.writePrivateFileAtomic(self.cfg.state_dir, s, text) catch return false;
+            const text = sys.readPrivateRecord(sp, &buf) catch return false;
+            sys.writePrivateFileAtomicChecked(self.cfg.state_dir, s, text) catch return false;
         }
         var kbuf: [app.max_authkeys_bytes]u8 = undefined;
         var klive: [512]u8 = undefined;
@@ -991,17 +1074,16 @@ pub const Runtime = struct {
         const k = sys.joinInto(&klive, self.cfg.state_dir, app.authkeys_file_name) catch return false;
         const kp = enroll.previousKeysPath(&kprev, self.cfg.state_dir) catch return false;
         if (!j.had_keys) {
-            sys.remove(k);
+            sys.removeChecked(k) catch return false;
         } else {
-            const text = sys.readSmallFile(kp, &kbuf) catch return false;
-            sys.writePrivateFileAtomic(self.cfg.state_dir, k, text) catch return false;
+            const text = sys.readPrivateRecord(kp, &kbuf) catch return false;
+            sys.writePrivateFileAtomicChecked(self.cfg.state_dir, k, text) catch return false;
         }
         // The in-RAM state has to match the restored files, and every session issued under the
         // abandoned transaction is dropped: the device behaves as if the import never ran.
         self.loadState();
         self.store.dropAll();
-        enroll.clearPreImages(self.cfg.state_dir);
-        enroll.remove(self.cfg.state_dir);
+        if (!self.finishJournal()) return false;
         sys.logMsg("enroll", "previous owner restored");
         return true;
     }
@@ -1021,7 +1103,24 @@ pub const Runtime = struct {
     /// it is what makes a retry able to *finish* an outstanding handout instead of being told
     /// about it again: with no stick (the boot-time call in `serve`) the recovery can only complete
     /// the transaction, and an outstanding credential stays recorded for the next import.
+    /// Resolve an interrupted enrollment. `export_dir` is the media the operator is holding, and
+    /// it is what makes a retry able to *finish* an outstanding handout instead of being told
+    /// about it again: with no stick (the boot-time call in `serve`) the recovery can only complete
+    /// the transaction, and an outstanding credential stays recorded for the next import.
+    ///
+    /// Acquires the enrollment lock to serialize with CLI import-bundle and startup recovery.
     pub fn recoverEnrollment(self: *Runtime, export_dir: []const u8) []const u8 {
+        const lock_fd = sys.enrollTryLock(self.cfg.state_dir) orelse {
+            sys.logMsg("enroll", "recovery refused: another enrollment in progress");
+            return "enrollment-locked";
+        };
+        defer sys.enrollUnlock(lock_fd);
+        return self.recoverEnrollmentLocked(export_dir);
+    }
+
+    /// Resolve an interrupted enrollment, assuming the lock is already held. Called from
+    /// `importBundle` which acquires the lock before any transaction work.
+    fn recoverEnrollmentLocked(self: *Runtime, export_dir: []const u8) []const u8 {
         var pbuf: [512]u8 = undefined;
         var store: [app.max_enroll_journal_bytes]u8 = undefined;
         // Bound, not switched inline: `finishForward` records that the handout is outstanding,
@@ -1034,7 +1133,7 @@ pub const Runtime = struct {
                 // is no transaction to restore, and leaving the copies in the state directory
                 // means the previous owner's verifier outlives their ownership — the exact
                 // thing R11 exists to prevent.
-                enroll.clearPreImages(self.cfg.state_dir);
+                enroll.clearPreImages(self.cfg.state_dir) catch return "undetermined";
                 sys.logMsg("enroll", "stale pre-images removed");
                 return "stale-cleared";
             },
@@ -1053,6 +1152,20 @@ pub const Runtime = struct {
                     // one. Nothing is destroyed either way: this is reported, not repaired.
                     sys.logMsg("enroll", "journal for another device");
                     return "undetermined";
+                }
+                if (j.intent == .repair_network) {
+                    // A repair journal never owns credential pre-images; acting on it here
+                    // could delete live owner files. Report, do not repair.
+                    sys.logMsg("enroll", "repair journal not actionable by enrollment recovery");
+                    return "undetermined";
+                }
+                if (j.step == .begun) {
+                    // Nothing was activated and no pre-image exists yet: clean the precopy
+                    // state only. Restoring here would read a pre-image that was never written.
+                    self.discardProvisioning();
+                    if (!self.finishJournal()) return "undetermined";
+                    sys.logMsg("enroll", "begun journal cleaned; live state untouched");
+                    return "restored-previous";
                 }
                 return switch (enroll.decide(j, self.device_id)) {
                     .none, .undetermined => blk: {
@@ -1082,49 +1195,40 @@ pub const Runtime = struct {
     /// device, so it is also the one case where a new import must not be allowed to overwrite the
     /// journal that remembers it (see `importBundle`).
     fn finishForward(self: *Runtime, j: *enroll.Journal, export_dir: []const u8) []const u8 {
+        var delivered = false;
         if (j.intent == .re_enrol) {
-            // The displaced owner's material goes, then a credential the new owner can use. Both
-            // halves belong together and both belong to the case where the rotation did not
-            // happen: past `credential_rotated` the standing file *is* the new owner's, and
-            // clearing it here would delete the only copy of the secret the outstanding handout is
-            // supposed to carry. (The import path clears before it rotates, so reaching that step
-            // is proof the clear already happened.)
             if (!j.step.reached(.credential_rotated)) {
                 self.clearOwnerMaterial();
-                if (!self.rotateCredential().ok) {
-                    // No credential means nothing to hand over, and pretending otherwise would
-                    // report a lockout as a recovery. The journal stays where it is, so the next
-                    // import — or the next boot — tries again with the evidence intact.
-                    sys.logMsg("enroll", "no credential to finish forward");
-                    return "undetermined";
-                }
+                if (!self.rotateCredential().ok) return "undetermined";
                 j.step = .credential_rotated;
-                self.commitJournal(j);
+                if (!self.commitJournal(j)) return "undetermined";
             }
             if (!j.step.reached(.handout_written) and !j.handout_pending) {
                 j.handout_pending = true;
-                self.commitJournal(j);
+                if (!self.commitJournal(j)) return "undetermined";
             }
             if (j.handout_pending) {
-                // The stick is here and it is writable: deliver what the interrupted attempt owed
-                // and close the transaction. Anything else (no media, a read-only mount) leaves
-                // the record where it is, because a journal with no copy of the credential outside
-                // the device is the difference between a lockout and a recoverable one.
                 if (export_dir.len > 0 and self.writeHandout(export_dir, self.st.hostname)) {
                     j.step = .handout_written;
                     j.handout_pending = false;
-                    self.commitJournal(j);
-                    sys.logMsg("enroll", "outstanding recovery handout delivered");
-                    self.finishJournal();
-                    return "handout-delivered";
+                    if (!self.commitJournal(j)) return "undetermined";
+                    delivered = true;
+                } else {
+                    return "handout-outstanding";
                 }
-                sys.logMsg("enroll", "completed forward; recovery handout outstanding");
-                return "handout-outstanding";
             }
         }
-        self.finishJournal();
-        sys.logMsg("enroll", "completed forward");
-        return "completed-forward";
+        const a = self.applyProvisioning(.{
+            .network = if (j.provision_network) "staged" else "none",
+            .mqtt = if (j.provision_mqtt) "staged" else "none",
+        });
+        const applied = (std.mem.eql(u8, a.network, "applied") or std.mem.eql(u8, a.network, "none")) and
+            (std.mem.eql(u8, a.mqtt, "applied") or std.mem.eql(u8, a.mqtt, "none"));
+        if (!applied) return "provisioning-outstanding";
+        j.step = .finalized;
+        if (!self.commitJournal(j)) return "undetermined";
+        if (!self.finishJournal()) return "undetermined";
+        return if (delivered) "handout-delivered" else "completed-forward";
     }
 
     /// Physical authorization replaces browser confirmation, not the rollback intent.
@@ -1253,7 +1357,7 @@ pub const Runtime = struct {
     pub fn engineForNetwork(self: *Runtime) config.Engine {
         var e = self.engine();
         e.live = self.captureLiveNetwork();
-        e.require_live_network = std.mem.eql(u8, self.cfg.state_dir, app.default_state_dir);
+        e.require_live_network = recovery.deployedState(self.cfg.state_dir);
         return e;
     }
 
@@ -1295,7 +1399,7 @@ pub const Runtime = struct {
             out[w] = '\n';
             w += 1;
         }
-        sys.writePrivateFileAtomic(self.cfg.state_dir, p, out[0..w]) catch return error.Io;
+        sys.writePrivateFileAtomicChecked(self.cfg.state_dir, p, out[0..w]) catch return error.Io;
     }
 
     // -----------------------------------------------------------------------
@@ -1478,6 +1582,11 @@ pub const Runtime = struct {
         // point from the previous one. Removed rather than rewritten with a
         // "reverted" sentinel: absence is unambiguous, and this is JFFS2.
         for ([_]txn.Kind{ .network, .mqtt }) |k| e.removeFile(k.fileName());
+        // A reset revokes ownership: no interrupted enrollment may resurrect the old
+        // owner on the next boot. Remove the journal durably before its pre-images.
+        enroll.remove(self.cfg.state_dir) catch return .{ .failed = "storage-error" };
+        enroll.clearPreImages(self.cfg.state_dir) catch return .{ .failed = "storage-error" };
+        self.discardProvisioning();
 
         self.persist() catch {
             // The in-RAM state is already unenrolled and every session is gone;

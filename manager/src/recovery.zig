@@ -379,6 +379,34 @@ pub fn physicalWitnessOk(path: []const u8, now: u64) bool {
     return witnessOk(path, now, "wps-5s") or witnessOk(path, now, "usb-present");
 }
 
+/// A deployed witness must be the fixed root-published file, read without following
+/// a symlink, regular, single-link, root:root 0644. Boot/age/gesture alone are not
+/// provenance: a manager-writable name in /tmp could otherwise assert presence.
+fn witnessRootProvenance(path: []const u8) bool {
+    const fd = sys.openReadNoFollow(path) catch return false;
+    defer sys.closeFd(fd);
+    return sys.rootReportOk(fd, 0, 0, 0o644);
+}
+
+/// Physical authorization for an import against `state_dir`. On a deployed tree the
+/// witness path is fixed and must pass root provenance; scratch fixtures keep the
+/// parameterized path so the suites can exercise the gate without root.
+pub fn physicalWitnessFor(path: []const u8, now: u64, state_dir: []const u8) bool {
+    if (deployedState(state_dir)) {
+        if (!std.mem.eql(u8, path, app.witness_path)) return false;
+        if (!witnessRootProvenance(path)) return false;
+    }
+    return physicalWitnessOk(path, now);
+}
+
+/// The export directory a deployed import may write a handout to: only the verified
+/// USB mount. Anything else is not physical media the operator is holding.
+pub fn exportDirFor(dir: []const u8, state_dir: []const u8) []const u8 {
+    if (dir.len == 0) return "";
+    if (deployedState(state_dir) and !std.mem.eql(u8, dir, app.usb_mount_path)) return "";
+    return dir;
+}
+
 /// `want` names the gesture it needs. Same rules as witnessOk, reading the file the
 /// button handler is documented to write.
 pub fn physicalOk(state_dir: []const u8, sc: *Scratch, now: u64, want: []const u8) bool {
@@ -390,6 +418,42 @@ pub fn physicalOk(state_dir: []const u8, sc: *Scratch, now: u64, want: []const u
     if (w.boot_len == 0 or !std.mem.eql(u8, w.bootText(), boot)) return false;
     const age = witnessAge(now, w.uptime_ms) orelse return false;
     return age <= app.ap_window_ms;
+}
+
+/// True when `state_dir` is the production state directory or an alias of it
+/// (a symlink whose target resolves to the production path).
+///
+/// Production is the fixed path compiled into the image (`/etc/gh/manager`).
+/// Tests and scratch suites use different directories that may be owned by the
+/// same uid (423), so uid alone cannot classify: the path itself is what
+/// distinguishes a live device tree from a fixture.
+///
+/// A symlink to the production path is still production — an alias does not
+/// opt out of the fail-closed invariants the live tree requires. A path that
+/// cannot be resolved (too long, not a symlink, unreadable) is treated as
+/// non-production: the caller fails closed rather than guessing.
+pub fn deployedState(state_dir: []const u8) bool {
+    if (statePathEq(state_dir, app.default_state_dir)) return true;
+    // One level of symlink resolution: a link pointing at the production path
+    // is the same tree, not a different one. Anything that is not a symlink
+    // (a plain directory at a different path) is not production.
+    var buf: [512]u8 = undefined;
+    const pz = sys.pathZ(state_dir);
+    if (!pz.ok) return false;
+    const target = sys.readlinkInto(pz.constPtr(), &buf) orelse return false;
+    return statePathEq(target, app.default_state_dir);
+}
+
+/// Path equality that tolerates a single trailing slash, so `/etc/gh/manager`
+/// and `/etc/gh/manager/` compare equal. The production path itself has no
+/// trailing slash; the tolerance is for the operator or script that passes one.
+fn statePathEq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, stripOneTrailingSlash(a), stripOneTrailingSlash(b));
+}
+
+fn stripOneTrailingSlash(p: []const u8) []const u8 {
+    if (p.len > 1 and p[p.len - 1] == '/') return p[0 .. p.len - 1];
+    return p;
 }
 
 /// Stop the access point through the privileged helper. Stopping is always
@@ -494,4 +558,38 @@ test "the recovery ssid prefix is what the docs promise" {
     var store: [256]u8 = undefined;
     const s = parseApState(&store, "ghm-ap v=1\nstate=up\nssid=GHM-RECOVERY-goheishamon\niface=wlan1\nstarted_ms=1\nexpires_ms=600000\n").?;
     try std.testing.expectEqualStrings("GHM-RECOVERY-goheishamon", s.ssidText());
+}
+
+test "deployedState recognises the production path and its textual variants" {
+    // The exact production path is always recognised.
+    try std.testing.expect(deployedState(app.default_state_dir));
+    try std.testing.expect(deployedState("/etc/gh/manager"));
+    // A trailing slash is the same path.
+    try std.testing.expect(deployedState("/etc/gh/manager/"));
+    // The production identity directory is not the state directory.
+    try std.testing.expect(!deployedState(app.default_identity_dir));
+    try std.testing.expect(!deployedState("/etc/gh/identity"));
+}
+
+test "deployedState refuses scratch and test paths" {
+    // Scratch directories used by the test suites are not production, even
+    // though they may be owned by uid 423 (the manager service account).
+    try std.testing.expect(!deployedState("/tmp/opencode/ghm-test-state"));
+    try std.testing.expect(!deployedState("/tmp/ghm-scratch"));
+    try std.testing.expect(!deployedState(""));
+    // A path that merely contains the production name as a substring is not
+    // the production path.
+    try std.testing.expect(!deployedState("/tmp/etc/gh/manager"));
+    try std.testing.expect(!deployedState("/etc/gh/manager-backup"));
+}
+
+test "statePathEq tolerates a trailing slash and nothing else" {
+    try std.testing.expect(statePathEq("/etc/gh/manager", "/etc/gh/manager"));
+    try std.testing.expect(statePathEq("/etc/gh/manager/", "/etc/gh/manager"));
+    try std.testing.expect(statePathEq("/etc/gh/manager", "/etc/gh/manager/"));
+    try std.testing.expect(!statePathEq("/etc/gh/manager", "/etc/gh/identity"));
+    try std.testing.expect(!statePathEq("/etc/gh/manager", "/etc/gh/manage"));
+    // Root alone is preserved, not trimmed to empty.
+    try std.testing.expect(statePathEq("/", "/"));
+    try std.testing.expect(!statePathEq("/", ""));
 }

@@ -171,7 +171,7 @@ pub const path = app.state_file_name;
 pub fn load(dir: []const u8, path_buf: []u8, store: []u8) Error!State {
     const p = joinInto(path_buf, dir, app.state_file_name) catch return error.Corrupt;
     var read: [app.max_state_file_bytes]u8 = undefined;
-    const text = sys.readSmallFile(p, &read) catch |e| switch (e) {
+    const text = sys.readPrivateRecord(p, &read) catch |e| switch (e) {
         error.NotFound => return error.NotFound,
         else => return error.Io,
     };
@@ -184,7 +184,7 @@ pub fn save(dir: []const u8, st: *State) Error!void {
     var out: [app.max_state_file_bytes]u8 = undefined;
     st.writes +%= 1;
     const bytes = serialize(st, &out) catch return error.NoSpace;
-    sys.writePrivateFileAtomic(dir, p, bytes) catch |e| {
+    sys.writePrivateFileAtomicChecked(dir, p, bytes) catch |e| {
         sys.logMsg("state", if (e == error.NameTooLong) "path too long" else "save failed");
         return error.Io;
     };
