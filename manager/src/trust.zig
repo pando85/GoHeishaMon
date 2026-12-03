@@ -194,6 +194,20 @@ pub fn verify(manifest: []const u8, signature: [sig_bytes]u8) ?[]const u8 {
     return null;
 }
 
+/// Pinned-only verification for the privileged activation boundary. The root
+/// verifier must never inherit the runtime-adopted extra anchors the unprivileged
+/// manager supports at startup: those are an operator convenience for the fetch
+/// path, not an authorization to publish an executable. Only the compile-time
+/// release anchor may sign a candidate that root installs.
+pub fn verifyPinned(manifest: []const u8, signature: [sig_bytes]u8) ?[]const u8 {
+    if (manifest.len == 0 or manifest.len > app.max_manifest_bytes) return null;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(signature);
+    for (&keys) |*k| {
+        if (accepts(k, manifest, sig)) return k.id();
+    }
+    return null;
+}
+
 fn accepts(k: *const Key, manifest: []const u8, sig: std.crypto.sign.Ed25519.Signature) bool {
     // A non-canonical public key cannot be a valid Ed25519 key: refuse to even try,
     // rather than let a degenerate point decide the outcome.
