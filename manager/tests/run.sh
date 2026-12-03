@@ -1820,6 +1820,75 @@ esac
 PORT=$PORT_SAVE
 
 # ---------------------------------------------------------------------------
+# 9b. a slow unauthenticated connection cannot delay rollback indefinitely (R16)
+# ---------------------------------------------------------------------------
+#
+# The server handles one connection at a time. A client that completes TCP and
+# then trickles a partial TLS record holds the accept loop until the absolute
+# handshake deadline (app.handshake_timeout_ms, 20 s) - bounded, not forever.
+# The confirmation window keeps running on the monotonic clock; once the slow
+# connection is dropped, the next tick restores the unconfirmed candidate.
+# This proves the bound end to end: apply, attack, observe restored/timeout
+# within handshake deadline + window + tick slack, with no browser involved.
+
+stop_serve "$PORT8"
+start_txn_serve "$PORT8" "$ID8" "$ST8" "$WORK/manager8.log" 8000
+wait_ready "$PORT8" || die "the slow-client instance never became ready"
+PORT_SAVE=$PORT
+PORT=$PORT8
+sleep 0.4
+rc=$(p "$WORK/s.login" --method POST --path /api/login --body "$WORK/pw1.body")
+CKS=$(cookie_of "$WORK/s.login")
+CSS=$(csrf_of "$WORK/s.login")
+mkform "$WORK/s.bad" protocol=static ip=203.0.113.19 netmask=255.255.255.0 gateway=203.0.113.1 \
+    hostname=ghm-slow-attack
+rc=$(p "$WORK/s.apply" --method POST --path /api/network/apply --header "Cookie: ghm_session=$CKS" \
+    --header "X-GHM-CSRF: $CSS" --body "$WORK/s.bad")
+check "slow: the unconfirmed change is applied" 200 "$(status_of "$WORK/s.apply")"
+SLOW_T0=$(date +%s)
+"$PY" - "$PORT8" <<'SLOWCLIENT' &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+# A TLS record header promising more than ever arrives: the server must not
+# wait for the rest beyond its absolute deadline.
+s.sendall(b"\x16\x03\x01\x00\x40\x01")
+time.sleep(45)
+SLOWCLIENT
+SLOW_PID=$!
+# Wait until the server is provably held: a short probe must time out while
+# the attacker occupies the single connection slot. Without this the probe
+# below could race ahead of the python client and prove nothing.
+SLOW_HELD=0
+i=0
+while [ "$i" -lt 30 ]; do
+    if ! "$PROBE" --host 127.0.0.1 --port "$PORT8" --path /api/session --timeout-ms 700 >/dev/null 2>&1; then
+        SLOW_HELD=1
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+check "slow: the attacker holds the connection slot" 1 "$SLOW_HELD"
+# The probe queues behind the slow connection; its own deadline outlasts the
+# server's handshake bound, so the first answer it gets is the post-attack one.
+rc=$(p "$WORK/s.after" --path /api/txn --header "Cookie: ghm_session=$CKS" --timeout-ms 30000)
+SLOW_T1=$(date +%s)
+kill "$SLOW_PID" 2>/dev/null
+wait "$SLOW_PID" 2>/dev/null
+check "slow: the manager answers once the deadline drops the attacker" 0 "$rc"
+has "slow: the unconfirmed candidate was restored" "$WORK/s.after" '"phase":"restored"'
+has "slow: and the outcome is the window timeout" "$WORK/s.after" '"outcome":"timeout"'
+SLOW_ELAPSED=$((SLOW_T1 - SLOW_T0))
+if [ "$SLOW_ELAPSED" -le 28 ]; then
+    ok "slow: rollback landed within the bounded delay (${SLOW_ELAPSED}s <= 28s)"
+else
+    bad "slow: rollback took ${SLOW_ELAPSED}s, beyond the handshake bound"
+fi
+hasnt "slow: the attacked candidate was never committed" "$ST8/known-network" 'ghm-slow-attack'
+stop_serve "$PORT8"
+PORT=$PORT_SAVE
+
+# ---------------------------------------------------------------------------
 # 10. a record left by an earlier boot is never confirmable
 # ---------------------------------------------------------------------------
 #
