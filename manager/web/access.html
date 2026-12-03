@@ -53,21 +53,25 @@
     </section>
 
     <section class="card">
-      <h2>SSH keys (key-only recovery access)</h2>
-      <ul id="keys"><li>loading…</li></ul>
-      <form id="add-key-form">
-        <label>Public key line
-          <textarea name="key" spellcheck="false" placeholder="ssh-ed25519 AAAAC3Nza… owner@laptop"></textarea>
-        </label>
-        <button type="submit">Add key</button>
-      </form>
-      <p class="msg" id="keys-note">Only whole public-key lines are accepted. Keys are stored 0600 on the device; installing them for the SSH server runs through the privileged helper.</p>
-      <div class="row">
-        <form id="apply-keys-form"><button type="submit">Install key file</button></form>
-        <form id="ssh-start-form"><button type="submit">Start SSH</button></form>
-        <form id="ssh-stop-form"><button type="submit">Stop SSH</button></form>
-      </div>
-      <p class="msg">These three actions take no arguments: the helper runs one fixed command per action (copy the managed key file, then start or stop the SSH server). SSH stays key-only — password authentication is not enabled by any action on this page.</p>
+      <h2>Root SSH access</h2>
+      <p class="msg">This page cannot manage SSH. It has no key list to edit, no button that installs
+        keys for the SSH server, and no way to start or stop it — those controls and the interfaces
+        behind them were removed, because a page reachable on the network must not be able to
+        authorize a root login on the device it runs on.</p>
+      <p class="msg">Owner keys come from one of two places, and both need you before the device
+        does anything:</p>
+      <ul>
+        <li>the factory image, when the build was given <code>FACTORY_SSH_KEYS_FILE</code> (your
+          public-key lines, staged as <code>/etc/dropbear/authorized_keys</code>);</li>
+        <li>an overlay you preseeded yourself, while you had root on the device.</li>
+      </ul>
+      <p class="msg">The SSH server starts only when that file is already there, root-owned, regular,
+      no stricter than <code>0600</code> and made entirely of valid public-key lines. Without it the
+      init script refuses, so a device with no staged owner keys has no root SSH at all. Password
+      authentication and root password authentication are off, and TCP forwarding is refused in both
+      directions.</p>
+      <p class="msg">The Status page shows whether the SSH server is running and listening. That is a
+      read-only observation, not control: the same is true of everything else this device reports.</p>
     </section>
 
     <section class="card">
@@ -133,7 +137,7 @@
       <h2>Recovery steps</h2>
       <ol class="steps">
         <li>Use SSH with an authorized key: <code>ssh -i /path/to/id_ed25519 root@goheishamon.local</code>. Password authentication is disabled; only listed keys get in.</li>
-        <li>Lost the web password but have a key: sign in over SSH and run <code>goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace</code> with a fresh bundle. The flag is required because the operation overwrites the existing credential and clears every session; there is no remote equivalent. Then apply the new key list with <code>goheishamon-manager helper-call --op install-ssh-keys</code>.</li>
+        <li>Lost the web password but have a key: sign in over SSH and run <code>goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace</code> with a fresh bundle. The flag is required because the operation overwrites the existing credential and clears every session; there is no remote equivalent. Your SSH keys are unaffected by that command — to change who may log in as root, replace <code>/etc/dropbear/authorized_keys</code> yourself and restart the server with <code>/etc/init.d/dropbear restart</code>.</li>
         <li>Lost both: hold WPS for five seconds (the recovery access point comes up for ten
           minutes, and the button leaves the witness the next step needs), then run
           <code>goheishamon-manager re-enroll --bundle /mnt/usb/ghm-bundle.txt --witness /tmp/gh-recovery-witness --export /mnt/usb</code>.

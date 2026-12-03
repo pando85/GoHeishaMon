@@ -78,11 +78,10 @@ pub const Runtime = struct {
     store: sessions.Store = undefined,
     throttle: sessions.Throttle = .{},
     state_buf: [app.max_state_file_bytes]u8 = undefined,
-    key_buf: [app.max_authkeys_bytes]u8 = undefined,
-    key_lines: [app.max_authkeys][]const u8 = [_][]const u8{""} ** app.max_authkeys,
-    key_copy: [app.max_authkeys][app.max_authkey_line]u8 =
-        [_][app.max_authkey_line]u8{.{0} ** app.max_authkey_line} ** app.max_authkeys,
-    key_copy_used: usize = 0,
+    // R04: `key_buf`, `key_lines`, `key_copy`, `key_copy_used` and `merged` existed so the
+    // web handlers could read the key list back, merge an added line into it, and hand the
+    // result to the helper to copy into /etc/dropbear. There is no such path any more, so
+    // none of these buffers are needed: the manager never parses its key file.
     device_id: []const u8 = "",
 
     // All scratch buffers are declared up front: Zig containers do not allow
@@ -90,9 +89,8 @@ pub const Runtime = struct {
     // footprint of the manager auditable in one place.
     hostname_buf: [64]u8 = [_]u8{0} ** 64,
     hostname_len: usize = 0,
+    /// Path buffer for `keysPath`, used by the one writer of the bundle's key record.
     key_copy_first: [512]u8 = [_]u8{0} ** 512,
-    key_copy_second: [512]u8 = [_]u8{0} ** 512,
-    merged: [app.max_authkeys][]const u8 = [_][]const u8{""} ** app.max_authkeys,
     /// Separate buffer for refresh(): its slices must never be handed out, and
     /// it must not alias state_buf, which cfg.hostname may point into.
     refresh_buf: [app.max_state_file_bytes]u8 = [_]u8{0} ** app.max_state_file_bytes,
@@ -629,32 +627,34 @@ pub const Runtime = struct {
     }
 
     // -----------------------------------------------------------------------
-    // SSH authorized keys
+    // The enrollment bundle's key record (inert)
     // -----------------------------------------------------------------------
+    //
+    // R04 left exactly one thing here, and it is worth being precise about what it is not.
+    //
+    // An enrollment bundle may carry the owner's `ssh_key` lines. The manager writes them
+    // into its own private state directory and deletes them again on a factory reset, so the
+    // bundle's key list survives the bundle: it is the record of who the owner said their
+    // keys are.
+    //
+    // It is not an authorization. Nothing reads this file: the web API has no key endpoint
+    // (manager/src/api.zig), the helper has no operation that copies it (manager/src/
+    // helper.zig), and the only file the SSH server consults is /etc/dropbear/authorized_keys
+    // — root-owned 0600 in a 0700 root directory, staged by the factory build or by a
+    // preseeded overlay, which this uid can neither read nor write nor symlink over without
+    // already owning the tree. Dropping `loadKeys`, `addKey`, `removeKey` and `KeyResult`
+    // here is what removes the ambiguity: the manager can no longer even parse the list, so a
+    // compromise of this process cannot propose a change to it.
+    //
+    // The bundle's own validation (bundle.checkSshKey) is what this file can contain, and it
+    // is unchanged: algorithm allowlist, length bounds, no authorized_keys option prefixes.
 
     pub fn keysPath(self: *Runtime, dst: []u8) ?[]const u8 {
         return sys.joinInto(dst, self.cfg.state_dir, app.authkeys_file_name) catch null;
     }
 
-    /// Load the key list. Slices point into `key_buf`, which must stay stable
-    /// while they are used (callers copy before mutating).
-    pub fn loadKeys(self: *Runtime) []const []const u8 {
-        const p = self.keysPath(&self.key_copy_first) orelse return &.{};
-        const text = sys.readSmallFile(p, &self.key_buf) catch return &.{};
-        var n: usize = 0;
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |raw| {
-            if (n >= self.key_lines.len) break;
-            const t = std.mem.trim(u8, raw, "\r");
-            if (t.len == 0) continue;
-            self.key_lines[n] = t;
-            n += 1;
-        }
-        return self.key_lines[0..n];
-    }
-
     pub fn saveKeys(self: *Runtime, keys: []const []const u8) !void {
-        const p = self.keysPath(&self.key_copy_second) orelse return error.Io;
+        const p = self.keysPath(&self.key_copy_first) orelse return error.Io;
         var out: [app.max_authkeys_bytes]u8 = undefined;
         var w: usize = 0;
         for (keys) |k| {
@@ -665,78 +665,6 @@ pub const Runtime = struct {
             w += 1;
         }
         sys.writePrivateFileAtomic(self.cfg.state_dir, p, out[0..w]) catch return error.Io;
-    }
-
-    pub const KeyResult = union(enum) {
-        ok,
-        invalid_key,
-        duplicate,
-        not_found,
-        full,
-        io,
-
-        pub fn code(self: KeyResult) []const u8 {
-            return switch (self) {
-                .ok => "ok",
-                .invalid_key => "invalid-key",
-                .duplicate => "duplicate-key",
-                .not_found => "key-not-found",
-                .full => "key-table-full",
-                .io => "storage-error",
-            };
-        }
-    };
-
-    pub fn addKey(self: *Runtime, line: []const u8) KeyResult {
-        bundle.checkSshKey(line) catch return .invalid_key;
-        const existing = self.loadKeys();
-        if (existing.len >= app.max_authkeys) return .full;
-        for (existing) |k| {
-            if (std.mem.eql(u8, k, line)) return .duplicate;
-        }
-        var n: usize = 0;
-        self.key_copy_used = 0;
-        for (existing) |k| {
-            const slot = self.copyKey(k) orelse return .io;
-            self.merged[n] = slot;
-            n += 1;
-        }
-        const slot = self.copyKey(line) orelse return .io;
-        self.merged[n] = slot;
-        n += 1;
-        self.saveKeys(self.merged[0..n]) catch return .io;
-        sys.logMsg("access", "ssh key added");
-        return .ok;
-    }
-
-    pub fn removeKey(self: *Runtime, needle: []const u8) KeyResult {
-        const existing = self.loadKeys();
-        var n: usize = 0;
-        self.key_copy_used = 0;
-        var removed = false;
-        for (existing) |k| {
-            if (!removed and keyMatches(k, needle)) {
-                removed = true;
-                continue;
-            }
-            const slot = self.copyKey(k) orelse return .io;
-            self.merged[n] = slot;
-            n += 1;
-        }
-        if (!removed) return .not_found;
-        self.saveKeys(self.merged[0..n]) catch return .io;
-        sys.logMsg("access", "ssh key removed");
-        return .ok;
-    }
-
-    /// Copy into a rotating set of buffers so the result outlives key_buf reuse.
-    fn copyKey(self: *Runtime, k: []const u8) ?[]const u8 {
-        const i = self.key_copy_used;
-        if (i >= self.key_copy.len) return null;
-        if (k.len > self.key_copy[i].len) return null;
-        @memcpy(self.key_copy[i][0..k.len], k);
-        self.key_copy_used += 1;
-        return self.key_copy[i][0..k.len];
     }
 
     // -----------------------------------------------------------------------
@@ -1061,20 +989,7 @@ pub const Runtime = struct {
     }
 };
 
-fn keyMatches(stored: []const u8, needle: []const u8) bool {
-    if (std.mem.eql(u8, stored, needle)) return true;
-    // Removing by fingerprint means matching "algo base64" and ignoring the
-    // comment, so a comment edit cannot make a delete silently do nothing.
-    const a = std.mem.indexOfScalar(u8, stored, ' ') orelse return false;
-    const a2 = std.mem.indexOfScalarPos(u8, stored, a + 1, ' ') orelse stored.len;
-    if (needle.len < a2) return false;
-    return std.mem.eql(u8, stored[0..a2], needle[0..a2]);
-}
-
-test "key matching by prefix and exact" {
-    const k = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleKey a@b";
-    try std.testing.expect(keyMatches(k, k));
-    try std.testing.expect(keyMatches(k, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleKey"));
-    try std.testing.expect(!keyMatches(k, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherOtherOtherOtherOtherOtherOtherKey a@b"));
-    try std.testing.expect(!keyMatches(k, "ssh"));
-}
+// R04: `keyMatches` went with `removeKey`. Matching a stored key "by fingerprint, ignoring
+// the comment" only ever existed to make a web delete do what the clicked row said; with no
+// web delete there is nothing left to match, and a helper that no caller uses would invite a
+// caller that authorises something.

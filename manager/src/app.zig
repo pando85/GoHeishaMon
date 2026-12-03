@@ -405,14 +405,16 @@ pub const default_log_path = "/tmp/log/messages";
 pub const default_config_path = "/etc/config/goheishamon.toml";
 pub const default_helper_socket = "/run/goheishamon-helper.sock";
 pub const default_app_init_script = "/etc/init.d/goheishamon";
-pub const default_ssh_init_script = "/etc/init.d/dropbear";
 pub const default_reboot_program = "/sbin/reboot";
-pub const default_copy_program = "/bin/cp";
 pub const default_sync_program = "/bin/sync";
-/// The helper's only file copy: manager-owned key list into the dropbear path.
-/// Both ends are compile-time constants, never request data.
-pub const ssh_key_source_path = "/etc/gh/manager/authorized_keys";
-pub const ssh_key_dest_path = "/etc/dropbear/authorized_keys";
+// R04: the helper no longer has a file-copy operation, so the two constants that named
+// its source and destination are gone with it. `/etc/dropbear/authorized_keys` is now a
+// path this program does not know about and cannot write: it is created by the factory
+// build (FACTORY_SSH_KEYS_FILE) or by an owner with a preseeded overlay, and read only by
+// the SSH server. `authkeys_file_name` below stays, for a different reason: it is the
+// manager's own record of the owner key list that an enrollment bundle carried, written
+// inside the manager's private state directory and never installed anywhere. It authorises
+// nothing; /etc/init.d/dropbear is what decides whether root can log in.
 pub const device_id_file_name = "device-id"; // from M1's device_identity.sh
 pub const https_key_file_name = "https-key.pem";
 pub const https_cert_file_name = "https-cert.pem";

@@ -318,7 +318,6 @@ pub fn handle(
         if (p(req.path, "/static/style.css")) return respond(scratch, 200, "text/css; charset=utf-8", web.style_css, .none, "", null);
         if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
         if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
-        if (p(req.path, "/api/keys")) return apiKeys(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
         // A dump of the effective configuration is still not what any page asks for: the views
         // the console needs are /api/status, /api/network, /api/mqtt, /api/txn and /api/update,
@@ -352,13 +351,18 @@ pub fn handle(
     if (p(req.path, "/api/logout")) return apiLogout(scratch, rt, auth_idx);
 
     if (p(req.path, "/api/password")) return apiPassword(scratch, rt, &req);
-    if (p(req.path, "/api/keys/add")) return apiKeyAdd(scratch, rt, &req);
-    if (p(req.path, "/api/keys/remove")) return apiKeyRemove(scratch, rt, &req);
-    // Key material never reaches the SSH server directly: the managed file is
-    // copied into place by the helper, with a fixed argv (no arguments from here).
-    if (p(req.path, "/api/keys/apply")) return apiHelper(scratch, rt, .install_keys);
-    if (p(req.path, "/api/ssh/start")) return apiHelper(scratch, rt, .start_ssh);
-    if (p(req.path, "/api/ssh/stop")) return apiHelper(scratch, rt, .stop_ssh);
+    // R04: the key and SSH routes are gone. `/api/keys`, `/api/keys/add`,
+    // `/api/keys/remove`, `/api/keys/apply`, `/api/ssh/start` and `/api/ssh/stop` used to
+    // sit here; a request for any of them now falls through to the same
+    // 404 `no-such-endpoint` that every unknown path gets, which is the point: the manager
+    // has no route, and no helper operation, that authorises a root login, places a key in
+    // the SSH server's file, or starts or stops that server. Owner keys are staged by the
+    // factory build (`FACTORY_SSH_KEYS_FILE`) or by a preseeded overlay, and
+    // /etc/init.d/dropbear refuses to start unless it finds a root-owned key file it
+    // validated itself. See manager/src/helper.zig for the matching removal on this
+    // binary's other side of the socket.
+    //
+    // M3 mutations. All of them are behind the same cookie + CSRF + Origin + Host
     if (p(req.path, "/api/restart-app")) return apiHelper(scratch, rt, .restart_app);
     if (p(req.path, "/api/reboot")) return apiHelper(scratch, rt, .reboot_module);
     // M3 mutations. All of them are behind the same cookie + CSRF + Origin + Host
@@ -446,13 +450,10 @@ fn apiSession(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, cookie:
 
 fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
     if (auth_idx == null) return err(scratch, 401, "unauthenticated");
-    const src = status.Sources{
-        .log_path = rt.cfg.log_path,
-        // The key file lives in the state directory, which is a command-line
-        // argument. Reporting the compile-time default instead would make
-        // ssh_key_file_present describe a different file from the list above it.
-        .ssh_key_path = rt.keysPath(&scratch.path_buf) orelse app.ssh_key_source_path,
-    };
+    // R04: no key-file source. `/etc/dropbear/authorized_keys` is root-owned 0600 in a
+    // 0700 root directory, this uid cannot see it, and reporting the manager's own list in
+    // its place was the misreporting this removal ends.
+    const src = status.Sources{ .log_path = rt.cfg.log_path };
     const snap = status.collect(&scratch.status_scratch, src, rt.cfg.identity_dir, rt.enrolled());
 
     var j = Json{ .buf = &scratch.body };
@@ -469,8 +470,6 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     j.keyBool("daemon_running", snap.daemon_running);
     j.keyBool("sshd_running", snap.sshd_running);
     j.keyBool("sshd_listening", snap.sshd_listening);
-    j.keyBool("ssh_key_file_present", snap.ssh_key_file_present);
-    j.keyNum("ssh_key_count", snap.ssh_key_count);
     const pid: ?u64 = if (snap.daemon_pid) |x| @intCast(x) else null;
     j.keyNum("daemon_pid", pid);
     j.keyNum("uptime_sec", snap.uptime_sec);
@@ -716,33 +715,6 @@ fn clamp(s: []const u8) []const u8 {
     return s[0..app.max_log_response_bytes];
 }
 
-fn apiKeys(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
-    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
-    var j = Json{ .buf = &scratch.body };
-    j.raw("{\"keys\":[");
-    // Copy first: loadKeys points into a buffer that addKey/removeKey reuse.
-    const found = rt.loadKeys();
-    for (found, 0..) |k, idx| {
-        if (idx > 0) j.raw(",");
-        j.raw("{\"line\":");
-        j.str(clamp(k));
-        j.raw(",\"comment\":");
-        j.str(clamp(keyComment(k)));
-        j.raw("}");
-    }
-    j.raw("]}");
-    return json(scratch, 200, &j, .none, "");
-}
-
-fn keyComment(line: []const u8) []const u8 {
-    var it = std.mem.splitScalar(u8, line, ' ');
-    _ = it.next(); // algorithm
-    _ = it.next() orelse return "(no comment)"; // base64 blob
-    const rest = std.mem.trim(u8, it.rest(), " \t");
-    if (rest.len == 0) return "(no comment)";
-    return rest;
-}
-
 fn apiCert(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
     if (auth_idx == null) return err(scratch, 401, "unauthenticated");
     var pbuf: [512]u8 = undefined;
@@ -832,48 +804,11 @@ fn apiPassword(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request
     }
 }
 
-fn apiKeyAdd(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
-    const line = formValue(scratch, req, "key") orelse return err(scratch, 400, "missing-key");
-    return keyResult(scratch, rt.addKey(std.mem.trim(u8, line, "\r\n")));
-}
-
-fn apiKeyRemove(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request) []const u8 {
-    const line = formValue(scratch, req, "key") orelse return err(scratch, 400, "missing-key");
-    return keyResult(scratch, rt.removeKey(std.mem.trim(u8, line, "\r\n")));
-}
-
-fn keyResult(scratch: *Scratch, res: runtime.Runtime.KeyResult) []const u8 {
-    const code: u16 = switch (res) {
-        .ok => 200,
-        .invalid_key => 400,
-        .duplicate => 409,
-        .not_found => 404,
-        .full => 507,
-        .io => 500,
-    };
-    var j = Json{ .buf = &scratch.body };
-    j.raw("{");
-    if (res == .ok) {
-        j.keyBool("ok", true);
-    } else {
-        j.key("error");
-        j.raw(jsonErrorCode(res));
-    }
-    j.raw("}");
-    return json(scratch, code, &j, .none, "");
-}
-
-/// Fixed, whitelisted reason strings — never anything derived from the input.
-fn jsonErrorCode(res: runtime.Runtime.KeyResult) []const u8 {
-    return switch (res) {
-        .ok => "null",
-        .invalid_key => "\"invalid-key\"",
-        .duplicate => "\"duplicate-key\"",
-        .not_found => "\"key-not-found\"",
-        .full => "\"key-table-full\"",
-        .io => "\"storage-error\"",
-    };
-}
+// R04: `apiKeyAdd`, `apiKeyRemove`, `keyResult` and `jsonErrorCode` are removed with their
+// routes. The manager no longer has any code path that turns a request body into a change in
+// the SSH server's authorized keys, so it also has no key-shaped error vocabulary left to
+// probe: `duplicate`, `invalid-key` and `key-not-found` no longer appear in any response, and
+// an unknown path — removed or never existing — is answered identically.
 
 fn apiHelper(scratch: *Scratch, rt: *runtime.Runtime, op: helper.Op) []const u8 {
     switch (rt.callHelper(op)) {
@@ -1358,8 +1293,10 @@ test "unauthenticated status and key access is refused, login is not enrolled" {
     const rt = setup("goheishamon");
     const rsp = handle(&test_scratch, rt, "GET /api/status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, " 401 ") != null);
+    // R04: /api/keys is no longer a route at all, so it is answered as an unknown path
+    // (404) rather than as a protected one (401). See the removal test below.
     const keys = handle(&test_scratch, rt, "GET /api/keys HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
-    try std.testing.expect(std.mem.indexOf(u8, keys, " 401 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, keys, " 404 ") != null);
     const cert = handle(&test_scratch, rt, "GET /api/cert HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, cert, " 401 ") != null);
     const future = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
@@ -1612,8 +1549,75 @@ test "the names the console looks up are the names the handlers write" {
     try std.testing.expect(std.mem.indexOf(u8, locked, "\"retry_after_sec\":45") != null);
 }
 
-test "key comment extraction is bounded" {
-    try std.testing.expectEqualStrings("a@b", keyComment("ssh-ed25519 AAAAC3 a@b"));
-    try std.testing.expectEqualStrings("(no comment)", keyComment("ssh-ed25519 AAAAC3"));
-    try std.testing.expectEqualStrings("(no comment)", keyComment(""));
+// R04: every removed SSH-authority endpoint answers exactly like an unknown path, and it
+// does so whether the caller is signed in or not. Asserted against the routing table's own
+// behaviour (not against a list of strings in this file) so re-adding a route fails here.
+test "the removed SSH endpoints are unreachable, not merely unused" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+
+    // Anonymous: the routes are gone from the GET table, so they are 404 rather than the
+    // 401 they used to answer with. A removed capability does not get to confirm that it
+    // exists by asking the caller to sign in first.
+    const anon_get = handle(&test_scratch, rt, "GET /api/keys HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, anon_get, " 404 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, anon_get, "no-such-endpoint") != null);
+    const unknown_get = handle(&test_scratch, rt, "GET /api/never-existed HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, unknown_get, "no-such-endpoint") != null);
+
+    // A GET on a path that only ever existed as a mutation is refused the same way, and a
+    // trailing slash or query does not resurrect it.
+    for ([_]([]const u8){ "/api/keys/", "/api/keys?x=1" }) |path| {
+        const req = std.fmt.bufPrint(
+            &test_head,
+            "GET {s} HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n",
+            .{path},
+        ) catch return error.TestUnexpectedResult;
+        const rsp = handle(&test_scratch, rt, req, "", 1, null);
+        try std.testing.expect(std.mem.indexOf(u8, rsp, " 404 ") != null);
+    }
+
+    // Signed in, with a valid CSRF token: the mutation routes are gone, so the request walks
+    // past every gate and lands on the same 404 the unknown path gets.
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    const csrf = rt.csrfFor(0) orelse return;
+    const removed_post = [_][]const u8{
+        "/api/keys/add",
+        "/api/keys/remove",
+        "/api/keys/apply",
+        "/api/ssh/start",
+        "/api/ssh/stop",
+    };
+    for (removed_post) |path| {
+        const req = std.fmt.bufPrint(
+            &test_head,
+            "POST {s} HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: {s}={s}\r\n" ++
+                "X-GHM-CSRF: {s}\r\nContent-Type: application/x-www-form-urlencoded\r\n" ++
+                "Content-Length: 3\r\n\r\n",
+            .{ path, app.session_cookie_name, tok[0..], csrf },
+        ) catch return error.TestUnexpectedResult;
+        const rsp = handle(&test_scratch, rt, req, "k=1", 1_001, null);
+        try std.testing.expect(std.mem.indexOf(u8, rsp, " 404 ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rsp, "no-such-endpoint") != null);
+        // Nothing in the reply belongs to the old key vocabulary.
+        for ([_][]const u8{ "invalid-key", "duplicate-key", "key-not-found", "key-table-full" }) |word| {
+            try std.testing.expect(std.mem.indexOf(u8, rsp, word) == null);
+        }
+    }
+
+    // /api/status no longer claims anything about keys either.
+    const st_req = std.fmt.bufPrint(
+        &test_head,
+        "GET /api/status HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: {s}={s}\r\n\r\n",
+        .{ app.session_cookie_name, tok[0..] },
+    ) catch return error.TestUnexpectedResult;
+    const st = rspBody(handle(&test_scratch, rt, st_req, "", 1_001, null));
+    try std.testing.expect(isJson(st));
+    for ([_][]const u8{ "ssh_key_count", "ssh_key_file_present", "authorized_keys" }) |word| {
+        try std.testing.expect(std.mem.indexOf(u8, st, word) == null);
+    }
+    // While the two honest observations the page does get stay: whether the daemon runs and
+    // whether it listens. Neither is authority.
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"sshd_running\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"sshd_listening\"") != null);
 }
