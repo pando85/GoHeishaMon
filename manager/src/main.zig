@@ -42,8 +42,15 @@ const usage =
     \\  serve         serve the management UI
     \\  enroll        import a USB enrollment bundle (--bundle PATH); on an
     \\              enrolled device this refuses unless --confirm-replace
+    \\              (all three refuse a state tree that is not this uid's: R02)
     \\  re-enroll     physical re-enrollment: --bundle PATH --witness PATH
     \\              (--export DIR writes the recovery handout back to the stick)
+    \\  import-bundle the unattended enrollment path for usb_recovery.sh and the
+    \\              first boot of a device-specific preseed: the same journaled
+    \\              transaction as enroll/re-enroll, refuses to run as root, and
+    \\              requires the state and identity directories to belong to the
+    \\              unprivileged account that runs them (--bundle PATH
+    \\              --witness PATH --export DIR)
     \\  factory-reset wipe the owner's credentials and secrets (--confirm ERASE)
     \\  identity      print device id and certificate fingerprint
     \\  cert-export   write the public certificate to a directory (--to DIR)
@@ -426,6 +433,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (eq(command, "cert-export")) return cmdCertExport(a);
     if (eq(command, "serve")) return cmdServe(a);
     if (eq(command, "re-enroll")) return cmdReEnroll(a);
+    if (eq(command, "import-bundle")) return cmdImportBundle(a);
     if (eq(command, "factory-reset")) return cmdFactoryReset(a);
 
     printLine(usage);
@@ -722,6 +730,33 @@ fn cmdServe(a: Args) u8 {
     const rt = prepare(a) orelse return app.Exit.identity;
     if (a.txn_window > 0) rt.window_ms = a.txn_window;
 
+    // R11: an interrupted enrollment is settled before anything else decides about the device.
+    // This runs whether or not the device looks enrolled, because the case that matters is the
+    // one where the answer is not obvious: a first enrolment killed between the state write and
+    // the key write leaves a file that says "enrolled" and a key list that belongs to nobody.
+    // Nothing here needs a browser, a session, a network or the request loop — the journal in
+    // the state directory is the entire input, which is why a device pulled off power mid-import
+    // still comes back answering to exactly one owner, and says which.
+    // No stick at start-up: this pass completes what it can and reports the rest. An outstanding
+    // handout is exactly what a later `import-bundle` onto a writable stick is there to deliver.
+    const recovered = rt.recoverEnrollment("");
+    if (std.mem.eql(u8, recovered, "clean")) {
+        // Nothing outstanding: the ordinary boot.
+    } else if (std.mem.eql(u8, recovered, "stale-cleared")) {
+        printLine("serve: leftovers from an interrupted enrollment removed\n");
+    } else if (std.mem.eql(u8, recovered, "restored-previous")) {
+        printLine("serve: interrupted enrollment rolled back to the previous owner\n");
+    } else if (std.mem.eql(u8, recovered, "completed-forward")) {
+        printLine("serve: interrupted enrollment finished\n");
+    } else if (std.mem.eql(u8, recovered, "handout-outstanding")) {
+        printLine("serve: enrollment complete, recovery handout outstanding\n");
+    } else {
+        // `undetermined`: the journal exists and cannot be acted on. Importing over it would
+        // stack one unresolved transaction on another, so the boot says so and the next import
+        // refuses with the same word rather than guessing at a credential.
+        printLine("serve: an enrollment journal could not be resolved; no new enrollment until it is\n");
+    }
+
     // Boot-time reconciliation, before anything is served: a candidate that was
     // applied and never confirmed (including one whose apply was interrupted by a
     // watchdog reset) is restored here, so the device never comes up in a state
@@ -786,33 +821,182 @@ fn cmdServe(a: Args) u8 {
     return app.Exit.ok;
 }
 
+/// R02: the enrollment transaction must run as the account that owns the state it writes.
+///
+/// The factory init script drops to `ghmmanager` (uid 423) through start-stop-daemon, and
+/// `usb_recovery.sh` does the same for this command. If that is not true, importing a bundle is
+/// a silent failure rather than a refused one: the writes succeed as root, the running service
+/// cannot read them, and the operator walks away with a new password the device ignores. That is
+/// the exact failure `factory/README.md` gated this path shut for, so the gate is replaced by a
+/// precondition the manager checks itself instead of by a build-time refusal.
+///
+/// The precondition is stated about *this process* — not root, and the owner of both trees — so
+/// the same binary can be exercised in a user namespace or by a host suite without pretending
+/// otherwise. On the production paths the two together mean the service account, because that is
+/// the only account the image creates those trees for; when the default state directory is in
+/// play the check tightens to that uid exactly, so a root-owned image cannot pass by accident.
+fn refusePrivilegeMismatch(a: Args) bool {
+    // The extra half that only the unattended path needs: `usb_recovery.sh` runs as root and is
+    // expected to have dropped before it exec'd. If it did not, this is the difference between a
+    // recovery that worked and a device that answers to the password the operator just lost.
+    if (sys.uidSelf() == 0) {
+        printLine("import-bundle: refused: must not run as root; run it as the manager service account\n");
+        return true;
+    }
+    return refuseOwnershipMismatch("import-bundle", a, true);
+}
+
+/// One line of operator-facing refusal, in the verb's own name.
+fn sayRefused(verb: []const u8, why: []const u8) void {
+    const line = std.fmt.bufPrint(&out_buf, "{s}: refused: {s}\n", .{ verb, why }) catch return;
+    printLine(line);
+}
+
+/// The invariant every verb that writes owner material shares (R02): the account that will serve
+/// these records has to own the tree they are written into. A root-written verifier is not a
+/// visible failure — the device accepts a new password and then keeps answering with the old one,
+/// because the service cannot read what was written, and the LED says the recovery succeeded.
+///
+/// `strict_mode` is what the unattended importer adds: the tree is not merely the caller's, it is
+/// private (0700), read from the descriptor the writes will go through rather than from a path a
+/// rename could move between the check and the use. The console verbs do not claim that, because
+/// `enroll` has always created its own trees and the host suites build scratch state directories
+/// at the umask of whoever runs them; ownership is the part with no excuse in either case.
+fn refuseOwnershipMismatch(verb: []const u8, a: Args, strict_mode: bool) bool {
+    const uid = sys.uidSelf();
+    if (std.mem.eql(u8, a.state_dir, app.default_state_dir) and uid != app.manager_uid) {
+        sayRefused(verb, "the production state directory belongs to the manager service account");
+        return true;
+    }
+    if (strict_mode) {
+        if (!sys.directoryOwnedPrivate(a.state_dir, uid)) {
+            sayRefused(verb, "the state directory is not this uid's at 0700");
+            return true;
+        }
+        if (!sys.directoryOwnedPrivate(a.identity_dir, uid)) {
+            sayRefused(verb, "the identity directory is not this uid's at 0700");
+            return true;
+        }
+        return false;
+    }
+    if (!sys.directoryOwned(a.state_dir, uid)) {
+        sayRefused(verb, "the state directory belongs to another account");
+        return true;
+    }
+    if (!sys.directoryOwned(a.identity_dir, uid)) {
+        sayRefused(verb, "the identity directory belongs to another account");
+        return true;
+    }
+    return false;
+}
+
+/// The enrollment path that needs no console: `usb_recovery.sh`, privilege-dropped to the
+/// service account, and the first boot of a device-specific preseed reached over SSH.
+///
+/// It runs the same transaction as the console verbs, because there is no version of this
+/// operation where a partial result is acceptable: the steps are journaled (R11), the flash is
+/// measured before anything is destroyed, and the recovery handout is written before the previous
+/// owner's credential goes. A device that loses power mid-import resumes into one owner's state,
+/// and the next start-up says so.
+///
+/// `--witness` is what makes the destructive intents possible and nothing else: a bundle that
+/// says `intent=re-enrol` without a witness for this boot is refused, and a bundle that says
+/// `intent=repair-network` changes the access path only (R08) — it cannot carry a password or a
+/// key at all, so the owner, their SSH keys, their broker settings and their application survive
+/// it. First enrolment of an unowned device needs no witness, which is what lets a factory flow
+/// provision a device that has never had an owner.
+fn cmdImportBundle(a: Args) u8 {
+    if (a.bundle.len == 0) {
+        printLine("import-bundle: --bundle PATH is required\n");
+        return app.Exit.usage;
+    }
+    if (refusePrivilegeMismatch(a)) return app.Exit.identity;
+    const rt = prepare(a) orelse return app.Exit.identity;
+    var buf: [app.max_bundle_file_bytes]u8 = undefined;
+    const text = sys.readSmallFile(a.bundle, &buf) catch {
+        printLine("import-bundle: cannot read bundle\n");
+        return app.Exit.bundle;
+    };
+    const physical = a.witness.len > 0 and recovery.physicalWitnessOk(a.witness, sys.monotonicMs());
+    const res = rt.importBundle(text, .{
+        .iters = a.kdf_iters,
+        // `--confirm-replace` is deliberately not honoured here. It means "a person typed this
+        // while already on the device", and an unattended caller cannot assert that; letting a
+        // script set it would turn the witness requirement into a flag.
+        .replace = false,
+        .physical = physical,
+        .export_dir = a.export_dir,
+    });
+    ct.zeroBytes(&buf);
+    switch (res) {
+        .ok => |r| {
+            const line = std.fmt.bufPrint(&out_buf,
+                \\import-bundle: ok intent={s} keys={d} hostname={s} generation={d} handout={s} network={s} mqtt={s} recovered={s}
+                \\
+            , .{
+                r.intent.name(), r.ssh_key_count, r.hostname, r.generation,
+                r.handout,       r.network,           r.mqtt,      r.recovered,
+            }) catch return app.Exit.bundle;
+            printLine(line);
+            if (r.fp_len > 0) {
+                const fp = std.fmt.bufPrint(&out_buf, "import-bundle: credential={s}\n", .{r.fingerprint()}) catch
+                    return app.Exit.bundle;
+                printLine(fp);
+            }
+            // The credential is durable and the device is usable; only the operator's copy of
+            // the recovery AP credential is missing, which the journal will report again on
+            // every start until a writable stick delivers it. That is worth a distinct exit
+            // status, because the run is not complete.
+            if (std.mem.eql(u8, r.handout, "pending") or std.mem.eql(u8, r.handout, "unavailable")) {
+                printLine("import-bundle: the recovery handout is outstanding; re-run this bundle with the stick mounted writable\n");
+                return app.Exit.recovery;
+            }
+            return app.Exit.ok;
+        },
+        .refused => |reason| {
+            const line = std.fmt.bufPrint(&out_buf, "import-bundle: refused ({s})\n", .{reason}) catch
+                return app.Exit.bundle;
+            printLine(line);
+            return app.Exit.bundle;
+        },
+    }
+}
+
+/// enroll: the console path for a device with no owner yet, and for an operator who is already
+/// authenticated on the device and typed `--confirm-replace`.
 fn cmdEnroll(a: Args) u8 {
     if (a.bundle.len == 0) {
         printLine("enroll: --bundle PATH is required\n");
         return app.Exit.usage;
     }
+    if (refuseOwnershipMismatch("enroll", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
     var buf: [app.max_bundle_file_bytes]u8 = undefined;
     const text = sys.readSmallFile(a.bundle, &buf) catch {
         printLine("enroll: cannot read bundle\n");
         return app.Exit.bundle;
     };
-    // A bundle may replace a live owner only when the button was held for this
-    // boot (intent=re-enrol) or when the operator typed --confirm-replace on the
-    // console. Neither is reachable over the network.
+    // A bundle may replace a live owner only when the button was held for this boot
+    // (intent=re-enrol) or when the operator typed --confirm-replace on the console. Neither is
+    // reachable over the network.
     const physical = a.witness.len > 0 and recovery.physicalWitnessOk(a.witness, sys.monotonicMs());
-    switch (rt.enrollBundle(text, a.kdf_iters, a.confirm_replace, physical)) {
-        .ok => |res| {
-            // Plaintext is wiped by the importer; report only non-secret counts.
-            ct.zeroBytes(&buf);
+    const res = rt.importBundle(text, .{
+        .iters = a.kdf_iters,
+        .replace = a.confirm_replace,
+        .physical = physical,
+        .export_dir = a.export_dir,
+    });
+    // Plaintext is wiped by the importer; report only non-secret counts.
+    ct.zeroBytes(&buf);
+    switch (res) {
+        .ok => |r| {
             const line = std.fmt.bufPrint(&out_buf, "enroll: ok keys={d} hostname={s} iters={d}\n", .{
-                res.ssh_key_count, res.hostname, res.iters,
+                r.ssh_key_count, r.hostname, r.iters,
             }) catch return app.Exit.bundle;
             printLine(line);
             return app.Exit.ok;
         },
-        .failed => |reason| {
-            ct.zeroBytes(&buf);
+        .refused => |reason| {
             const line = std.fmt.bufPrint(&out_buf, "enroll: refused ({s})\n", .{reason}) catch return app.Exit.bundle;
             printLine(line);
             if (std.mem.eql(u8, reason, "already-enrolled")) {
@@ -825,19 +1009,19 @@ fn cmdEnroll(a: Args) u8 {
 
 /// Physical re-enrolment: the all-credentials-lost path.
 ///
-/// Two things have to be true at the same instant, and neither of them can be
-/// produced over the network:
+/// Two things have to be true at the same instant, and neither of them can be produced over the
+/// network:
 ///
-///   1. a physical gesture was recorded on this device, in this boot: the button
-///      handler's witness after a 5-second WPS hold, or usb_recovery.sh's witness for
-///      a bundle that is actually in the slot (tmpfs, so neither survives a reboot), and
-///   2. someone plugged in a USB stick carrying a bundle that says
-///      `intent=re-enrol` with `confirm_wipe=yes` and this device's id.
+///   1. a physical gesture was recorded on this device, in this boot: the button handler's
+///      witness after a 5-second WPS hold, or usb_recovery.sh's witness for a bundle that is
+///      actually in the slot (tmpfs, so neither survives a reboot), and
+///   2. someone plugged in a USB stick carrying a bundle that says `intent=re-enrol` with
+///      `confirm_wipe=yes` and this device's id.
 ///
-/// That is the whole authentication for the operation: physical presence plus a
-/// deliberately destroyed acknowledgement. There is no password or key involved,
-/// because this command exists for the case where the operator no longer has one.
-/// `--confirm-replace` does not stand in for the witness here.
+/// That is the whole authentication for the operation: physical presence plus a deliberately
+/// destroyed acknowledgement. There is no password or key involved, because this command exists
+/// for the case where the operator no longer has one. `--confirm-replace` does not stand in for
+/// the witness here.
 fn cmdReEnroll(a: Args) u8 {
     if (a.bundle.len == 0) {
         printLine("re-enroll: --bundle PATH is required\n");
@@ -847,6 +1031,7 @@ fn cmdReEnroll(a: Args) u8 {
         printLine("re-enroll: --witness PATH is required (hold WPS for 5 seconds)\n");
         return app.Exit.usage;
     }
+    if (refuseOwnershipMismatch("re-enroll", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
     if (!recovery.physicalWitnessOk(a.witness, sys.monotonicMs())) {
         printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds, or run this from usb_recovery.sh with the bundle in the slot)\n");
@@ -857,33 +1042,33 @@ fn cmdReEnroll(a: Args) u8 {
         printLine("re-enroll: cannot read bundle\n");
         return app.Exit.bundle;
     };
-    switch (rt.enrollBundle(text, a.kdf_iters, false, true)) {
-        .ok => |res| {
-            ct.zeroBytes(&buf);
-            // Fresh recovery credential for the new owner: the old one is gone with
-            // the rest of the previous owner's material, and a re-enrolment that
-            // reused it would let whoever held the old stick back in.
-            const cred = rt.rotateCredential();
-            if (!cred.ok) {
-                printLine("re-enroll: credentials replaced, recovery credential unavailable\n");
-                return app.Exit.recovery;
-            }
-            const dir = if (a.export_dir.len > 0) a.export_dir else dirname(a.bundle);
-            if (!writeRecoveryHandout(rt, dir, res.hostname)) {
-                // The device is already re-enrolled; the operator has to be told the
-                // handout did not make it onto the stick, because it is the only copy.
-                printLine("re-enroll: ok, but the recovery handout could not be written\n");
-                return app.Exit.recovery;
-            }
+    // The handout lands next to the bundle: the same media the operator is holding, which is
+    // the only place the recovery credential ever exists outside the state file.
+    const dir = if (a.export_dir.len > 0) a.export_dir else dirname(a.bundle);
+    const res = rt.importBundle(text, .{
+        .iters = a.kdf_iters,
+        .replace = false,
+        .physical = true,
+        .export_dir = dir,
+    });
+    ct.zeroBytes(&buf);
+    switch (res) {
+        .ok => |r| {
             const line = std.fmt.bufPrint(&out_buf, "re-enroll: ok keys={d} hostname={s} credential={s}\n", .{
-                res.ssh_key_count, res.hostname, cred.fingerprint(),
+                r.ssh_key_count, r.hostname, r.fingerprint(),
             }) catch return app.Exit.bundle;
             printLine(line);
-            printLine("re-enroll: recovery handout written (the credential itself is in that file, never here)\n");
-            return app.Exit.ok;
+            if (std.mem.eql(u8, r.handout, "written")) {
+                printLine("re-enroll: recovery handout written (the credential itself is in that file, never here)\n");
+                return app.Exit.ok;
+            }
+            // The device is already re-enrolled; the operator has to be told the handout did not
+            // make it onto the stick, because it is the only copy outside the state file. The
+            // credential is durable, so this is retryable rather than a lockout (R11).
+            printLine("re-enroll: ok, but the recovery handout could not be written\n");
+            return app.Exit.recovery;
         },
-        .failed => |reason| {
-            ct.zeroBytes(&buf);
+        .refused => |reason| {
             const line = std.fmt.bufPrint(&out_buf, "re-enroll: refused ({s})\n", .{reason}) catch return app.Exit.bundle;
             printLine(line);
             return app.Exit.bundle;
@@ -891,31 +1076,6 @@ fn cmdReEnroll(a: Args) u8 {
     }
 }
 
-/// The recovery handout: SSID, the WPA2 credential and the certificate fingerprint,
-/// written 0600 to the media the operator is holding. This is the only place the
-/// credential ever appears outside the state file, and the only way it can be read is
-/// by being physically present on the device when the re-enrolment succeeded.
-fn writeRecoveryHandout(rt: *runtime.Runtime, dir: []const u8, hostname: []const u8) bool {
-    if (dir.len == 0) return false;
-    var sc: config.Scratch = .{};
-    var cred_buf: [128]u8 = undefined;
-    const cred = config.readCredential(rt.cfg.state_dir, &sc, &cred_buf) orelse return false;
-    var fp: [16]u8 = undefined;
-    const fpt = config.credentialFingerprint(rt.cfg.state_dir, &sc, &fp) orelse return false;
-    var out: [1024]u8 = undefined;
-    const text = bundle.renderRecoveryExport(&out, .{
-        .device_id = rt.device_id,
-        .credential = cred,
-        .fingerprint = fpt,
-        .intent = .re_enrol,
-        .hostname = hostname,
-    }) catch return false;
-    ct.zeroBytes(&cred_buf);
-    var pbuf: [512]u8 = undefined;
-    const path = sys.joinInto(&pbuf, dir, "goheishamon-recovery.txt") catch return false;
-    sys.writePrivateFile(path, text) catch return false;
-    return true;
-}
 
 /// Directory of a path, without a stat call: the bundle lives on the mount the
 /// operator just plugged in, and the handout belongs next to it.
@@ -935,6 +1095,7 @@ fn cmdFactoryReset(a: Args) u8 {
         printLine("factory-reset: re-run with --confirm ERASE\n");
         return app.Exit.usage;
     }
+    if (refuseOwnershipMismatch("factory-reset", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
     switch (rt.factoryReset(true)) {
         .ok => {

@@ -1,4 +1,5 @@
-/* Descriptor and ownership checks for manager-to-root file handoffs. */
+/* Descriptor and ownership checks for the manager's file handoffs: root-to-manager
+ * and manager-to-root, plus the state tree the unprivileged importer must own. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -83,6 +84,63 @@ int ghm_progress_directory_ok(int fd, gid_t group) {
     if (meta.owner != 0 || !S_ISDIR(meta.mode) || (meta.mode & 07777) != 0750 || meta.group != group) return 0;
     if (fstatfs(fd, &fs) != 0) return 0;
     return (unsigned long)fs.f_type == 0x01021994UL || (unsigned long)fs.f_type == 0x858458f6UL;
+}
+
+/* The ownership question the console verbs ask: the directory must be absent (the caller
+ * will create it as its own) or be a real directory, reached without following a symlink,
+ * owned by `owner`. The mode is deliberately not part of this question: what has to be true
+ * for every verb that writes owner material is that the account which will read those
+ * records back owns the tree, and the host suites build their own scratch state directories
+ * at the umask of whoever runs them. A tree owned by somebody else is a refusal, because
+ * writing into it produces exactly the device R02 describes: it accepts a password, and
+ * then the service ignores it because it cannot read the verifier. */
+int ghm_directory_owned_by(const char *path, uid_t owner) {
+    struct ghm_fd_meta s;
+    int d = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) return errno == ENOENT ? 1 : 0;
+    int ok = !fd_meta(d, &s) && S_ISDIR(s.mode) && s.owner == owner;
+    close(d);
+    return ok ? 1 : 0;
+}
+
+/* The privilege invariant an unprivileged import runs under (R02): the directory is a
+ * real directory, not a symlink, owned by `owner` at exactly 0700.
+ *
+ * This is the question the manager has to answer about its own state tree before it
+ * destroys a credential, and it is the one question a path string cannot answer: a tree
+ * that became root-owned (an image with no service account, or an earlier root-run
+ * import) makes every write here succeed while leaving the running service unable to
+ * read what it wrote. `open(O_NOFOLLOW)` plus fstat is what proves it, on both shipped
+ * ABIs, without a path-based stat that a rename could move under the check.
+ *
+ * A directory that is not there yet is not a mismatch: the caller is the one that
+ * creates it (0700, its own uid), which is exactly the first-boot case this path has
+ * to work for. Anything the caller cannot open at all — a symlink, a file, a tree it
+ * has no business reading — fails the check. */
+int ghm_state_directory_ok(const char *path, uid_t owner) {
+    struct ghm_fd_meta s;
+    int d = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) return errno == ENOENT ? 1 : 0;
+    int ok = !fd_meta(d, &s) && S_ISDIR(s.mode) && s.owner == owner && (s.mode & 0777) == 0700;
+    close(d);
+    return ok ? 1 : 0;
+}
+
+/* A report the root side wrote for the manager to read, on a fixed name, under a
+ * world-writable directory. Provenance is the only thing that makes it evidence:
+ * owner 0 says the device's own script wrote it (nothing else can create a uid-0
+ * file), group and mode say only the manager can read the passphrase inside it,
+ * and nlink 1 says it is not a link to something else that happens to be readable.
+ * Without all three, "the live configuration" is just a file anyone planted, and
+ * the manager would adopt it as the state to roll back to. */
+int ghm_root_report_ok(int fd, uid_t owner, gid_t group, unsigned mode) {
+    struct ghm_fd_meta s;
+    if (fd_meta(fd, &s)) return 0;
+    if (!S_ISREG(s.mode)) return 0;
+    if (s.owner != owner || s.group != group) return 0;
+    if ((s.mode & 0777) != mode) return 0;
+    if (s.links != 1) return 0;
+    return 1;
 }
 
 /* The updater holds its transaction lock for the socket's entire lifetime.
