@@ -1,0 +1,55 @@
+# scripts/preseed-device-table.example — device table for mkfs.jffs2.
+#
+# Format: <name>    <type>    <mode>    <uid>    <gid>    <major>    <minor>    <start>    <inc>    <count>
+#
+# Types: f=file, d=directory. See mkfs.jffs2 -D documentation.
+#
+# This table encodes the ownership and mode of every file in the preseed overlay.
+# The builder uses this with mkfs.jffs2 -D to set correct ownership without
+# requiring root on the build host.
+#
+# Ownership rules:
+#   - Collector TOML: root:422 (goheishamon) mode 0640
+#   - MQTT TLS material: root:422 mode 0640 (files), root:422 mode 0750 (dirs)
+#   - SSH authorized_keys: root:root mode 0600
+#   - Trial gate files: root:root mode 0600
+#   - UCI configs (network, wireless, dropbear): root:root mode 0644
+#
+# Directories must be listed before their contents.
+
+# --- directories ------------------------------------------------------------
+# /etc/gh is the root-owned parent (0755), shipped by the base image.
+# /etc/gh/mqtt-tls is the TLS material parent.
+/etc/gh				d	755	0	0	-	-	-	-	-
+/etc/gh/mqtt-tls			d	750	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/a			d	750	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/b			d	750	0	422	-	-	-	-	-
+/etc/dropbear			d	755	0	0	-	-	-	-	-
+/etc/config			d	755	0	0	-	-	-	-	-
+
+# --- trial gate files -------------------------------------------------------
+/etc/gh/trial-state			f	600	0	0	-	-	-	-	-
+/etc/gh/trial-revert-env		f	600	0	0	-	-	-	-	-
+/etc/gh/trial-window			f	600	0	0	-	-	-	-	-
+
+# --- UCI configs ------------------------------------------------------------
+/etc/config/network			f	644	0	0	-	-	-	-	-
+/etc/config/wireless			f	644	0	0	-	-	-	-	-
+/etc/config/dropbear			f	644	0	0	-	-	-	-	-
+
+# --- collector TOML ---------------------------------------------------------
+# uid:0 gid:422 (goheishamon group), mode 0640: the collector reads it as uid 422.
+/etc/config/goheishamon.toml		f	640	0	422	-	-	-	-	-
+
+# --- SSH keys ---------------------------------------------------------------
+/etc/dropbear/authorized_keys		f	600	0	0	-	-	-	-	-
+
+# --- MQTT TLS material (slot a) --------------------------------------------
+/etc/gh/mqtt-tls/a/ca.pem		f	640	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/a/client.pem		f	640	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/a/client.key		f	640	0	422	-	-	-	-	-
+
+# --- MQTT TLS material (slot b) --------------------------------------------
+/etc/gh/mqtt-tls/b/ca.pem		f	640	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/b/client.pem		f	640	0	422	-	-	-	-	-
+/etc/gh/mqtt-tls/b/client.key		f	640	0	422	-	-	-	-	-
