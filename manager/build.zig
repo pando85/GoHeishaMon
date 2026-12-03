@@ -20,8 +20,7 @@ const MbedTLS = struct {
 /// libraries it built.
 fn configDigest(b: *std.Build, io: std.Io) []const u8 {
     const path = b.pathFromRoot("config/mbedtls_manager_config.h");
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, b.allocator, .limited(1 << 20))
-        catch return "";
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, b.allocator, .limited(1 << 20)) catch return "";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
     const digits = "0123456789abcdef";
@@ -132,6 +131,12 @@ fn buildExe(
             .link_libc = true,
         }),
     });
+    // Ubuntu glibc's fortified open/openat macros (active when __OPTIMIZE__>0)
+    // break translate-c: the __error__ attribute calls inside the macro bodies
+    // are hard errors during C import. The manager does not rely on FORTIFY
+    // (Zig's safety checks and the bounded sys.zig wrappers are the guard), so
+    // disable it for every C import and C source in these modules.
+    exe.root_module.addCMacro("_FORTIFY_SOURCE", "0");
     linkMbedtls(b, exe, mb);
     exe.root_module.addOptions("options", options);
     exe.root_module.addImport("web_assets", webModule(b, target));
@@ -186,9 +191,11 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
             .target = b.graph.host,
+            .optimize = optimize,
             .link_libc = true,
         }),
     });
+    test_exe.root_module.addCMacro("_FORTIFY_SOURCE", "0");
     linkMbedtls(b, test_exe, native);
     test_exe.root_module.addOptions("options", options);
     test_exe.root_module.addImport("web_assets", webModule(b, b.graph.host));

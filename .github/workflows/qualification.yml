@@ -105,11 +105,17 @@ jobs:
 
       - name: Let the test broker read its config
         run: |
-          if ! command -v aa-complain >/dev/null; then
-            sudo apt-get install -y --no-install-recommends apparmor-utils
+          # The runner image confines /usr/sbin/mosquitto with an AppArmor
+          # profile that only allows the packaged config path, so scenario
+          # configs and test certificates come back EACCES. Remove that one
+          # profile instead of installing apparmor-utils: its postinst reloads
+          # every profile and dies on the ubuntu-24.04 image's duplicate
+          # firefox profile. apparmor_parser ships with the preinstalled
+          # apparmor package.
+          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto \
+              || echo "mosquitto profile not loaded; continuing"
           fi
-          sudo aa-complain /usr/sbin/mosquitto
-          sudo aa-status 2>/dev/null | grep -i mosquitto || true
 
       - name: Fetch coreMQTT and Mbed TLS
         run: |
@@ -178,6 +184,9 @@ jobs:
       - name: Run manager native tests
         working-directory: manager
         run: |
+          # The unit tests use the repo's /tmp/opencode scratch-root convention;
+          # CI runners do not pre-create it.
+          mkdir -p /tmp/opencode
           zig build test -Dmbedtls-dir="$MBEDTLS_SRC" --summary all
 
   # --------------------------------------------------------------------------
@@ -212,6 +221,9 @@ jobs:
           # Absent sysctl (older kernel) is fine; a blocked namespace fails the
           # suite loudly below.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          # The suites and fixtures use the repo's /tmp/opencode scratch-root
+          # convention; CI runners do not pre-create it.
+          mkdir -p /tmp/opencode
 
       - name: Build Mbed TLS (native + mips)
         working-directory: manager
