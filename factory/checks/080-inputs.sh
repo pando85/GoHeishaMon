@@ -103,7 +103,7 @@ done
 # modified tree could not produce this number without also forging the
 # (digest-pinned) archive.
 tree_digest() {
-	find "$1" \( -name 'build-*' -o -name '.git' \) -prune -o -type f -printf '%P\n' |
+	find "$1" \( -name 'build-*' -o -name '.git' -o -name '__pycache__' \) -prune -o -type f -printf '%P\n' |
 		sort | while read -r f; do
 			[ -f "$1/$f" ] && printf '%s %s\n' "$f" "$(sha256sum "$1/$f" | cut -d' ' -f1)"
 		done | sha256sum | cut -d' ' -f1

@@ -424,8 +424,10 @@ budgets() {
 tree_digest() {
 	# Deterministic content digest of a source tree: sorted paths + per-file
 	# digests, hashed. Build directories are excluded because they are build
-	# products, not input.
-	find "$1" \( -name 'build-*' -o -name '.git' \) -prune -o -type f -printf '%P\n' |
+	# products, not input. __pycache__ is excluded for the same reason: the
+	# Mbed TLS build runs the framework's Python scripts, which byte-compile
+	# into the source tree (host-Python-version-dependent, never an input).
+	find "$1" \( -name 'build-*' -o -name '.git' -o -name '__pycache__' \) -prune -o -type f -printf '%P\n' |
 		sort | while read -r f; do
 			[ -f "$1/$f" ] && printf '%s %s\n' "$f" "$(sha256sum "$1/$f" | cut -d' ' -f1)"
 		done | sha256sum | cut -d' ' -f1
