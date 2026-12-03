@@ -1,0 +1,88 @@
+# CZ-TAW1B is an appliance, not a router. The only management ingress is
+# the wired LAN and the configured Wi-Fi station. Keep both on trusted
+# networks; a routed admin VPN must arrive through one of those networks.
+config defaults
+	option syn_flood '1'
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+
+config zone
+	option name 'lan'
+	list network 'lan'
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+
+config zone
+	option name 'wlan'
+	list network 'wlan'
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+
+config rule
+	option name 'Owner SSH on wired LAN'
+	option src 'lan'
+	option proto 'tcp'
+	option dest_port '22'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Owner HTTPS on wired LAN'
+	option src 'lan'
+	option family 'ipv4'
+	option proto 'tcp'
+	option dest_port '8443'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Owner SSH on Wi-Fi station'
+	option src 'wlan'
+	option proto 'tcp'
+	option dest_port '22'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Owner HTTPS on Wi-Fi station'
+	option src 'wlan'
+	option family 'ipv4'
+	option proto 'tcp'
+	option dest_port '8443'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Wired DHCP renewal'
+	option src 'lan'
+	option family 'ipv4'
+	option proto 'udp'
+	option src_port '67'
+	option dest_port '68'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Wi-Fi DHCP renewal'
+	option src 'wlan'
+	option family 'ipv4'
+	option proto 'udp'
+	option src_port '67'
+	option dest_port '68'
+	option target 'ACCEPT'
+
+# Essential IPv6 neighbor/router discovery and error handling; no additional
+# listener is opened by this rule. The manager itself listens on IPv4 only.
+config rule
+	option name 'IPv6 control traffic'
+	option src '*'
+	option family 'ipv6'
+	option proto 'icmp'
+	list icmp_type 'destination-unreachable'
+	list icmp_type 'packet-too-big'
+	list icmp_type 'time-exceeded'
+	list icmp_type 'bad-header'
+	list icmp_type 'unknown-header-type'
+	list icmp_type 'router-advertisement'
+	list icmp_type 'neighbour-solicitation'
+	list icmp_type 'neighbour-advertisement'
+	option limit '1000/sec'
+	option target 'ACCEPT'
