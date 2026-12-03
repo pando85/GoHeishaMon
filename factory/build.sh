@@ -337,18 +337,31 @@ stage() {
 	# v2 restores settings explicitly; merely booting v2 must not consume it.
 	rm -f "$STAGE/etc/rc.d/S09fw"
 
+	# -- trial gate: boot-path component that reverts to 1.2.0 if the trial is
+	# not committed within the window. Starts at S01, before every service that
+	# could hang (collector S22, manager S23, buttons S24).
+	cp "$SRC/factory/overlay/usr/bin/gh_trial_gate.sh" "$STAGE/usr/bin/gh_trial_gate.sh"
+	chmod 0755 "$STAGE/usr/bin/gh_trial_gate.sh"
+	cp "$SRC/factory/overlay/usr/bin/gh_trial_commit.sh" "$STAGE/usr/bin/gh_trial_commit.sh"
+	chmod 0755 "$STAGE/usr/bin/gh_trial_commit.sh"
+	cp "$SRC/factory/overlay/etc/init.d/ghm-trial-gate" "$STAGE/etc/init.d/ghm-trial-gate"
+	chmod 0755 "$STAGE/etc/init.d/ghm-trial-gate"
+
 	# -- enable manager and buttons via rc.d links (factory-only, not in base image)
 	# Order, taken from the packaged image rather than assumed: /etc/init.d/rcS
 	# runs etc/rc.d/S* in name order, and /etc/init.d/done (S95done) is the thing
 	# that executes /etc/rc.local. So the real sequence is
+	#   S01ghm-trial-gate (trial gate, this link)
 	#   S22goheishamon (collector, already enabled in the base image)
 	#   S23goheishamon-manager (this link)
 	#   S24goheishamon-buttons (this link)
 	#   S95done -> /etc/rc.local
+	# The trial gate (START=1) runs before every service that could hang the boot.
 	# Manager (START=23) and buttons (START=24) are factory additions and both run
 	# before rc.local, which is why identity setup lives in the manager startup
 	# wrapper instead of in rc.local: rc.local happens too late to seed anything a
 	# service started at S23 needs.
+	ln -sf ../init.d/ghm-trial-gate "$STAGE/etc/rc.d/S01ghm-trial-gate"
 	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
 	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"
 
