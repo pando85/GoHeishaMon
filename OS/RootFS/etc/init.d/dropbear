@@ -1,6 +1,26 @@
 #!/bin/sh /etc/rc.common
 # Copyright (C) 2006-2010 OpenWrt.org
 # Copyright (C) 2006 Carlos Sobrinho
+#
+# R04: this init script is the only thing that decides whether the SSH server runs.
+#
+# It used to be started on request from the web console, which also used to be able to
+# install the keys it read: `/api/keys/apply` asked the privileged helper for one fixed
+# `cp /etc/gh/manager/authorized_keys /etc/dropbear/authorized_keys`, and `/api/ssh/start`
+# asked for `/etc/init.d/dropbear start`. Both the endpoints and the helper operations are
+# gone (manager/src/api.zig, manager/src/helper.zig), so nothing reachable from a browser or
+# from a session on port 8443 can authorise a root login. What remains here is the other
+# half of that boundary: root access has to be impossible to *establish* through the
+# network-facing process, and that means this script must not start a server whose key file
+# the manager had a hand in. It therefore refuses to start unless
+# `/etc/dropbear/authorized_keys` is already there, in the shape described by
+# owner_keys_usable() below, having been put there by a build input
+# (`FACTORY_SSH_KEYS_FILE` in factory/build.sh) or by an owner who had root already
+# (preseeded overlay, or the console). No key file, no daemon, and therefore no root login.
+#
+# The same reasoning is why forwarding is denied from the command line rather than by
+# omission, and why `stop` is deliberately not gated: being able to shut the daemon down is
+# never an escalation.
 
 START=50
 STOP=50
@@ -11,6 +31,146 @@ NAME=dropbear
 PIDCOUNT=0
 EXTRA_COMMANDS="killclients"
 EXTRA_HELP="	killclients Kill ${NAME} processes except servers and yourself"
+
+# --- R04: the owner key file and the rules it must satisfy -------------------
+# The bounds are the same ones factory/build.sh applies to FACTORY_SSH_KEYS_FILE, and they
+# are repeated here on purpose rather than shared: the two must agree, and the only way this
+# script can be run is on a device, where factory/build.sh does not exist. If they ever
+# diverge, the divergence is a bug in one of them, and the check that catches it is
+# case_dropbear_bounds_match_the_build in manager/tests/test_scripts.sh, which reads the line
+# pattern and both numbers out of each file and fails unless they are the same.
+AUTH_KEYS_FILE=/etc/dropbear/authorized_keys
+AUTH_KEYS_DIR=/etc/dropbear
+AUTH_KEYS_MAX_BYTES=8192
+AUTH_KEYS_MAX_LINES=16
+# <algorithm> <base64 blob> [comment], with the algorithm allowlist build.sh uses. The
+# leading space is part of the pattern: an algorithm name with nothing after it is not a key
+# line. authorized_keys option prefixes ("from=", "command=", "no-*") are not accepted, in
+# either place: a line that needs one was not produced by the staging path this trusts.
+AUTH_KEYS_LINE_RE='^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[0-9a-z-]+|sk-[a-z0-9-]+) '
+
+gate_refuse() {
+	# Every refusal says which rule failed, because the operator who is standing in front
+	# of a device that will not let them in has this line and the serial console.
+	logger -t dropbear "R04 gate: $1; not starting the SSH server" 2>/dev/null
+	echo "dropbear: $1; not started" >&2
+	return 1
+}
+
+# The uid this script is running as. procd runs start_service as root, so on a device this is
+# 0 and "owned by me" means "owned by root". Phrased that way rather than as a literal 0 so
+# manager/tests/test_scripts.sh can drive the same code unprivileged: the suite refuses to run
+# as root, and a check that only a root run can satisfy is a check no test has ever seen pass.
+ME_UID=$(id -u)
+
+# The shape of a name, as `ls` reports it: mode, link count, uid, gid, size, date, name. Parsed
+# from `ls -ldn` because the BusyBox on this image has no stat applet (`busybox stat` reports
+# "applet not found"). -n keeps the owner numeric, so a name in /etc/passwd cannot talk the
+# comparison into matching; -d is what stops the whole thing from following a leaf symlink (ls
+# reports the link itself, not the target) and what stops a directory from being listed instead
+# of described, which would hand the caller a "total 4" line and no fields at all.
+file_shape() {
+	LC_ALL=C ls -ldn "$1" 2>/dev/null | head -n 1
+}
+
+# The mode must be 0600 or 0400: the write bit for the owner is required by nothing here, and
+# anything a group or another user can touch is not a root key file.
+mode_is_private() {
+	case "$1" in
+		'-rw-------' | '-r--------') return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+owner_keys_usable() {
+	# Every refusal returns: this function's exit status is the gate, and start_service acts on
+	# it. Logging a refusal and then falling through to `return 0` would be worse than not
+	# checking at all, because it would look like a policy in a review.
+	if [ -L "$AUTH_KEYS_FILE" ]; then
+		gate_refuse "$AUTH_KEYS_FILE is a symlink, so its shape is not the shape being trusted"
+		return 1
+	fi
+	if [ -L "$AUTH_KEYS_DIR" ]; then
+		gate_refuse "$AUTH_KEYS_DIR is a symlink, so the directory being trusted is elsewhere"
+		return 1
+	fi
+	if [ ! -d "$AUTH_KEYS_DIR" ]; then
+		gate_refuse "$AUTH_KEYS_DIR is missing or is not a real directory"
+		return 1
+	fi
+	_dir_shape=$(file_shape "$AUTH_KEYS_DIR")
+	# shellcheck disable=SC2086  # the ls field list is split into positional parameters on purpose
+	set -- $_dir_shape
+	if [ $# -lt 5 ]; then
+		gate_refuse "$AUTH_KEYS_DIR cannot be listed"
+		return 1
+	fi
+	case "$1" in
+		'drwx------' | 'drwxr-x---' | 'drwxr-xr-x' | 'drwx--x--x') ;;
+		*)
+			gate_refuse "$AUTH_KEYS_DIR has mode $1, which someone other than its owner can write"
+			return 1
+			;;
+	esac
+	if [ "$3" != "$ME_UID" ]; then
+		gate_refuse "$AUTH_KEYS_DIR is owned by uid $3, not by $ME_UID"
+		return 1
+	fi
+	[ -f "$AUTH_KEYS_FILE" ] || { gate_refuse "no owner key file at $AUTH_KEYS_FILE"; return 1; }
+	_shape=$(file_shape "$AUTH_KEYS_FILE")
+	# shellcheck disable=SC2086  # the ls field list is split into positional parameters on purpose
+	set -- $_shape
+	if [ $# -lt 5 ]; then
+		gate_refuse "$AUTH_KEYS_FILE cannot be listed"
+		return 1
+	fi
+	case "$1" in
+		'-'*) ;;
+		*)
+			gate_refuse "$AUTH_KEYS_FILE is not a regular file"
+			return 1
+			;;
+	esac
+	if ! mode_is_private "$1"; then
+		gate_refuse "$AUTH_KEYS_FILE has mode $1, expected 0600 or stricter"
+		return 1
+	fi
+	if [ "$3" != "$ME_UID" ]; then
+		gate_refuse "$AUTH_KEYS_FILE is owned by uid $3, not by $ME_UID"
+		return 1
+	fi
+	[ -s "$AUTH_KEYS_FILE" ] || { gate_refuse "$AUTH_KEYS_FILE is empty"; return 1; }
+	_bytes=$(wc -c <"$AUTH_KEYS_FILE" 2>/dev/null)
+	[ -n "$_bytes" ] || { gate_refuse "$AUTH_KEYS_FILE cannot be read"; return 1; }
+	if [ "$_bytes" -gt "$AUTH_KEYS_MAX_BYTES" ]; then
+		gate_refuse "$AUTH_KEYS_FILE is $_bytes bytes (> $AUTH_KEYS_MAX_BYTES)"
+		return 1
+	fi
+	_lines=$(wc -l <"$AUTH_KEYS_FILE" 2>/dev/null)
+	[ -n "$_lines" ] || { gate_refuse "$AUTH_KEYS_FILE cannot be read"; return 1; }
+	if [ "$_lines" -gt "$AUTH_KEYS_MAX_LINES" ]; then
+		gate_refuse "$AUTH_KEYS_FILE has $_lines lines (> $AUTH_KEYS_MAX_LINES)"
+		return 1
+	fi
+	# Every line, not just "some line matches": one bad line refuses the whole file rather
+	# than trusting the rest of it. Exit status 1 from grep means no line was printed, which
+	# is the only acceptable answer; 2 is grep failing to read, and reading is what we are
+	# about to ask the daemon to do, so a failure is a refusal, not a pass.
+	grep -vE "$AUTH_KEYS_LINE_RE" "$AUTH_KEYS_FILE" >/dev/null 2>&1
+	case $? in
+		0)
+			gate_refuse "$AUTH_KEYS_FILE contains a line that is not a public key"
+			return 1
+			;;
+		1) ;;
+		*)
+			gate_refuse "$AUTH_KEYS_FILE cannot be read"
+			return 1
+			;;
+	esac
+	return 0
+}
+
 
 append_ports()
 {
@@ -46,14 +206,18 @@ validate_section_dropbear()
 		'BannerFile:file' \
 		'Port:list(port):22' \
 		'SSHKeepAlive:uinteger:300' \
-		'IdleTimeout:uinteger:0'
+		'IdleTimeout:uinteger:0' \
+		'TCPForwarding:bool:0' \
+		'AgentForwarding:bool:0' \
+		'X11Forwarding:bool:0'
 }
 
 dropbear_instance()
 {
 	local PasswordAuth enable Interface GatewayPorts \
 		RootPasswordAuth RootLogin rsakeyfile \
-		dsskeyfile BannerFile Port SSHKeepAlive IdleTimeout
+		dsskeyfile BannerFile Port SSHKeepAlive IdleTimeout \
+		TCPForwarding AgentForwarding X11Forwarding
 
 	validate_section_dropbear "${1}" || {
 		echo "validation failed"
@@ -70,6 +234,29 @@ dropbear_instance()
 	[ "${GatewayPorts}" -eq 1 ] && procd_append_param command -a
 	[ "${RootPasswordAuth}" -eq 0 ] && procd_append_param command -g
 	[ "${RootLogin}" -eq 0 ] && procd_append_param command -w
+	# R04: forwarding. Verified against the flags this image's binary actually accepts
+	# (`strings /usr/sbin/dropbear` usage block): -j disables local TCP forwarding, -k
+	# disables remote TCP forwarding, and -a is what *allows* foreign hosts to connect to
+	# forwarded ports. So the deny is "-j -k" and "no -a", and the mapping of GatewayPorts
+	# above is the upstream one, unchanged.
+	#
+	# TCPForwarding defaults to 0 in the validator, so an image that does not mention it at
+	# all gets the denied posture, and both packaged configs set it explicitly. Unlike
+	# PasswordAuth this one cannot be re-enabled by accident, because the value that turns
+	# the guard off is the only one that has to be written down by hand.
+	[ "${TCPForwarding}" -eq 0 ] && procd_append_param command -j -k
+	# X11 and agent forwarding: stated in both packaged configs, and unenforceable by flag
+	# in 2014.63. The server's own usage block has no option for either (they arrived in
+	# later releases), and 2014.63 refuses them per key through authorized_keys options,
+	# which the staging path deliberately does not accept. They are therefore off by
+	# omission, and recorded as off rather than pretended away. A key that the owner staged
+	# is a key they chose; a request to forward is something that key's holder asks for
+	# after authenticating as root, which is already the trust the key represents.
+	# docs/dependency-audit.md carries this as the residual risk of the pinned version.
+	[ -n "${X11Forwarding}" ] && [ "${X11Forwarding}" -ne 0 ] && \
+		logger -t dropbear "X11Forwarding is set but 2014.63 has no flag for it; see docs/dependency-audit.md" 2>/dev/null
+	[ -n "${AgentForwarding}" ] && [ "${AgentForwarding}" -ne 0 ] && \
+		logger -t dropbear "AgentForwarding is set but 2014.63 has no flag for it; see docs/dependency-audit.md" 2>/dev/null
 	[ -n "${rsakeyfile}" ] && procd_append_param command -r "${rsakeyfile}"
 	[ -n "${dsskeyfile}" ] && procd_append_param command -d "${dsskeyfile}"
 	[ -n "${BannerFile}" ] && procd_append_param command -b "${BannerFile}"
@@ -105,6 +292,13 @@ keygen()
 
 start_service()
 {
+	# R04: the gate runs before anything else, including host-key generation. keygen()
+	# re-enters this script through `exec /etc/rc.common "$initscript" start`, so putting
+	# the gate after it would mean a device with no owner keys still creates host keys and
+	# still tries to start a listener. Creating host keys is harmless; starting the daemon
+	# is what this refuses.
+	owner_keys_usable || return 1
+
 	[ -s /etc/dropbear/dropbear_rsa_host_key -a \
 	  -s /etc/dropbear/dropbear_dss_host_key ] || keygen
 

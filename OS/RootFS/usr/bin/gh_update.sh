@@ -17,6 +17,43 @@ log() {
 }
 
 # --------------------------------------------------------------------------
+# root-side file primitives (R04)
+# --------------------------------------------------------------------------
+#
+# `report` is how an update operation tells the manager what happened, and both of its files
+# are in /tmp: the report at a name the manager must be able to read, and its sequence counter
+# at a name nobody but root needs. Written with plain redirects, a symlink planted by the
+# manager at either name gave root an arbitrary truncate-and-write (report) plus an arbitrary
+# read-modify-write of digits (counter). `write_atomic` publishes by rename, which replaces a
+# link instead of writing through it, and `read_one_line_guarded` refuses to read through one.
+# Bodies are byte-identical to the copies in gh_settings.sh, gh_recovery_ap.sh and
+# check_buttons.sh; manager/tests/test_scripts.sh compares them.
+
+write_atomic() {
+    _wa_target="$1"
+    _wa_mode="$2"
+    _wa_tmp=$(mktemp "${_wa_target}.XXXXXX" 2>/dev/null) || return 1
+    if ! cat >"$_wa_tmp"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if ! mv -f "$_wa_tmp" "$_wa_target"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    return 0
+}
+
+read_one_line_guarded() {
+    _rg_path="$1"
+    if [ -L "$_rg_path" ] || [ ! -f "$_rg_path" ]; then
+        return 1
+    fi
+    head -n 1 "$_rg_path" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
 # reporting
 # --------------------------------------------------------------------------
 
@@ -25,22 +62,21 @@ log() {
 # one of ok/invalid/failed, detail one of the allowlisted tokens. Anything else is
 # discarded, which is why nothing below ever interpolates a file path or value into
 # the report.
+
 report() {
     _op="$1"
     _result="$2"
     _detail="$3"
     _seq=0
-    if [ -f "$REPORT_SEQ_FILE" ]; then
-        _seq=$(head -n 1 "$REPORT_SEQ_FILE" 2>/dev/null)
-        case "$_seq" in
-            ''|*[!0-9]*) _seq=0 ;;
-        esac
-    fi
+    _prev=$(read_one_line_guarded "$REPORT_SEQ_FILE" 2>/dev/null)
+    case "${_prev:-}" in
+        '' | *[!0-9]*) ;;
+        *) _seq="$_prev" ;;
+    esac
     _seq=$((_seq + 1))
-    printf '%s\n' "$_seq" >"$REPORT_SEQ_FILE" 2>/dev/null
+    printf '%s\n' "$_seq" | write_atomic "$REPORT_SEQ_FILE" 600
     printf 'ghm-report v=1\nop=%s\nresult=%s\ndetail=%s\nsequence=%s\n' \
-        "$_op" "$_result" "$_detail" "$_seq" >"$REPORT_FILE"
-    chmod 644 "$REPORT_FILE" 2>/dev/null
+        "$_op" "$_result" "$_detail" "$_seq" | write_atomic "$REPORT_FILE" 644
 }
 
 # --------------------------------------------------------------------------

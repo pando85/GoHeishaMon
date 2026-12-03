@@ -70,6 +70,11 @@
       init script refuses, so a device with no staged owner keys has no root SSH at all. Password
       authentication and root password authentication are off, and TCP forwarding is refused in both
       directions.</p>
+      <p class="msg"><strong>Use an RSA key.</strong> The SSH server on this device is the vendor's
+      Dropbear 2014.63, which verifies <code>ssh-rsa</code> and <code>ssh-dss</code> keys and nothing
+      else — an <code>ssh-ed25519</code> or <code>ecdsa-sha2</code> line will be accepted by the build
+      and then refuse to log you in. <code>ssh-keygen -t rsa -b 3072</code> is the safe choice, and
+      the reason is recorded in <code>docs/dependency-audit.md</code>.</p>
       <p class="msg">The Status page shows whether the SSH server is running and listening. That is a
       read-only observation, not control: the same is true of everything else this device reports.</p>
     </section>

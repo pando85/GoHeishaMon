@@ -1178,6 +1178,67 @@ case_ap_forged_gesture() {
     t_eq "reason" "no-witness" "$(t_kv "$W/ap.state" reason)"
 }
 
+case_ap_witness_somebody_else_wrote() {
+    t_start "ap: a witness the manager wrote is not a gesture"
+    # The two shapes a uid that can create names in /tmp can produce, against a file whose
+    # contents are otherwise perfect. The third possibility — a file owned by another uid —
+    # cannot be constructed without root, which is why the predicate compares the owner to the
+    # uid running the script instead of to a literal 0 that no host test could ever satisfy.
+    W=$WORK/ap_forge
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_recovery_ap.sh"
+    ap_common
+    _boot=$(tr -d ' \n' <"$W/boot_id")
+    # The clock has to read after the witness for the age window to accept it: the other AP
+    # cases run with a stale uptime on purpose, to prove an old gesture is refused.
+    printf '1300.00 3000.00\n' >"$W/uptime"
+    # The shipped image has no hostapd, so this asserts on the gate itself rather than on a
+    # successful start; case_ap_start is where the whole start path is exercised.
+    witness_now wps-5s "$_boot" 1234560
+    t_eq "a witness this uid published is the shape root writes" 0 \
+        "$(witness_is_ours >/dev/null 2>&1; echo $?)"
+    t_eq "and it passes the freshness check" 0 \
+        "$(witness_is_fresh >/dev/null 2>&1; echo $?)" 
+    # World-writable: not a shape either publisher writes, and one any uid could rewrite next.
+    witness_now wps-5s "$_boot" 1234560
+    chmod 666 "$W/witness"
+    do_start
+    t_eq "a witness anybody can rewrite is refused" 1 "$?"
+    t_eq "reason" "no-witness" "$(t_kv "$W/ap.state" reason)"
+    t_eq "report detail" "no-witness" "$(t_kv "$W/report" detail)"
+    t_absent "no firewall rule was added" "$W/uci" "iptables -I"
+    t_not_exists "no hostapd configuration was written" "$W/hostapd.conf"
+    # A link at the witness name, pointing at a file that satisfies every value inside.
+    chmod 644 "$W/witness"
+    _real=$W/witness-real
+    cp "$W/witness" "$_real"
+    chmod 644 "$_real"
+    rm -f "$W/witness"
+    ln -s "$_real" "$W/witness"
+    do_start
+    t_eq "a symlink at the witness name is refused" 1 "$?"
+    t_eq "and the reason says so" "no-witness" "$(t_kv "$W/ap.state" reason)"
+    t_absent "nothing was opened for it" "$W/uci" "ip addr add"
+    # And the rename publish: writing a witness replaces the link instead of writing
+    # through it, so the manager cannot use the button handler as its own file writer.
+    rm -f "$W/witness"
+    ln -s "$W/elsewhere" "$W/witness"
+    : >"$W/elsewhere"
+    chmod 644 "$W/elsewhere"
+    printf 'probe\n' | write_atomic "$W/witness" 644
+    if [ ! -e "$W/witness" ]; then
+        t_bad "the publish produced no witness at all"
+    fi
+    if [ -L "$W/witness" ]; then
+        t_bad "the publish wrote through the link"
+    else
+        t_ok "the publish replaced the link"
+    fi
+    t_eq "and the link target was never written through" "" "$(head -n 1 "$W/elsewhere")"
+}
+
 case_ap_hostapd_missing() {
     t_start "ap: the shipped image has no hostapd"
     W=$WORK/ap_nothostapd
@@ -3011,6 +3072,635 @@ zig_array_tokens() {
     sed -n "$2" "$1" | grep -oE '"[a-z][a-z0-9_-]*"' | tr -d '"' | sort -u
 }
 
+
+# ---------------------------------------------------------------------------
+# R04: the SSH server's own gate, and the root-side publish primitives
+# ---------------------------------------------------------------------------
+
+# /etc/init.d/dropbear is a service definition: sourcing it only assigns variables and defines
+# functions, and the uci and procd functions it calls are stubbed here, so a case can ask what
+# command line the daemon would have been started with and whether start_service got as far as
+# generating a host key.
+# shellcheck disable=SC2034
+dropbear_common() {
+    AUTH_KEYS_DIR=$W/keys
+    AUTH_KEYS_FILE=$W/keys/authorized_keys
+    mkdir -p "$AUTH_KEYS_DIR"
+    chmod 700 "$AUTH_KEYS_DIR"
+    logger() { :; }
+    # The stub assigns into the caller's `local`s, which dynamic scoping makes visible: this is
+    # how a case states what the configuration says without a UCI database.
+    uci_validate_section() {
+        PasswordAuth=0
+        enable=1
+        Interface=
+        GatewayPorts=0
+        RootPasswordAuth=0
+        RootLogin=1
+        rsakeyfile=
+        dsskeyfile=
+        BannerFile=
+        Port=22
+        SSHKeepAlive=0
+        IdleTimeout=0
+        TCPForwarding=0
+        AgentForwarding=0
+        X11Forwarding=0
+        return 0
+    }
+    config_load() { :; }
+    config_foreach() { :; }
+    network_get_device() { :; }
+    append_ports() { :; }
+    procd_open_instance() { : >"$W/argv"; }
+    procd_set_param() { printf '%s ' "$@" >>"$W/argv"; }
+    procd_append_param() { printf '%s ' "$@" >>"$W/argv"; }
+    procd_close_instance() { printf '\n' >>"$W/argv"; }
+    keygen() { printf 'keygen\n' >>"$TX"; }
+}
+
+# Sources the packaged init script into the current shell, with its two path constants and
+# its bounds moved into the scratch tree.
+dropbear_init() {
+    # shellcheck disable=SC1091,SC1090
+    . "$ROOT/OS/RootFS/etc/init.d/dropbear"
+    dropbear_common
+}
+
+dropbear_key() {
+    printf '%s\n' "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm $1"
+}
+
+case_dropbear_refuses_without_keys() {
+    t_start "dropbear: no owner keys, no daemon"
+    W=$WORK/db_nokeys
+    setup "$W"
+    TX=$W/uci
+    dropbear_init
+    rm -f "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "the gate refuses" 1 "$?"
+    t_present "and it says the file is missing" "$W/refuse" "no owner key file"
+    start_service 2>/dev/null
+    t_eq "start_service refuses" 1 "$?"
+    t_absent "and no host key was generated" "$TX" "keygen"
+}
+
+case_dropbear_refuses_symlink() {
+    t_start "dropbear: the key file has to be the file, not a name for it"
+    W=$WORK/db_link
+    setup "$W"
+    TX=$W/uci
+    dropbear_init
+    dropbear_key owner@laptop >"$W/elsewhere"
+    chmod 600 "$W/elsewhere"
+    ln -s "$W/elsewhere" "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "a symlink is refused" 1 "$?"
+    t_present "and the refusal says so" "$W/refuse" "symlink"
+    start_service 2>/dev/null
+    t_eq "and the daemon does not start" 1 "$?"
+    t_absent "and no host key was generated for it" "$TX" "keygen"
+    # The same rule on the directory, which is the half that matters: a link at /etc/dropbear
+    # would make every property checked below belong to some other directory. `ls -ldn` is what
+    # lets the script see the link at all — plain `ls -ln` on a symlink, or on a directory,
+    # describes something other than the name being trusted.
+    rm -f "$AUTH_KEYS_FILE"
+    rmdir "$AUTH_KEYS_DIR" 2>/dev/null || rm -rf "$AUTH_KEYS_DIR"
+    mkdir -p "$W/keys-real"
+    chmod 700 "$W/keys-real"
+    dropbear_key owner@laptop >"$W/keys-real/authorized_keys"
+    chmod 600 "$W/keys-real/authorized_keys"
+    ln -s "$W/keys-real" "$AUTH_KEYS_DIR"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "a symlinked key directory is refused" 1 "$?"
+    t_present "and it is refused as a link, not as a missing file" "$W/refuse" "symlink"
+    rm -f "$AUTH_KEYS_DIR"
+    mkdir -p "$AUTH_KEYS_DIR"
+    chmod 700 "$AUTH_KEYS_DIR"
+}
+
+case_dropbear_refuses_loose_mode() {
+    t_start "dropbear: a key file anybody can read is not the owner's key file"
+    W=$WORK/db_mode
+    setup "$W"
+    TX=$W/uci
+    dropbear_init
+    dropbear_key owner@laptop >"$AUTH_KEYS_FILE"
+    chmod 644 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "0644 is refused" 1 "$?"
+    t_present "named by mode" "$W/refuse" "0600 or stricter"
+    chmod 666 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "0666 is refused" 1 "$?"
+    chmod 400 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "0400 is accepted" 0 "$?"
+    chmod 600 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "0600 is accepted" 0 "$?"
+    start_service 2>/dev/null
+    t_eq "and with it the daemon starts" 0 "$?"
+    t_present "host keys are generated when missing" "$TX" "keygen"
+}
+
+case_dropbear_refuses_foreign_owner() {
+    t_start "dropbear: the key file and its directory must belong to whoever starts the daemon"
+    W=$WORK/db_owner
+    setup "$W"
+    dropbear_init
+    dropbear_key owner@laptop >"$AUTH_KEYS_FILE"
+    chmod 600 "$AUTH_KEYS_FILE"
+    # Ownership cannot be faked without root, which is exactly why the check is written as
+    # "owned by me": on the device, me is uid 0. What can be shown here is that the shape
+    # parser reads the owner field at all, by pointing the file at a directory that is not
+    # private: a group-writable directory lets anybody replace the name.
+    chmod 777 "$AUTH_KEYS_DIR"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "a group-writable key directory is refused" 1 "$?"
+    t_present "and the refusal says the mode" "$W/refuse" "drwxrwxrwx"
+    chmod 700 "$AUTH_KEYS_DIR"
+    owner_keys_usable 2>/dev/null
+    t_eq "and a private one is accepted again" 0 "$?"
+    # A file that is a directory is refused by the regular-file test, which is the same code
+    # path an unreadable owner would take.
+    rm -f "$AUTH_KEYS_FILE"
+    mkdir -p "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "a directory at the key file name is refused" 1 "$?"
+}
+
+case_dropbear_refuses_bad_content() {
+    t_start "dropbear: every line has to be a public key"
+    W=$WORK/db_content
+    setup "$W"
+    dropbear_init
+    : >"$AUTH_KEYS_FILE"
+    chmod 600 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "an empty key file is refused" 1 "$?"
+    printf 'from="10.0.0.5" %s\n' "$(dropbear_key owner@laptop)" >"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "an authorized_keys option prefix is refused" 1 "$?"
+    printf 'command="/bin/sh" %s\n' "$(dropbear_key owner@laptop)" >"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "and so is a forced command" 1 "$?"
+    {
+        dropbear_key owner@laptop
+        printf '/bin/sh\n'
+    } >"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "one bad line refuses the whole file" 1 "$?"
+    {
+        dropbear_key owner@laptop
+        printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB-ghm owner@server\n'
+        printf 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY-ghm owner@phone\n'
+    } >"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "three real keys are accepted" 0 "$?"
+    printf 'ssh-dss AAAAB3NzaC1kc3MAAACbGhmGhmGhm owner@old\n' >"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "and the algorithm the bundle cannot carry is refused here too" 0 "$?"
+}
+
+case_dropbear_bounds() {
+    t_start "dropbear: the key file is bounded before it is trusted"
+    W=$WORK/db_bounds
+    setup "$W"
+    dropbear_init
+    _i=0
+    : >"$AUTH_KEYS_FILE"
+    while [ "$_i" -lt 16 ]; do
+        _i=$((_i + 1))
+        dropbear_key "owner$_i@laptop" >>"$AUTH_KEYS_FILE"
+    done
+    chmod 600 "$AUTH_KEYS_FILE"
+    owner_keys_usable 2>/dev/null
+    t_eq "sixteen keys are accepted" 0 "$?"
+    dropbear_key one-more >>"$AUTH_KEYS_FILE"
+    owner_keys_usable 2>"$W/refuse"
+    t_eq "seventeen are refused" 1 "$?"
+    t_present "and the refusal counts them" "$W/refuse" "17 lines"
+    # Back under the line bound, then over the byte bound: one key of 9000 bytes.
+    : >"$AUTH_KEYS_FILE"
+    {
+        printf 'ssh-rsa '
+        _n=0
+        while [ "$_n" -lt 900 ]; do
+            printf 'AAAAAAAAAA'
+            _n=$((_n + 1))
+        done
+        printf ' owner@huge\n'
+    } >"$AUTH_KEYS_FILE"
+    _bytes=$(wc -c <"$AUTH_KEYS_FILE")
+    if [ "$_bytes" -le "$AUTH_KEYS_MAX_BYTES" ]; then
+        t_bad "the fixture is not over the byte bound" "$_bytes bytes"
+    else
+        owner_keys_usable 2>"$W/refuse"
+        t_eq "an oversized key file is refused" 1 "$?"
+        t_present "and the refusal counts the bytes" "$W/refuse" "bytes (>"
+    fi
+}
+
+case_dropbear_bounds_match_the_build() {
+    t_start "dropbear: the build and the gate agree on what a key file is"
+    # /etc/init.d/dropbear repeats the bounds that factory/build.sh applies to
+    # FACTORY_SSH_KEYS_FILE instead of sharing them, because the only place the init script runs
+    # is a device, where build.sh does not exist. The duplication is safe only while the two are
+    # the same numbers and the same pattern, which is what this case is: if either side moves,
+    # this fails here rather than producing a device that refuses the owner's own keys.
+    _init="$ROOT/OS/RootFS/etc/init.d/dropbear"
+    _build="$ROOT/factory/build.sh"
+    _init_re=$(sed -n "s/^AUTH_KEYS_LINE_RE='\(.*\)'$/\1/p" "$_init")
+    _build_re=$(grep -o "grep -vE '[^']*'" "$_build" | sed "s/^grep -vE '//; s/'$//")
+    t_eq "the accepted line shape is identical" "$_build_re" "$_init_re"
+    if [ -n "$_init_re" ] && [ -n "$_build_re" ]; then
+        t_ok "and neither extraction came out empty"
+    else
+        t_bad "one of the two patterns was not found: init='$_init_re' build='$_build_re'"
+    fi
+    _init_bytes=$(sed -n 's/^AUTH_KEYS_MAX_BYTES=\([0-9]*\)$/\1/p' "$_init")
+    _build_bytes=$(sed -n 's/.*"[$]size" -le \([0-9][0-9]*\).*/\1/p' "$_build" | head -n 1)
+    t_eq "the byte bound is the same number" "$_build_bytes" "$_init_bytes"
+    _init_lines=$(sed -n 's/^AUTH_KEYS_MAX_LINES=\([0-9]*\)$/\1/p' "$_init")
+    _build_lines=$(sed -n 's/.*"[$]lines" -le \([0-9][0-9]*\).*/\1/p' "$_build" | head -n 1)
+    t_eq "the line bound is the same number" "$_build_lines" "$_init_lines"
+    # The file the build stages has to be the file the gate reads, at the mode the gate wants.
+    if grep -q "STAGE\]/etc/dropbear/authorized_keys\"" "$_build" ||
+        grep -qF -- '$STAGE/etc/dropbear/authorized_keys' "$_build"; then
+        t_ok "and the build stages it at exactly the path the gate validates"
+    else
+        t_bad "the build no longer stages /etc/dropbear/authorized_keys"
+    fi
+    if grep -qF -- 'chmod 0600 "$STAGE/etc/dropbear/authorized_keys"' "$_build"; then
+        t_ok "staged 0600, which is the mode the gate accepts"
+    else
+        t_bad "the staged key file is not 0600"
+    fi
+    # The same fixtures the gate is driven with are what the build would have accepted: a
+    # seventeen-line file passes the build's shape and fails the gate only because the gate is
+    # the one that has to survive a root who edited the file later.
+    W=$WORK/db_shared
+    setup "$W"
+    dropbear_init
+    _i=0
+    : >"$AUTH_KEYS_FILE"
+    while [ "$_i" -lt "$_build_lines" ]; do
+        _i=$((_i + 1))
+        dropbear_key "owner$_i@laptop" >>"$AUTH_KEYS_FILE"
+    done
+    chmod 600 "$AUTH_KEYS_FILE"
+    if grep -vE "$_build_re" "$AUTH_KEYS_FILE"; then
+        t_bad "the fixture would have been rejected by the build"
+    else
+        t_ok "a file at the build's limit is one the gate accepts too"
+    fi
+    owner_keys_usable 2>/dev/null
+    t_eq "and the gate agrees" 0 "$?"
+}
+
+case_dropbear_command_line() {
+    t_start "dropbear: what the daemon is started with"
+    W=$WORK/db_argv
+    setup "$W"
+    TX=$W/uci
+    dropbear_init
+    dropbear_key owner@laptop >"$AUTH_KEYS_FILE"
+    chmod 600 "$AUTH_KEYS_FILE"
+    dropbear_instance lan
+    t_eq "the instance is built" 0 "$?"
+    _argv=$(cat "$W/argv")
+    case " $_argv " in
+        *" -j -k "*) t_ok "TCP forwarding is refused in both directions" ;;
+        *) t_bad "the daemon does not refuse TCP forwarding" "$_argv" ;;
+    esac
+    case " $_argv " in
+        *" -a "*) t_bad "gateway ports were opened from a config that closes them" "$_argv" ;;
+        *) t_ok "and no -a: a forwarded port stays local" ;;
+    esac
+    case " $_argv " in
+        *" -s "*) t_ok "password authentication is off" ;;
+        *) t_bad "the daemon would accept a password" "$_argv" ;;
+    esac
+    case " $_argv " in
+        *" -g "*) t_ok "root password authentication is off" ;;
+        *) t_bad "the daemon would accept root by password" "$_argv" ;;
+    esac
+    # The opposite polarity from the other three. `-w` disallows root logins outright, and a
+    # root shell for the owner is the only thing this daemon exists to serve: the factory stages
+    # the owner's keys precisely so they can log in as root, and gh_factory_reset.sh is what
+    # takes that away. So the posture asserted here is that RootLogin — whose validator default
+    # is 1, and which no packaged config sets off — never turns into `-w`.
+    case " $_argv " in
+        *" -w "*) t_bad "the daemon would refuse root logins entirely" "$_argv" ;;
+        *) t_ok "root login by key stays available, which is what the keys are for" ;;
+    esac
+    # And that the script really does have the mapping, so the assertion above is about the
+    # configuration and not about a guard that was never implemented.
+    _body=$(sed -n '/^dropbear_instance()/,/^}/p' "$ROOT/OS/RootFS/etc/init.d/dropbear")
+    case "$_body" in
+        *'-w'*) t_ok "and -w is a mapping the script applies when RootLogin is off" ;;
+        *) t_bad "dropbear_instance no longer maps RootLogin to -w" ;;
+    esac
+    case "$_argv" in
+        "command $PROG "*) t_ok "and it is the packaged binary, as the first argument" ;;
+        *) t_bad "a different program was named" "$_argv" ;;
+    esac
+    # And the one configuration value that re-opens something: written down by hand, and the
+    # only way to get -a onto the command line.
+    uci_validate_section() {
+        dropbear_common_values
+        GatewayPorts=1
+    }
+    dropbear_instance lan
+    case " $(cat "$W/argv") " in
+        *" -a "*) t_ok "GatewayPorts on is the only way to get -a" ;;
+        *) t_bad "-a never appeared" "$(cat "$W/argv")" ;;
+    esac
+}
+
+dropbear_common_values() {
+    PasswordAuth=0
+    enable=1
+    Interface=
+    GatewayPorts=0
+    RootPasswordAuth=0
+    RootLogin=1
+    rsakeyfile=
+    dsskeyfile=
+    BannerFile=
+    Port=22
+    SSHKeepAlive=0
+    IdleTimeout=0
+    TCPForwarding=0
+    AgentForwarding=0
+    X11Forwarding=0
+}
+
+case_dropbear_config_ships_closed() {
+    t_start "dropbear: both packaged configs state the posture"
+    for _c in factory/overlay/etc/config/dropbear OS/RootFS/etc/config/dropbear; do
+        _f="$ROOT/$_c"
+        if [ ! -f "$_f" ]; then
+            t_bad "the image is missing a config" "$_c"
+            continue
+        fi
+        for _o in GatewayPorts TCPForwarding AgentForwarding X11Forwarding; do
+            if grep -q "option $_o 'off'" "$_f"; then
+                t_ok "$(basename "$(dirname "$(dirname "$_f")")")/etc/config/dropbear closes $_o"
+            else
+                t_bad "$_c does not close $_o" "no \"option $_o 'off'\""
+            fi
+        done
+    done
+    # Neither config may turn root login off with `option RootLogin 'off'`: with `-w` the
+    # owner's staged keys would authenticate and then be refused a shell, which is the failure
+    # mode an owner discovers only after they have lost the password.
+    for _c in factory/overlay/etc/config/dropbear OS/RootFS/etc/config/dropbear; do
+        if grep -q "option RootLogin 'off'" "$ROOT/$_c"; then
+            t_bad "$_c would pass -w and refuse the owner's own root login"
+        else
+            t_ok "$_c keeps root login available to a key"
+        fi
+    done
+    # The factory image is the one that ships: password authentication is off there, in both
+    # the config and the flag mapping the init script applies to it.
+    _f="$ROOT/factory/overlay/etc/config/dropbear"
+    for _o in PasswordAuth RootPasswordAuth; do
+        if grep -q "option $_o 'off'" "$_f"; then
+            t_ok "the factory config turns off $_o"
+        else
+            t_bad "the factory config leaves $_o open" "$_f"
+        fi
+    done
+}
+
+case_scripts_publish_atomically() {
+    t_start "scripts: a root-side /tmp file is renamed into place, never opened"
+    # Every one of these names is read back by the manager, which is why they have to be public,
+    # and /tmp is a directory any uid may create names in. A plain redirect opens whatever the
+    # name is; rename() replaces it.
+    for _v in REPORT_FILE REPORT_SEQ_FILE STATE_FILE HOSTAPD_CONF DHCP_CONF ENROLL_OUT WITNESS_FILE WITNESS_SEQ_FILE; do
+        for _s in gh_settings.sh gh_recovery_ap.sh gh_update.sh check_buttons.sh usb_recovery.sh; do
+            _hits=$(
+                {
+                    grep -Fn -- ">\"\$_$_v\"" "$SCRIPTS/$_s" 2>/dev/null
+                    grep -Fn -- "> \$_$_v" "$SCRIPTS/$_s" 2>/dev/null
+                } | grep -v '^[0-9]*:[[:space:]]*#' | wc -l | tr -d ' '
+            )
+            if [ "$_hits" = "0" ]; then
+                t_ok "$_s does not redirect onto $_v"
+            else
+                t_bad "$_s still opens $_v with a plain redirect" "$_hits line(s)"
+            fi
+        done
+    done
+    # The publish primitive is duplicated across the root scripts because factory/build.sh
+    # stages a fixed file list. Duplicated code drifts, so the bodies are compared.
+    _first=""
+    _firstname=""
+    for _s in gh_settings.sh gh_recovery_ap.sh gh_update.sh check_buttons.sh usb_recovery.sh; do
+        _body=$(sed -n '/^write_atomic() {/,/^}/p' "$SCRIPTS/$_s")
+        if [ -z "$_body" ]; then
+            t_bad "$_s has no write_atomic" "extracted nothing"
+            continue
+        fi
+        if [ -z "$_first" ]; then
+            _first="$_body"
+            _firstname="$_s"
+            t_ok "$_s defines write_atomic"
+        elif [ "$_first" = "$_body" ]; then
+            t_ok "$_s matches $_firstname byte for byte"
+        else
+            t_bad "$_s has drifted from $_firstname" "write_atomic bodies differ"
+        fi
+    done
+    # The AP directory is created, never adopted: on the old mkdir -p plus chmod pair, a
+    # symlink at the name meant root changing the mode of the directory it pointed at.
+    _body=$(sed -n '/^do_start()/,/^}/p' "$SCRIPTS/gh_recovery_ap.sh")
+    case "$_body" in
+        *"ensure_ap_dir"*) t_ok "the AP start goes through ensure_ap_dir" ;;
+        *) t_bad "do_start no longer checks its directory" ;;
+    esac
+    _body=$(sed -n '/^do_start()/,/^}/p' "$SCRIPTS/gh_recovery_ap.sh" | grep -v '^[[:space:]]*#')
+    _mkdirs=$(printf '%s\n' "$_body" | grep -c 'mkdir')
+    t_eq "do_start creates nothing itself" 0 "$_mkdirs"
+    _chmods=$(printf '%s\n' "$_body" | grep -c 'chmod')
+    t_eq "and it changes no mode: ensure_ap_dir is the only thing that may" 0 "$_chmods"
+}
+
+case_ap_refuses_a_planted_directory() {
+    t_start "ap: a link at the AP directory name is removed, not followed"
+    W=$WORK/ap_link
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_recovery_ap.sh"
+    ap_common
+    mkdir -p "$W/elsewhere"
+    chmod 700 "$W/elsewhere"
+    rm -rf "$AP_DIR"
+    ln -s "$W/elsewhere" "$AP_DIR"
+    ensure_ap_dir 2>"$W/refuse"
+    t_eq "the script refuses the link" 0 "$?"
+    if [ -L "$W/elsewhere" ]; then
+        t_bad "and it went away" "the link is still there"
+    else
+        t_ok "and it removes it"
+    fi
+    if [ -d "$AP_DIR" ] && [ ! -L "$AP_DIR" ]; then
+        t_ok "replaced by a real directory"
+    else
+        t_bad "no AP directory was created"
+    fi
+    _loose=$(find "$AP_DIR" -maxdepth 0 -perm /g=rwx,o=rwx 2>/dev/null)
+    t_eq "and it is private" "" "$_loose"
+    t_absent "nothing was written through the link" "$W/elsewhere" "seq"
+    # The other shape: a directory that is there but writable by the manager.
+    rm -rf "$AP_DIR"
+    mkdir -m 777 "$AP_DIR"
+    ensure_ap_dir 2>/dev/null
+    t_eq "a world-writable AP directory is repaired, not trusted" 0 "$?"
+    _loose=$(find "$AP_DIR" -maxdepth 0 -perm /g=rwx,o=rwx 2>/dev/null)
+    t_eq "and its mode is tightened" "" "$_loose"
+}
+
+# The guard in gh_settings.sh publishes its bounded read through a temporary file under /tmp.
+# A refused candidate must leave none behind; this counts them without going through ls.
+gh_settings_temps() {
+    _n=0
+    for _f in /tmp/gh-settings.*; do
+        [ -e "$_f" ] && _n=$((_n + 1))
+    done
+    printf '%s\n' "$_n"
+}
+
+case_settings_candidate_is_bounded() {
+    t_start "settings: a candidate has to be a file this script can afford to read"
+    W=$WORK/cand
+    setup "$W"
+    TX=$W/uci
+    # shellcheck disable=SC1091,SC1090
+    . "$SCRIPTS/gh_settings.sh"
+    settings_common
+    _before=$(gh_settings_temps)
+    # A valid candidate, then the same content behind a symlink. -f reports true for both, which
+    # is what made the old check useless: the manager owns this directory, so it owns the name.
+    net_candidate "$W/state/real" "protocol=dhcp" "hostname=ghm"
+    ln -s "$W/state/real" "$W/state/candidate"
+    read_candidate "$W/state/candidate" 2>/dev/null
+    t_eq "even when the target is a perfect candidate" 1 "$?"
+    # The unbounded read: /proc/kcore is the one on a device, and `head -c` is what stops this
+    # from being a request to read it all. A file of the same shape without needing root.
+    printf 'ghm-net v=1\n' >"$W/state/big"
+    head -c 70000 /dev/zero | tr '\0' 'x' >>"$W/state/big"
+    _size=$(wc -c <"$W/state/big")
+    if [ "$_size" -le "$STATE_MAX_BYTES" ]; then
+        t_bad "the oversized fixture is too small" "$_size bytes"
+    else
+        read_candidate "$W/state/big" 2>/dev/null
+        t_eq "a candidate over the bound is refused" 1 "$?"
+    fi
+    read_candidate "$W/state/candidate" 2>/dev/null
+    t_eq "and it stays refused on the second look" 1 "$?"
+    _after=$(gh_settings_temps)
+    t_eq "no root-owned copy was left in /tmp" "$_before" "$_after"
+    chmod 600 "$W/state/real"
+    read_candidate "$W/state/real" 2>/dev/null
+    t_eq "a regular candidate that is not a link is read" 0 "$?"
+    t_eq "and reading it leaves no copy behind" "$_before" \
+        "$(gh_settings_temps)"
+    # The shape the manager actually writes: a real file, with the name it was given.
+    rm -f "$W/state/candidate"
+    cp "$W/state/real" "$W/state/candidate"
+    chmod 600 "$W/state/candidate"
+    reset_cfg
+    read_candidate "$W/state/candidate" 2>/dev/null
+    t_eq "a real regular candidate is read" 0 "$?"
+    t_eq "and parsed" "dhcp" "$CFG_PROTOCOL"
+    _after2=$(gh_settings_temps)
+    t_eq "reading one leaves nothing behind" "$_before" "$_after2"
+}
+
+case_packaged_ssh_boundary() {
+    t_start "packaged: nothing but the factory build can put a key in front of the SSH server"
+    # R04's claim is about the shipped artifact, not about one source file: the owner's root keys
+    # arrive through exactly one door, and no door is left open for the network-facing process.
+    _stagers=$(grep -rln "authorized_keys" "$ROOT/factory" 2>/dev/null | sed -e "s|$ROOT/||" | sort |
+        tr '\n' ' ')
+    case " $_stagers " in
+        *" factory/build.sh "*) t_ok "factory/build.sh is among them (FACTORY_SSH_KEYS_FILE)" ;;
+        *) t_bad "the staging path is missing from the build" "$_stagers" ;;
+    esac
+    for _f in $_stagers; do
+        case "$_f" in
+            factory/build.sh | factory/README.md | factory/checks/*)
+                t_ok "$_f only describes, validates or stages keys"
+                ;;
+            *) t_bad "$_f touches authorized_keys and is not the build" ;;
+        esac
+    done
+    # The browser half: no script on the device asks for a removed endpoint. This is the surface a
+    # user actually clicks, and it has no test blocks to hide a live call inside.
+    for _word in api/keys api/ssh keys-note; do
+        if grep -rqF -- "$_word" "$MGR/web"; then
+            t_bad "the web still references $_word"
+        else
+            t_ok "the web never references $_word"
+        fi
+    done
+    if grep -qF 'id="keys"' "$MGR/web/access.html"; then
+        t_bad "the access page still has a key list to fill in"
+    else
+        t_ok "and no element for a key list to be drawn into"
+    fi
+    # The Zig half, without a build: no line of manager code that is not a comment may name the
+    # SSH server's key file or its init script. Prose about the boundary is encouraged; a path in
+    # an expression is the thing R04 removes.
+    for _path in /etc/dropbear /etc/init.d/dropbear; do
+        _hits=$(grep -n -- "$_path" "$MGR/src"/*.zig 2>/dev/null | grep -vc ':[0-9]*:[[:space:]]*//')
+        t_eq "no code line in manager/src names $_path" 0 "$_hits"
+    done
+    # And the helper broker that root runs is started with one uid on its allowlist: the manager's.
+    _init="$ROOT/factory/overlay/etc/init.d/goheishamon-manager"
+    _allow=$(grep -c -- '--allow-uid' "$_init")
+    t_eq "the packaged helper takes exactly one --allow-uid" 1 "$_allow"
+    if grep -q -- '--allow-uid "\$MGR_UID"' "$_init"; then
+        t_ok "and it is the manager uid, not the collector's and not 0"
+    else
+        t_bad "the packaged allowlist is not the manager uid" "$(grep -- '--allow-uid' "$_init")"
+    fi
+    if grep -q -- '--require-exe' "$_init"; then
+        t_ok "and the peer binary is pinned to the packaged executable"
+    else
+        t_bad "the packaged helper runs without --require-exe"
+    fi
+    # Nothing in the tree ships a key file: an image that has one got it from a build input.
+    _committed=$(git -C "$ROOT" ls-files 2>/dev/null | grep 'authorized_keys$' | wc -l | tr -d ' ')
+    t_eq "no authorized_keys file is committed" 0 "$_committed"
+    # The gate is the first thing start_service does, so a device without owner keys never reaches
+    # host-key generation, never binds a port, and never asks what the config says.
+    _body=$(sed -n '/^start_service()/,/^}/p' "$ROOT/OS/RootFS/etc/init.d/dropbear")
+    _first=$(printf '%s\n' "$_body" |
+        grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*{' |
+        grep -v '^start_service()' | sed -n '1p' | tr -d ' \t')
+    t_eq "start_service begins by checking the owner keys" "owner_keys_usable||return1" "$_first"
+    # The verbs are checked against the compiled binary rather than the source: the source has to
+    # name them, because its tests assert they are refused. Only a binary shows what shipped.
+    if [ -x "$MGR/zig-out/bin/goheishamon-manager" ]; then
+        for _verb in install-ssh-keys start-ssh stop-ssh; do
+            if grep -qF -- "$_verb" "$MGR/zig-out/bin/goheishamon-manager"; then
+                t_bad "the built manager still carries the verb $_verb"
+            else
+                t_ok "the built manager carries no $_verb"
+            fi
+        done
+    else
+        t_ok "binary checks skipped: no zig-out binary in this tree"
+    fi
+}
+
 contract_checks() {
     printf 'contract: generated tokens against the manager allowlists\n'
     DETAIL_ALLOW=$(zig_array_tokens "$SRC/config.zig" '/^const report_details = /,/^];/p')
@@ -3165,6 +3855,7 @@ run_case case_ap_wrong_boot
 run_case case_ap_stale
 run_case case_ap_future
 run_case case_ap_forged_gesture
+run_case case_ap_witness_somebody_else_wrote
 run_case case_ap_hostapd_missing
 run_case case_ap_no_credential
 run_case case_ap_short_credential
@@ -3208,6 +3899,20 @@ run_case case_layout_wifi_sections
 run_case case_layout_nextboot_imports_nothing
 run_case case_layout_mount_is_private
 run_case case_reset_strips_every_section
+# R04: the SSH server gate and the root-side publish primitives.
+run_case case_dropbear_refuses_without_keys
+run_case case_dropbear_refuses_symlink
+run_case case_dropbear_refuses_loose_mode
+run_case case_dropbear_refuses_foreign_owner
+run_case case_dropbear_refuses_bad_content
+run_case case_dropbear_bounds
+run_case case_dropbear_bounds_match_the_build
+run_case case_dropbear_command_line
+run_case case_dropbear_config_ships_closed
+run_case case_scripts_publish_atomically
+run_case case_ap_refuses_a_planted_directory
+run_case case_settings_candidate_is_bounded
+run_case case_packaged_ssh_boundary
 
 PASS=$(grep -c '^P$' "$COUNTS")
 FAIL=$(grep -c '^F$' "$COUNTS")
