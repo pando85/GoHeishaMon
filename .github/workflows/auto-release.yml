@@ -231,7 +231,9 @@ jobs:
           MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-${{ env.MBEDTLS_VER }}
           COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-${{ env.COREMQTT_VER }}
         run: |
-          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
+          # Shipping profile (docs/runtime-profile.md): ReleaseSafe, stripped
+          # by the build graph. The release daemon is the tested daemon.
+          zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
             -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
           file zig-out/bin/goheishamon-zig
 
