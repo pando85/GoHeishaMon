@@ -359,8 +359,13 @@ The one flow with no network path at all.
 1. WPS + Reset ≥10s → usb_recovery.sh (M1's gesture, unchanged)
 2. the stick must carry a v2 bundle with intent=re-enrol, confirm_wipe=yes,
    device=<this device id>, and the new owner's credentials
-3. usb_recovery.sh writes its own witness (usb-present) and runs:
-       goheishamon-manager re-enroll --bundle … --witness … --export …
+3. usb_recovery.sh writes its own witness (usb-present) and runs the importer as the
+   service account, never as itself:
+       start-stop-daemon -S -c ghmmanager:ghmmanager -x goheishamon-manager -- \
+           import-bundle --bundle … --witness … --export …
+   (`-S` is an exec, so the manager's status is the run's status; there is no other
+   privilege drop in the image, and without it the import is refused before the stick
+   is made writable or the witness is recorded — see factory/README.md and R02)
 4. the manager checks the witness is from THIS boot and a real recovery gesture,
    then destroys the old owner's material and installs the new one
 5. it writes a freshly generated recovery AP credential — a new, per-device
@@ -601,10 +606,29 @@ request, and the scripted operations get a longer runtime budget
 wait derived from it, so the manager never reports failure for work the device is
 still doing and then races it with a rollback.
 
-CLI additions: `re-enroll` (needs `--bundle` and `--witness`, optional `--export`)
-and `factory-reset` (needs `--confirm ERASE`). Exit codes: `0` ok, `2` usage,
-`3` entropy, `4` identity, `5` config, `6` bind, `7` bundle, `8` transaction,
-`9` recovery gate.
+CLI additions: `re-enroll` (needs `--bundle` and `--witness`, optional `--export`),
+`import-bundle` (the same operation for the physically gated USB path, where the caller
+is root and the process must not be), and `factory-reset` (needs `--confirm ERASE`).
+`import-bundle` refuses to run as uid 0 and refuses a state or identity tree it does not
+own privately; `enroll`, `re-enroll` and `factory-reset` refuse a state or identity tree
+that belongs to another account, so a root-run console import is the same refusal as a
+root-run USB import. The privilege question is answered by the process that writes the
+records rather than by the script that noticed the stick.
+
+The SSH variant of the first-boot import is the same subcommand, run by the owner over
+the owner-key channel (docs/v2-rc4-combined-plan.md §4): the shell is root, so the
+invocation is the same privilege drop `usb_recovery.sh` uses —
+`start-stop-daemon -S -c ghmmanager:ghmmanager -x /usr/bin/goheishamon-manager --
+import-bundle --bundle …` — without `--witness` for a first enrolment and with
+`--export` pointing to a directory the operator can read afterwards if a handout is
+owed. A first enrolment has no credential to hand over, so the operator leaves with the
+device's own credential and the device's own HTTPS trust.
+
+Exit codes: `0` ok, `2` usage, `3` entropy, `4` identity or privilege, `5` config,
+`6` bind, `7` bundle refused, `8` transaction, `9` recovery gate — and, from
+`import-bundle`, `9` for an import that succeeded with the recovery handout still
+outstanding, which is why `usb_recovery.sh` treats 9 as "the device changed" rather than
+as a failure.
 
 ---
 
@@ -731,13 +755,16 @@ this branch:
    is a Go-side fixture regeneration, so it is recorded here rather than done in a branch
    about shell wiring. Whoever packages the factory image must not assemble it from this
    sample as it stands.
-6. **A first change has no rollback baseline.** The transaction records
-   `previous=none` on a device's first network change, so the fallback is
-   `reverted-to-physical-setup` and not the configuration the device had. That is by design
-   (§3.1) — but a factory image that has never been configured has never had a known-good
-   either, so the first change on a new device is protected by the timeout, not by a
-   rollback. Shipping a baseline alongside the first boot, or documenting "the first change
-   cannot be undone, only abandoned", is a release decision.
+6. **A first change has no rollback baseline** — closed in source, unconfirmed on
+   hardware. `gh_settings.sh snapshot-network` now publishes the live configuration as a
+   bounded root report (`/tmp/gh-baseline-network`, 0640 `root:ghmmanager`, bound to this
+   boot), and `stage()` adopts it when there is no known-good and prefers it when the
+   stored record contradicts the device. The first remote change on a preseeded device
+   therefore has a way back, and a device that cannot be described is still refused with
+   `no-known-configuration` rather than recorded as `previous=none`. The producer has run
+   under the suite's `ash` stubs and `sh -n`, not on the image: the QEMU pass over
+   `snapshot-network` and one real remote change is what closes this item. See
+   [settings-rollback.md](settings-rollback.md) §2.1.
 7. **The recovery access point cannot come up on this image.** `hostapd` is not installed
    (`OS/RootFS/usr/sbin/` has `udhcpd` and `wpa_supplicant`, and the `hostapd-common`
    package contributes only `/lib/netifd/hostapd.sh`), so `gh_recovery_ap.sh` refuses with
