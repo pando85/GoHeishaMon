@@ -35,16 +35,20 @@
 #       and the boot log have to say so, because "recovery completed" for a file that was
 #       never read into the configuration is how a recovery procedure quietly stops working.
 #
-# A run that imported a re-enrolment but could not write the recovery handout exits 0: the
-# device did change, which is the question the LED answers. The missing copy of the credential
-# is logged by name, recorded in the enrollment journal, and reported again at every start until
-# a writable stick takes it (R11).
+# A run with an outstanding recovery handout exits nonzero: a changed device is not
+# a completed recovery. The journal keeps the handout retryable (R11).
 #
 # Nothing in this file returns 0 for a stick that changed the device in no way.
 
 # --- Configuration ----------------------------------------------------------
 
 USB_DEV="/dev/sda1"
+# FAT32 ownership: the manager (uid 423) must be able to write the recovery handout
+# after the remount. These options make all files appear owned by ghmmanager with
+# restrictive permissions (fmask=0177: files 0600, dmask=0077: dirs 0700).
+# The hardening flags (noexec,nodev,nosuid) are still applied separately.
+USB_FS_UID=423
+USB_FS_GID=423
 # A staging point of this script's own. /mnt/usb is the vendor path: usb_mount.sh,
 # specify_ssid_connect.sh, wifi_setting_check.sh and others read and mount there without any
 # of the checks in this file, so a run that accepted whatever was already mounted at that
@@ -53,8 +57,7 @@ USB_DEV="/dev/sda1"
 # where this run never mounted anything at all.
 USB_MOUNT="/mnt/gh-recovery"
 USB_LOCK="/var/lock/usb_recovery.lock"
-# What the kernel says is mounted where. /proc/mounts is the authoritative table and has the
-# VFS flags in its fourth field; `mount` is the fallback for a system without it.
+# /proc/mounts is the authoritative table for filesystem type and effective flags.
 MOUNTS_FILE=/proc/mounts
 # Set by usb_mount: 1 only when this invocation either created the mount or adopted one it
 # can prove is the stick it came to read. Nothing is unmounted and nothing is remounted
@@ -214,13 +217,11 @@ usb_mount_state() {
         awk -v m="$USB_MOUNT" '$2 == m { print $1 " " $4; exit }' "$MOUNTS_FILE"
         return 0
     fi
-    _line=$(mount 2>/dev/null | grep " on ${USB_MOUNT} ")
-    if [ -z "$_line" ]; then
-        return 0
-    fi
-    _src=$(printf '%s' "$_line" | sed -e 's/^\([^ ]*\) on .*/\1/')
-    _opt=$(printf '%s' "$_line" | sed -e 's/.*(\([^)]*\)).*/\1/')
-    printf '%s %s\n' "$_src" "$_opt"
+    return 1
+}
+
+usb_mount_is_vfat() {
+    awk -v m="$USB_MOUNT" '$2 == m { found = ($3 == "vfat"); exit } END { exit !found }' "$MOUNTS_FILE"
 }
 
 # Is `options` (the flag list from the mount table) safe for content from removable media,
@@ -230,7 +231,7 @@ usb_mount_state() {
 usb_mount_flags_ok() {
     _opt=$1
     _want=$2
-    for _f in "$_want" nodev noexec nosuid; do
+    for _f in "$_want" nodev noexec nosuid "uid=$USB_FS_UID" "gid=$USB_FS_GID" fmask=0177 dmask=0077; do
         case ",$_opt," in
             *",$_f,"*) ;;
             *) return 1 ;;
@@ -257,11 +258,11 @@ usb_mount() {
         USB_MOUNTPOINT_CREATED=1
     fi
 
-    _state=$(usb_mount_state)
+    _state=$(usb_mount_state) || return 1
     if [ -n "$_state" ]; then
         _src=${_state%% *}
         _opt=${_state#* }
-        if [ "$_src" != "$USB_DEV" ] || ! usb_mount_flags_ok "$_opt" ro; then
+        if [ "$_src" != "$USB_DEV" ] || ! usb_mount_is_vfat || ! usb_mount_flags_ok "$_opt" ro; then
             # Deliberately no umount on this path, and no reuse: whatever is at that
             # directory, some other actor put it there and may still be reading it.
             log_msg "REJECT: something this run did not mount is at $USB_MOUNT; not using it, not unmounting it"
@@ -273,13 +274,14 @@ usb_mount() {
         return 0
     fi
 
-    # Mount read-only, noexec, nodev, nosuid
-    if ! mount -t vfat -o ro,noexec,nodev,nosuid "$USB_DEV" "$USB_MOUNT" 2>/dev/null; then
-        # Try without explicit filesystem type
-        if ! mount -o ro,noexec,nodev,nosuid "$USB_DEV" "$USB_MOUNT" 2>/dev/null; then
-            log_msg "Mount failed for $USB_DEV"
-            return 1
-        fi
+    # Mount read-only with hardening flags and explicit FAT32 ownership.
+    # The uid/gid options make files appear owned by ghmmanager (423) so the
+    # privilege-dropped import can write the recovery handout after remount.
+    # fmask=0177 (files appear mode 0600), dmask=0077 (dirs appear mode 0700).
+    _mnt_opts="ro,noexec,nodev,nosuid,uid=$USB_FS_UID,gid=$USB_FS_GID,fmask=0177,dmask=0077"
+    if ! mount -t vfat -o "$_mnt_opts" "$USB_DEV" "$USB_MOUNT" 2>/dev/null; then
+        log_msg "Mount failed for $USB_DEV"
+        return 1
     fi
     USB_MOUNT_OWNED=1
 
@@ -289,7 +291,7 @@ usb_mount() {
     _src=${_state%% *}
     _opt=${_state#* }
     if [ -z "$_state" ] || [ "$_src" != "$USB_DEV" ] ||
-        ! usb_mount_flags_ok "$_opt" ro; then
+        ! usb_mount_is_vfat || ! usb_mount_flags_ok "$_opt" ro; then
         log_msg "REJECT: the mount at $USB_MOUNT is not read-only and hardened as asked"
         usb_umount
         return 1
@@ -598,6 +600,10 @@ write_atomic() {
         return 1
     fi
     chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if [ -n "${3:-}" ] && ! chgrp "$3" "$_wa_tmp" 2>/dev/null; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
     if ! mv -f "$_wa_tmp" "$_wa_target"; then
         rm -f "$_wa_tmp"
         return 1
@@ -675,11 +681,14 @@ prepare_export_dir() {
         log_msg "REJECT: the mount at $USB_MOUNT is not this run's, so it will not be remounted writable"
         return 1
     fi
-    mount -o remount,rw,noexec,nodev,nosuid "$USB_MOUNT" 2>/dev/null
-    _state=$(usb_mount_state)
+    # Remount read-write, preserving the ownership and permission masks that
+    # allow uid 423 to write the recovery handout. The kernel remembers the
+    # uid/gid/fmask/dmask from the initial mount; the remount only needs rw.
+    mount -o remount,rw,noexec,nodev,nosuid "$USB_MOUNT" 2>/dev/null || return 1
+    _state=$(usb_mount_state) || return 1
     _src=${_state%% *}
     _opt=${_state#* }
-    if [ "$_src" = "$USB_DEV" ] && usb_mount_flags_ok "$_opt" rw; then
+    if [ "$_src" = "$USB_DEV" ] && usb_mount_is_vfat && usb_mount_flags_ok "$_opt" rw; then
         return 0
     fi
     return 1
@@ -816,12 +825,8 @@ main() {
         apply_bundle "$BUNDLE_FILE"
         _rc=$?
         if [ "$_rc" -eq 9 ]; then
-            # The manager's own vocabulary: 9 from `import-bundle` cannot mean a refusal (a
-            # privilege mismatch is 4, any refusal to import is 7), so it means the credential
-            # was replaced and the operator's copy of the recovery credential did not make it
-            # onto the stick. The device changed; the work is outstanding.
-            _applied=1
-            log_msg "Bundle imported, recovery handout OUTSTANDING: re-run it with the stick mounted writable"
+            log_msg "USB recovery incomplete: recovery work is OUTSTANDING; retry with a writable stick"
+            exit 6
         elif [ "$_rc" -ne 0 ]; then
             log_msg "USB recovery failed: the bundle was not imported (exit $_rc)"
             exit 6

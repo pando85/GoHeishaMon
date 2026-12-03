@@ -44,6 +44,8 @@ pub const Op = enum {
     restore_network,
     apply_mqtt,
     restore_mqtt,
+    provision_network,
+    provision_mqtt,
     ap_start,
     ap_stop,
     factory_reset,
@@ -69,6 +71,8 @@ pub const Op = enum {
             .restore_network => "restore-network",
             .apply_mqtt => "apply-mqtt",
             .restore_mqtt => "restore-mqtt",
+            .provision_network => "provision-network",
+            .provision_mqtt => "provision-mqtt",
             .ap_start => "ap-start",
             .ap_stop => "ap-stop",
             .factory_reset => "factory-reset",
@@ -82,7 +86,7 @@ pub const Op = enum {
     /// whole uci/netifd cycle, so they get the longer runtime limit.
     pub fn isScripted(self: Op) bool {
         return switch (self) {
-            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .ap_start, .ap_stop, .factory_reset => true,
+            .snapshot_network, .apply_network, .restore_network, .apply_mqtt, .restore_mqtt, .provision_network, .provision_mqtt, .ap_start, .ap_stop, .factory_reset => true,
             // R03: a rollback writes and then restarts, so it is a scripted operation. A dispatch
             // is not: it waits only for root's durable acknowledgement (`app.trial_ack_wait_ms`),
             // and the helper's own limit is what keeps a wedged dispatcher from holding the socket.
@@ -180,6 +184,16 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.settings, "restore-mqtt", null, null },
             .label = "restore-mqtt",
             .op = .restore_mqtt,
+        },
+        .provision_network => Exec{
+            .argv = .{ paths.settings, "provision-network", null, null },
+            .label = "provision-network",
+            .op = .provision_network,
+        },
+        .provision_mqtt => Exec{
+            .argv = .{ paths.settings, "provision-mqtt", null, null },
+            .label = "provision-mqtt",
+            .op = .provision_mqtt,
         },
         .ap_start => Exec{
             .argv = .{ paths.ap, "start", null, null },

@@ -102,7 +102,7 @@ the status page, and only on hardware can we say what is actually free — see
 | `/etc/gh/manager/state` | 0600 | enrolment, password change, lockout counters |
 | `/etc/gh/manager/authorized_keys` | 0600 | the enrolment bundle, and nothing else since R04 |
 | `/etc/dropbear/authorized_keys` | 0600 | no manager path to it (R04): staged by the factory build, or written by a root the manager does not have |
-| `/run/goheishamon-helper.sock` | 0600 | helper |
+| `/var/run/goheishamon-manager/helper.sock` | 0660 (`root:ghmsock` on the appliance) | helper |
 
 Directories are created with `mkdirPrivate` (0700) and files with 0600; both
 test suites list the identity directory and assert that no `.pem` in it is

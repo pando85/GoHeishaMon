@@ -16,6 +16,7 @@ const state = @import("state.zig");
 const helper = @import("helper.zig");
 const config = @import("config.zig");
 const settings = @import("settings.zig");
+const http = @import("http.zig");
 const txn = @import("txn.zig");
 const enroll = @import("enroll.zig");
 const recovery = @import("recovery.zig");
@@ -1126,86 +1127,46 @@ pub const Runtime = struct {
         return "completed-forward";
     }
 
-    /// R08: the data-only network repair. The access path changes; the owner's password, key
-    /// list, generation, recovery credential, broker settings and application do not.
-    ///
-    /// There is no confirmation window here, and that is a decision rather than an oversight:
-    /// the premise of a physical repair is that nobody can reach the device to confirm
-    /// anything, so a window would always elapse and undo the only operation the operator came
-    /// to perform. What protects the device instead is (a) the bundle cannot carry a credential
-    /// at all, which src/bundle.zig enforces, (b) the record is validated as a settings.Network
-    /// before it is written, (c) the pre-repair configuration is kept in the rollback slot, and
-    /// (d) the journal makes an interrupted repair resolve to one answer instead of a mixture.
+    /// Physical authorization replaces browser confirmation, not the rollback intent.
+    /// Nothing in this path changes credential, broker, SSH, or application state.
     fn repairNetwork(self: *Runtime, res: *const bundle.Result, physical: bool) ImportOutcome {
-        var out = Import{};
-        out.repair = true;
-        out.intent = .repair_network;
-        out.hostname = self.st.hostname;
-        out.generation = self.st.generation;
         if (!physical) return .{ .refused = "witness-required" };
-        // A repair preserves the owner. On a device with no owner there is nothing to preserve,
-        // and the enrol path is the one that provisions a first configuration.
         if (!self.enrolled()) return .{ .refused = "repair-requires-owner" };
         if (!res.hasNetworkWork()) return .{ .refused = "bundle-repair-needs-network" };
         if (res.hasMqtt()) return .{ .refused = "bundle-repair-carries-credential" };
         const cap = self.enrollCapacityOk("", false);
         if (!std.mem.eql(u8, cap, "ok")) return .{ .refused = cap };
 
-        var j = enroll.Journal{
-            .step = .begun,
-            .intent = .repair_network,
-            .from_generation = self.st.generation,
-            .to_generation = self.st.generation,
+        var e = self.engineForNetwork();
+        if (e.hasOpen()) return .{ .refused = "settings-transaction-open" };
+        // The repair bundle is a full access configuration, unlike a sparse web form.
+        const fields = [_]http.QueryField{
+            .{ .name = "protocol", .value = if (res.net_ip.len > 0) "static" else "dhcp" },
+            .{ .name = "ip", .value = res.net_ip },
+            .{ .name = "netmask", .value = res.net_netmask },
+            .{ .name = "gateway", .value = if (res.net_gateway.len == 0) "clear" else res.net_gateway },
+            .{ .name = "dns", .value = if (res.net_dns.len == 0) "clear" else res.net_dns },
+            .{ .name = "ssid", .value = if (res.network_ssid.len == 0) "clear" else res.network_ssid },
+            .{ .name = "psk", .value = if (res.network_psk.len == 0) "clear" else res.network_psk },
         };
-        if (!self.bindJournal(&j)) return .{ .refused = "identity-unavailable" };
-        if (enroll.save(self.cfg.state_dir, &j)) |_| {} else |_| return .{ .refused = "storage-error" };
-
-        // Keep what is there now, in the manager's own rollback slot: this is the only way back
-        // from a repair, so failing to record it stops the repair instead of proceeding without
-        // a fallback.
-        if (!self.ensureRepairRollback()) {
-            self.restoreRepairJournal();
-            return .{ .refused = "baseline-unavailable" };
-        }
-        j.step = .activated;
-        self.commitJournal(&j);
-
-        const p = self.provisionFromBundle(res.*);
-        const a = self.applyProvisioning(p);
-        out.network = a.network;
-        out.mqtt = a.mqtt;
-        // A repair that could not be staged or applied is not a success, and must not report
-        // one: the operator is standing at the device with a stick in their hand, and the
-        // device is still where it was.
-        if (!std.mem.eql(u8, out.network, "applied") and !std.mem.eql(u8, out.network, "staged")) {
-            self.restoreRepairJournal();
-            return .{ .refused = out.network };
-        }
-        self.finishJournal();
-        sys.logMsg("repair", "network access path changed");
-        return .{ .ok = out };
-    }
-
-    /// A repair that never wrote anything: drop the journal and leave the device exactly as it
-    /// was. The credential files were not copied and are not touched, so there is nothing else
-    /// to undo.
-    fn restoreRepairJournal(self: *Runtime) void {
-        enroll.remove(self.cfg.state_dir);
-        sys.logMsg("repair", "no change made");
-    }
-
-    /// The rollback slot a repair is allowed to depend on. An existing, valid rollback wins;
-    /// otherwise a manager-authored known-good is copied into it; otherwise the live
-    /// configuration is captured from the device. Only the last of these can fail, and when it
-    /// does the repair is refused rather than run without a way back.
-    fn ensureRepairRollback(self: *Runtime) bool {
-        var e = self.engine();
-        if (e.rollbackUsableFile(.network, app.rollback_network_file_name)) return true;
-        if (e.rollbackUsable(.network)) {
-            if (std.mem.eql(u8, config.copyKnownToRollback(self.cfg.state_dir, &self.rec.cfg), "baseline")) return true;
-        }
-        const live = self.captureLiveNetwork() orelse return false;
-        return std.mem.eql(u8, config.adoptRollbackNetwork(self.cfg.state_dir, &self.rec.cfg, &live), "baseline");
+        var all: [fields.len + 1]http.QueryField = undefined;
+        all[0..fields.len].* = fields;
+        all[fields.len] = .{ .name = "hostname", .value = res.hostname };
+        const now = sys.monotonicMs();
+        const st = e.stage(.network, all[0 .. fields.len + @as(usize, @intFromBool(res.hostname.len > 0))], now);
+        const op = st.action orelse return .{ .refused = st.reason };
+        const applied = self.callHelper(op) == .ok;
+        const result = e.finishPhysicalRepair(&st, self.actor(), applied, sys.monotonicMs());
+        if (!std.mem.eql(u8, result, "applied")) return .{ .refused = result };
+        sys.logMsg("repair", "network access path applied");
+        return .{ .ok = .{
+            .repair = true,
+            .intent = .repair_network,
+            .hostname = self.st.hostname,
+            .generation = self.st.generation,
+            .network = result,
+            .mqtt = "none",
+        } };
     }
 
     /// The recovery handout, written to the media the operator is holding. Moved here from
@@ -1287,12 +1248,12 @@ pub const Runtime = struct {
     /// The capture is taken here, immediately before staging, and not cached: the claim being
     /// made is "this is what the device is configured with, as of the moment before we changed
     /// it", and a value read at an earlier apply would be a claim about a different device state.
-    /// A host without the helper answers null, which is the same as "nobody could ask": the
-    /// engine then refuses exactly as it did before this existed, so the new permission is only
-    /// granted on a device where root actually reported live UCI.
+    /// The installed service must refuse when root cannot describe a restorable configuration.
+    /// A stored record is not evidence that the unit still runs those settings.
     pub fn engineForNetwork(self: *Runtime) config.Engine {
         var e = self.engine();
         e.live = self.captureLiveNetwork();
+        e.require_live_network = std.mem.eql(u8, self.cfg.state_dir, app.default_state_dir);
         return e;
     }
 
@@ -1602,14 +1563,9 @@ pub const Runtime = struct {
         sys.logMsg("enroll", "previous owner material cleared");
     }
 
-    /// Persist what the bundle provisioned and let the root script apply it.
-    ///
-    /// This is deliberately not a transaction: the cases that reach here have no
-    /// working configuration to fall back to (a first enrolment, or a re-enrolment
-    /// that has just cleared everything), and a confirmation window nobody can
-    /// confirm through would roll the device back to nothing. A failure here leaves
-    /// the device on the physically gated setup, which is the required behaviour:
-    /// provisioning never produces an open network (settings.Network.validate).
+    /// Enrollment stages its payload separately from interactive settings. An
+    /// interrupted forward activation can retry these fixed inputs without a browser,
+    /// and a preseed bundle with no provisioning fields leaves the live settings alone.
     pub const ProvisionReason = struct { network: []const u8, mqtt: []const u8 };
 
     pub fn provisionFromBundle(self: *Runtime, res: bundle.Result) ProvisionReason {
@@ -1629,40 +1585,50 @@ pub const Runtime = struct {
                 out.network = "bundle-network-invalid";
                 return out;
             };
-            out.network = config.stageKnownNetwork(self.cfg.state_dir, &self.rec.cfg, &n);
-            if (std.mem.eql(u8, out.network, "staged") and res.hostname.len > 0) {
-                self.adoptPendingHostname(res.hostname);
-            }
+            out.network = config.stageProvisionNetwork(self.cfg.state_dir, &self.rec.cfg, &n);
         }
         if (res.mqtt_host.len > 0) {
             const m = config.mqttFromBundle(res.mqtt_host, res.mqtt_port, res.mqtt_topic) catch {
                 out.mqtt = "bundle-mqtt-invalid";
                 return out;
             };
-            out.mqtt = config.stageKnownMqtt(self.cfg.state_dir, &self.rec.cfg, &m);
+            out.mqtt = config.stageProvisionMqtt(self.cfg.state_dir, &self.rec.cfg, &m);
         }
         return out;
     }
 
-    /// Ask the device to put the staged provisioning live. Split out from
-    /// provisionFromBundle so a host without the helper (a development machine, the
-    /// unit tests) still validates and persists, and only the application step is
-    /// reported as unavailable.
+    /// Replay uses the same fixed input files as the initial attempt; only an
+    /// acknowledged apply can promote its payload to known-good.
     pub fn applyProvisioning(self: *Runtime, staged: ProvisionReason) ProvisionReason {
-        var out = staged;
-        if (std.mem.eql(u8, out.network, "staged")) {
-            out.network = switch (self.callHelper(.apply_network)) {
-                .ok => "applied",
-                else => |r| r.code(),
-            };
-        }
-        if (std.mem.eql(u8, out.mqtt, "staged")) {
-            out.mqtt = switch (self.callHelper(.apply_mqtt)) {
-                .ok => "applied",
-                else => |r| r.code(),
-            };
-        }
-        return out;
+        return .{
+            .network = self.applyProvision(.network, staged.network),
+            .mqtt = self.applyProvision(.mqtt, staged.mqtt),
+        };
+    }
+
+    fn applyProvision(self: *Runtime, kind: txn.Kind, staged: []const u8) []const u8 {
+        if (!std.mem.eql(u8, staged, "staged")) return staged;
+        const name = if (kind == .network) app.provision_network_file_name else app.provision_mqtt_file_name;
+        var e = self.engine();
+        var path_buf: [512]u8 = undefined;
+        const path = e.path(&path_buf, name) orelse return "storage-error";
+        var input: [app.max_settings_file_bytes]u8 = undefined;
+        defer ct.zeroBytes(&input);
+        _ = sys.readSmallFile(path, &input) catch |err| return switch (err) {
+            error.NotFound => "none",
+            else => "storage-error",
+        };
+        const op: helper.Op = if (kind == .network) .provision_network else .provision_mqtt;
+        const result = self.callHelper(op);
+        if (result != .ok) return result.code();
+        config.promoteProvisioning(self.cfg.state_dir, &self.rec.cfg, kind) catch return "storage-error";
+        return "applied";
+    }
+
+    pub fn discardProvisioning(self: *Runtime) void {
+        var e = self.engine();
+        e.removeFile(app.provision_network_file_name);
+        e.removeFile(app.provision_mqtt_file_name);
     }
 
     pub fn credential(self: *Runtime) CredentialResult {
