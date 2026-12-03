@@ -226,11 +226,26 @@ pub fn copyHash(src: []const u8, dst: []const u8) ?CopyResult {
     const out = std.posix.openat(
         std.posix.AT.FDCWD,
         dst,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
         0o600,
     ) catch return null;
     defer sys.closeFd(out);
+    const result = streamHash(in, out);
+    if (result == null or !sys.syncFd(out)) {
+        sys.remove(dst);
+        return null;
+    }
+    return result;
+}
 
+/// The privileged caller supplies an already checked regular input fd and, for
+/// staging, an exclusive file in root-controlled storage. Hash exactly what is written.
+pub fn streamHash(in: sys.Fd, out: ?sys.Fd) ?CopyResult {
+    return streamHashBounded(in, out, app.max_artifact_bytes);
+}
+
+pub fn streamHashBounded(in: sys.Fd, out: ?sys.Fd, limit: u64) ?CopyResult {
+    if (limit > app.max_artifact_bytes) return null;
     const info = mb.c.mbedtls_md_info_from_type(mb.c.MBEDTLS_MD_SHA256);
     if (info == null) return null;
     var ctx: mb.c.mbedtls_md_context_t = undefined;
@@ -245,14 +260,13 @@ pub fn copyHash(src: []const u8, dst: []const u8) ?CopyResult {
         const n = sys.readSome(in, &buf) orelse return null;
         if (n == 0) break;
         total += n;
-        if (total > app.max_artifact_bytes) return null;
+        if (total > limit) return null;
         if (mb.c.mbedtls_md_update(&ctx, &buf, n) != 0) return null;
-        sys.writeAll(out, buf[0..n]) catch return null;
+        if (out) |fd| sys.writeAll(fd, buf[0..n]) catch return null;
     }
     if (total == 0) return null;
     var raw: [32]u8 = undefined;
     if (mb.c.mbedtls_md_finish(&ctx, &raw) != 0) return null;
-    if (!sys.syncFd(out)) return null;
     return .{ .digest = raw, .size = total };
 }
 

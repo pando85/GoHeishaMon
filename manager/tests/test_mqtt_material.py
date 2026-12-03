@@ -17,7 +17,7 @@ class MqttMaterial(unittest.TestCase):
             root = Path(work)
             lib = root / 'material.so'
             subprocess.run(['cc', '-shared', '-fPIC', '-o', lib, SOURCE], check=True)
-            open_pem = ctypes.CDLL(str(lib)).ghm_open_private_mqtt_pem
+            open_pem = ctypes.CDLL(str(lib)).ghm_open_private_input
             open_pem.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
             open_pem.restype = ctypes.c_int
             inbox = root / 'inbox'

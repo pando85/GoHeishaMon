@@ -1069,6 +1069,19 @@ pub const Engine = struct {
 
     fn dropStaged(self: *Engine) void {
         if (self.stagePath(&self.sc.path3)) |p| sys.remove(p);
+        if (sys.joinInto(&self.sc.path3, self.stage_dir, app.stage_evidence_file_name)) |p| {
+            sys.remove(p);
+        } else |_| {}
+    }
+
+    fn saveEvidence(self: *Engine, bytes: []const u8, sig: [trust.sig_bytes]u8) !void {
+        var envelope: [app.max_manifest_bytes + trust.sig_bytes]u8 = undefined;
+        if (bytes.len == 0 or bytes.len > app.max_manifest_bytes) return error.NoSpace;
+        @memcpy(envelope[0..trust.sig_bytes], &sig);
+        @memcpy(envelope[trust.sig_bytes..][0..bytes.len], bytes);
+        var path: [512]u8 = undefined;
+        const p = try sys.joinInto(&path, self.stage_dir, app.stage_evidence_file_name);
+        try sys.writePrivateFileAtomic(self.stage_dir, p, envelope[0 .. trust.sig_bytes + bytes.len]);
     }
 
     /// Every transition that matters is one durable write. `writes` in the record is how a
@@ -1829,6 +1842,7 @@ pub fn acceptManifest(e: *Engine, now: u64) Reason {
         _ = abortFetch(e, r);
         return r;
     }
+    e.saveEvidence(e.sc.man[0..e.sc.man_len], e.sc.sig) catch return abortFetch(e, .storage);
     var pbuf: [https.max_url_bytes]u8 = undefined;
     const path = manifest.downloadPath(&m, &pbuf) orelse {
         e.discard();
@@ -1874,8 +1888,15 @@ pub fn acceptBundle(e: *Engine, man: []const u8, sig: [trust.sig_bytes]u8, now: 
         .stage_limit_bytes = e.stage_limit_bytes,
     };
     const r = e.begin(&m, .upload, gate, now);
-    if (r != .ok) e.verify_detail = r.name();
-    return r;
+    if (r != .ok) {
+        e.verify_detail = r.name();
+        return r;
+    }
+    e.saveEvidence(man, sig) catch {
+        e.discard();
+        return .storage;
+    };
+    return .ok;
 }
 
 /// The device's reason for refusing the GitHub path right now, as the token the console shows.

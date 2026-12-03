@@ -333,6 +333,10 @@ stage() {
 	# asserts exactly this and nothing stronger.)
 	rm -f "$STAGE/etc/rc.d/S50uhttpd" "$STAGE/etc/rc.d/K50uhttpd"
 
+	# The vendor first-boot loader imports and erases the shared config MTD.
+	# v2 restores settings explicitly; merely booting v2 must not consume it.
+	rm -f "$STAGE/etc/rc.d/S09fw"
+
 	# -- enable manager and buttons via rc.d links (factory-only, not in base image)
 	# Order, taken from the packaged image rather than assumed: /etc/init.d/rcS
 	# runs etc/rc.d/S* in name order, and /etc/init.d/done (S95done) is the thing

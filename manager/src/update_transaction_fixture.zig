@@ -1,0 +1,39 @@
+//! Explicit offline fixture. This program is not installed by the default build.
+const std = @import("std");
+const tx = @import("update_transaction.zig");
+const sys = @import("sys.zig");
+
+extern "c" fn chdir([*:0]const u8) c_int;
+
+fn sample(ctx: *anyopaque, _: sys.Fd) bool {
+    return @as(*const bool, @ptrCast(ctx)).*;
+}
+
+pub export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {
+    if (sys.uidSelf() == 0 or argc != 3) return 2;
+    const dir = std.mem.span(argv[1]);
+    if (!std.mem.startsWith(u8, dir, "/tmp/opencode/ghm-txn-")) return 2;
+    for (dir["/tmp/opencode/".len..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return 2;
+    }
+    if (chdir(argv[1]) != 0) return 2;
+    const paths = tx.Paths{ .root_dir = "root", .live_dir = "live", .stage_dir = "stage", .factory = "factory", .stage_uid = sys.uidSelf() };
+    const op = std.mem.span(argv[2]);
+    var healthy = std.mem.eql(u8, op, "commit-healthy");
+    const result = if (std.mem.eql(u8, op, "activate"))
+        tx.activate(paths, .{ .target = "mips-linux-musleabi-mips32r2", .model = "cz-taw1b" })
+    else if (std.mem.eql(u8, op, "restore"))
+        tx.restore(paths)
+    else if (std.mem.eql(u8, op, "recover"))
+        tx.recoverInterrupted(paths)
+    else if (healthy or std.mem.eql(u8, op, "commit-unhealthy"))
+        tx.commit(paths, &healthy, sample)
+    else
+        return 2;
+    result catch |e| {
+        sys.writeAll(1, @errorName(e)) catch {};
+        sys.writeAll(1, "\n") catch {};
+        return 1;
+    };
+    return 0;
+}

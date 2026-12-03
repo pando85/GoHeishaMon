@@ -341,6 +341,8 @@ pub const max_update_file_bytes = 4 * 1024;
 
 pub const known_app_file_name = "known-app";
 pub const stage_app_file_name = "stage-app";
+/// One atomic handoff containing the raw 64-byte signature followed by the exact manifest.
+pub const stage_evidence_file_name = "stage-evidence";
 pub const previous_app_file_name = "app-previous";
 pub const update_txn_file_name = "update-txn";
 
