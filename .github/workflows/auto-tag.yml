@@ -111,6 +111,20 @@ jobs:
               printf 'Signed in CI (channel: stable). Experimental prerelease while the v2 device\n'
               printf 'install/enrollment/recovery gates are open; not a production upgrade and not\n'
               printf 'promoted to Latest (1.2.0 remains the stable release).\n\n'
+              printf 'Delivery: signed app-bundle upload through the management console.\n'
+              printf 'Direct GitHub download stays disabled until trusted time and a CA\n'
+              printf 'bundle are qualified on the device (R07).\n\n'
+              printf '## Open device gates\n\n'
+              printf 'Offline qualification does not close the hardware gates. Until each is\n'
+              printf 'evidenced on the unit, treat this release as review material, not an\n'
+              printf 'installation authorization (docs/v2-production-review.md,\n'
+              printf 'docs/cz-taw1b-cutover.md):\n\n'
+              printf '%s\n' '- JFFS2 power-cut durability of the OTA transaction (no spare board).'
+              printf '%s\n' '- Destructive recovery and stock/vendor fallback rehearsal.'
+              printf '%s\n' '- Pre-cutover soak and the firmware trial-gate hardware revert rehearsal.'
+              printf '%s\n' '- Real procd supervision, GPIO/USB gestures and LEDs on the board.'
+              printf '%s\n' '- Live firewall/interface assignment and trusted browser access on LAN/VPN.'
+              printf '%s\n\n' '- Real writable-overlay capacity for signed app OTA with rollback.'
               printf '## Changes since %s\n\n' "$since"
               tail -n +3 /tmp/section.md
             } > "docs/releases/v$REL_VERSION.md"
