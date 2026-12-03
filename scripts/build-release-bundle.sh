@@ -35,7 +35,7 @@
 #   --allow-dirty           Skip dirty-tree check
 #   --allow-unproven-component
 #                           Ship a component the device cannot prove it can roll back
-#   --mbedtls-dir <dir>     Mbed TLS source          (default: /tmp/opencode/mbedtls-3.6.2)
+#   --mbedtls-dir <dir>     Mbed TLS source          (default: /tmp/opencode/mbedtls-<factory.env version>)
 #   --repo-root <dir>       Repository root          (default: auto-detect)
 #
 # Only the output directory and the gitignored dist/ (through make) are written.
@@ -60,7 +60,7 @@ want_upx=""
 output_dir=""
 allow_dirty=""
 allow_unproven=""
-mbedtls_dir="/tmp/opencode/mbedtls-3.6.2"
+mbedtls_dir=""
 repo_root=""
 
 usage() {
@@ -198,6 +198,16 @@ fi
 
 if [ ! -f "$repo_root/manager/build.zig" ]; then
     die "cannot find manager/build.zig under repo root: $repo_root"
+fi
+
+# C dependency pins: factory/factory.env is the single source of truth (R05).
+. "$repo_root/factory/factory.env"
+mbedtls_dir=${mbedtls_dir:-/tmp/opencode/mbedtls-$MBEDTLS_VERSION}
+# The manager build graph carries the same version string for its buildinfo;
+# drift between the two is a false release statement, so refuse it here.
+pinned_mbedtls=$(sed -n 's/.*"mbedtls_version", "\([0-9.]*\)".*/\1/p' "$repo_root/manager/build.zig")
+if [ "$pinned_mbedtls" != "$MBEDTLS_VERSION" ]; then
+    die "manager/build.zig mbedtls_version ($pinned_mbedtls) != factory.env MBEDTLS_VERSION ($MBEDTLS_VERSION)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -623,7 +633,7 @@ commit=$(cd "$repo_root" && git rev-parse HEAD 2>/dev/null || printf 'unknown')
     printf 'manager_toolchain=zig\n'
     printf 'manager_toolchain_version=%s\n' "$zig_version"
     printf 'manager_target=mips-linux-musleabi/mips32r2/ReleaseSafe\n'
-    printf 'mbedtls_version=3.6.2\n'
+    printf 'mbedtls_version=%s\n' "$MBEDTLS_VERSION"
     printf '\n# identity read from the device binary, not written here\n'
     sed -e 's/^/release_info: /' "$info_file"
 } > "$output_dir/buildinfo"
