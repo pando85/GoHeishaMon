@@ -439,6 +439,7 @@ echo "LIVE_PATH=\"$WORK/app-live\""
 echo "FACTORY_PATH=\"$WORK/app-factory\""
 echo "PREVIOUS_FILE=\"$STAGE/app-previous\""
 echo "UPDATE_TXN=\"$ST/update-txn\""
+echo "APP_INIT=\"$WORK/app_init_stub.sh\""
 echo "REPORT_FILE=\"$WORK/gh-update-report\""
 echo "REPORT_SEQ_FILE=\"$WORK/gh-update-report.seq\""
 echo "LOCK_DIR=\"$WORK/gh-update.lock\""
@@ -498,6 +499,8 @@ start_serve() { # start_serve TAG PORT EXTRA...
         --hostname goheishamon --kdf-iters 2000 --socket "$SOCK" \
         --app-live-path "$WORK/app-live" --app-factory-path "$WORK/app-factory" \
         --stage-dir "$STAGE" --update-report "$WORK/gh-update-report" \
+        --update-status-path "$WORK/trial-mirror" \
+        --update-counter-path "$ST/update-txn.committed" \
         --model-file "$WORK/model" --base-version-file "$WORK/basever" \
         --release-anchor "$REL/anchor.pub" --release-ca "${REL_CA:-$REL/ca-bundle.pem}" \
         --resolve "github.com=127.0.0.1" \
@@ -1497,6 +1500,7 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real tran
     echo "FACTORY_PATH=\"$WORK/app-factory\""
     echo "PREVIOUS_FILE=\"$STAGE/app-previous\""
     echo "UPDATE_TXN=\"$ST/update-txn\""
+    echo "APP_INIT=\"$WORK/app_init_stub.sh\""
     echo "REPORT_FILE=\"$WORK/gh-update-report\""
     echo "REPORT_SEQ_FILE=\"$WORK/gh-update-report.seq\""
     echo "LOCK_DIR=\"$WORK/gh-update.lock\""
