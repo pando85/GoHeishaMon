@@ -13,6 +13,18 @@ name: Qualification
 on:
   workflow_call:
   workflow_dispatch:
+  # Run the gate on PRs that touch release-critical paths so it cannot rot
+  # silently between releases. Jobs are parallel; the manager suites stay
+  # sequential inside their job for the collector isolation guard.
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'factory/**'
+      - 'manager/**'
+      - 'zig/**'
+      - 'buttons/**'
+      - 'release-counters.json'
 
 permissions:
   contents: read
