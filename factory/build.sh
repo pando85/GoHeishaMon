@@ -317,6 +317,7 @@ stage() {
 	[ ! -e "$STAGE/etc/gh/manager" ] || die "base image ships /etc/gh/manager; the boot path must create it"
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
+	cp "$SRC/factory/overlay/etc/config/firewall" "$STAGE/etc/config/firewall"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
 	# and the collector reads it as uid 422; a root-owned 0600 config would
 	# make the daemon fail at its own startup gate.
@@ -332,6 +333,13 @@ stage() {
 	# because /etc/gh/nextboot.sh ships empty and rc.local clears it. checks/030
 	# asserts exactly this and nothing stronger.)
 	rm -f "$STAGE/etc/rc.d/S50uhttpd" "$STAGE/etc/rc.d/K50uhttpd"
+
+	# A managed appliance must not create automatic port forwards. Remove all
+	# factory UPnP/NAT-PMP entry points, not just the boot link: hotplug and
+	# uci-defaults otherwise retain separate paths into the service/firewall.
+	rm -f "$STAGE/etc/rc.d/S95miniupnpd" "$STAGE/etc/init.d/miniupnpd" \
+		"$STAGE/etc/hotplug.d/iface/50-miniupnpd" "$STAGE/etc/uci-defaults/99-miniupnpd" \
+		"$STAGE/usr/sbin/miniupnpd"
 
 	# The vendor first-boot loader imports and erases the shared config MTD.
 	# v2 restores settings explicitly; merely booting v2 must not consume it.
