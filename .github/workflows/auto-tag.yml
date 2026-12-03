@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
           token: ${{ github.token }}
 
-      - name: Validate version
+      - name: Validate version and allocate counter
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -48,14 +48,25 @@ jobs:
             echo "::error::tag v$VERSION already exists; choose a new version"
             exit 1
           fi
-          # Derive the monotonic counter from major.minor.patch (same rule as
-          # auto-release's tag path): maj*1e6 + min*1e4 + pat*100.
-          base=${VERSION%%-*}
-          maj=${base%%.*}; rest=${base#*.}; min=${rest%%.*}; pat=${rest#*.}
-          case "$maj$min$pat" in *[!0-9]*) echo "::error::cannot derive counter"; exit 1;; esac
-          counter=$(( maj * 1000000 + min * 10000 + pat * 100 ))
+          # Allocate the counter from the ledger (release-counters.json).
+          # The ledger records every historical allocation; the next counter is
+          # max(existing)+1. Fail closed on corrupt/missing ledger.
+          sh scripts/allocate-counter.sh validate
+          # Check version not already in ledger (belt-and-suspenders with tag check).
+          if python3 -c "
+          import json, sys
+          d = json.load(open('release-counters.json'))
+          if any(e['version'] == sys.argv[1] for e in d['entries']):
+              sys.exit(0)
+          sys.exit(1)
+          " "$VERSION"; then
+            echo "::error::version $VERSION already in the counter ledger"
+            exit 1
+          fi
+          counter=$(sh scripts/allocate-counter.sh next)
           echo "REL_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "REL_COUNTER=$counter" >> "$GITHUB_ENV"
+          echo "Allocated counter $counter for $VERSION"
 
       - name: Generate changelog and release notes
         env:
@@ -87,15 +98,46 @@ jobs:
           } > "docs/releases/v$REL_VERSION.md"
           echo "--- new CHANGELOG head ---"; head -15 CHANGELOG.md
 
-      - name: Commit changelog to main
+      - name: Commit changelog and ledger to main
         run: |
           set -eu
+          # Allocate the counter in the ledger (atomic with the changelog commit).
+          sh scripts/allocate-counter.sh add "$REL_VERSION" "$REL_COUNTER"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --ff-only origin main
-          git add CHANGELOG.md "docs/releases/v$REL_VERSION.md"
-          git commit -m "docs: changelog and release notes for v$REL_VERSION"
-          git push origin main
+          # Bounded retry loop for push rejection (concurrent auto-tag run).
+          attempt=0
+          max_attempts=3
+          while [ "$attempt" -lt "$max_attempts" ]; do
+            attempt=$((attempt + 1))
+            git pull --ff-only origin main || {
+              echo "::error::push attempt $attempt: ff-only pull failed"
+              exit 1
+            }
+            git add CHANGELOG.md "docs/releases/v$REL_VERSION.md" release-counters.json
+            git commit -m "docs: changelog, release notes and counter ledger for v$REL_VERSION"
+            if git push origin main; then
+              echo "Committed changelog and ledger (attempt $attempt)."
+              break
+            fi
+            # Push rejected — concurrent run. Reset and retry.
+            echo "::warning::push rejected (attempt $attempt/$max_attempts), retrying..."
+            git reset --soft HEAD~1
+            git reset HEAD -- release-counters.json
+            git checkout -- release-counters.json
+            # Re-validate, re-allocate.
+            sh scripts/allocate-counter.sh validate
+            new_counter=$(sh scripts/allocate-counter.sh next)
+            if [ "$new_counter" != "$REL_COUNTER" ]; then
+              echo "Counter changed from $REL_COUNTER to $new_counter after rebase"
+              echo "REL_COUNTER=$new_counter" >> "$GITHUB_ENV"
+            fi
+            sh scripts/allocate-counter.sh add "$REL_VERSION" "$new_counter"
+          done
+          if [ "$attempt" -ge "$max_attempts" ]; then
+            echo "::error::failed to push after $max_attempts attempts (concurrent runs?)"
+            exit 1
+          fi
 
       - name: Create and push tag
         run: |
