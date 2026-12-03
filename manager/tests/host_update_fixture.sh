@@ -10,7 +10,10 @@
 #
 # Sourced by the test wrappers after gh_update_source.sh; the wrappers
 # install fixture_activate as do_activate so that do_activate_check still
-# provides locking and argument validation.
+# provides locking and argument validation. The separate root transaction suite
+# exercises fsync and recovery logic; neither fixture power-cycles storage.
+# A host-wide sync here would tie helper timeouts to unrelated I/O.
+sync() { :; }
 
 fixture_activate() {
     if [ ! -f "$STAGED_FILE" ]; then

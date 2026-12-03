@@ -70,6 +70,14 @@ hasnt() { # hasnt DESC FILE TEXT
 mode_of() { stat -c '%a' "$1" 2>/dev/null; }
 size_of() { wc -c <"$1" 2>/dev/null | tr -d ' '; }
 sha_of() { sha256sum <"$1" 2>/dev/null | cut -d' ' -f1; }
+staged_evidence_matches() {
+    "$PY" - "$REL/releases/$1/manifest.json" "$STAGE/stage-evidence" <<'PY'
+import pathlib, sys
+manifest = pathlib.Path(sys.argv[1])
+expected = bytes.fromhex(manifest.with_suffix('.json.hex').read_text().strip()) + manifest.read_bytes()
+assert pathlib.Path(sys.argv[2]).read_bytes() == expected
+PY
+}
 status_of() { sed -n 's/^HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' "$1" 2>/dev/null | head -1; }
 cookie_of() { sed -n 's/.*ghm_session=\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
 csrf_of() { sed -n 's/.*"csrf":"\([0-9a-f]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
@@ -422,8 +430,9 @@ sed -i "s|@@WORK@@|$WORK|" "$WORK/app_init_stub.sh"
 chmod 755 "$WORK/app_init_stub.sh"
 
 SOCK="$WORK/helper.sock"
+HELPER_TAG=helper
 require_free "$SPORT"
-start helper "$MANAGER" helper --socket "$SOCK" --allow-uid "$UID_SELF" \
+start "$HELPER_TAG" "$MANAGER" helper --socket "$SOCK" --allow-uid "$UID_SELF" \
     --update-script "$WORK/gh_update_host.sh" --app-init-script "$WORK/app_init_stub.sh"
 i=0
 while [ ! -S "$SOCK" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 0.1; done
@@ -718,12 +727,7 @@ has "upload: the record file was written" "$ST/update-txn" "ghm-upd v=1"
 has "upload: the record names the digest" "$ST/update-txn" "digest=$ARTIFACT_SHA"
 check "upload: the record mode is 600" "600" "$(mode_of "$ST/update-txn")"
 # The staged evidence preserves exact wire bytes, not a reconstruction of parsed JSON.
-"$PY" - "$REL/releases/good/manifest.json" "$STAGE/stage-evidence" <<'PY' &&
-import pathlib, sys
-manifest = pathlib.Path(sys.argv[1])
-expected = bytes.fromhex(manifest.with_suffix('.json.hex').read_text().strip()) + manifest.read_bytes()
-assert pathlib.Path(sys.argv[2]).read_bytes() == expected
-PY
+staged_evidence_matches good &&
     ok "upload: evidence is the original raw signature and manifest" || bad "upload: wrong staged evidence"
 check "upload: the evidence mode is 600" "600" "$(mode_of "$STAGE/stage-evidence")"
 # Any artifact left by an earlier attempt is deleted, because an old file plus a new
@@ -1421,6 +1425,8 @@ check "crash2: the same digest" "$(rel_of next sha256)" "$(jf "$WORK/c2-after" s
 check "crash2: the record was kept, not re-fetched" "pending" "$(jf "$WORK/c2-after" reconcile)"
 check "crash2: the bytes on disk still hash to the promise" "$(rel_of next sha256)" \
     "$(sha_of "$STAGE/stage-app")"
+staged_evidence_matches next &&
+    ok "crash2: the exact signed fetch evidence is still available" || bad "crash2: missing or changed fetch evidence"
 start_app c2
 p "$WORK/c2-ap" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "crash2: the recovered candidate still activates" 200 "$(status_of "$WORK/c2-ap")"
@@ -1493,11 +1499,12 @@ kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real acti
 }
 
 use_helper() { # use_helper NAME SCRIPT: restart the privileged helper with a different update script
-    stop helper
+    stop "$HELPER_TAG"
     i=0
     while [ -S "$SOCK" ] && [ "$i" -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
     rm -f "$SOCK"
-    start "helper-$1" "$MANAGER" helper --socket "$SOCK" --allow-uid "$UID_SELF" \
+    HELPER_TAG="helper-$1"
+    start "$HELPER_TAG" "$MANAGER" helper --socket "$SOCK" --allow-uid "$UID_SELF" \
         --update-script "$2" --app-init-script "$WORK/app_init_stub.sh"
     i=0
     while [ ! -S "$SOCK" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 0.1; done
