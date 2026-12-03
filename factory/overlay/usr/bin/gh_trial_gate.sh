@@ -51,61 +51,10 @@ log() {
 	logger -t gh_trial_gate "$1" 2>/dev/null
 }
 
-# --- root guard --------------------------------------------------------------
-if [ "$(id -u)" != "0" ]; then
-	log "refuse: not root"
-	exit 1
-fi
-
-# --- state check -------------------------------------------------------------
-read_state() {
-	if [ ! -f "$TRIAL_STATE_FILE" ]; then
-		return 1
-	fi
-	if [ ! -r "$TRIAL_STATE_FILE" ]; then
-		return 1
-	fi
-	# Read the whole marker, bounded: anything beyond the exact word (extra
-	# lines, trailing garbage) means not committed. Fail-safe direction.
-	_val=$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null) || return 1
-	[ "$_val" = "committed" ] && return 0
-	return 1
-}
-
-# If already committed, disarm and exit.
-if read_state; then
-	log "disarmed: trial-state is committed"
-	exit 0
-fi
-
-log "armed: trial-state is not committed"
-
-# --- read window -------------------------------------------------------------
-read_window() {
-	_w=$DEFAULT_WINDOW
-	if [ -f "$TRIAL_WINDOW_FILE" ] && [ -r "$TRIAL_WINDOW_FILE" ]; then
-		_raw=$(head -n 1 "$TRIAL_WINDOW_FILE" 2>/dev/null) || _raw=""
-		case "$_raw" in
-			''|*[!0-9]*) _w=$DEFAULT_WINDOW ;;
-			*)
-				if [ "$_raw" -ge "$MIN_WINDOW" ] && [ "$_raw" -le "$MAX_WINDOW" ]; then
-					_w=$_raw
-				else
-					log "window $_raw out of range $MIN_WINDOW..$MAX_WINDOW, using default $DEFAULT_WINDOW"
-					_w=$DEFAULT_WINDOW
-				fi
-				;;
-		esac
-	fi
-	printf '%s' "$_w"
-}
-
-WINDOW=$(read_window)
-log "trial window: ${WINDOW}s"
-
 # --- validate revert env -----------------------------------------------------
-# This function is also invoked by scripts/build-preseed-overlay.sh via
-# --validate-env mode. The validation rules are the single source of truth.
+# The single source of truth for the revert-env rules. The preseed builder
+# (scripts/build-preseed-overlay.sh) invokes this script with --validate-env
+# so the image it builds can never pass rules the gate itself would refuse.
 #
 # The revert env file must contain exactly two lines:
 #   bootcmd=<value>
@@ -185,6 +134,67 @@ validate_revert_env() {
 	VALIDATED_BOOTARGS="$_bootargs"
 	return 0
 }
+
+# Host-side validation mode: no root needed, no state touched, no writes.
+if [ "${1:-}" = "--validate-env" ]; then
+	[ -n "${2:-}" ] || exit 2
+	if validate_revert_env "$2"; then
+		exit 0
+	fi
+	exit 1
+fi
+
+# --- root guard --------------------------------------------------------------
+if [ "$(id -u)" != "0" ]; then
+	log "refuse: not root"
+	exit 1
+fi
+
+# --- state check -------------------------------------------------------------
+read_state() {
+	if [ ! -f "$TRIAL_STATE_FILE" ]; then
+		return 1
+	fi
+	if [ ! -r "$TRIAL_STATE_FILE" ]; then
+		return 1
+	fi
+	# Read the whole marker, bounded: anything beyond the exact word (extra
+	# lines, trailing garbage) means not committed. Fail-safe direction.
+	_val=$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null) || return 1
+	[ "$_val" = "committed" ] && return 0
+	return 1
+}
+
+# If already committed, disarm and exit.
+if read_state; then
+	log "disarmed: trial-state is committed"
+	exit 0
+fi
+
+log "armed: trial-state is not committed"
+
+# --- read window -------------------------------------------------------------
+read_window() {
+	_w=$DEFAULT_WINDOW
+	if [ -f "$TRIAL_WINDOW_FILE" ] && [ -r "$TRIAL_WINDOW_FILE" ]; then
+		_raw=$(head -n 1 "$TRIAL_WINDOW_FILE" 2>/dev/null) || _raw=""
+		case "$_raw" in
+			''|*[!0-9]*) _w=$DEFAULT_WINDOW ;;
+			*)
+				if [ "$_raw" -ge "$MIN_WINDOW" ] && [ "$_raw" -le "$MAX_WINDOW" ]; then
+					_w=$_raw
+				else
+					log "window $_raw out of range $MIN_WINDOW..$MAX_WINDOW, using default $DEFAULT_WINDOW"
+					_w=$DEFAULT_WINDOW
+				fi
+				;;
+		esac
+	fi
+	printf '%s' "$_w"
+}
+
+WINDOW=$(read_window)
+log "trial window: ${WINDOW}s"
 
 # Validate the revert env at startup. If invalid, we cannot revert, so we
 # must not write anything — keep polling and logging loudly.

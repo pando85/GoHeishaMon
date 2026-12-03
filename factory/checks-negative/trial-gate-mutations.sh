@@ -226,7 +226,7 @@ pair_run "gate: no disarm check inside the poll loop" \
 
 case_run "gate: reboots without verifying the readback" \
 	"did not verify the environment it wrote\|rebooted on a readback mismatch" "$GATE" \
-	'if ! verify_env; then' 'if ! :; then'
+	'while ! verify_env; do' 'while ! :; do'
 
 drop_run "gate: reboot removed after a successful write" \
 	"did not reboot after writing" "$GATE" '^[[:space:]]*reboot$'

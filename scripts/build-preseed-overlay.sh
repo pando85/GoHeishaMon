@@ -28,7 +28,9 @@
 set -e
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$SCRIPT_DIR/.." && pwd)
+# The gate script owns the revert-env rules; this builder invokes its
+# --validate-env mode so preseed and gate can never drift apart.
+GATE_SCRIPT="$SCRIPT_DIR/../factory/overlay/usr/bin/gh_trial_gate.sh"
 
 MKFS_JFFS2=${MKFS_JFFS2:-/tmp/opencode/tools/mkfs.jffs2}
 JFFS2DUMP=${JFFS2DUMP:-/tmp/opencode/tools/jffs2dump}
@@ -68,7 +70,7 @@ etc/gh/root-txn
 die() { printf 'build-preseed-overlay: %s\n' "$1" >&2; exit 1; }
 
 # --- validate revert env ----------------------------------------------------
-# Shared validation logic with gh_trial_gate.sh. The rules are:
+# Delegates to the shipped gate's own validator (single source of truth):
 #   - File must exist and be readable.
 #   - Exactly two lines: bootcmd=<value> and bootargs=<value>.
 #   - bootcmd must be "bootm 0x9fD10000" or "bootm 0x9fE80000".
@@ -76,71 +78,11 @@ die() { printf 'build-preseed-overlay: %s\n' "$1" >&2; exit 1; }
 #   - bootargs must contain "rootfstype=squashfs,jffs2"
 #   - bootargs must contain the partition size sequence: 256k..64k..6464k..6464k..64k..64k..1472k..1472k..64k
 validate_revert_env() {
-	_file="$1"
-	if [ ! -f "$_file" ] || [ ! -r "$_file" ]; then
-		printf 'revert env file missing or unreadable: %s\n' "$_file" >&2
+	[ -f "$GATE_SCRIPT" ] || {
+		printf 'gate script not found: %s\n' "$GATE_SCRIPT" >&2
 		return 1
-	fi
-
-	_bootcmd=""
-	_bootargs=""
-
-	while IFS= read -r _line || [ -n "$_line" ]; do
-		[ -z "$_line" ] && continue
-		case "$_line" in
-			bootcmd=*)
-				_bootcmd="${_line#bootcmd=}"
-				;;
-			bootargs=*)
-				_bootargs="${_line#bootargs=}"
-				;;
-			*)
-				printf 'revert env has unexpected line: %s\n' "$_line" >&2
-				return 1
-				;;
-		esac
-	done < "$_file"
-
-	if [ -z "$_bootcmd" ]; then
-		printf 'revert env missing bootcmd\n' >&2
-		return 1
-	fi
-	if [ -z "$_bootargs" ]; then
-		printf 'revert env missing bootargs\n' >&2
-		return 1
-	fi
-
-	# Validate bootcmd.
-	if [ "$_bootcmd" != "bootm 0x9fD10000" ] && [ "$_bootcmd" != "bootm 0x9fE80000" ]; then
-		printf 'bootcmd "%s" is not a valid kernel entry point\n' "$_bootcmd" >&2
-		return 1
-	fi
-
-	# Validate bootargs prefix.
-	case "$_bootargs" in
-		"board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:"*) ;;
-		*)
-			printf 'bootargs does not start with expected prefix\n' >&2
-			return 1
-			;;
-	esac
-
-	# Validate rootfstype.
-	case "$_bootargs" in
-		*"rootfstype=squashfs,jffs2"*) ;;
-		*)
-			printf 'bootargs missing rootfstype=squashfs,jffs2\n' >&2
-			return 1
-			;;
-	esac
-
-	# Validate partition size sequence.
-	if ! printf '%s' "$_bootargs" | grep -qE '256k.*64k.*6464k.*6464k.*64k.*64k.*1472k.*1472k.*64k'; then
-		printf 'bootargs missing expected partition size sequence\n' >&2
-		return 1
-	fi
-
-	return 0
+	}
+	sh "$GATE_SCRIPT" --validate-env "$1"
 }
 
 # --- parse arguments --------------------------------------------------------
@@ -186,14 +128,25 @@ fi
 [ -n "$OUT" ] || die "--out is required"
 [ -x "$MKFS_JFFS2" ] || die "mkfs.jffs2 not found at $MKFS_JFFS2 (set MKFS_JFFS2)"
 
-# Default device table.
-# The device table is auto-generated from the staging directory contents.
-# The example file (scripts/preseed-device-table.example) documents the expected
-# ownership/mode but is not used directly because it may reference optional files
-# (like MQTT TLS material) that are not present in every staging directory.
-DEVICE_TABLE=""
+# Default device table: auto-generated from the staging directory contents so
+# only files that actually exist are referenced. An explicit --device-table
+# overrides it (operator-owned ownership/mode reference).
+if [ -n "$DEVICE_TABLE" ]; then
+	[ -f "$DEVICE_TABLE" ] && [ -r "$DEVICE_TABLE" ] ||
+		die "device table does not exist or is unreadable: $DEVICE_TABLE"
+fi
 
 # --- validate staging content -----------------------------------------------
+# Only regular files and directories: a symlink could point outside staging
+# (host secret leak) or carry an unlisted path past the -type f allowlist.
+_links=$(cd "$STAGING" && find . -type l)
+if [ -n "$_links" ]; then
+	die "symlinks are not allowed in staging: $_links"
+fi
+_other=$(cd "$STAGING" && find . -mindepth 1 ! -type f ! -type d)
+if [ -n "$_other" ]; then
+	die "non-regular entries are not allowed in staging: $_other"
+fi
 # Check for forbidden paths.
 _forbidden_found=""
 for _pat in $FORBIDDEN_PATTERNS; do
@@ -205,7 +158,7 @@ done
 _found=$(cd "$STAGING" && find . -type f | sed 's|^\./||' | while read -r _f; do
 	for _pat in etc/shadow etc/gh/manager etc/gh/root-txn; do
 		case "$_f" in
-			$_pat|$_pat/*) printf '%s\n' "$_f"; break ;;
+			"$_pat"|"$_pat"/*) printf '%s\n' "$_f"; break ;;
 		esac
 	done
 	# Also refuse OSCommand references and legacy init scripts.
@@ -264,8 +217,10 @@ if [ "$WINDOW" != "1800" ] || [ ! -f "$STAGING/etc/gh/trial-window" ]; then
 fi
 
 # --- generate device table --------------------------------------------------
-# Always generate the device table from the staging directory contents.
-# This ensures only files that actually exist are referenced.
+# Auto-generate unless the operator supplied one. This ensures only files that
+# actually exist are referenced.
+if [ -z "$DEVICE_TABLE" ]; then
+mkdir -p /tmp/opencode
 _AUTO_DEVTABLE=$(mktemp /tmp/opencode/preseed-devtable.XXXXXX)
 {
 	# Directories first (mindepth 1 excludes . itself).
@@ -293,6 +248,7 @@ _AUTO_DEVTABLE=$(mktemp /tmp/opencode/preseed-devtable.XXXXXX)
 	done
 } > "$_AUTO_DEVTABLE"
 DEVICE_TABLE="$_AUTO_DEVTABLE"
+fi
 
 # --- compute overlay capacity -----------------------------------------------
 _rootfs_size=$(wc -c < "$ROOTFS")
@@ -309,13 +265,14 @@ printf 'rootfs: %d bytes, aligned: %d, overlay capacity: %d bytes (%d erase bloc
 _tmp_out="${OUT}.tmp"
 rm -f "$_tmp_out"
 
+# -b forces big-endian node headers: the MIPS BE target mounts jffs2 BE.
 "$MKFS_JFFS2" -b -e "$ERASE_BLOCK" -s "$PAGE_SIZE" -q \
 	-r "$STAGING" -D "$DEVICE_TABLE" -o "$_tmp_out" || die "mkfs.jffs2 failed"
 
-# Note: mkfs.jffs2 produces images with native or target endianness depending
-# on the build. On this host with mtd-utils 2.3.1, the output is big-endian
-# (magic bytes 19 85), matching the MIPS BE target. If the output were LE,
-# the caller would need jffs2dump -e to convert before writing to flash.
+# Fail closed on endianness: a little-endian image is unreadable on the target.
+_jffs2_magic=$(od -An -tx1 -N2 "$_tmp_out" | tr -d ' \n')
+[ "$_jffs2_magic" = "1985" ] ||
+	die "image magic $_jffs2_magic is not big-endian jffs2 (1985); target requires BE"
 
 # Check size against capacity.
 _out_size=$(wc -c < "$_tmp_out")
@@ -330,11 +287,7 @@ printf 'built: %s (%d bytes)\n' "$OUT" "$_out_size"
 # --- verify with jffs2dump --------------------------------------------------
 if [ -x "$JFFS2DUMP" ]; then
 	printf '\njffs2dump summary:\n'
-	# Detect whether the output is BE or LE by checking the magic bytes.
-	_jffs2_magic=$(od -An -tx1 -N2 "$OUT" | tr -d ' \n')
-	_dump_endian="-b"  # JFFS2 magic 0x1985 as bytes 19 85 = big-endian.
-	[ "$_jffs2_magic" = "8519" ] && _dump_endian="-l"
-	_dump=$("$JFFS2DUMP" -c $_dump_endian "$OUT" 2>&1) || true
+	_dump=$("$JFFS2DUMP" -c -b "$OUT" 2>&1) || true
 	_nodes=$(printf '%s' "$_dump" | grep -cE '^\s+(Cleanmarker|Dirent|Data|Inode)' || true)
 	printf 'jffs2dump verification: nodes=%s\n' "${_nodes:-0}"
 	# List Dirent entries to show file names.
@@ -346,5 +299,8 @@ fi
 
 printf 'preseed overlay built successfully\n'
 
-# Cleanup auto-generated device table.
-[ -n "$_AUTO_DEVTABLE" ] && [ -f "$_AUTO_DEVTABLE" ] && rm -f "$_AUTO_DEVTABLE"
+# Cleanup auto-generated device table (rm -f: absent is fine, and a failing
+# test here must not turn a successful build into a non-zero exit).
+if [ -n "${_AUTO_DEVTABLE:-}" ]; then
+	rm -f "$_AUTO_DEVTABLE"
+fi
