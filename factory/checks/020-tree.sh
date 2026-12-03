@@ -80,6 +80,7 @@ for f in \
 	usr/bin/usb_recovery.sh \
 	usr/bin/gh_factory_reset.sh \
 	usr/bin/gh_settings.sh \
+	usr/bin/gh_update.sh \
 	usr/bin/gh_recovery_ap.sh \
 	usr/bin/device_identity.sh; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
@@ -90,6 +91,23 @@ for f in \
 		exit 1
 	}
 done
+
+# The settings bridge uses numeric identities because the packaged helper
+# runs as root:ghmsock and the collector must be the only non-root reader.
+for f in usr/bin/gh_settings.sh usr/bin/gh_factory_reset.sh; do
+	grep -Fxq "COLLECTOR_GID=$GHM_GID" "$f" || {
+		echo "$f: collector group does not match the factory account"; exit 1
+	}
+done
+
+# This gate must not silently acquire a factory HTTPS bypass or publish an
+# activation report in a directory writable by the network-facing manager.
+if grep -Eq -- '--release-(ca|clock)' "$MANAGER_START"; then
+	echo "$MANAGER_START: unqualified release TLS wiring"; exit 1
+fi
+grep -Fxq "REPORT_FILE=\"$SOCK_DIR/gh-update-report\"" usr/bin/gh_update.sh || {
+	echo 'update report is outside the protected runtime leaf'; exit 1
+}
 
 # --- factory overlay files byte-identical to the repo at HEAD -----------------
 # Same rule for the files this build owns rather than inherited: the boot path in

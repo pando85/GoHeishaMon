@@ -162,6 +162,7 @@ pub fn build(b: *std.Build) void {
     const mb = mbedtlsFor(base, override, b, target.result.cpu.arch);
 
     const manager = buildExe(b, "goheishamon-manager", "src/main.zig", target, optimize, mb, options);
+    manager.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     b.installArtifact(manager);
 
     // Real TLS client used by the integration tests (no curl/openssl dependency).

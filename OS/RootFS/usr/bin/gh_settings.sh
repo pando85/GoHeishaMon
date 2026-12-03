@@ -44,6 +44,10 @@ STATE_DIR="/etc/gh/manager"
 # produce a configuration that is applied, restarted and reported as applied while the
 # running daemon reads the old file.
 COLLECTOR_CONFIG="/etc/config/goheishamon.toml"
+COLLECTOR_GID=422
+MQTT_TLS_DIR="/etc/gh/mqtt-tls"
+MQTT_TLS_UID=0
+MQTT_MANAGER="/usr/bin/goheishamon-manager"
 HOSTNAME_PROC="/proc/sys/kernel/hostname"
 UPTIME_PROC="/proc/uptime"
 SYS_CLASS_NET="/sys/class/net"
@@ -678,7 +682,7 @@ do_network() {
 MANAGED_KEYS='^[[:space:]]*\(MqttServer\|MqttPort\|MqttLogin\|MqttPass\|MqttClientID\|MqttKeepalive\|MqttUseTLS\|MqttTLSInsecure\|MqttCaCertFile\|MqttClientCertFile\|MqttClientKeyFile\|Mqtt_topic_base\|Mqtt_set_base\|Readonly\|EnableCommand\)[[:space:]]*='
 
 strip_managed_keys() {
-    grep -v "$MANAGED_KEYS" "$1" >"$2"
+    grep -iv "$MANAGED_KEYS" "$1" >"$2"
     _rc=$?
     [ "$_rc" -le 1 ] || return 1
     return 0
@@ -691,14 +695,82 @@ strip_managed_keys() {
 #   - the file is written to a temporary name and moved into place, so a failure
 #     halfway cannot leave the collector without a configuration at all.
 #
-# Certificate material is referenced by path: the manager has already written the
-# uploaded files into $STATE_DIR with 0600, and this script only decides whether the
-# collector should use them. The key itself is never copied anywhere else.
-apply_mqtt_toml() {
-    _tmp="$COLLECTOR_CONFIG.new"
-    if [ ! -f "$COLLECTOR_CONFIG" ]; then
-        : >"$_tmp" || return 1
+# Keep uploads in the manager's private inbox. Publish only validated regular
+# PEMs to an alternate slot under a root-owned, collector-readable directory.
+# Publish the TOML last: before the rename the collector still uses its old slot.
+# The second slot is bounded, and it is never overwritten while referenced.
+prepare_mqtt_tls_dir() {
+    if [ ! -e "$MQTT_TLS_DIR" ] && [ ! -L "$MQTT_TLS_DIR" ]; then
+        mkdir -m 0700 "$MQTT_TLS_DIR" || return 1
+        chgrp "$COLLECTOR_GID" "$MQTT_TLS_DIR" && chmod 0750 "$MQTT_TLS_DIR" || return 1
+    fi
+    [ -d "$MQTT_TLS_DIR" ] && [ ! -L "$MQTT_TLS_DIR" ] || return 1
+    LC_ALL=C ls -ldn "$MQTT_TLS_DIR" | awk -v u="$MQTT_TLS_UID" -v g="$COLLECTOR_GID" \
+        '$1 == "drwxr-x---" && $3 == u && $4 == g { ok = 1 } END { exit !ok }'
+}
+
+copy_mqtt_pem() {
+    "$MQTT_MANAGER" mqtt-material "$1"
+}
+
+# $1=PEM kind, $2=name within a slot, $3=keep|uploaded|clear.
+install_mqtt_pem() {
+    case "$3" in
+        clear) return 0 ;;
+        uploaded) copy_mqtt_pem "$1" >"$_slot/$2" || return 1 ;;
+        keep|'')
+            if [ -z "$_active" ] || [ ! -f "$_active/$2" ]; then return 0; fi
+            [ ! -L "$_active/$2" ] && cat "$_active/$2" >"$_slot/$2" || return 1 ;;
+        *) return 1 ;;
+    esac
+    chgrp "$COLLECTOR_GID" "$_slot/$2" && chmod 0640 "$_slot/$2"
+}
+
+write_toml_string() {
+    # The settings record can carry quotes and backslashes in credentials.
+    _toml_escaped=$(printf '%s\n' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g') || return 1
+    printf '%s = "%s"\n' "$1" "$_toml_escaped"
+}
+
+apply_mqtt_toml() (
+    umask 077
+    [ ! -L "$COLLECTOR_CONFIG" ] || return 1
+    if [ -e "$COLLECTOR_CONFIG" ] && [ ! -f "$COLLECTOR_CONFIG" ]; then return 1; fi
+    prepare_mqtt_tls_dir || return 1
+    _active=
+    _slot="$MQTT_TLS_DIR/a"
+    if [ -f "$COLLECTOR_CONFIG" ]; then
+        if grep -Fq "\"$MQTT_TLS_DIR/a/" "$COLLECTOR_CONFIG"; then
+            _active=$_slot
+            _slot="$MQTT_TLS_DIR/b"
+        fi
+        if grep -Fq "\"$MQTT_TLS_DIR/b/" "$COLLECTOR_CONFIG"; then
+            [ -z "$_active" ] || return 1
+            _active="$MQTT_TLS_DIR/b"
+        fi
+    fi
+    # The parent is checked, root-owned, and not writable by the collector or
+    # manager. Never walk or write into a symlink, including at a slot name.
+    [ ! -L "$_slot" ] && { [ -z "$_active" ] || [ ! -L "$_active" ]; } || return 1
+    rm -rf "$_slot" && mkdir -m 0700 "$_slot" || return 1
+    _tmp=
+    _committed=no
+    trap 'if [ "$_committed" != yes ]; then rm -rf "$_slot"; fi; if [ -n "$_tmp" ]; then rm -f "$_tmp"; fi' 0
+    trap 'exit 1' HUP INT TERM
+    install_mqtt_pem ca ca.pem "$CFG_CA" &&
+        install_mqtt_pem client_cert client.pem "$CFG_CLIENT_CERT" &&
+        install_mqtt_pem client_key client.key "$CFG_CLIENT_KEY" || return 1
+    if [ -f "$_slot/client.pem" ]; then
+        [ -f "$_slot/client.key" ] || return 1
     else
+        [ ! -f "$_slot/client.key" ] || return 1
+    fi
+    case "$CFG_TLS" in
+        on|true|1) [ -s "$_slot/ca.pem" ] || return 1 ;;
+    esac
+    chgrp "$COLLECTOR_GID" "$_slot" && chmod 0750 "$_slot" || return 1
+    _tmp=$(mktemp "$COLLECTOR_CONFIG.new.XXXXXX") || return 1
+    if [ -f "$COLLECTOR_CONFIG" ]; then
         # `grep -v` exits 1 when nothing is left, which is a perfectly good file (one
         # that held nothing but keys this manager owns). Treating that as an error
         # would refuse the first apply on a freshly configured device.
@@ -713,13 +785,13 @@ apply_mqtt_toml() {
             printf 'MqttServer = ""\n'
         fi
         if [ -n "$CFG_USER" ]; then
-            printf 'MqttLogin = "%s"\n' "$CFG_USER"
+            write_toml_string MqttLogin "$CFG_USER" || return 1
         fi
         if [ -n "$CFG_PASS" ]; then
-            printf 'MqttPass = "%s"\n' "$CFG_PASS"
+            write_toml_string MqttPass "$CFG_PASS" || return 1
         fi
         if [ -n "$CFG_CLIENT_ID" ]; then
-            printf 'MqttClientID = "%s"\n' "$CFG_CLIENT_ID"
+            write_toml_string MqttClientID "$CFG_CLIENT_ID" || return 1
         fi
         if [ -n "$CFG_KEEPALIVE" ]; then
             printf 'MqttKeepalive = %s\n' "$CFG_KEEPALIVE"
@@ -758,39 +830,30 @@ apply_mqtt_toml() {
                 printf 'MqttTLSInsecure = false\n'
                 ;;
         esac
-        case "$CFG_CA" in
-            uploaded) printf 'MqttCaCertFile = "%s/%s"\n' "$STATE_DIR" "upload-ca.pem" ;;
-            clear) printf 'MqttCaCertFile = ""\n' ;;
-            *)
-                if [ -f "$STATE_DIR/upload-ca.pem" ]; then
-                    printf 'MqttCaCertFile = "%s/%s"\n' "$STATE_DIR" "upload-ca.pem"
-                fi
-                ;;
-        esac
-        case "$CFG_CLIENT_CERT" in
-            uploaded) printf 'MqttClientCertFile = "%s/%s"\n' "$STATE_DIR" "upload-client.pem" ;;
-            clear) printf 'MqttClientCertFile = ""\n' ;;
-            *)
-                if [ -f "$STATE_DIR/upload-client.pem" ]; then
-                    printf 'MqttClientCertFile = "%s/%s"\n' "$STATE_DIR" "upload-client.pem"
-                fi
-                ;;
-        esac
-        case "$CFG_CLIENT_KEY" in
-            uploaded) printf 'MqttClientKeyFile = "%s/%s"\n' "$STATE_DIR" "upload-client-key.pem" ;;
-            clear) printf 'MqttClientKeyFile = ""\n' ;;
-            *)
-                if [ -f "$STATE_DIR/upload-client-key.pem" ]; then
-                    printf 'MqttClientKeyFile = "%s/%s"\n' "$STATE_DIR" "upload-client-key.pem"
-                fi
-                ;;
-        esac
+        write_pem_ref MqttCaCertFile ca.pem
+        write_pem_ref MqttClientCertFile client.pem
+        write_pem_ref MqttClientKeyFile client.key
         # Keys this manager does not own, preserved exactly as stored.
         printf '%s' "$CFG_EXTRA"
     } >>"$_tmp" || return 1
-    chmod 600 "$_tmp" 2>/dev/null
-    mv "$_tmp" "$COLLECTOR_CONFIG" || return 1
-    return 0
+    chgrp "$COLLECTOR_GID" "$_tmp" && chmod 0640 "$_tmp" || return 1
+    # The old TOML and its slot remain intact until the new files are flushed.
+    # BusyBox has sync, not a per-file fsync applet. Test JFFS2 durability on hardware.
+    sync || return 1
+    # Do not let a signal after the rename cause the cleanup trap to remove
+    # the live slot. Before the rename either slot can be discarded safely.
+    trap '' HUP INT TERM
+    mv -f "$_tmp" "$COLLECTOR_CONFIG" || return 1
+    _committed=yes
+    sync
+)
+
+write_pem_ref() {
+    if [ -f "$_slot/$2" ]; then
+        printf '%s = "%s/%s"\n' "$1" "$_slot" "$2"
+    else
+        printf '%s = ""\n' "$1"
+    fi
 }
 
 validate_mqtt_cfg() {
@@ -809,20 +872,13 @@ validate_mqtt_cfg() {
     if [ -n "$CFG_READONLY" ] && ! valid_keyword "$CFG_READONLY"; then
         return 2
     fi
-    # A TLS connection with no trust anchor verifies nothing; the manager refuses it
-    # too, and this is the second gate, not the only one.
-    case "$CFG_TLS" in
-        on|true|1)
-            case "$CFG_CA" in
-                uploaded) ;;
-                keep)
-                    if [ ! -f "$STATE_DIR/upload-ca.pem" ]; then
-                        return 2
-                    fi
-                    ;;
-                *) return 2 ;;
-            esac
-            ;;
+    # The final check happens against the private staged slot, not the
+    # manager's inbox. A kept CA must be referenced by the live TOML.
+    case "$CFG_TLS:$CFG_CA" in
+        on:clear|true:clear|1:clear) return 2 ;;
+        on:keep|true:keep|1:keep|on:|true:|1:)
+            grep -Fq "\"$MQTT_TLS_DIR/a/ca.pem\"" "$COLLECTOR_CONFIG" ||
+                grep -Fq "\"$MQTT_TLS_DIR/b/ca.pem\"" "$COLLECTOR_CONFIG" || return 2 ;;
     esac
     return 0
 }
@@ -850,6 +906,22 @@ do_mqtt() {
         esac
         log "$_op: cannot use $_source (rc $_rc)"
         return 1
+    fi
+    # The manager's rollback record does not identify a published PEM generation.
+    # Never replay an inbox upload or combine old settings with newly kept keys.
+    if [ "$_op" = restore-mqtt ]; then
+        case "$CFG_TLS:$CFG_CA:$CFG_CLIENT_CERT:$CFG_CLIENT_KEY" in
+            on:*|true:*|1:*|*:*uploaded*)
+                report "$_op" failed rollback-unverified
+                log "$_op: prior TLS material is not bound to the rollback record"
+                return 1
+                ;;
+        esac
+        if grep -Fq "\"$MQTT_TLS_DIR/" "$COLLECTOR_CONFIG" 2>/dev/null; then
+            report "$_op" failed rollback-unverified
+            log "$_op: active TLS material cannot be safely matched to the rollback record"
+            return 1
+        fi
     fi
     validate_mqtt_cfg
     _rc=$?

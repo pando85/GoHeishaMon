@@ -349,6 +349,17 @@ uci_layout() {
 settings_common() {
     STATE_DIR=$W/state
     COLLECTOR_CONFIG=$W/goheishamon.toml
+    COLLECTOR_GID=$(id -g)
+    MQTT_TLS_UID=$(id -u)
+    MQTT_TLS_DIR=$W/mqtt-tls
+    copy_mqtt_pem() {
+        case "$1" in
+            ca) [ -f "$STATE_DIR/upload-ca.pem" ] && cat "$STATE_DIR/upload-ca.pem" ;;
+            client_cert) cat "$STATE_DIR/upload-client.pem" ;;
+            client_key) cat "$STATE_DIR/upload-client-key.pem" ;;
+            *) return 1 ;;
+        esac
+    }
     EFFECTIVE_FILE=$W/effective
     REPORT_FILE=$W/report
     REPORT_SEQ_FILE=$W/seq
@@ -765,7 +776,8 @@ case_settings_mqtt() {
     t_absent "the old secret is gone" "$W/goheishamon.toml" "Old-Secret-Value-1"
     t_present "tls is on" "$W/goheishamon.toml" "MqttUseTLS = true"
     t_present "the trust anchor is referenced by path" "$W/goheishamon.toml" \
-        "MqttCaCertFile = \"$W/state/upload-ca.pem\""
+        "MqttCaCertFile = \"$W/mqtt-tls/a/ca.pem\""
+    t_mode "published CA is readable only by root and collector" "$W/mqtt-tls/a/ca.pem" "-rw-r-----"
     t_present "readonly is written from its own field" "$W/goheishamon.toml" "Readonly = true"
     t_present "the legacy command channel is off" "$W/goheishamon.toml" "EnableCommand = false"
     t_present "an unknown key of the old file survives" "$W/goheishamon.toml" "LogLevel = \"info\""
@@ -776,8 +788,36 @@ case_settings_mqtt() {
     t_present "insecure tls is pinned false" "$W/goheishamon.toml" "MqttTLSInsecure = false"
     t_eq "report result" "ok" "$(t_kv "$W/report" result)"
     t_present "the collector was restarted" "$W/uci" "restart_collector"
-    t_mode "the collector config holds a password, so 0600" "$W/goheishamon.toml" "-rw-------"
+    t_mode "only root and the collector group can read the TOML" "$W/goheishamon.toml" "-rw-r-----"
     t_absent "nothing dangerous was attempted" "$W/uci" "DANGER"
+
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=8883" \
+        "tls=on" "readonly=true" "ca=keep" "client_cert=keep" "client_key=keep"
+    do_mqtt candidate-mqtt apply-mqtt
+    t_eq "keep uses the active CA without consulting the inbox" 0 "$?"
+    t_present "the new TOML selects the other slot" "$COLLECTOR_CONFIG" "$MQTT_TLS_DIR/b/ca.pem"
+    t_present "the old slot is still intact" "$MQTT_TLS_DIR/a/ca.pem" "BEGIN CERTIFICATE"
+    t_eq "TOML quoting preserves backslashes and quotes in credentials" \
+        'MqttPass = "quoted\" slash\\"' "$(write_toml_string MqttPass 'quoted" slash\')"
+
+    # Removing a previously uploaded CA must fail before switching the TOML.
+    rm -f "$W/state/upload-ca.pem"
+    cp "$COLLECTOR_CONFIG" "$W/before"
+    mqtt_candidate "$W/state/candidate-mqtt" "host=192.0.2.9" "port=8883" \
+        "tls=on" "readonly=true" "ca=uploaded" "client_cert=keep" "client_key=keep"
+    do_mqtt candidate-mqtt apply-mqtt
+    t_eq "unreadable upload is refused" 1 "$?"
+    cmp -s "$W/before" "$COLLECTOR_CONFIG"
+    t_eq "the live TOML was not replaced" 0 "$?"
+    t_present "the referenced CA survived" "$MQTT_TLS_DIR/b/ca.pem" "BEGIN CERTIFICATE"
+
+    mqtt_candidate "$W/state/rollback-mqtt" "host=192.0.2.1" "port=8883" \
+        "tls=on" "ca=keep" "client_cert=keep" "client_key=keep"
+    do_mqtt rollback-mqtt restore-mqtt
+    t_eq "TLS rollback without a bound generation is refused" 1 "$?"
+    t_eq "the refusal explains the unverified rollback" rollback-unverified "$(t_kv "$W/report" detail)"
+    cmp -s "$W/before" "$COLLECTOR_CONFIG"
+    t_eq "the unverified rollback leaves the live TOML intact" 0 "$?"
 }
 
 case_settings_mqtt_tls_no_anchor() {
@@ -1396,6 +1436,14 @@ case_ap_credential_never_leaks() {
 reset_overrides() {
     STATE_DIR=$W/state
     COLLECTOR_CONFIG=$W/goheishamon.toml
+    COLLECTOR_GID=$(id -g)
+    COLLECTOR_INIT=$W/bin/collector-init
+    cat >"$COLLECTOR_INIT" <<'STUB'
+#!/bin/sh
+printf 'collector %s\n' "$1" >>"$GHM_TX"
+STUB
+    chmod 0755 "$COLLECTOR_INIT"
+    MQTT_TLS_DIR=$W/mqtt-tls
     DROPBEAR_KEYS=$W/authorized_keys
     REPORT_FILE=$W/report
     UPTIME_PROC=$W/uptime
@@ -1424,6 +1472,9 @@ case_reset() {
     chmod 755 "$W/bin/fake_ap.sh"
     reset_overrides "$W/bin/fake_ap.sh"
     toml_base "$W/goheishamon.toml"
+    mkdir -p "$MQTT_TLS_DIR/a" "$MQTT_TLS_DIR/b"
+    printf 'fixture' >"$MQTT_TLS_DIR/a/client.key"
+    printf 'fixture' >"$MQTT_TLS_DIR/b/client.key"
     printf 'ssh-ed25519 AAAAold owner@elsewhere\nssh-rsa AAAAalso-old\n' >"$W/authorized_keys"
     chmod 600 "$W/authorized_keys"
     printf 'R3COVERY-Credential-Value-0123456789AB\n' >"$W/state/recovery-credential"
@@ -1433,7 +1484,9 @@ case_reset() {
         "ssid=GHM-Lab" "psk=A-Secret-Passphrase-1"
     do_reset
     t_eq "the reset succeeds" 0 "$?"
+    t_not_exists "both published TLS slots are erased" "$MQTT_TLS_DIR"
     t_eq "report op" "factory-reset" "$(t_kv "$W/report" op)"
+    t_present "the collector reloads with the scrubbed config" "$TX" "collector restart"
     t_eq "report result" "ok" "$(t_kv "$W/report" result)"
     t_eq "ssh keys are emptied" "0" "$(grep -c "" "$W/authorized_keys")"
     t_exists "and the file is still there for dropbear" "$W/authorized_keys"
@@ -1519,6 +1572,8 @@ case_reset_missing_files() {
     . "$SCRIPTS/gh_factory_reset.sh"
     STATE_DIR=$W/state
     COLLECTOR_CONFIG=$W/goheishamon.toml
+    COLLECTOR_GID=$(id -g)
+    MQTT_TLS_DIR=$W/mqtt-tls
     DROPBEAR_KEYS=$W/authorized_keys
     REPORT_FILE=$W/report
     UPTIME_PROC=$W/uptime
@@ -2745,13 +2800,8 @@ case_executed_guard() {
 # paths the sourced script uses so the test can drive it without root.
 # shellcheck disable=SC2034
 update_common() {
-    STATE_DIR=$W/state
-    STAGE_DIR=$W/stage
-    STAGED_FILE=$W/stage/stage-app
     LIVE_PATH=$W/bin/goheishamon
     FACTORY_PATH=$W/rom/goheishamon
-    PREVIOUS_FILE=$W/stage/app-previous
-    UPDATE_TXN=$W/state/update-txn
     REPORT_FILE=$W/report
     REPORT_SEQ_FILE=$W/seq
     LOCK_DIR=$W/update.lock
@@ -2829,236 +2879,35 @@ case_update_extra_args() {
 }
 
 # --------------------------------------------------------------------------
-# gh_update.sh: activate happy path
+# gh_update.sh: fail-closed gate (no independent verifier)
 # --------------------------------------------------------------------------
 
-case_update_activate_happy() {
-    t_start "update: activate happy path"
-    W=$WORK/upd_act_happy
+case_update_activate_fail_closed() {
+    t_start "update: activate refuses without independent verifier (fail-closed)"
+    W=$WORK/upd_act_failclosed
     setup "$W"
     # shellcheck disable=SC1091,SC1090
     . "$SCRIPTS/gh_update.sh"
     update_common
-    # Create a fake candidate, live, and factory.
+    id() { printf '0\n'; }
+    # Create a valid candidate and journal.
     printf 'candidate-binary-content-v2' >"$W/stage/stage-app"
     printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
     printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
-    # Compute the digest and size of the candidate.
     _digest=$(sha256sum "$W/stage/stage-app" | cut -d' ' -f1)
     _size=$(wc -c <"$W/stage/stage-app")
     make_txn "$W/state/update-txn" "$_digest" "$_size"
-    # Save a copy of the factory for the /rom check.
-    cp "$W/rom/goheishamon" "$W/rom/goheishamon.before"
-    do_activate
-    _rc=$?
-    t_eq "activate exits 0" 0 "$_rc"
-    t_eq "report op" "update-activate" "$(t_kv "$W/report" op)"
-    t_eq "report result" "ok" "$(t_kv "$W/report" result)"
-    t_eq "report detail" "none" "$(t_kv "$W/report" detail)"
-    # Live should now contain the candidate bytes.
-    _live_content=$(cat "$W/bin/goheishamon")
-    t_eq "live bytes match candidate" "candidate-binary-content-v2" "$_live_content"
-    # Previous copy should exist with the old live bytes.
-    t_exists "previous copy exists" "$W/stage/app-previous"
-    _prev_content=$(cat "$W/stage/app-previous")
-    t_eq "previous has old live bytes" "old-live-binary-content-v1" "$_prev_content"
-    # Staged file should be gone (it was mv'd).
-    t_not_exists "staged file consumed" "$W/stage/stage-app"
-    # /rom was never touched.
-    cmp -s "$W/rom/goheishamon" "$W/rom/goheishamon.before" &&
-        t_ok "/rom content unchanged" || t_bad "/rom content changed" ""
-}
-
-# --------------------------------------------------------------------------
-# gh_update.sh: activate with wrong digest
-# --------------------------------------------------------------------------
-
-case_update_activate_wrong_digest() {
-    t_start "update: activate with wrong digest"
-    W=$WORK/upd_act_badsha
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    printf 'candidate-binary-content-v2' >"$W/stage/stage-app"
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-    printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
-    # Use a wrong digest.
-    make_txn "$W/state/update-txn" "0000000000000000000000000000000000000000000000000000000000000000" "$(wc -c <"$W/stage/stage-app")"
     cp "$W/bin/goheishamon" "$W/bin/goheishamon.before"
-    do_activate
+    main activate
     _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "wrong digest exits non-zero"; else t_bad "wrong digest exits non-zero" "rc=$_rc"; fi
-    t_eq "report detail" "digest-mismatch" "$(t_kv "$W/report" detail)"
-    t_eq "report result" "failed" "$(t_kv "$W/report" result)"
-    # Live bytes unchanged.
+    if [ "$_rc" -ne 0 ]; then t_ok "fail-closed activate exits non-zero"; else t_bad "fail-closed activate exits non-zero" "rc=$_rc"; fi
+    t_eq "fail-closed report result" "failed" "$(t_kv "$W/report" result)"
+    t_eq "fail-closed report detail" "verify-unqualified" "$(t_kv "$W/report" detail)"
+    # Live bytes unchanged: the activation refused before touching the filesystem.
     cmp -s "$W/bin/goheishamon" "$W/bin/goheishamon.before" &&
-        t_ok "live bytes unchanged after digest mismatch" || t_bad "live bytes changed" ""
-}
-
-# --------------------------------------------------------------------------
-# gh_update.sh: activate with wrong size
-# --------------------------------------------------------------------------
-
-case_update_activate_wrong_size() {
-    t_start "update: activate with wrong size"
-    W=$WORK/upd_act_badsz
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    printf 'candidate-binary-content-v2' >"$W/stage/stage-app"
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-    printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
-    _digest=$(sha256sum "$W/stage/stage-app" | cut -d' ' -f1)
-    # Use a wrong size.
-    make_txn "$W/state/update-txn" "$_digest" "99999"
-    cp "$W/bin/goheishamon" "$W/bin/goheishamon.before"
-    do_activate
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "wrong size exits non-zero"; else t_bad "wrong size exits non-zero" "rc=$_rc"; fi
-    t_eq "report detail" "size-mismatch" "$(t_kv "$W/report" detail)"
-    cmp -s "$W/bin/goheishamon" "$W/bin/goheishamon.before" &&
-        t_ok "live bytes unchanged after size mismatch" || t_bad "live bytes changed" ""
-}
-
-# --------------------------------------------------------------------------
-# gh_update.sh: activate with missing stage file
-# --------------------------------------------------------------------------
-
-case_update_activate_missing_stage() {
-    t_start "update: activate with missing stage file"
-    W=$WORK/upd_act_nostage
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-    printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
-    # No staged file, but a valid txn.
-    make_txn "$W/state/update-txn" "0000000000000000000000000000000000000000000000000000000000000000" "100"
-    cp "$W/bin/goheishamon" "$W/bin/goheishamon.before"
-    do_activate
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "missing stage exits non-zero"; else t_bad "missing stage exits non-zero" "rc=$_rc"; fi
-    t_eq "report detail" "staging-missing" "$(t_kv "$W/report" detail)"
-    cmp -s "$W/bin/goheishamon" "$W/bin/goheishamon.before" &&
-        t_ok "live bytes unchanged when stage missing" || t_bad "live bytes changed" ""
-}
-
-# --------------------------------------------------------------------------
-# gh_update.sh: activate with no/malformed update-txn
-# --------------------------------------------------------------------------
-
-case_update_activate_no_txn() {
-    t_start "update: activate with no update-txn"
-    W=$WORK/upd_act_notxn
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    printf 'candidate-binary-content-v2' >"$W/stage/stage-app"
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-    do_activate
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "no txn exits non-zero"; else t_bad "no txn exits non-zero" "rc=$_rc"; fi
-    t_eq "report result" "invalid" "$(t_kv "$W/report" result)"
-}
-
-case_update_activate_malformed_txn() {
-    t_start "update: activate with malformed txn records"
-    W=$WORK/upd_act_maltxn
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    printf 'candidate-binary-content-v2' >"$W/stage/stage-app"
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-
-    # Missing digest line.
-    printf 'ghm-upd v=1\nphase=staged\nsize=26\n' >"$W/state/update-txn"
-    do_activate 2>/dev/null
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "missing digest exits non-zero"; else t_bad "missing digest exits non-zero" "rc=$_rc"; fi
-    t_eq "missing digest: result=invalid" "invalid" "$(t_kv "$W/report" result)"
-
-    # Duplicate size line.
-    printf 'ghm-upd v=1\nphase=staged\ndigest=%s\nsize=26\nsize=26\n' \
-        "$(sha256sum "$W/stage/stage-app" | cut -d' ' -f1)" >"$W/state/update-txn"
-    do_activate 2>/dev/null
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "duplicate size exits non-zero"; else t_bad "duplicate size exits non-zero" "rc=$_rc"; fi
-    t_eq "duplicate size: result=invalid" "invalid" "$(t_kv "$W/report" result)"
-
-    # Uppercase hex in digest.
-    printf 'ghm-upd v=1\nphase=staged\ndigest=%s\nsize=26\n' \
-        "$(sha256sum "$W/stage/stage-app" | cut -d' ' -f1 | tr 'a-f' 'A-F')" >"$W/state/update-txn"
-    do_activate 2>/dev/null
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "uppercase hex exits non-zero"; else t_bad "uppercase hex exits non-zero" "rc=$_rc"; fi
-    t_eq "uppercase hex: result=invalid" "invalid" "$(t_kv "$W/report" result)"
-
-    # File > 4096 bytes.
-    {
-        printf 'ghm-upd v=1\nphase=staged\n'
-        printf 'digest=%s\n' "$(sha256sum "$W/stage/stage-app" | cut -d' ' -f1)"
-        printf 'size=26\n'
-        # Pad to > 4096 bytes.
-        dd if=/dev/zero bs=4096 count=2 2>/dev/null | tr '\0' 'x'
-    } >"$W/state/update-txn"
-    do_activate 2>/dev/null
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "oversized txn exits non-zero"; else t_bad "oversized txn exits non-zero" "rc=$_rc"; fi
-    t_eq "oversized txn: result=invalid" "invalid" "$(t_kv "$W/report" result)"
-}
-
-# --------------------------------------------------------------------------
-# gh_update.sh: activate on different filesystems (skip if not possible)
-# --------------------------------------------------------------------------
-
-case_update_activate_different_fs() {
-    t_start "update: activate where stage and live are on different filesystems"
-    W=$WORK/upd_act_diff_fs
-    setup "$W"
-    # shellcheck disable=SC1091,SC1090
-    . "$SCRIPTS/gh_update.sh"
-    update_common
-    # Try to find a second filesystem. /dev/shm is tmpfs and usually different from
-    # the test directory. If we cannot find one, skip honestly.
-    _alt=""
-    for _d in /dev/shm /run /tmp; do
-        if [ -d "$_d" ] && [ -w "$_d" ]; then
-            _test_dev=$(stat -c '%d' "$_d" 2>/dev/null)
-            _main_dev=$(stat -c '%d' "$W" 2>/dev/null)
-            if [ -n "$_test_dev" ] && [ -n "$_main_dev" ] && [ "$_test_dev" != "$_main_dev" ]; then
-                _alt="$_d/ghm-diff-fs.$$"
-                break
-            fi
-        fi
-    done
-    if [ -z "$_alt" ]; then
-        printf '  skip no second filesystem available on this host\n'
-        return 0
-    fi
-    mkdir -p "$_alt"
-    # Stage is on the alt fs, live is on the main fs.
-    STAGE_DIR=$_alt
-    STAGED_FILE=$_alt/stage-app
-    PREVIOUS_FILE=$_alt/app-previous
-    printf 'candidate-binary-content-v2' >"$STAGED_FILE"
-    printf 'old-live-binary-content-v1' >"$W/bin/goheishamon"
-    printf 'factory-binary-content-v0' >"$W/rom/goheishamon"
-    _digest=$(sha256sum "$STAGED_FILE" | cut -d' ' -f1)
-    _size=$(wc -c <"$STAGED_FILE")
-    make_txn "$W/state/update-txn" "$_digest" "$_size"
-    cp "$W/bin/goheishamon" "$W/bin/goheishamon.before"
-    do_activate
-    _rc=$?
-    if [ "$_rc" -ne 0 ]; then t_ok "different fs exits non-zero"; else t_bad "different fs exits non-zero" "rc=$_rc"; fi
-    t_eq "report detail" "not-same-fs" "$(t_kv "$W/report" detail)"
-    cmp -s "$W/bin/goheishamon" "$W/bin/goheishamon.before" &&
-        t_ok "live bytes unchanged on different fs" || t_bad "live bytes changed" ""
-    rm -rf "$_alt"
+        t_ok "fail-closed: live bytes unchanged" || t_bad "fail-closed: live bytes changed" ""
+    # The staged file still exists: the refusal happened before the swap.
+    t_exists "fail-closed: staged file still present" "$W/stage/stage-app"
 }
 
 # --------------------------------------------------------------------------
@@ -3086,9 +2935,9 @@ case_update_restore_happy() {
     # Live should now contain the factory bytes.
     cmp -s "$W/bin/goheishamon" "$W/rom/goheishamon" &&
         t_ok "live bytes match factory after restore" || t_bad "live bytes differ from factory" ""
-    # Stage cleaned.
-    t_not_exists "staged file removed" "$W/stage/stage-app"
-    t_not_exists "previous file removed" "$W/stage/app-previous"
+    # Root must leave manager-controlled staging alone.
+    t_exists "staged file untouched" "$W/stage/stage-app"
+    t_exists "previous file untouched" "$W/stage/app-previous"
     # /rom untouched.
     cmp -s "$W/rom/goheishamon" "$W/rom/goheishamon.before" &&
         t_ok "/rom content unchanged after restore" || t_bad "/rom content changed" ""
@@ -3145,9 +2994,9 @@ case_update_busy() {
 
 case_update_rom_never_written() {
     t_start "update: /rom content is byte-identical after every case"
-    # This is verified inline in each case above (rom/goheishamon.before comparison).
+    # This is verified inline in the restore case (rom/goheishamon.before comparison).
     # This case exists as a summary assertion that the pattern was checked.
-    t_ok "/rom integrity checked in activate and restore cases"
+    t_ok "/rom integrity checked in restore case"
 }
 
 # --------------------------------------------------------------------------
@@ -3348,13 +3197,7 @@ run_case case_executed_guard
 run_case case_update_no_argv
 run_case case_update_unknown_verb
 run_case case_update_extra_args
-run_case case_update_activate_happy
-run_case case_update_activate_wrong_digest
-run_case case_update_activate_wrong_size
-run_case case_update_activate_missing_stage
-run_case case_update_activate_no_txn
-run_case case_update_activate_malformed_txn
-run_case case_update_activate_different_fs
+run_case case_update_activate_fail_closed
 run_case case_update_restore_happy
 run_case case_update_restore_missing_factory
 run_case case_update_busy

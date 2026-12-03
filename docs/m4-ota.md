@@ -496,6 +496,8 @@ committed update. Those cases are `crash`, `crash2`, `crash3` and `crash4` in
 
 ## 7. Activation and rollback
 
+**Factory gate:** The design and simulated activation below are not shipped behavior. `gh_update.sh activate` refuses with `verify-unqualified` without reading the manager's journal or staged binary. The restore operation can still use the immutable factory copy. See the [migration plan](cz-taw1b-migration-plan.md) for what must be qualified before activation can be enabled.
+
 ### 7.1 What actually happens
 
 `POST /api/update/approve` runs, in one synchronous transaction, the helper operations

@@ -1210,12 +1210,18 @@ pub const Engine = struct {
     /// The one step that changes what runs. Manual by design: no tick, no timer and no
     /// network response reaches it. Order is durable-then-act, and the act is a fixed-argv
     /// call to the release script, so the version string of a release is never an argument.
+    ///
+    /// Recheck staging for corruption since `completeStaging`. This is not a
+    /// trust boundary: the manager controls both the record and the staged file.
+    /// The packaged privileged helper refuses until it can verify independently.
     pub fn approve(self: *Engine, now: u64) Reason {
         if (self.rec.phase == .probation or self.rec.phase == .activating) return .already_active;
         if (self.rec.phase != .pending) return .not_pending;
         const path = self.stagePath(&self.sc.path3) orelse return .stage_missing;
         const have = sys.fileSize(path) orelse return .stage_missing;
         if (have != self.rec.size) return .size_mismatch;
+        if (!fileDigest(path, &self.sc.digest)) return .digest_mismatch;
+        if (!std.mem.eql(u8, self.sc.digest[0..], self.rec.digestText())) return .digest_mismatch;
 
         self.rec.approved_ms = now;
         self.transition(.activating, .ok) catch return .storage;
@@ -2651,6 +2657,34 @@ test "a lying report is caught by the digest" {
     const live_hex = h.liveDigestHex();
     try std.testing.expect(!std.mem.eql(u8, live_hex[0..], m.digestText()));
     try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
+}
+
+test "approve re-verifies the staged digest before calling the helper" {
+    // Staging verified the digest at reception, but flash corruption or a writer
+    // can still change the bytes before approval.
+    var h = Harness{};
+    try h.init("approve-redigest");
+    var e = h.engine();
+    _ = try toPending(&e);
+    // The staged file is now the correct candidate bytes and the record says pending.
+    // Tamper with the staged file: same size, different content.
+    var junk: [test_candidate_size]u8 = undefined;
+    @memset(junk[0..], 'Z');
+    try sys.writePrivateFile(h.stage_file, junk[0..]);
+    // approve() must refuse before calling the helper: the size matches but the digest
+    // does not, and the manager's own re-hash is the gate.
+    try std.testing.expectEqual(Reason.digest_mismatch, e.approve(2000));
+    // The helper was never called: the refusal happened before the privileged step.
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_activate));
+    // The live file is still the factory app: nothing was activated.
+    try std.testing.expectEqualStrings(&digestHex(&factoryBytes()), &h.liveDigestHex());
+    // And a different size is still caught by the size check first, before the digest.
+    h.init("approve-redigest-size") catch {};
+    var e2 = h.engine();
+    _ = try toPending(&e2);
+    try sys.writePrivateFile(h.stage_file, junk[0..100]); // wrong size
+    try std.testing.expectEqual(Reason.size_mismatch, e2.approve(3000));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_activate));
 }
 
 test "probation that cannot prove health restores the factory app" {

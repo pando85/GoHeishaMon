@@ -27,8 +27,10 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Test offline 1.2.0 config preparation
-        run: python3 scripts/test-prepare-legacy-config.py
+      - name: Test offline 1.2.0 config preparation and TLS file handling
+        run: |
+          python3 scripts/test-prepare-legacy-config.py
+          python3 manager/tests/test_mqtt_material.py
 
   build:
     name: Build
