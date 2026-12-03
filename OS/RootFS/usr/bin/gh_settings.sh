@@ -8,6 +8,9 @@
 # validated first, in a directory only root and the manager can read.
 #
 #   gh_settings.sh snapshot-network   re-read the live network into the report
+#                                   also publishes /tmp/gh-baseline-network (0640
+#                                   root:ghmmanager) as the restore target for a first
+#                                   remote change — see the baseline section below
 #   gh_settings.sh apply-network      make /etc/gh/manager/candidate-network live
 #   gh_settings.sh restore-network    put /etc/gh/manager/rollback-network back
 #   gh_settings.sh apply-mqtt         make /etc/gh/manager/candidate-mqtt live
@@ -18,9 +21,10 @@
 #   in   $STATE_DIR/candidate-<kind>   ghm-net v=1 / ghm-mqtt v=1, validated
 #   in   $STATE_DIR/rollback-<kind>    the same format, written by the manager
 #   out  /tmp/gh-effective-network     what the stack actually holds now
+#   out  /tmp/gh-baseline-network      the live configuration, restorable, 0640 root:423
 #   out  /tmp/gh-op-report             ghm-report v=1, allowlisted tokens only
 #
-# Both output files use values this script derived from its own configuration or
+# These output files use values this script derived from its own configuration or
 # from the device: no text from a request is ever echoed into them, and no secret
 # is ever written outside $STATE_DIR or logged anywhere.
 #
@@ -109,9 +113,9 @@ log() {
 # root-side file primitives (R04)
 # --------------------------------------------------------------------------
 
-# Three files this script writes live in /tmp, a directory every uid on the device can
-# create names in: the operation report, its sequence counter and the effective-network
-# witness. They used to be written with a plain `>"$PATH"` redirect, which means root
+# The files this script writes live in /tmp, a directory every uid on the device can
+# create names in: the operation report, its sequence counter, the effective-network
+# witness and the network baseline. They used to be written with a plain `>"$PATH"` redirect, which means root
 # followed whatever that name happened to be. A manager that lost a symlink under
 # /tmp/gh-op-report before an apply therefore handed root a truncate-and-write primitive
 # on a path the manager had chosen — an arbitrary-file-overwrite as root, reached through
@@ -781,6 +785,11 @@ do_network() {
         return 1
     fi
     write_effective
+    # W4 (R09): the baseline was true until this moment. The manager has already copied it
+    # into $STATE_DIR/rollback-<kind>, which is the durable record of what to go back to; a
+    # second copy sitting in /tmp describing a configuration the device no longer runs is the
+    # stale-baseline case this file exists to prevent.
+    consume_baseline
     if [ "$_op" = "restore-network" ]; then
         report "$_op" restored none
     else
@@ -1081,11 +1090,211 @@ do_mqtt() {
     return 0
 }
 
+# --------------------------------------------------------------------------
+# the live network baseline (W4, R09)
+# --------------------------------------------------------------------------
+
+# The question docs/settings-rollback.md §4.4 says nobody was asking: not "is the stored
+# record a valid configuration" but "what is this device configured with right now". The
+# effective report above answers part of it about the *interface* — an address the kernel
+# holds — and deliberately carries no passphrase, because it is world-readable and feeds a
+# browser. A restore needs the passphrase, so the baseline is a different object with a
+# different audience: 0640 root:$MGR_GID, exactly one reader, and the manager verifies that
+# provenance, this boot's id and the age before it believes a word of what is inside
+# (src/config.zig: parseBaselineCapture, src/sys.zig: rootReportOk).
+#
+# Every value is read from the same UCI options apply_network_uci writes, and the function
+# refuses rather than guesses. A baseline is only worth having if restoring it means going
+# back to where the device was, so anything the manager's own record cannot hold makes the
+# whole capture unreportable:
+#
+#   - a station section this script could not resolve to exactly one (`@wifi-iface` bound to
+#     `wlan`), because writing the manager's network onto a radio that is not the station is
+#     the failure that reports success
+#   - a station that is disabled, or whose encryption is not plain WPA2: the record has no
+#     field for either, so a restore would silently enable an interface or change a network's
+#     security mode. Reporting the SSID without the key is not an option either — the manager
+#     refuses an open network, so the capture would be unusable as a way back
+#   - `proto` that is neither dhcp nor static, a static interface missing the address pair,
+#     or an address that is not a canonical IPv4: a rollback slot holding a record the
+#     manager's own validation rejects is worse than an empty one
+#   - more than one DNS server: the record has room for one, and dropping the second would be
+#     a change presented as a snapshot
+#   - any value containing CR or LF: one option per line is the format, so such a value would
+#     forge entries in a file the manager trusts as the current configuration
+#
+# On every refusal the file is removed rather than left standing. A capture nobody asked for
+# is exactly the stale artifact this finding is about, and the manager reads absence as "the
+# device could not be asked" — which is the truth, and fails closed.
+BASELINE_FILE="/tmp/gh-baseline-network"
+BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
+MGR_GID=423
+
+# True when `$1` can be written into the record: the format is one `key=value` per line, so
+# an embedded line break in an SSID or a passphrase would become two options.
+reportable_value() {
+    _rv=$(printf '%s' "$1" | tr -d '\r\n')
+    [ "$_rv" = "$1" ]
+}
+
+# This boot, in the exact spelling the manager compares against: the contents of
+# /proc/sys/kernel/random/boot_id with surrounding whitespace removed and the hyphens kept
+# (src/recovery.zig: readBootId). Digits and hyphens only, because a name in /tmp that had
+# this content would otherwise be able to say anything.
+boot_id_text() {
+    if [ -L "$BOOT_ID_FILE" ] || [ ! -f "$BOOT_ID_FILE" ]; then
+        return 1
+    fi
+    _bt=$(tr -d ' \t\n\r' <"$BOOT_ID_FILE" 2>/dev/null)
+    if [ -z "$_bt" ]; then
+        return 1
+    fi
+    case "$_bt" in
+        *[!0-9a-fA-F-]*) return 1 ;;
+    esac
+    printf '%s' "$_bt"
+}
+
+# Builds the baseline record and prints it on success. Prints nothing and returns non-zero on
+# any refusal, so the caller can never publish a half-record.
+write_baseline() {
+    _bl_boot=$(boot_id_text) || return 1
+    _bl_ms=$(uptime_ms)
+
+    _bl_proto=$(uci -q get "network.$LAN_NET.proto" 2>/dev/null)
+    case "$_bl_proto" in
+        dhcp | static) ;;
+        *) return 1 ;;
+    esac
+
+    _bl_ip=""
+    _bl_netmask=""
+    _bl_gw=""
+    _bl_dns=""
+    if [ "$_bl_proto" = "static" ]; then
+        _bl_ip=$(uci -q get "network.$LAN_NET.ipaddr" 2>/dev/null)
+        _bl_netmask=$(uci -q get "network.$LAN_NET.netmask" 2>/dev/null)
+        valid_ipv4 "$_bl_ip" || return 1
+        valid_ipv4 "$_bl_netmask" || return 1
+        _bl_gw=$(uci -q get "network.$LAN_NET.gateway" 2>/dev/null)
+        if [ -n "$_bl_gw" ] && ! valid_ipv4 "$_bl_gw"; then
+            return 1
+        fi
+        # `uci get` answers a list option with one value per line. More than one is a real
+        # configuration the record cannot hold, and quietly keeping the first would make the
+        # "way back" a different network than the one in use.
+        _bl_dns=$(uci -q get "network.$LAN_NET.dns" 2>/dev/null)
+        _bl_dns_n=$(printf '%s\n' "$_bl_dns" | grep -c '[^[:space:]]')
+        if [ "${_bl_dns_n:-0}" -gt 1 ]; then
+            return 1
+        fi
+        _bl_dns=$(printf '%s' "$_bl_dns" | tr -d '\n')
+        if [ -n "$_bl_dns" ] && ! valid_ipv4 "$_bl_dns"; then
+            return 1
+        fi
+    fi
+
+    # Wi-Fi. An unresolvable section is a refusal (rc 1 with no station at all is not: a device
+    # managed over the wire has no station configuration to report, and its baseline is then
+    # exactly the addressing above).
+    _bl_ssid=""
+    _bl_psk=""
+    resolve_wifi_section
+    _bl_wifi=$?
+    if [ "$_bl_wifi" -eq 2 ]; then
+        return 1
+    fi
+    if [ "$_bl_wifi" -eq 0 ]; then
+        if [ "$(uci -q get "$WLAN_SECTION.disabled" 2>/dev/null)" = "1" ]; then
+            return 1
+        fi
+        _bl_ssid=$(uci -q get "$WLAN_SECTION.ssid" 2>/dev/null)
+        _bl_enc=$(uci -q get "$WLAN_SECTION.encryption" 2>/dev/null)
+        case "$_bl_enc" in
+            '' | psk | psk2 | psk-mixed | tkip | ccmp)
+                # `tkip`/`ccmp` are spelled here the way the vendor scripts write them; the
+                # manager's own record always restores `psk2`, which is what those stations
+                # negotiate anyway. Anything else (none, wep, enterprise) has no representation.
+                ;;
+            *) return 1 ;;
+        esac
+        if [ -n "$_bl_ssid" ]; then
+            _bl_psk=$(uci -q get "$WLAN_SECTION.key" 2>/dev/null)
+            # An SSID with no WPA2 key is not a configuration this manager can hold or write
+            # back: reporting it would either refuse the whole capture downstream or, worse,
+            # promise a restore that turns an open network into an encrypted one.
+            [ -n "$_bl_psk" ] || return 1
+            reportable_value "$_bl_ssid" || return 1
+            reportable_value "$_bl_psk" || return 1
+        fi
+    fi
+
+    _bl_host=$(uci -q get "system.@system[0].hostname" 2>/dev/null)
+    if ! valid_hostname "$_bl_host"; then
+        _bl_host=$(cat "$HOSTNAME_PROC" 2>/dev/null)
+        if ! valid_hostname "$_bl_host"; then
+            _bl_host=""
+        fi
+    fi
+
+    {
+        printf 'ghm-netbase v=1\n'
+        printf 'boot=%s\n' "$_bl_boot"
+        printf 'captured_ms=%s\n' "$_bl_ms"
+        printf 'ghm-net v=1\n'
+        printf 'protocol=%s\n' "$_bl_proto"
+        if [ -n "$_bl_ssid" ]; then
+            printf 'ssid=%s\n' "$_bl_ssid"
+            printf 'psk=%s\n' "$_bl_psk"
+        fi
+        if [ -n "$_bl_ip" ]; then printf 'ip=%s\n' "$_bl_ip"; fi
+        if [ -n "$_bl_netmask" ]; then printf 'netmask=%s\n' "$_bl_netmask"; fi
+        if [ -n "$_bl_gw" ]; then printf 'gateway=%s\n' "$_bl_gw"; fi
+        if [ -n "$_bl_dns" ]; then printf 'dns=%s\n' "$_bl_dns"; fi
+        if [ -n "$_bl_host" ]; then printf 'hostname=%s\n' "$_bl_host"; fi
+    }
+    return 0
+}
+
+# Publishes the capture for the manager to read, and makes sure it cannot be read by anybody
+# else: the mode is what keeps a passphrase out of every local process's hands, and the group
+# is what keeps it readable by the one service that needs it. A chgrp that fails (no such
+# group on this image) removes the file rather than leaving a 0640 root:root record nobody can
+# use, because the manager's provenance check would reject it anyway and a file that lies about
+# who can read it is worse than no file.
+publish_baseline() {
+    # An empty capture is not a baseline. Writing it would leave a file whose header the manager
+    # rejects but whose presence the shell reads as "the device was described" — and every caller
+    # reaches here after a refusal, so the refusal has to stay one.
+    [ -n "$1" ] || return 1
+    printf '%s\n' "$1" | write_atomic "$BASELINE_FILE" 640 || return 1
+    if ! chgrp "$MGR_GID" "$BASELINE_FILE" 2>/dev/null; then
+        rm -f "$BASELINE_FILE"
+        return 1
+    fi
+    return 0
+}
+
+consume_baseline() {
+    # Single use by construction: the moment the network is changed, what this file describes
+    # stops being true. The manager has already copied it into $STATE_DIR/rollback-network,
+    # which is the durable record of what to go back to.
+    rm -f "$BASELINE_FILE"
+}
+
 do_snapshot() {
     LAN_IFACE_NAME=$(lan_interface)
     write_effective
+    _bl=$(write_baseline)
+    if [ -n "$_bl" ] && publish_baseline "$_bl"; then
+        log "snapshot-network: reported the live interface and the baseline"
+    else
+        # The effective half is still true, and the manager's own capture check decides what
+        # the missing baseline means for a change: refusal, not a guess.
+        rm -f "$BASELINE_FILE"
+        log "snapshot-network: reported the live interface, baseline not reportable"
+    fi
     report "snapshot-network" ok none
-    log "snapshot-network: reported the live interface"
     return 0
 }
 

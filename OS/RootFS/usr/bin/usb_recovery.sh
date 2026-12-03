@@ -27,13 +27,18 @@
 #   3 = lock held by another process
 #   4 = mount failure, including a mount point this run does not own
 #   5 = validation failure (bad files)
-#   6 = a bundle was found and not imported: it belongs to another device, the manager
-#       that would import it is not installed, or this build gates the import until the
-#       manager can run as its service uid (see apply_bundle)
+#   6 = a bundle was found and not imported: it belongs to another device, the manager or the
+#       privilege drop it needs is not installed, the stick is not writable, or the manager
+#       refused it (see apply_bundle)
 #   7 = the stick was read and nothing was applied: it held only a settings.txt, and this
 #       build does not import one (see process_settings). Not a success: the caller's LED
 #       and the boot log have to say so, because "recovery completed" for a file that was
 #       never read into the configuration is how a recovery procedure quietly stops working.
+#
+# A run that imported a re-enrolment but could not write the recovery handout exits 0: the
+# device did change, which is the question the LED answers. The missing copy of the credential
+# is logged by name, recorded in the enrollment journal, and reported again at every start until
+# a writable stick takes it (R11).
 #
 # Nothing in this file returns 0 for a stick that changed the device in no way.
 
@@ -78,6 +83,16 @@ BUNDLE_MAX_SIZE=65536
 BUNDLE_NAMES="goheishamon-bundle.txt ghm-bundle.txt bundle.txt"
 IDENTITY_DIR=/etc/gh/identity
 MANAGER_BIN=/usr/bin/goheishamon-manager
+# The account that owns /etc/gh/manager and the running service. Names, not numbers: the
+# image's uid is `factory/factory.env` MGR_UID (423) and the manager refuses an import whose
+# state tree this uid does not own, so a build that renamed the account fails closed instead
+# of writing records as the wrong user. Used only through start-stop-daemon below.
+MGR_USER=ghmmanager
+MGR_GROUP=ghmmanager
+# The only way this root script can hand a command to another uid without leaving a process
+# of its own behind: busybox start-stop-daemon with -S execs in place, which is what makes the
+# import's exit status the script's own (asserted by factory/checks/060-qemu.sh).
+SSD_BIN=/sbin/start-stop-daemon
 WITNESS_FILE=/tmp/gh-recovery-witness
 WITNESS_SEQ_FILE=/tmp/gh-recovery-witness.seq
 BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
@@ -85,25 +100,27 @@ UPTIME_PROC=/proc/uptime
 # Where the manager's transcript is collected before it is logged line by line; see
 # run_manager. It is on tmpfs, created 0600, and removed again.
 ENROLL_OUT=/tmp/gh-usb-enroll.out
-# Cutover gate for the P4b privilege-separated boot path (see apply_bundle).
+# R02: the privilege gate, and what replaced it.
 #
-# While this is non-empty, USB enrollment and re-enrollment refuse before they
-# touch a credential. The reason is privilege, not policy: usb_recovery.sh runs as
-# root, so a manager invoked from here writes its records as root into the state
-# tree the running service owns as ghmmanager. The service cannot read what it
-# just wrote, so a "successful" re-enrolment would hand the operator a new
-# password that the device ignores. Making that work needs a manager command that
-# runs as ghmmanager and owns its writes end to end (manager/src is another
-# owner's file); it is not something a root shell can arrange with a recursive
-# chown over a tree the manager can write into. Emptying this gate without that
-# command landing is a security regression.
+# USB_ENROLL_PRIVILEGE_GATE used to be the whole defence: `usb_recovery.sh` runs as root, so a
+# manager invoked from here wrote its records as root into the state tree the running service
+# owns as ghmmanager. The service could not read what it had just been given, so a "successful"
+# re-enrolment handed the operator a new password the device ignored — a silent failure on the
+# one path a locked-out operator trusts. The gate refused the whole operation.
 #
-# This does not change the legacy vendor tree, which has no behavior to change:
-# that tree ships no /usr/bin/goheishamon-manager at all, so apply_bundle already
-# refused there with the same exit 6 and the same "nothing was applied" log line.
-# Only an image that actually installs the manager binary can reach this gate, and
-# the factory build is the only thing that installs it.
-USB_ENROLL_PRIVILEGE_GATE=${USB_ENROLL_PRIVILEGE_GATE:-yes}
+# The refusal is now the manager's own precondition rather than a build-time constant:
+# `goheishamon-manager import-bundle` refuses to run as uid 0 and refuses any state or identity
+# directory that its own euid does not own at 0700. This script therefore drops to the service
+# account with start-stop-daemon before the process exists, and hands over only paths on tmpfs
+# plus the bundle it already validated. If the drop is unavailable — no start-stop-daemon, no
+# such account — the import is refused here, before the mount is remounted writable and before
+# any witness is recorded, exactly as the gate used to refuse.
+#
+# `USB_ENROLL_PRIVILEGE_GATE` remains as the escape hatch it was described as, so a mutation of
+# this file that reintroduces a root-run import can still be caught by the factory checks. It
+# no longer has to be emptied for enrollment to work, and nothing empties it: when it is unset,
+# the privilege assertions in apply_bundle are what stand.
+USB_ENROLL_PRIVILEGE_GATE=${USB_ENROLL_PRIVILEGE_GATE:-}
 # Whether this stick carried a settings.txt. The file is validated, never imported, by
 # this build; the flag is what stops the run from reporting a successful recovery for a
 # stick that changed nothing. See process_settings.
@@ -426,6 +443,21 @@ validate_usb_contents() {
 # Schema v2 added the two fields that make re-enrolment safe (intent=re-enrol with
 # confirm_wipe=yes, and a mandatory device= binding). v1 is still readable, but the
 # manager will only let it enrol a device with no owner yet — never displace one.
+#
+# Schema v3 (W4) added two things, and this pre-check has to know about both or it would
+# refuse the very bundles R08 exists for:
+#
+#   intent=repair-network   the data-only access repair. It may not carry a credential at all,
+#                           it must change something, and it must name the device: it is the
+#                           one bundle whose whole purpose is to preserve the owner, so the
+#                           absence of a password is the assertion, not an omission.
+#   ip= netmask= gateway= dns=   static provisioning, which is how a device that lost its
+#                           network gets one it can be reached on. R09 makes the same bundle
+#                           carry the live baseline it can be rolled back to, so a wrong
+#                           address is a mistake an operator can undo.
+#
+# The authoritative rules stay in manager/src/bundle.zig; a key list here only decides what is
+# worth handing over, and an unknown key is still a hard refusal in both places.
 check_bundle() {
     _b="$1"
     _lines=0
@@ -435,6 +467,7 @@ check_bundle() {
     _confirm=""
     _device=""
     _credential=0
+    _network=0
     _unknown=""
     CR=$(printf '\r')
     while IFS= read -r _line || [ -n "$_line" ]; do
@@ -455,8 +488,9 @@ check_bundle() {
             case "$_line" in
                 'ghm-bundle v=1') _have_ver=1; _ver=1; continue ;;
                 'ghm-bundle v=2') _have_ver=1; _ver=2; continue ;;
+                'ghm-bundle v=3') _have_ver=1; _ver=3; continue ;;
                 *)
-                    log_msg "REJECT: bundle does not start with 'ghm-bundle v=1' or v=2"
+                    log_msg "REJECT: bundle does not start with 'ghm-bundle v=1', v=2 or v=3"
                     return 1 ;;
             esac
         fi
@@ -471,7 +505,8 @@ check_bundle() {
             confirm_wipe) _confirm="$_val" ;;
             device) _device="$_val" ;;
             admin_password|ssh_key) _credential=1 ;;
-            hostname|network_ssid|network_psk|mqtt_host|mqtt_port|mqtt_topic_base) ;;
+            hostname|mqtt_host|mqtt_port|mqtt_topic_base) ;;
+            network_ssid|network_psk|ip|netmask|gateway|dns) _network=1 ;;
             *) _unknown="$_unknown $_key" ;;
         esac
     done <"$_b"
@@ -485,18 +520,37 @@ check_bundle() {
         return 1
     fi
     case "$_intent" in
-        enrol|re-enrol) ;;
-        *) log_msg "REJECT: intent must be enrol or re-enrol"; return 1 ;;
+        enrol | re-enrol | repair-network) ;;
+        *) log_msg "REJECT: intent must be enrol, re-enrol or repair-network"; return 1 ;;
     esac
-    if [ "$_credential" -eq 0 ]; then
+    if [ "$_intent" = "repair-network" ]; then
+        # R08: the repair is defined by what it does not touch. A bundle that both claims to be
+        # a data-only repair and carries a credential is not a repair with a bonus — it is a
+        # re-enrolment wearing the wrong name, and the stick's owner would get an owner change
+        # they did not ask for while the log said the owner survived.
+        if [ "$_credential" -eq 1 ]; then
+            log_msg "REJECT: repair-network must not carry a credential (that is what re-enrol is for)"
+            return 1
+        fi
+        if [ "$_network" -eq 0 ]; then
+            log_msg "REJECT: repair-network changes nothing (no ssid, psk, ip, netmask, gateway or dns)"
+            return 1
+        fi
+        if [ "$_ver" != "3" ]; then
+            log_msg "REJECT: repair-network needs schema v3 (v1 and v2 have no such intent)"
+            return 1
+        fi
+    elif [ "$_credential" -eq 0 ]; then
         log_msg "REJECT: bundle carries no credential (admin_password or ssh_key)"
         return 1
     fi
     if [ "$_intent" = "re-enrol" ]; then
-        if [ "$_ver" != "2" ]; then
-            log_msg "REJECT: re-enrol needs schema v2 (a v1 bundle cannot say what it destroys)"
-            return 1
-        fi
+        case "$_ver" in
+            2 | 3) ;;
+            *)
+                log_msg "REJECT: re-enrol needs schema v2 or v3 (a v1 bundle cannot say what it destroys)"
+                return 1 ;;
+        esac
         if [ "$_confirm" != "yes" ]; then
             log_msg "REJECT: re-enrol without confirm_wipe=yes"
             return 1
@@ -504,9 +558,12 @@ check_bundle() {
     fi
     _want=$(head -n 1 "$IDENTITY_DIR/device-id" 2>/dev/null | tr -d ' \r\n')
     case "$_device" in
-        ''|*[!0-9a-f]*)
-            if [ "$_intent" = "re-enrol" ]; then
-                log_msg "REJECT: re-enrol must name the device this bundle is for"
+        '' | *[!0-9a-f]*)
+            # A repair changes the device's access path on the strength of being plugged in, so
+            # it has to say which device it was written for: the same binding rule as a
+            # re-enrolment, for the same reason (a generic stick in a random slot).
+            if [ "$_intent" = "re-enrol" ] || [ "$_intent" = "repair-network" ]; then
+                log_msg "REJECT: $_intent must name the device this bundle is for"
                 return 1
             fi ;;
         *)
@@ -628,31 +685,31 @@ prepare_export_dir() {
     return 1
 }
 
-# The destructive half: a bundle that re-enrols is applied here, on the device, as
-# root, because the person holding the stick has no password to authenticate with.
-# The manager refuses to do this over any socket, and the export writes the new
-# recovery credential back onto the same stick so the operator leaves with it.
+# The applied half: the bundle is imported here, on the device, by a process that is *not* this
+# one. The operator holding the stick has no password to authenticate with, so this is the whole
+# authentication: a bundle on physically present media, plus the witness written just below,
+# plus the manager's own refusal of anything that arrives over a socket.
 #
-# Cutover gate: USB_ENROLL_PRIVILEGE_GATE (declared with the constants at the
-# top) makes this function refuse before it has any effect, in the factory build.
-# The reason is privilege, not policy. This script runs as root, so a manager
-# invoked from here writes its records as root into the state tree the running
-# service owns as ghmmanager; the service cannot read what was just written, so a
-# "successful" re-enrolment would hand the operator a new password the device
-# ignores. Closing that gap needs a manager command that runs as ghmmanager and
-# owns its writes end to end (manager/src belongs to another owner); it is not
-# something a root shell can arrange with a recursive chown over a tree the
-# manager can write into.
+# The order of the checks is the contract, and each one exists to make a specific failure
+# impossible:
 #
-# The refusal sits before prepare_export_dir and before write_usb_witness on
-# purpose: the mount is not remounted writable, no witness is recorded for this
-# boot, no credential is destroyed, no state file is touched. check_bundle has
-# already run, so the log still says the bundle was readable and names what this
-# build will not do with it. Returning non-zero is what keeps the run from
-# reporting a recovery the running service cannot honour.
+#   1. the manager binary and start-stop-daemon must both be there. Without the second, an
+#      import would run as root and write records the service cannot read — the exact failure
+#      the privilege gate used to refuse outright. Missing either: refuse, touch nothing.
+#   2. a re-enrolment needs the stick to be remountable writable *before* anything is destroyed,
+#      because the recovery credential has to leave on the media the operator is holding. A
+#      read-only stick is a refusal, not a warning: R11 records an unwritable handout as
+#      outstanding work, but an operator who leaves with nothing in their pocket has no way back
+#      if the new password does not suit them.
+#   3. the witness is recorded last before the import, so a boot cannot carry a "someone was
+#      physically here" claim for a run that never got that far.
+#   4. the import then runs as the service account (`import-bundle` refuses uid 0 and refuses a
+#      state tree its own euid does not own), and its exit status is this function's.
 #
-# The branches below the gate are unchanged from #28 so re-enabling the path once
-# the manager side lands is clearing one variable, not rewriting the function.
+# `start-stop-daemon -S` is exec, not fork: the process that becomes the manager is the one this
+# shell started, so a refusal or a partial completion cannot be lost. That is asserted against
+# the image's own busybox by factory/checks/060-qemu.sh, and against the script text by
+# factory/checks/090-boot-wiring.sh.
 apply_bundle() {
     _b="$1"
     if [ ! -x "$MANAGER_BIN" ]; then
@@ -660,7 +717,16 @@ apply_bundle() {
         log_msg "REJECT: $MANAGER_BIN is not installed, so nothing was imported (the bundle was validated only)"
         return 1
     fi
+    if [ ! -x "$SSD_BIN" ]; then
+        # R02: there is no correct import this script can perform by itself. Refusing here is
+        # the same decision the privilege gate made, for the same reason.
+        log_msg "REJECT: $SSD_BIN is not installed, so the import cannot run as the manager account; nothing was imported"
+        return 1
+    fi
     if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then
+        # Kept as an explicit kill switch, not as the design: an image that wants the path shut
+        # (a build without the manager-side privilege checks, a qualification run) sets it and
+        # refuses before any side effect, exactly as before.
         log_msg "REJECT: USB enrollment is disabled in this build; no bundle was imported and no credential was destroyed. See factory/README.md."
         return 1
     fi
@@ -672,13 +738,16 @@ apply_bundle() {
         log_msg "REJECT: could not record the physical witness for this boot"
         return 1
     fi
-    if [ "$_intent" = "re-enrol" ]; then
-        log_msg "Physical re-enrolment: the current owner's credentials are about to be destroyed"
-        run_manager "$MANAGER_BIN" re-enroll --bundle "$_b" --witness "$WITNESS_FILE" \
-            --export "$USB_MOUNT"
-        return $?
-    fi
-    run_manager "$MANAGER_BIN" enroll --bundle "$_b"
+    case "$_intent" in
+        re-enrol)
+            log_msg "Physical re-enrolment: the current owner's credentials are about to be destroyed"
+            ;;
+        repair-network)
+            log_msg "Network repair: the access path only; the owner, their keys and the broker are untouched"
+            ;;
+    esac
+    run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN" -- \
+        import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
     return $?
 }
 
@@ -746,12 +815,20 @@ main() {
     if [ -n "$BUNDLE_FILE" ]; then
         apply_bundle "$BUNDLE_FILE"
         _rc=$?
-        if [ "$_rc" -ne 0 ]; then
+        if [ "$_rc" -eq 9 ]; then
+            # The manager's own vocabulary: 9 from `import-bundle` cannot mean a refusal (a
+            # privilege mismatch is 4, any refusal to import is 7), so it means the credential
+            # was replaced and the operator's copy of the recovery credential did not make it
+            # onto the stick. The device changed; the work is outstanding.
+            _applied=1
+            log_msg "Bundle imported, recovery handout OUTSTANDING: re-run it with the stick mounted writable"
+        elif [ "$_rc" -ne 0 ]; then
             log_msg "USB recovery failed: the bundle was not imported (exit $_rc)"
             exit 6
+        else
+            _applied=1
+            log_msg "Bundle imported from $(basename "$BUNDLE_FILE")"
         fi
-        _applied=1
-        log_msg "Bundle imported from $(basename "$BUNDLE_FILE")"
     fi
 
     if [ "$_applied" -ne 1 ]; then
