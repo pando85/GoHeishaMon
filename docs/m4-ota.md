@@ -28,6 +28,41 @@ for those is not proven yet, so the manifest policy refuses them); no key ceremo
 tooling beyond what the owner needs to sign locally; and `/api/config` (the vendor
 TOML) is still not implemented.
 
+## rc4: current OTA behavior (R03, R07, R12)
+
+The description below records the original M4 design and evidence. Where it
+mentions split activation/commit, CPU-jiffies probation, or direct GitHub
+fetch, use this section for the current factory image:
+
+- **Delivery:** upload a signed app bundle through the management console.
+  Direct GitHub download stays disabled in the factory configuration until
+  trusted time and a CA bundle are qualified on the device.
+- **Activation:** the manager submits one fixed `update-trial` helper request.
+  The detached root runner acknowledges a durable journal, independently
+  verifies the signed candidate and storage budget, installs a verified
+  snapshot, then owns restart, probation, commit and fallback. The console
+  observes status; approval does not mean the candidate is committed. A
+  manager restart resumes observation, not the root trial's deadline.
+- **Probation:** only fresh, advancing progress from the exact supervised
+  candidate qualifies. Root checks the sender's kernel credentials, process
+  identity, executable identity and boot ID. CPU use, MQTT connectivity and
+  the presence of a heat pump are not pass conditions.
+- **Rollback:** root restores the immutable factory collector and restarts it.
+  A restored file without a successful restart remains recovery-required.
+  Rollback does not lower the committed security counter. At boot, the
+  collector is withheld until root checks the durable records and installed
+  bytes. Native and QEMU checks do not qualify power-cut durability on JFFS2
+  or supervision on the actual board; those hardware gates remain open.
+- **Space:** signed upload is the supported delivery path, not a promise that
+  the stock rc4 overlay can install an app update. After staging, root still
+  reserves space for the verified snapshot, a full factory restore and the
+  erase-block margin. The raw factory collector and margin alone exceed the
+  previously measured 18-block overlay tail. Keep the refusal in place; do not
+  treat a passing host upload test as evidence of on-device update capacity.
+- **Scope:** this updates the collector only. It never flips firmware slots,
+  changes U-Boot state, or re-arms the [1.2.0 cutover gate](cz-taw1b-trial-gate.md).
+  Any future firmware-slot update needs a separate boot-trial design.
+
 ---
 
 ## 1. Build

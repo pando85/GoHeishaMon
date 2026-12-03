@@ -33,11 +33,13 @@ buttons 4.3 MB — debug symbols). The build graphs therefore set
 ## Why it fits
 
 - Rootfs budget: 83/101 erase blocks, 18 blocks spare inside the partition.
-- OTA overlay headroom with the safe profile: the signed app asset is the
-  **packed** collector (360,800 B). The root transaction stages the exact
-  signed bytes and copies them to live: ~2 × 361 KB + records/journal +
-  manager state/identity/config ≈ 800 KB < 1,179,648 B overlay. The immutable
-  factory fallback lives in `/rom`, not the overlay.
+- The measured 1,179,648 B is a nominal overlay tail, not an OTA capacity
+  measurement. The signed app asset is packed (360,800 B in this measurement),
+  but root's app transaction reserves space for the verified snapshot, a full
+  copy of the raw factory collector for rollback, and erase-block headroom.
+  The raw factory collector alone exceeds the measured tail. The factory
+  image fits; app OTA on its unmodified overlay is not qualified. Keep the
+  storage refusal and measure real JFFS2 capacity before relying on OTA.
 - The packed safe collector was verified with UPX 4.2.4 (linux/mips format);
   packing stays optional and measured, and the factory manager/fallback ship
   unpacked.

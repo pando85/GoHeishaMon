@@ -1635,7 +1635,7 @@ start_serve c4 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash4: the manager did not come back"
 relogin c4
 p "$WORK/c4-after" --path /api/update --header "$SESS" >/dev/null
-check "crash4: boot finds the candidate running and reopens the window" "continuing" "$(jf "$WORK/c4-after" reconcile)"
+check "crash4: the manager resumes observing the still-running root trial" "trial" "$(jf "$WORK/c4-after" reconcile)"
 check "crash4: and the machine is watching, not guessing" "trial" "$(jf "$WORK/c4-after" update_phase)"
 # Released: the transaction that survived the crash now makes its own decision, and the manager
 # closes its record from the evidence it publishes.
