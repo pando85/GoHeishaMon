@@ -54,8 +54,17 @@ gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-
 
 ### Provisioning the CI signing secret (owner)
 
-The secret must be the same Ed25519 key whose public half is `manager/trust/release-signing.pub`
-(`ghm-release-2026-a`); otherwise CI signing fails the anchor check and publishes nothing.
+The `release-signing` environment secret must be the Ed25519 key whose public half
+is `manager/trust/release-signing.pub`. The OpenSSH comment is the manifest key ID.
+CI refuses a mismatched key or manifest ID.
+
+For a compromised key, generate a fresh key in the owner's trusted environment.
+Review a patch replacing the public key and its ID, and increment the generation in
+`manager/trust/pin.zig`. Provision the new CI secret and remove the old repository-level
+secret before dispatching any release. Never send the private key or seed in chat.
+Existing bases that pin the compromised key must not use app OTA to recover trust:
+install an independently authenticated base image that pins only the new key. The
+historical RC2 pin lives only in the non-shipped transaction test executable.
 
 The pass entry is a **passphrase-protected OpenSSH key**: line 1 is the passphrase, the
 remaining lines are the encrypted key. `sign-release-ci.sh` accepts only an unencrypted PEM,
@@ -72,7 +81,7 @@ raw = sys.stdin.buffer.read()
 passphrase, _, block = raw.partition(b"\n")
 key = load_ssh_private_key(block, password=passphrase.strip())
 sys.stdout.write(key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex())
-' | gh secret set GHM_RELEASE_SIGNING_KEY -R pando85/GoHeishaMon
+' | gh secret set GHM_RELEASE_SIGNING_KEY --env release-signing -R pando85/GoHeishaMon
 ```
 
 ### 1. Build the bundle

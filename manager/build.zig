@@ -104,11 +104,11 @@ fn webModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module 
     });
 }
 
-fn trustModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+fn trustModule(b: *std.Build, target: std.Build.ResolvedTarget, pin_file: []const u8) *std.Build.Module {
     // Same reason as webModule: @embedFile resolves relative to the importing file and
     // cannot reach above it, so the trust directory gets its own module root.
     return b.createModule(.{
-        .root_source_file = b.path("trust/pin.zig"),
+        .root_source_file = b.path(pin_file),
         .target = target,
     });
 }
@@ -121,6 +121,7 @@ fn buildExe(
     optimize: std.builtin.OptimizeMode,
     mb: MbedTLS,
     options: *std.Build.Step.Options,
+    pin_file: []const u8,
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
@@ -141,7 +142,7 @@ fn buildExe(
     linkMbedtls(b, exe, mb);
     exe.root_module.addOptions("options", options);
     exe.root_module.addImport("web_assets", webModule(b, target));
-    exe.root_module.addImport("release_trust", trustModule(b, target));
+    exe.root_module.addImport("release_trust", trustModule(b, target, pin_file));
     return exe;
 }
 
@@ -169,21 +170,21 @@ pub fn build(b: *std.Build) void {
 
     const mb = mbedtlsFor(base, override, b, target.result.cpu.arch);
 
-    const manager = buildExe(b, "goheishamon-manager", "src/main.zig", target, optimize, mb, options);
+    const manager = buildExe(b, "goheishamon-manager", "src/main.zig", target, optimize, mb, options, "trust/pin.zig");
     manager.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     b.installArtifact(manager);
 
     // Real TLS client used by the integration tests (no curl/openssl dependency).
-    const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options);
+    const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options, "trust/pin.zig");
     b.installArtifact(probe);
 
     // Explicit, non-shipped harness. It runs only in operator-created scratch directories.
-    const txn_probe = buildExe(b, "update-transaction-fixture", "src/update_transaction_fixture.zig", target, optimize, mb, options);
+    const txn_probe = buildExe(b, "update-transaction-fixture", "src/update_transaction_fixture.zig", target, optimize, mb, options, "tests/fixtures/rc2-pin.zig");
     txn_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     const txn_install = b.addInstallArtifact(txn_probe, .{});
     b.step("transaction-fixture", "Build the offline update transaction fixture (not installed by default)").dependOn(&txn_install.step);
 
-    const update_probe = buildExe(b, "update-probe", "src/update_probe.zig", target, optimize, mb, options);
+    const update_probe = buildExe(b, "update-probe", "src/update_probe.zig", target, optimize, mb, options, "trust/pin.zig");
     update_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     const update_probe_install = b.addInstallArtifact(update_probe, .{});
     b.step("update-probe", "Build the offline root-reader diagnostic (not installed by default)").dependOn(&update_probe_install.step);
@@ -206,7 +207,7 @@ pub fn build(b: *std.Build) void {
     linkMbedtls(b, test_exe, native);
     test_exe.root_module.addOptions("options", options);
     test_exe.root_module.addImport("web_assets", webModule(b, b.graph.host));
-    test_exe.root_module.addImport("release_trust", trustModule(b, b.graph.host));
+    test_exe.root_module.addImport("release_trust", trustModule(b, b.graph.host, "trust/pin.zig"));
     const run_test = b.addRunArtifact(test_exe);
     const test_step = b.step("test", "Run native unit tests");
     test_step.dependOn(&run_test.step);

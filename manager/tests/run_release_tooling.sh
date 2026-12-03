@@ -166,7 +166,8 @@ say "the anchor in the repository is the anchor in the firmware"
 # ---------------------------------------------------------------------------
 cp "$PUB" "$PASSBAK"
 check "the anchor file is an ssh-ed25519 line" "ssh-ed25519" "$(awk '{print $1}' "$PUB")"
-check "the comment names its purpose" "goheishamon-release-signing" "$(awk '{print $3}' "$PUB")"
+anchor_id=$(awk 'NF == 3 {print $3}' "$PUB")
+[ -n "$anchor_id" ] || die "pinned key must name its manifest key ID"
 blob="$WORK/anchor.blob"
 awk '{print $2}' "$PUB" | openssl base64 -d >"$blob"
 check "the blob is the grammar src/trust.zig parses" "51" "$(wc -c <"$blob" | tr -d ' ')"
@@ -174,10 +175,7 @@ check "the blob opens with the algorithm name's length" "0000000b" \
     "$(od -An -tx1 -N4 "$blob" | tr -d ' \n')"
 check "the key inside it is 32 bytes" "00000020" \
     "$(od -An -tx1 -j15 -N4 "$blob" | tr -d ' \n')"
-check "the mirrored anchor is the compiled-in key" \
-    "7b6ed79f5d5e84a9995643c6e077dcb692ab3ea430cf40799ea0eba75cc51163" \
-    "$(od -An -tx1 -j19 "$blob" | tr -d ' \n')"
-check "the firmware names the same anchor id" "ghm-release-2026-a" "$(get anchor)"
+check "the firmware names the same anchor id" "$anchor_id" "$(get anchor)"
 check "and no extra anchors ship in a normal build" "0" "$(get anchor_extra)"
 
 # ---------------------------------------------------------------------------
