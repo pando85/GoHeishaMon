@@ -159,10 +159,12 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
     options.addOption([]const u8, "target_id", target_id);
-    options.addOption([]const u8, "mbedtls_version", "3.6.2");
+    // Keep in sync with factory/factory.env (R05 single source of truth);
+    // scripts/build-release-bundle.sh refuses a mismatch at release time.
+    options.addOption([]const u8, "mbedtls_version", "3.6.8");
 
     const base = b.option([]const u8, "mbedtls-dir", "Mbed TLS source directory") orelse
-        "/tmp/opencode/mbedtls-3.6.2";
+        "/tmp/opencode/mbedtls-3.6.8";
     const override = b.option([]const u8, "mbedtls-build", "Mbed TLS build directory");
 
     const mb = mbedtlsFor(base, override, b, target.result.cpu.arch);
