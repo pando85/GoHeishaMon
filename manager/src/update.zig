@@ -1489,7 +1489,7 @@ pub const Engine = struct {
         // The counter record is the authority (docs/m4-ota.md): a transaction state that claims a
         // commit root did not durably record is refused.
         if (!self.rootCounterMatches()) {
-            if (sys.monotonicMs() < self.rec.deadline_ms) return .ok;
+            if (now < self.rec.deadline_ms) return .ok;
             self.transition(.failed, .recovery_required) catch return .storage;
             return .recovery_required;
         }
@@ -3234,7 +3234,11 @@ test "a counter that names an older release is never accepted as this commit" {
     h.sim.publishCounter(&older);
     const text = verify.formatRecord(&older, &buf) catch return error.TestUnexpectedResult;
     try std.testing.expect(text.len > 0);
-    try std.testing.expectEqual(Reason.recovery_required, e.tick(2000 + app.probe_interval_ms));
+    const deadline = e.rec.deadline_ms;
+    try std.testing.expectEqual(Reason.ok, e.tick(2000 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
+    try std.testing.expectEqual(Reason.recovery_required, e.tick(deadline));
     try std.testing.expectEqual(Phase.failed, e.rec.phase);
     try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
 }
