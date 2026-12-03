@@ -47,6 +47,9 @@ check() { # check DESC WANT GOT
 has() { # has DESC FILE PATTERN
     if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1 (missing '$3')"; fi
 }
+hasnt() { # hasnt DESC FILE PATTERN: for the fields and verbs R04 removed, absence is the claim
+    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1 (found '$3')"; else ok "$1"; fi
+}
 die() { printf 'setup failed: %s\n' "$1"; exit 1; }
 
 cleanup() {
@@ -283,7 +286,11 @@ rc=$(p "$WORK/s1" --path /api/status --header "Cookie: ghm_session=$CK2")
 check "status: served" 200 "$(status_of "$WORK/s1")"
 has "status: device id from the M1 file" "$WORK/s1" "\"device_id\":\"$DEV\""
 has "status: certificate fingerprint" "$WORK/s1" "cert_sha256"
-has "status: key count" "$WORK/s1" "ssh_key_count"
+# R04: /api/status no longer reports an SSH key file at all, and the check has to be the
+# negative one: a MIPS build made from a tree that still had the key store would answer with
+# ssh_key_count here.
+hasnt "status: no key count is reported" "$WORK/s1" "ssh_key_count"
+hasnt "status: no key file witness is reported" "$WORK/s1" "ssh_key_file_present"
 
 printf 'password=wrong\n' >"$WORK/pwbad.body"
 # A fresh anonymous session: signing in again on an already-authenticated session
@@ -372,12 +379,25 @@ if [ ! -S "$SOCK" ]; then
     bad "helper: never created its socket"
 else
     ok "helper: socket created by the target build"
-    "$HOST_BIN/goheishamon-manager" helper-call --socket "$SOCK" --op install-ssh-keys \
+    "$HOST_BIN/goheishamon-manager" helper-call --socket "$SOCK" --op restart-app \
         >"$WORK/helper1.out" 2>&1
     check "helper: an allowed operation from the host binary" 0 "$?"
-    has "helper: the reply names the operation" "$WORK/helper1.out" "install-ssh-keys ok"
+    has "helper: the reply names the operation" "$WORK/helper1.out" "restart-app ok"
     has "helper: the dry run logged the fixed command" "$LOG" "dry-run"
-    has "helper: the command is the audited copy" "$LOG" "/bin/cp /etc/gh/manager/authorized_keys"
+    has "helper: the command is the audited init script" "$LOG" "/etc/init.d/goheishamon restart"
+    # R04: the operation that used to be reachable here was `install-ssh-keys`, whose plan was
+    # a fixed `/bin/cp` of the manager's key file onto the SSH server's. What the target binary
+    # can show is that the verbs are gone from the operation table rather than refused inside it:
+    # those wire names, and that program path, appeared nowhere else in the program, so their
+    # absence is the removal. (The dropbear paths do still appear here and must: they are prose in
+    # the Access page, which is embedded and now tells the owner to change the file themselves.)
+    for _word in install-ssh-keys start-ssh stop-ssh /bin/cp; do
+        if grep -qF -- "$_word" "$TARGET"; then
+            bad "the MIPS binary still carries $_word"
+        else
+            ok "the MIPS binary carries no $_word"
+        fi
+    done
     start h2 "$TARGET" helper --socket "$WORK/deny.sock" --allow-uid 65111 --dry-run \
         --max-connections 1
     i=0
@@ -385,7 +405,7 @@ else
         i=$((i + 1))
         sleep 0.05
     done
-    "$HOST_BIN/goheishamon-manager" helper-call --socket "$WORK/deny.sock" --op start-ssh \
+    "$HOST_BIN/goheishamon-manager" helper-call --socket "$WORK/deny.sock" --op restart-app \
         >"$WORK/helper2.out" 2>&1
     check "helper: a peer outside the allowlist is refused" 5 "$?"
     has "helper: the refusal is named" "$WORK/helper2.out" "uid-not-allowed"

@@ -3,3 +3,20 @@ config dropbear
 	option RootPasswordAuth 'off'
 	option Port         '22'
 #	option BannerFile   '/etc/banner'
+	# R04: forwarded from the factory build, and the posture /etc/init.d/dropbear checks
+	# line by line before it will start the daemon at all. Owner root keys are a build input
+	# (`FACTORY_SSH_KEYS_FILE`) or an overlay the owner preseeded: no request that arrives on
+	# port 8443 can add, replace, install or remove what is in this file, and the web console
+	# has no SSH control of any kind. Without a valid root-owned key file the service stays
+	# stopped, so a device built without owner keys has no root SSH to reach.
+	option GatewayPorts 'off'
+	option TCPForwarding 'off'
+	option AgentForwarding 'off'
+	option X11Forwarding 'off'
+	# RootLogin stays at its validator default (on), and it is the one option in this file that
+	# must not be turned off: Dropbear 2014.63 maps it to -w, which refuses root logins
+	# outright, and a root shell for the owner is the only thing this daemon exists to serve.
+	# An owner who sets it finds their own key refused at login, with a server message that says
+	# nothing about the option — and on a device where the password is locked, that is the only
+	# way in. Passwords are what this closes above; keys are not. manager/tests/test_scripts.sh
+	# fails the build if this file sets it off.

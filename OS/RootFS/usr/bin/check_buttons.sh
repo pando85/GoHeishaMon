@@ -312,6 +312,37 @@ uptime_ms() {
     printf '%s%s' "$_sec" "$(printf '%s' "$_frac" | cut -c1-3)"
 }
 
+# --------------------------------------------------------------------------
+# root-side file primitives (R04)
+# --------------------------------------------------------------------------
+#
+# The witness is root's own record that a human held the WPS key, and it lives at a name in
+# /tmp that any uid may create first. Written with `>"$WITNESS_FILE"`, a symlink planted by
+# the manager (uid 423) turned the operator's gesture into a root write to whatever path the
+# manager chose, and it also let that manager decide what the recovery-AP script read back as
+# proof of the gesture. `write_atomic` publishes by rename: rename() replaces the destination
+# rather than opening it, so a leaf symlink cannot aim the write somewhere else.
+#
+# The body is identical to the copies in gh_settings.sh and gh_recovery_ap.sh, because the
+# factory build stages a fixed list of files and a shared root-side library that nothing
+# copies is a library that does not exist on the device.
+# manager/tests/test_scripts.sh compares the bodies byte for byte so they cannot drift.
+write_atomic() {
+    _wa_target="$1"
+    _wa_mode="$2"
+    _wa_tmp=$(mktemp "${_wa_target}.XXXXXX" 2>/dev/null) || return 1
+    if ! cat >"$_wa_tmp"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if ! mv -f "$_wa_tmp" "$_wa_target"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    return 0
+}
+
 write_witness() {
     _gesture="$1"
     _boot=$(tr -d ' \n' <"$BOOT_ID_FILE" 2>/dev/null)
@@ -329,7 +360,7 @@ write_witness() {
         esac
     fi
     _seq=$((_seq + 1))
-    printf '%s\n' "$_seq" >"$WITNESS_SEQ_FILE" 2>/dev/null
+    printf '%s\n' "$_seq" | write_atomic "$WITNESS_SEQ_FILE" 600
     # 0644: the manager runs unprivileged and must be able to read it. Forging it
     # would take a uid that can already write root-owned files in /tmp, and the only
     # thing it unlocks is a command that itself needs root plus a USB stick.
@@ -339,8 +370,7 @@ write_witness() {
         printf 'boot=%s\n' "$_boot"
         printf 'uptime_ms=%s\n' "$(uptime_ms)"
         printf 'sequence=%s\n' "$_seq"
-    } >"$WITNESS_FILE" || return 1
-    chmod 644 "$WITNESS_FILE" 2>/dev/null
+    } | write_atomic "$WITNESS_FILE" 644 || return 1
     return 0
 }
 

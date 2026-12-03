@@ -39,6 +39,12 @@
 # and reassigns the ones it must not touch, which is how the whole script can be
 # driven without root and without touching a live device.
 STATE_DIR="/etc/gh/manager"
+# R04: the largest candidate or rollback record this script will read. The manager writes
+# these files from validated values, so a record over this size is not a record: it is
+# either corruption or something that was not written by the manager. The bound has to be
+# applied before the read, because the alternative is reading an endless file on tmpfs
+# inside a root process.
+STATE_MAX_BYTES=65536
 # The file the collector actually reads: src/taw2mqtt.go sets configfile to
 # /etc/config/goheishamon.toml on every non-Windows build. Writing anywhere else would
 # produce a configuration that is applied, restarted and reported as applied while the
@@ -100,6 +106,57 @@ log() {
 }
 
 # --------------------------------------------------------------------------
+# root-side file primitives (R04)
+# --------------------------------------------------------------------------
+
+# Three files this script writes live in /tmp, a directory every uid on the device can
+# create names in: the operation report, its sequence counter and the effective-network
+# witness. They used to be written with a plain `>"$PATH"` redirect, which means root
+# followed whatever that name happened to be. A manager that lost a symlink under
+# /tmp/gh-op-report before an apply therefore handed root a truncate-and-write primitive
+# on a path the manager had chosen — an arbitrary-file-overwrite as root, reached through
+# an operation that is still supposed to exist. The counter had the same shape with a
+# read half: a link at /tmp/gh-op-report.seq made root read somebody else's file, and
+# whatever digits came out of it were written back to the link's target.
+#
+# Both are fixed the same way, and the way is `mv -f`: write into a name `mktemp` picked
+# (0600, unguessable, so nobody can pre-stage it), then rename it over the destination.
+# rename() replaces the destination inode rather than opening it, so it cannot be aimed
+# through a symlink by anybody who does not already own the directory.
+#
+# What this does not do is sync: the manager reads these files from the same tmpfs, so there
+# is no durable medium for a flush to matter, and a failed write leaves the previous file
+# exactly as it was. The operation still reports what it did, because these are witnesses and
+# not the configuration itself.
+write_atomic() {
+    _wa_target="$1"
+    _wa_mode="$2"
+    _wa_tmp=$(mktemp "${_wa_target}.XXXXXX" 2>/dev/null) || return 1
+    if ! cat >"$_wa_tmp"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if ! mv -f "$_wa_tmp" "$_wa_target"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# One line from a file nobody else can be trusted to have written: digits, or nothing.
+# The `-L` test is the whole point of going through this helper instead of `head`: `-f`
+# reports true for a symlink that points at a regular file, so it is not a check that the
+# name is the object you think you are reading.
+read_one_line_guarded() {
+    _rg_path="$1"
+    if [ -L "$_rg_path" ] || [ ! -f "$_rg_path" ]; then
+        return 1
+    fi
+    head -n 1 "$_rg_path" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
 # reporting
 # --------------------------------------------------------------------------
 
@@ -107,22 +164,27 @@ log() {
 # parsed against an allowlist: op must be one of the helper's operation names,
 # result one of four words, detail one of eight. Anything else is discarded, which
 # is why nothing below ever interpolates a configuration value into it.
+#
+# R04: both files here used to be written with `>"$REPORT_FILE"`. The manager reads that
+# file, so the name has to be public, and a public name in /tmp is a name the manager can
+# take: a symlink planted at /tmp/gh-op-report before an apply turned the next report into a
+# root-side truncate-and-write on a path the manager chose. `write_atomic` publishes by
+# rename instead, which replaces the link rather than writing through it.
 report() {
     _op="$1"
     _result="$2"
     _detail="$3"
     _seq=0
-    if [ -f "$REPORT_SEQ_FILE" ]; then
-        _seq=$(head -n 1 "$REPORT_SEQ_FILE" 2>/dev/null)
-        case "$_seq" in
-            ''|*[!0-9]*) _seq=0 ;;
-        esac
-    fi
+    _prev=$(read_one_line_guarded "$REPORT_SEQ_FILE" 2>/dev/null)
+    case "${_prev:-}" in
+        '' | *[!0-9]*) ;;
+        *) _seq="$_prev" ;;
+    esac
     _seq=$((_seq + 1))
-    printf '%s\n' "$_seq" >"$REPORT_SEQ_FILE" 2>/dev/null
+    printf '%s\n' "$_seq" | write_atomic "$REPORT_SEQ_FILE" 600
     printf 'ghm-report v=1\nop=%s\nresult=%s\ndetail=%s\nsequence=%s\n' \
-        "$_op" "$_result" "$_detail" "$_seq" >"$REPORT_FILE"
-    chmod 644 "$REPORT_FILE" 2>/dev/null
+        "$_op" "$_result" "$_detail" "$_seq" |
+        write_atomic "$REPORT_FILE" 644
 }
 
 # --------------------------------------------------------------------------
@@ -136,9 +198,59 @@ report() {
 #
 # Values are read with the whole line after the first '=', never with cut -d: a
 # passphrase may contain any printable character including spaces.
+# R04: the candidate and the rollback record are read from $STATE_DIR, which is 0700 and
+# owned by uid 423 -- the manager. Every name in that directory, and therefore every path a
+# name in it can point at, is the manager's choice, and this script runs as root. The old
+# check was `[ -f ]` plus `< "$_file"`, and -f is true for a symlink to anything regular:
+# that included /proc/kcore, a regular file of unbounded length, and the read had no byte
+# bound at all. A compromised manager needed one symlink left in its own state directory to
+# make root stream an arbitrary root-readable file into tmpfs until the device ran out of
+# memory.
+#
+# The guard is what a candidate has to be before it is parsed: not a link, a regular file,
+# and read with `head -c` so that "too long" is bounded rather than discovered. It is
+# defence in depth, not a wall: the manager owns the directory, so it can still race the -L
+# test. The durable fix is that root stops reading candidates out of a tree it does not own;
+# that changes the manager's state layout and the enrolment path, so it is recorded as the
+# follow-up in docs/r04-root-side-audit.md rather than attempted here.
+# Throws away the root-owned copy of a manager-written file. Every early return in the
+# parser below goes through it, so a refused candidate leaves nothing behind in /tmp.
+candidate_abort() {
+    if [ -n "$GUARDED" ]; then
+        rm -f "$GUARDED"
+        GUARDED=""
+    fi
+}
+
+guard_candidate_file() {
+    _gc_path="$1"
+    GUARDED=""
+    if [ -L "$_gc_path" ] || [ ! -f "$_gc_path" ]; then
+        return 1
+    fi
+    _gc_tmp=$(mktemp "/tmp/gh-settings.XXXXXX" 2>/dev/null) || return 1
+    if ! head -c "$((STATE_MAX_BYTES + 1))" <"$_gc_path" >"$_gc_tmp" 2>/dev/null; then
+        rm -f "$_gc_tmp"
+        return 1
+    fi
+    _gc_size=$(wc -c <"$_gc_tmp" 2>/dev/null)
+    case "$_gc_size" in
+        '' | *[!0-9]*)
+            rm -f "$_gc_tmp"
+            return 1
+            ;;
+    esac
+    if [ "$_gc_size" -gt "$STATE_MAX_BYTES" ]; then
+        rm -f "$_gc_tmp"
+        return 1
+    fi
+    GUARDED="$_gc_tmp"
+    return 0
+}
+
 read_candidate() {
     _file="$1"
-    if [ ! -f "$_file" ]; then
+    if ! guard_candidate_file "$_file"; then
         return 1
     fi
     _hdr=""
@@ -148,7 +260,10 @@ read_candidate() {
         case "$_line" in
             # LF only: this manager never writes CRLF, so a CR here means the file
             # was not written by the manager at all.
-            *"$CR"*) return 2 ;;
+            *"$CR"*)
+                candidate_abort
+                return 2
+                ;;
         esac
         case "$_line" in
             '') continue ;;
@@ -157,9 +272,13 @@ read_candidate() {
         esac
         case "$_line" in
             *=*) ;;
-            *) return 2 ;;
+            *)
+                candidate_abort
+                return 2
+                ;;
         esac
         if [ -z "$_hdr" ]; then
+            candidate_abort
             return 2
         fi
         _key="${_line%%=*}"
@@ -192,6 +311,7 @@ read_candidate() {
             # Unknown in this file's format: refuse rather than guess.
             *)
                 if [ "$_hdr" = "net" ]; then
+                    candidate_abort
                     return 3
                 fi
                 # ghm-mqtt carries the collector's own keys through unchanged, so
@@ -209,7 +329,9 @@ read_candidate() {
 "
                 ;;
         esac
-    done <"$_file"
+    done <"$GUARDED"
+    rm -f "$GUARDED"
+    GUARDED=""
     return 0
 }
 
@@ -366,8 +488,7 @@ write_effective() {
         printf 'hostname=%s\n' "$_host"
         printf 'link=%s\n' "${_link:-none}"
         printf 'uptime_ms=%s\n' "$(uptime_ms)"
-    } >"$EFFECTIVE_FILE"
-    chmod 644 "$EFFECTIVE_FILE" 2>/dev/null
+    } | write_atomic "$EFFECTIVE_FILE" 644
 }
 
 # The wired interface name is read from the bridge the vendor image builds, with a

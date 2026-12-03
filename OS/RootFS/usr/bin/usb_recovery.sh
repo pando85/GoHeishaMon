@@ -521,6 +521,33 @@ check_bundle() {
     return 0
 }
 
+# --------------------------------------------------------------------------
+# root-side file primitives (R04)
+# --------------------------------------------------------------------------
+#
+# Same problem, same fix as in check_buttons.sh: the USB witness and the enrolment
+# transcript live at fixed names in /tmp, which is a directory uid 423 may create names in.
+# `>"$WITNESS_FILE"` opened whatever that name was, so a link planted by the manager turned a
+# physical-presence witness into a root write to a path the manager chose, and `>"$ENROLL_OUT"`
+# sent the manager's own transcript to a file the manager chose. `write_atomic` publishes by
+# rename; `guarded_transcript` picks an unguessable name the manager cannot have staged.
+# Body identical to the copies in gh_settings.sh, gh_recovery_ap.sh and check_buttons.sh.
+write_atomic() {
+    _wa_target="$1"
+    _wa_mode="$2"
+    _wa_tmp=$(mktemp "${_wa_target}.XXXXXX" 2>/dev/null) || return 1
+    if ! cat >"$_wa_tmp"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if ! mv -f "$_wa_tmp" "$_wa_target"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    return 0
+}
+
 # A stick in the slot is physical presence. The manager's re-enroll accepts this
 # witness as an alternative to the WPS gesture; the format is its own parser's
 # contract (manager/src/recovery.zig) and nothing outside this boot can satisfy it.
@@ -537,7 +564,7 @@ write_usb_witness() {
         esac
     fi
     _seq=$((_seq + 1))
-    printf '%s\n' "$_seq" >"$WITNESS_SEQ_FILE" 2>/dev/null
+    printf '%s\n' "$_seq" | write_atomic "$WITNESS_SEQ_FILE" 600
     _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
     _sec="${_up%%.*}"
     {
@@ -546,8 +573,7 @@ write_usb_witness() {
         printf 'boot=%s\n' "$_boot"
         printf 'uptime_ms=%s000\n' "${_sec:-0}"
         printf 'sequence=%s\n' "$_seq"
-    } >"$WITNESS_FILE" || return 1
-    chmod 644 "$WITNESS_FILE" 2>/dev/null
+    } | write_atomic "$WITNESS_FILE" 644 || return 1
     return 0
 }
 
@@ -559,13 +585,21 @@ write_usb_witness() {
 # a destructive import is the last thing we want.
 run_manager() {
     umask 077
-    rm -f "$ENROLL_OUT" 2>/dev/null
-    "$@" >"$ENROLL_OUT" 2>&1
+    # R04: the transcript is created by mktemp, not by a redirect to a fixed name, so the
+    # manager whose output this is cannot have staged anything at the path it lands on. It is
+    # read back for the log and removed here, exactly as before: the name only ever has to
+    # survive the run, so the derived template `${ENROLL_OUT}.XXXXXX` is enough and no fixed
+    # path is ever opened for writing.
+    _out=$(mktemp "${ENROLL_OUT}.XXXXXX" 2>/dev/null) || {
+        log_msg "manager: cannot create transcript file"
+        return 70
+    }
+    "$@" >"$_out" 2>&1
     _rc=$?
     while IFS= read -r _line; do
         log_msg "manager: $_line"
-    done <"$ENROLL_OUT"
-    rm -f "$ENROLL_OUT" 2>/dev/null
+    done <"$_out"
+    rm -f "$_out" 2>/dev/null
     return "$_rc"
 }
 

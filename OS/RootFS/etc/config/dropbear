@@ -3,3 +3,20 @@ config dropbear
 	option RootPasswordAuth 'on'
 	option Port         '22'
 #	option BannerFile   '/etc/banner'
+	# R04: the forwarding posture, stated here as well as in factory/overlay/etc/config/dropbear
+	# so that whichever copy of this file an image ends up with, the daemon is started with the
+	# same command line: -j -k (no local, no remote TCP forwarding) and never -a (no gateway
+	# ports). /etc/init.d/dropbear defaults all three to off in its own validator, so an image
+	# that ships this file without these lines is still denied; they are written down so the
+	# posture is visible in the configuration rather than only in the script.
+	#
+	# PasswordAuth and RootPasswordAuth are left as the vendor left them in the base tree,
+	# because this file is also what a legacy (pre-v2) image reads. The v2 factory image
+	# overrides both to off, and v2 does not start the daemon at all unless a root-owned
+	# /etc/dropbear/authorized_keys passes the gate in /etc/init.d/dropbear. The same is true
+	# of the vendor default that root may log in with a password: only the factory config
+	# closes it, and that file carries the note on why RootLogin has to stay open.
+	option GatewayPorts 'off'
+	option TCPForwarding 'off'
+	option AgentForwarding 'off'
+	option X11Forwarding 'off'

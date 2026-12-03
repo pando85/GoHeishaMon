@@ -74,6 +74,92 @@ log() {
     logger -t gh_recovery_ap "$1" 2>/dev/null
 }
 
+# --------------------------------------------------------------------------
+# root-side file primitives (R04)
+# --------------------------------------------------------------------------
+#
+# Everything this script writes lives under a name in /tmp, and /tmp is a directory every
+# uid on this device may create names in — including uid 423, the manager, which is the
+# process this release assumes can be compromised. Two things followed from that:
+#
+#   - `>"/tmp/gh-recovery-hostapd.conf"` opened whatever that name was. A link planted at
+#     that path is a root write to a path the manager chose.
+#   - `mkdir -p "$AP_DIR"; chmod 700 "$AP_DIR"` was worse than a write: on a link, mkdir
+#     succeeds (the target already is a directory) and chmod follows it. With
+#     /tmp/gh-recovery-ap pointing at /etc, the next WPS gesture had root change the mode of
+#     /etc. Nothing in the manager needs that to happen; a single stale link left behind by
+#     a compromised manager is enough.
+#
+# The fix is the pair below: publish by rename (rename() replaces the destination instead of
+# opening it, so it cannot be aimed through a leaf link), and never create or relax anything
+# under a name that is a link.
+#
+# The identical `write_atomic` is in gh_settings.sh. They are duplicated rather than shared
+# because the factory build stages a fixed file list (factory/build.sh), and a root-side
+# library that no image assembles is a library that silently does not exist at runtime;
+# manager/tests/test_scripts.sh compares the two bodies byte for byte so they cannot drift.
+write_atomic() {
+    _wa_target="$1"
+    _wa_mode="$2"
+    _wa_tmp=$(mktemp "${_wa_target}.XXXXXX" 2>/dev/null) || return 1
+    if ! cat >"$_wa_tmp"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    chmod "$_wa_mode" "$_wa_tmp" 2>/dev/null || { rm -f "$_wa_tmp"; return 1; }
+    if ! mv -f "$_wa_tmp" "$_wa_target"; then
+        rm -f "$_wa_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# True only when $1 is a real directory that nobody but its owner can write and that belongs
+# to the uid running this script. Owner is compared to the current euid rather than to 0: this
+# script refuses to run except as root (main checks it), so on a device the two are the same
+# question, and phrasing it that way is what lets manager/tests/test_scripts.sh drive the same
+# code without root. `ls -ldn` instead of `stat` because the BusyBox on this image has no stat
+# applet; -n keeps the owner numeric, so a name in /etc/passwd cannot talk the comparison into
+# matching.
+dir_is_private() {
+    _ds_shape=$(LC_ALL=C ls -ldn "$1" 2>/dev/null | head -n 1)
+    [ -n "$_ds_shape" ] || return 1
+    set -- $_ds_shape
+    [ "${1#d}" != "$1" ] || return 1
+    case "$1" in
+        'drwx------' | 'drwxr-x---' | 'drwx--x--x' | 'drwxr-xr-x') ;;
+        *) return 1 ;;
+    esac
+    [ "${3:-}" = "$(id -u)" ] || return 1
+    return 0
+}
+
+# The AP directory, guaranteed to be a real directory this uid owns rather than a name somebody
+# else chose. A link is removed, not followed: the gesture has to be able to start, and the only
+# thing a link at this name can be is an obstacle — every file the AP writes is reached through
+# it, and hostapd and udhcpd are started with paths through it.
+ensure_ap_dir() {
+    if [ -L "$AP_DIR" ]; then
+        log "refusing $AP_DIR: it is a symlink, not the AP directory"
+        rm -f "$AP_DIR" || return 1
+    fi
+    if [ -e "$AP_DIR" ] && [ ! -d "$AP_DIR" ]; then
+        log "refusing $AP_DIR: it exists and is not a directory"
+        return 1
+    fi
+    mkdir -m 0700 "$AP_DIR" 2>/dev/null
+    # Tighten, never loosen: a directory left writable by somebody else is a directory
+    # somebody else can name, and 0700 is what the vendor script already demanded.
+    if ! dir_is_private "$AP_DIR"; then
+        chmod 700 "$AP_DIR" 2>/dev/null
+    fi
+    if ! dir_is_private "$AP_DIR"; then
+        log "refusing $AP_DIR: it is not a private directory owned by $(id -u)"
+        return 1
+    fi
+    return 0
+}
+
 uptime_ms() {
     _up=$(cut -d' ' -f1 "$UPTIME_PROC" 2>/dev/null)
     case "$_up" in
@@ -97,7 +183,7 @@ next_seq() {
         esac
     fi
     _seq=$((_seq + 1))
-    printf '%s\n' "$_seq" >"$AP_DIR/seq" 2>/dev/null
+    printf '%s\n' "$_seq" | write_atomic "$AP_DIR/seq" 600
     STATE_SEQ="$_seq"
 }
 
@@ -120,7 +206,7 @@ write_state() {
         *) _ssid="none" ;;
     esac
     _clients=$(count_clients "$RECOVERY_IFACE")
-    mkdir -p "$AP_DIR" 2>/dev/null
+    ensure_ap_dir 2>/dev/null || :
     next_seq
     {
         printf 'ghm-ap v=1\n'
@@ -132,8 +218,7 @@ write_state() {
         printf 'expires_ms=%s\n' "${_expires:-0}"
         printf 'clients=%s\n' "$_clients"
         printf 'sequence=%s\n' "$STATE_SEQ"
-    } >"$STATE_FILE"
-    chmod 644 "$STATE_FILE" 2>/dev/null
+    } | write_atomic "$STATE_FILE" 644
 }
 
 report() {
@@ -142,8 +227,7 @@ report() {
     _detail="$3"
     _seq="$STATE_SEQ"
     printf 'ghm-report v=1\nop=%s\nresult=%s\ndetail=%s\nsequence=%s\n' \
-        "$_op" "$_result" "$_detail" "$_seq" >"$REPORT_FILE"
-    chmod 644 "$REPORT_FILE" 2>/dev/null
+        "$_op" "$_result" "$_detail" "$_seq" | write_atomic "$REPORT_FILE" 644
 }
 
 count_clients() {
@@ -171,8 +255,41 @@ count_clients() {
 # tmpfs, so a reboot clears it; the boot id inside has to match the running kernel's
 # and the timestamp has to be recent, so an old witness left by a gesture that went
 # nowhere cannot unlock a later attempt.
+# R04: ownership before content. The witness is the one input to this script that says a human
+# was standing at the device, and it lives at a fixed name in /tmp — a directory uid 423, the
+# manager, may create names in. The values inside it are not secret: this boot's id is readable
+# from /proc by any uid, the gesture string is a documented literal, and the uptime is
+# guessable. So a compromised manager that wrote this file itself would satisfy every check
+# below and open a second network with the owner's recovery credential, without anybody touching
+# a button. The one property it cannot fake is being the uid that wrote it.
+#
+# On a device that means uid 0, which is what `check_buttons.sh` and `usb_recovery.sh` are when
+# they publish a witness (and they publish by rename now, so a link planted at the name is
+# replaced rather than written through). Compared to the current euid rather than to a literal 0
+# so manager/tests/test_scripts.sh can drive the same code without root.
+witness_is_ours() {
+    if [ -L "$WITNESS_FILE" ]; then
+        return 1
+    fi
+    _wo_shape=$(LC_ALL=C ls -ldn "$WITNESS_FILE" 2>/dev/null | head -n 1)
+    [ -n "$_wo_shape" ] || return 1
+    set -- $_wo_shape
+    case "$1" in
+        # Exactly the two shapes the publishers use: regular, no execute bit, nothing writable
+        # past the owner. Anything else is not a file root published.
+        '-rw-r--r--' | '-rw-------') ;;
+        *) return 1 ;;
+    esac
+    [ "${3:-}" = "$(id -u)" ] || return 1
+    return 0
+}
+
 witness_is_fresh() {
     if [ ! -f "$WITNESS_FILE" ]; then
+        return 1
+    fi
+    if ! witness_is_ours; then
+        log "witness at $WITNESS_FILE was not written by $(id -u); ignoring it"
         return 1
     fi
     _boot=$(cat "$BOOT_ID_FILE" 2>/dev/null | tr -d ' \n')
@@ -280,8 +397,7 @@ write_hostapd_conf() {
         printf 'max_num_sta=4\n'
         printf 'beacon_int=100\n'
         printf 'dns_name=%s\n' "$AP_ADDRESS"
-    } >"$HOSTAPD_CONF" || return 1
-    chmod 600 "$HOSTAPD_CONF" 2>/dev/null
+    } | write_atomic "$HOSTAPD_CONF" 600 || return 1
     return 0
 }
 
@@ -291,8 +407,13 @@ write_dhcp_conf() {
     # No DNS option on purpose: this network resolves nothing and reaches nothing
     # except the manager. Handing out a nameserver would advertise an internet that
     # deliberately is not there.
-    mkdir -p "$AP_DIR" 2>/dev/null
-    : >"$LEASES_FILE"
+    ensure_ap_dir || return 1
+    # Derived here rather than trusted from the top-level assignment: that constant is built
+    # from $AP_DIR when the file is loaded, so anything that moves AP_DIR afterwards — the host
+    # test harness, or a future overlay — would otherwise put the leases file at the old path
+    # while the pid files and the directory itself live at the new one.
+    LEASES_FILE="$AP_DIR/leases"
+    : | write_atomic "$LEASES_FILE" 600 || return 1
     {
         printf 'interface=%s\n' "$RECOVERY_IFACE"
         printf 'start=%s\n' "$AP_RANGE_START"
@@ -303,8 +424,7 @@ write_dhcp_conf() {
         printf 'pidfile %s/udhcpd.pid\n' "$AP_DIR"
         printf 'lease_file %s\n' "$LEASES_FILE"
         printf 'deauth_lease_timeout 60\n'
-    } >"$DHCP_CONF" || return 1
-    chmod 600 "$DHCP_CONF" 2>/dev/null
+    } | write_atomic "$DHCP_CONF" 600 || return 1
     return 0
 }
 
@@ -385,8 +505,17 @@ take_down() {
 }
 
 do_start() {
-    mkdir -p "$AP_DIR" 2>/dev/null
-    chmod 700 "$AP_DIR" 2>/dev/null
+    # R04: the AP directory is created, never adopted. See ensure_ap_dir: on the old
+    # `mkdir -p` + `chmod 700` pair, a symlink at this name meant root changing the mode of
+    # whatever directory the manager had pointed at.
+    if ! ensure_ap_dir; then
+        # `config-failed` is the vocabulary the manager parses; the specific reason (the name
+        # is a link, or it is a directory this uid does not own) is in the log line that
+        # ensure_ap_dir wrote, which is where an operator looking at a refused gesture reads.
+        write_state failed config-failed none 0 0
+        report ap-start failed config-failed
+        return 1
+    fi
     next_seq
     _now=$(uptime_ms)
 
@@ -494,7 +623,7 @@ start_watchdog() {
         sleep "$AP_TIMEOUT_SEC"
         "$0" stop timeout >/dev/null 2>&1
     ) &
-    printf '%s\n' "$!" >"$AP_DIR/watchdog.pid" 2>/dev/null
+    printf '%s\n' "$!" | write_atomic "$AP_DIR/watchdog.pid" 600
     return 0
 }
 

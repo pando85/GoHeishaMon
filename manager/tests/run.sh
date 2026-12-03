@@ -539,8 +539,12 @@ has "auth: origin refusal is named" "$WORK/a1" "origin-not-allowed"
 
 rc=$(p "$WORK/a2" --path /api/status --header "Cookie: ghm_session=deadbeef")
 check "auth: an unknown cookie is unauthenticated" 401 "$(status_of "$WORK/a2")"
+# R04: /api/keys is not a protected path, it is no path. The point of the 404 is that the
+# manager no longer has an SSH key endpoint to authorise access to, so an anonymous caller
+# gets the same answer as for a path that never existed.
 rc=$(p "$WORK/a3" --path /api/keys)
-check "auth: the key list needs a session" 401 "$(status_of "$WORK/a3")"
+check "auth: the removed key list answers like an unknown path" 404 "$(status_of "$WORK/a3")"
+has "auth: and it is named as an unknown path, not as unauthenticated" "$WORK/a3" "no-such-endpoint"
 rc=$(p "$WORK/a3b" --path /api/cert)
 check "auth: the certificate download needs a session" 401 "$(status_of "$WORK/a3b")"
 
@@ -580,8 +584,12 @@ has "status: entropy bits" "$WORK/a6" "entropy_bits"
 has "status: daemon liveness" "$WORK/a6" "daemon_running"
 has "status: ssh daemon liveness" "$WORK/a6" "sshd_running"
 has "status: ssh listener" "$WORK/a6" "sshd_listening"
-has "status: key file witness" "$WORK/a6" "ssh_key_file_present"
-has "status: key count" "$WORK/a6" "ssh_key_count"
+# R04: /api/status reports the SSH daemon (an observation) and no longer reports any key
+# file. It used to report ssh_key_file_present and ssh_key_count for a file in its own state
+# directory next to a daemon that reads a different file, which was a misreport either way.
+hasnt "status: no key file witness" "$WORK/a6" "ssh_key_file_present"
+hasnt "status: no key count" "$WORK/a6" "ssh_key_count"
+hasnt "status: no authorized_keys path is named" "$WORK/a6" "authorized_keys"
 has "status: uptime" "$WORK/a6" "uptime_sec"
 has "status: memory" "$WORK/a6" "mem_available_kb"
 has "status: flash" "$WORK/a6" "overlay_free_bytes"
@@ -592,9 +600,11 @@ has "redact: the benign log line came through" "$WORK/a6" "$MARK"
 has "redact: a secret was replaced" "$WORK/a6" "[redacted]"
 hasnt "redact: the seeded password never appears" "$WORK/a6" "$SECRET"
 
+# R04: an authenticated caller gets the same answer as an anonymous one. There is no key list
+# to read, so there is no session that unlocks it.
 rc=$(p "$WORK/a7" --path /api/keys --header "Cookie: ghm_session=$CK2")
-check "keys: the list works" 200 "$(status_of "$WORK/a7")"
-has "keys: key comments are shown" "$WORK/a7" "ghm-test-key-0"
+check "keys: the removed list is still not a path when signed in" 404 "$(status_of "$WORK/a7")"
+has "keys: and it is not a redirect to a login either" "$WORK/a7" "no-such-endpoint"
 rc=$(p "$WORK/a8" --path /api/cert --header "Cookie: ghm_session=$CK2")
 check "cert: the download works" 200 "$(status_of "$WORK/a8")"
 has "cert: PEM body" "$WORK/a8" "BEGIN CERTIFICATE"
@@ -646,6 +656,10 @@ mkform "$WORK/changepw" current_password="$PW1" new_password="$PW2" confirm_pass
 mkform "$WORK/changewrong" current_password='not-the-current-one' new_password="$PW2" confirm_password="$PW2"
 mkform "$WORK/addkey" key="$KEY_OK"
 mkform "$WORK/dupkey" key="$KEY_OK"
+# R04: /api/reset with a confirmation word it will not accept. It is the mutation this suite
+# aims the origin and CSRF checks at now that the key endpoints are gone: it refuses on its own
+# body before it can reach the password check, so it cannot reset anything.
+mkform "$WORK/nocsrf" confirm=nope
 
 rc=$(p "$WORK/m1" --method POST --path /api/password --header "Cookie: ghm_session=$CK2" --body "$WORK/changepw")
 check "csrf: password change without the token is 403" 403 "$(status_of "$WORK/m1")"
@@ -655,51 +669,46 @@ rc=$(p "$WORK/m2" --method POST --path /api/password --header "Cookie: ghm_sessi
 check "csrf: a forged token is 403" 403 "$(status_of "$WORK/m2")"
 rc=$(p "$WORK/m3" --method POST --path /api/logout --header "Cookie: ghm_session=$CK2")
 check "csrf: logout without the token is refused" 403 "$(status_of "$WORK/m3")"
-rc=$(p "$WORK/m4" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" --body "$WORK/addkey")
-check "csrf: adding a key without the token is refused" 403 "$(status_of "$WORK/m4")"
+# R04: this block used to exercise the web key store — add, duplicate, malformed, refused
+# algorithm, traversal, remove — and to prove the CSRF gate stopped an untokened key install.
+# The endpoints are gone, so the block now proves two things instead: the origin gate still
+# works on a surviving mutation (it moved to /api/reset, which refuses on its own body before
+# it can do anything), and no SSH-key mutation can be revived by any request shape.
+keys_before=$(grep -c '^ssh-' "$ST/authorized_keys")
+for path in /api/keys /api/keys/add /api/keys/remove /api/keys/apply /api/ssh/start /api/ssh/stop; do
+    rc=$(p "$WORK/k1" --method POST --path "$path" --header "Cookie: ghm_session=$CK2" \
+        --header "X-GHM-CSRF: $CSRF2" --body "$WORK/addkey")
+    check "ssh: POST $path is not a path" 404 "$(status_of "$WORK/k1")"
+    has "ssh: POST $path says no-such-endpoint" "$WORK/k1" "no-such-endpoint"
+done
+for path in /api/keys /api/ssh/start; do
+    rc=$(p "$WORK/k2" --path "$path" --header "Cookie: ghm_session=$CK2")
+    check "ssh: GET $path is not a path" 404 "$(status_of "$WORK/k2")"
+done
+check "ssh: the bundle key record is untouched by all of it" "$keys_before" "$(grep -c '^ssh-' "$ST/authorized_keys")"
+hasnt "ssh: nothing malformed reached the key record" "$ST/authorized_keys" "../etc"
+hasnt "ssh: nothing added reached the key record" "$ST/authorized_keys" "ghm-added-key"
+
+rc=$(p "$WORK/m4" --method POST --path /api/reset --header "Cookie: ghm_session=$CK2" --body "$WORK/nocsrf")
+check "csrf: a mutation without the token is refused" 403 "$(status_of "$WORK/m4")"
 keys_after_csrf_fails=$(grep -c '^ssh-' "$ST/authorized_keys")
 check "csrf: nothing was installed by the refused calls" 2 "$keys_after_csrf_fails"
-rc=$(p "$WORK/m5" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
+rc=$(p "$WORK/m5" --method POST --path /api/reset --header "Cookie: ghm_session=$CK2" \
     --header "Host: goheishamon.local:$PORT" \
-    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://evil.example:$PORT" --body "$WORK/addkey")
+    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://evil.example:$PORT" --body "$WORK/nocsrf")
 check "csrf: a foreign Origin is 403" 403 "$(status_of "$WORK/m5")"
 # A browser sends the port it is talking to, so an origin that only matches the
 # name is still a different origin.
-rc=$(p "$WORK/m5a" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
+rc=$(p "$WORK/m5a" --method POST --path /api/reset --header "Cookie: ghm_session=$CK2" \
     --header "Host: goheishamon.local:$PORT" \
-    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://goheishamon.local" --body "$WORK/addkey")
+    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://goheishamon.local" --body "$WORK/nocsrf")
 check "csrf: an origin with the wrong port is 403" 403 "$(status_of "$WORK/m5a")"
-rc=$(p "$WORK/m5b" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
+rc=$(p "$WORK/m5b" --method POST --path /api/reset --header "Cookie: ghm_session=$CK2" \
     --header "Host: goheishamon.local:$PORT" \
-    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://goheishamon.local:$PORT" --body "$WORK/addkey")
-check "csrf: the device's own Origin is accepted" 200 "$(status_of "$WORK/m5b")"
-check "keys: one key added" 3 "$(grep -c '^ssh-' "$ST/authorized_keys")"
-rc=$(p "$WORK/m6" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/dupkey")
-check "keys: a duplicate is 409" 409 "$(status_of "$WORK/m6")"
-printf 'key=not-an-ssh-key' >"$WORK/badkey"
-rc=$(p "$WORK/m7" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/badkey")
-check "keys: a malformed key is 400" 400 "$(status_of "$WORK/m7")"
-printf 'key=ssh-dss+AAAAB3NzaC1kc3MAAACbGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmG+dsa' >"$WORK/dsa"
-rc=$(p "$WORK/m8" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/dsa")
-check "keys: a refused algorithm is 400" 400 "$(status_of "$WORK/m8")"
-printf 'key=../etc/ssh/x' >"$WORK/trav"
-rc=$(p "$WORK/m9" --method POST --path /api/keys/add --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/trav")
-check "keys: traversal-shaped input is 400" 400 "$(status_of "$WORK/m9")"
-hasnt "keys: nothing malformed was written" "$ST/authorized_keys" "../etc"
-
-printf 'key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm+ghm-added-key' >"$WORK/rmkey"
-rc=$(p "$WORK/m10" --method POST --path /api/keys/remove --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/rmkey")
-check "keys: removing works" 200 "$(status_of "$WORK/m10")"
-check "keys: back to two keys" 2 "$(grep -c '^ssh-' "$ST/authorized_keys")"
-printf 'key=ssh-ed25519+AAAA nonexistent' >"$WORK/rmmissing"
-rc=$(p "$WORK/m11" --method POST --path /api/keys/remove --header "Cookie: ghm_session=$CK2" \
-    --header "X-GHM-CSRF: $CSRF2" --body "$WORK/rmmissing")
-check "keys: removing a key that is not there is 404" 404 "$(status_of "$WORK/m11")"
+    --header "X-GHM-CSRF: $CSRF2" --header "Origin: https://goheishamon.local:$PORT" --body "$WORK/nocsrf")
+check "csrf: the device's own Origin reaches the handler" 400 "$(status_of "$WORK/m5b")"
+has "csrf: and what it says is the handler's own refusal" "$WORK/m5b" "confirmation-required"
+hasnt "csrf: the origin gate did not also refuse it" "$WORK/m5b" "origin-not-allowed"
 
 # --- password change -------------------------------------------------------
 
@@ -779,13 +788,16 @@ SOCK="$WORK/helper.sock"
 UID_SELF=$(id -u)
 start h1 "$MANAGER" helper --socket "$SOCK" --allow-uid "$UID_SELF" --dry-run --max-connections 1
 sleep 0.4
-"$MANAGER" helper-call --socket "$SOCK" --op install-ssh-keys >"$WORK/helper1.out" 2>&1
+# R04: the dry-run case used to name install-ssh-keys, which was the op that copied the
+# manager's key file over the SSH server's. It now names a surviving op; that the removed one
+# is refused is its own case below.
+"$MANAGER" helper-call --socket "$SOCK" --op restart-app >"$WORK/helper1.out" 2>&1
 check "helper: an allowed uid is served (dry run)" 0 $?
-has "helper: the reply says ok" "$WORK/helper1.out" "install-ssh-keys ok"
+has "helper: the reply says ok" "$WORK/helper1.out" "restart-app ok"
 
 start h2 "$MANAGER" helper --socket "$WORK/deny.sock" --allow-uid 65111 --dry-run --max-connections 1
 sleep 0.4
-"$MANAGER" helper-call --socket "$WORK/deny.sock" --op install-ssh-keys >"$WORK/helper2.out" 2>&1
+"$MANAGER" helper-call --socket "$WORK/deny.sock" --op restart-app >"$WORK/helper2.out" 2>&1
 check "helper: a foreign uid is denied" 5 $?
 has "helper: the denial names the reason" "$WORK/helper2.out" "uid-not-allowed"
 
@@ -797,9 +809,193 @@ check "helper: refuses to start with no --allow-uid" 5 $?
 check "helper: an absent socket fails closed" 5 $?
 "$MANAGER" helper-call --socket "$WORK/absent.sock" --op not-an-operation >"$WORK/helper5.out" 2>&1
 check "helper: an unknown operation is a usage error" 2 $?
-"$MANAGER" helper-call --op install-ssh-keys >"$WORK/helper6.out" 2>&1
+# R04: the three SSH verbs are not disabled flags, they are not in the operation table, so
+# they fail at the same place as a made-up word — before the socket is even opened.
+"$MANAGER" helper-call --socket "$SOCK" --op not-an-operation >"$WORK/helper_unknown.out" 2>&1
+for removed in install-ssh-keys start-ssh stop-ssh; do
+    "$MANAGER" helper-call --socket "$SOCK" --op "$removed" >"$WORK/helper_removed.out" 2>&1
+    removed_rc=$?
+    check "helper: the removed verb $removed is a usage error" 2 "$removed_rc"
+    # Byte-identical to a made-up word, which is the point: the verb table has no entry for
+    # it, so nothing downstream can tell the difference between "removed" and "never existed".
+    if cmp -s "$WORK/helper_removed.out" "$WORK/helper_unknown.out"; then
+        ok "helper: $removed is refused exactly like an invented word"
+    else
+        bad "helper: $removed was treated differently from an invented word"
+    fi
+    hasnt "helper: $removed produced no approval" "$WORK/helper_removed.out" "ok"
+done
+"$MANAGER" helper-call --op restart-app >"$WORK/helper6.out" 2>&1
 check "helper: the default socket path is used when none is given" 5 $?
 has "helper: it says the helper is unreachable, not that it worked" "$WORK/helper6.out" "helper-unreachable"
+
+# --- R04: the boundary, with the caller's side entirely in hostile hands -------
+
+# Everything above asks whether the helper still serves the operations it is supposed to.
+# This asks the question R04 exists for: take it as given that the manager process is
+# compromised — its uid, every byte of its state directory, and the command line of the very
+# binary that talks to the helper — and find out what root then does. Each case therefore has
+# to be made against a real helper process over a real socket, in --dry-run so that the fixed
+# argv is reported instead of run. What the helper says it *would* run is the whole claim: the
+# manager can no longer make root run anything at all that reaches SSH.
+UID_OTHER=65111
+[ "$UID_SELF" = "$UID_OTHER" ] && UID_OTHER=65112
+# --require-exe is compared against the target of /proc/<pid>/exe, which is canonical, so the
+# value passed to it has to be canonical too or every legitimate caller would be refused.
+MANAGER_REAL=$(cd -- "$(dirname -- "$MANAGER")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$MANAGER")")
+
+start_to() { # start_to TAG LOG PROG...: background, with a log of its own
+    # The same exec-in-subshell trick as start(): $! has to be the helper itself, or the
+    # teardown kills a shell and leaves a process holding the socket for the next case.
+    tag=$1
+    log=$2
+    shift 2
+    ( exec "$@" ) >>"$log" 2>&1 &
+    pid=$!
+    echo "$pid" >"$WORK/pid.$tag"
+    PIDS="$PIDS $pid"
+}
+approvals() {
+    # How many times this helper let root get as far as a command line. A refusal that is worth
+    # anything has to leave this number where it was.
+    _n=$(grep -c 'dry-run allowed' "$1" 2>/dev/null)
+    printf '%s\n' "${_n:-0}"
+}
+
+# The three uids this product actually has, and the one that must never be served by accident.
+for uid in 423 422 0; do
+    # 423 is the manager, 422 the collector, 0 root. A device's helper is started with --allow-uid
+    # 423 and nothing else; on a build host the suite runs as some ordinary uid, which is the
+    # same position a process that stole the manager's binary but not its identity would be in.
+    if [ "$UID_SELF" = "$uid" ]; then
+        skipped "boundary: this process is uid $uid, so that refusal cannot be shown here"
+        continue
+    fi
+    start_to "u$uid" "$WORK/uid$uid.log" "$MANAGER" helper --socket "$WORK/uid$uid.sock" \
+        --allow-uid "$uid" --dry-run
+    sleep 0.4
+    "$MANAGER" helper-call --socket "$WORK/uid$uid.sock" --op restart-app >"$WORK/uid$uid.out" 2>&1
+    check "boundary: the helper that serves uid $uid refuses uid $UID_SELF" 5 "$?"
+    has "boundary: and it refuses on the peer's uid, not on the socket" "$WORK/uid$uid.out" \
+        "uid-not-allowed"
+    check "boundary: nothing at all was approved on the uid $uid socket" 0 \
+        "$(approvals "$WORK/uid$uid.log")"
+done
+
+# The other direction of the same gate: a process that genuinely IS uid 423 — in a user
+# namespace, where the kernel itself agrees — in front of a helper configured to serve uid 423.
+# SO_PEERCRED answers in the listener's namespace, so the helper sees whoever started the
+# namespace and refuses. A uid is only ever evidence as far as the viewer can check it, which is
+# why the boundary R04 draws is a separate process tree and not a number.
+if command -v unshare >/dev/null 2>&1 &&
+    unshare --user --map-user=423 --map-group=423 -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+    start_to "spoof" "$WORK/spoof.log" "$MANAGER" helper --socket "$WORK/spoof.sock" \
+        --allow-uid 423 --dry-run
+    sleep 0.4
+    check "boundary: the namespace really does produce a uid 423" 423 \
+        "$(unshare --user --map-user=423 --map-group=423 -- /bin/sh -c 'id -u' 2>/dev/null)"
+    unshare --user --map-user=423 --map-group=423 -- "$MANAGER" \
+        helper-call --socket "$WORK/spoof.sock" --op restart-app >"$WORK/spoof.out" 2>&1
+    check "boundary: and a uid 423 only its own namespace can see is still refused" 5 "$?"
+    has "boundary: refused as the uid it is not" "$WORK/spoof.out" "uid-not-allowed"
+    check "boundary: no command line came out of the spoof" 0 "$(approvals "$WORK/spoof.log")"
+else
+    skipped "boundary: no unprivileged user namespaces here, so the uid-423 spoof was not run"
+fi
+
+# A caller that clears the uid gate but is not the packaged program. The copy is byte-identical
+# to the binary the helper was told to trust: what is being checked is which file the kernel says
+# the peer is running, so a manager that was replaced, or another program with the same uid, gets
+# nothing. This is also the first live use of --require-exe in the suites.
+start_to "trust" "$WORK/trust.log" "$MANAGER" helper --socket "$WORK/trust.sock" \
+    --allow-uid "$UID_SELF" --require-exe "$MANAGER_REAL" --dry-run
+sleep 0.4
+"$MANAGER" helper-call --socket "$WORK/trust.sock" --op restart-app >"$WORK/trust.out" 2>&1
+check "boundary: the pinned uid with the pinned binary is served" 0 "$?"
+check "boundary: which does register as an approval" 1 "$(approvals "$WORK/trust.log")"
+cp "$MANAGER_REAL" "$WORK/copy-of-manager"
+chmod 755 "$WORK/copy-of-manager"
+"$WORK/copy-of-manager" helper-call --socket "$WORK/trust.sock" --op restart-app \
+    >"$WORK/exe.out" 2>&1
+check "boundary: the same bytes under another name are not the manager" 5 "$?"
+has "boundary: and they are refused for being the wrong binary" "$WORK/exe.out" \
+    "peer-binary-mismatch"
+check "boundary: which was the only refusal, so no approval was lost on the way" 1 \
+    "$(approvals "$WORK/trust.log")"
+# The documented order of the checks: the uid is settled before the executable is looked at, so
+# a caller that fails both is told about the first. Either answer is a refusal; the reason matters
+# to whoever reads the log.
+start_to "other" "$WORK/other.log" "$MANAGER" helper --socket "$WORK/other.sock" \
+    --allow-uid "$UID_OTHER" --require-exe "$MANAGER_REAL" --dry-run
+sleep 0.4
+"$WORK/copy-of-manager" helper-call --socket "$WORK/other.sock" --op restart-app \
+    >"$WORK/order.out" 2>&1
+check "boundary: a wrong uid and a wrong binary is a refusal" 5 "$?"
+has "boundary: answered by the uid gate, which comes first" "$WORK/order.out" "uid-not-allowed"
+hasnt "boundary: so the executable gate is never reached" "$WORK/order.out" "peer-binary-mismatch"
+check "boundary: and nothing was approved while finding that out" 0 "$(approvals "$WORK/other.log")"
+
+# The removed verbs, in front of a caller that satisfies every gate the helper has. R04 took them
+# out of the operation table, so they die while the arguments are being parsed, on this side of
+# the socket: there is no request to refuse, because there is no such operation any more.
+for removed in install-ssh-keys start-ssh stop-ssh; do
+    _before=$(approvals "$WORK/trust.log")
+    "$MANAGER" helper-call --socket "$WORK/trust.sock" --op "$removed" >"$WORK/removed.out" 2>&1
+    check "boundary: $removed is refused by a fully trusted caller as well" 2 "$?"
+    # Byte-identical to a word nobody ever invented, which is what "not in the table" looks like.
+    "$MANAGER" helper-call --socket "$WORK/trust.sock" --op "not-$removed" >"$WORK/invented.out" 2>&1
+    if cmp -s "$WORK/removed.out" "$WORK/invented.out"; then
+        ok "boundary: $removed is refused exactly like a made-up word"
+    else
+        bad "boundary: $removed was treated differently from a made-up word"
+    fi
+    check "boundary: and asking for $removed approved nothing" "$_before" \
+        "$(approvals "$WORK/trust.log")"
+    if grep -qF -- "$removed" "$WORK/trust.log"; then
+        bad "boundary: the helper somehow logged $removed"
+    else
+        ok "boundary: the helper was never even told the name $removed"
+    fi
+done
+
+# The surviving set, asked for by a caller the helper trusts completely. This is the audit trail
+# the device produces when the manager is doing its job: fourteen approvals and the exact argv of
+# each. It is also where the claim that R04 did not merely rename the authority gets tested — a
+# compromised manager holding this socket still cannot get root to touch the SSH server, because
+# none of these commands ever names it.
+OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
+restore-mqtt ap-start ap-stop factory-reset update-activate update-restore update-commit
+update-status'
+start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
+    --allow-uid "$UID_SELF" --dry-run
+sleep 0.4
+for op in $OPS; do
+    "$MANAGER" helper-call --socket "$WORK/ops.sock" --op "$op" >"$WORK/ops.out" 2>&1
+    check "boundary: a trusted caller can still ask for $op" 0 "$?"
+done
+# shellcheck disable=SC2086  # $OPS is a word list; splitting is the point
+_ops=$(printf '%s\n' $OPS | wc -l | tr -d ' ')
+check "boundary: and every one of the $_ops is in the log" "$_ops" "$(approvals "$WORK/ops.log")"
+for word in dropbear authorized_keys /etc/ssh sshd ssh-keygen sshd_config; do
+    if grep -qF -- "$word" "$WORK/ops.log"; then
+        bad "boundary: an approved command line names $word"
+    else
+        ok "boundary: no approved command line names $word"
+    fi
+done
+_programs=$(LC_ALL=C sed -n 's/^helper: exec \([^ ]*\).*$/\1/p' "$WORK/ops.log" |
+    sort -u | tr '\n' ' ')
+check "boundary: what root runs is exactly the packaged set of programs" \
+    "/etc/init.d/goheishamon /sbin/reboot /usr/bin/gh_factory_reset.sh \
+/usr/bin/gh_recovery_ap.sh /usr/bin/gh_settings.sh /usr/bin/gh_update.sh " "$_programs"
+_args=$(LC_ALL=C sed -n 's/^helper: exec [^ ]* \([^ ]*\).*$/\1/p' "$WORK/ops.log" |
+    sort -u | tr '\n' ' ')
+case " $_args " in
+    *" /"* | *"/"* | *'..'* | *';'* | *'|'* | *'$'* | *'`'*)
+        bad "boundary: a command was handed something that is not a subcommand: $_args"
+        ;;
+    *) ok "boundary: and each one takes at most one fixed subcommand, never a path" ;;
+esac
 
 # --- the manager survives everything above ---------------------------------
 

@@ -16,7 +16,7 @@ this exact build configuration, and the bump history.
 | Zig | 0.16.0 | ziglang.org release | pinned in `factory.env` / workflows |
 | UPX (optional packing) | 4.2.4 | host tool, recorded in buildinfo | — |
 | musl libc | bundled with Zig 0.16.0 | — | — |
-| Dropbear (vendor base) | 2014.63-2 | committed vendor binary | see R04 audit below |
+| Dropbear (vendor base) | 2014.63-2 | committed vendor binary | see the Dropbear section below |
 | Linux kernel (vendor) | 3.14 | committed `OS/Kernel` artifact | `b15af9652f0518ac4c6637c8c6081a3c728620fae52ae0c0f218d8cc42a377cf` |
 
 The two Mbed TLS archives carry byte-identical library sources; the release
@@ -70,6 +70,104 @@ on the legacy kernel; see `manager/src/entropy.zig`, `zig/src/entropy.zig` and
 (3.6.x final security releases, then the TF-PSA-Crypto-based line) as separate
 work; this pin is current and supported at the time of the bump.
 
+## Dropbear 2014.63-2 advisory applicability (this binary)
+
+The image ships a vendor-built Dropbear; `OS/RootFS/usr/sbin/dropbear` is a
+committed binary (MIPS big-endian, dynamically linked against
+`/lib/ld-uClibc.so.0`, ident `SSH-2.0-dropbear_2014.63`). Everything below was
+read out of that file rather than from a release note, because the release note
+describes upstream and not this build:
+
+```sh
+strings -a OS/RootFS/usr/sbin/dropbear | grep -E "^(aes|hmac|diffie|kex|ssh-|ecdsa|chacha)"
+```
+
+| Aspect | This build |
+|---|---|
+| Ciphers | `aes128-cbc`, `aes128-ctr`, `aes256-cbc`, `aes256-ctr` |
+| MACs | `hmac-md5`, `hmac-sha1` |
+| KEX | `diffie-hellman-group1-sha1`, `diffie-hellman-group14-sha1`, `kexguess2@matt.ucc.asn.au` |
+| Host keys | RSA, DSS (`dropbearkey -t` offers `rsa`, `dss`) |
+| Public-key types in `authorized_keys` | `ssh-rsa`, `ssh-dss` only — no `ssh-ed25519`, no `ecdsa-sha2-*`, no `sk-*`, no libsodium |
+| Server flags accepted | `-b -r -R -F -E -w -s -g -B -j -k -a -p -P -W -K -I` |
+| `authorized_keys` options parsed | `command="`, `no-pty`, `no-port-forwarding`, `no-agent-forwarding`, `no-X11-forwarding` |
+
+### CVEs in range for a pre-2016.74 server
+
+- **CVE-2016-7406** — format string in the handling of client-supplied username
+  and host strings, remote code execution; fixed upstream in 2014.63's successor
+  line at 2016.74. This binary predates the fix, so it is in range. Whether the
+  vulnerable call site is reachable in *this* configuration (password logins off
+  with `-s`, no forced command, so no `-c` expansion) was not established; it is
+  treated as live. That is the reason R04 does not stop at narrowing the manager's
+  requests and instead makes the listener conditional: a device with no staged
+  owner keys has no Dropbear process for anybody to talk to.
+- **CVE-2016-7407 / CVE-2016-7408** — the same advisory batch, in `dbclient`'s
+  handling of its own `-c`/`-m` arguments: client-side, requires a user to run
+  `dbclient` with attacker-controlled arguments. The image ships `dbclient`;
+  nothing in this product invokes it, so this is recorded and not mitigated.
+- **CVE-2016-7409** — local information disclosure through `-v`, conditional on
+  the build having `DEBUG_TRACE`. This binary has no trace strings, so it does
+  not apply.
+- **CVE-2023-48795 (Terrapin)** — requires `chacha20-poly1305@openssh.com` or an
+  encrypt-then-MAC (`*-etm`, `umac-*`) algorithm to perform the
+  message-prefix truncation. This build offers neither family (the table above is
+  the complete set), so the attack does not apply to it. Recorded here so the
+  next audit does not have to re-derive it.
+- **Legacy handshake strength** — SHA-1 KEX and MACs, `diffie-hellman-group1`
+  (1024-bit), RSA-only host keys with SHA-1 signatures. This is an integrity and
+  downgrade concern on a network the operator does not fully control, mitigated
+  by the deployment rule that the device is LAN/VPN-only and never reachable from
+  the internet (R16), not by anything in this binary.
+
+### Restrictions this product imposes on it
+
+- `/etc/init.d/dropbear` refuses to start unless `/etc/dropbear/authorized_keys`
+  is a regular, non-symlink, root-owned file of mode `0600` (or stricter) inside a
+  directory nobody but its owner can write, non-empty, at most 8192 bytes and 16
+  lines, and composed entirely of lines that begin with an allowed public-key
+  algorithm. The bounds are the ones `factory/build.sh` applies to
+  `FACTORY_SSH_KEYS_FILE`; `manager/tests/test_scripts.sh` reads the line pattern
+  and both numbers out of each file and fails unless they are identical.
+- The daemon is started with `-s` and `-g` (no password logins, and no root login by
+  password) and `-j -k` (no local, no remote TCP forwarding), and never with `-a`. It
+  is also deliberately **not** started with `-w`: that flag disallows root logins
+  outright, and a root shell for the owner is the only thing this daemon exists to
+  provide. `RootLogin` therefore stays at its validator default of `1` in both
+  packaged configs, and `manager/tests/test_scripts.sh` fails the build if either of
+  them sets it off.
+- The factory image also locks the root password in `/etc/shadow` (recorded in
+  `factory/checks/040-credentials.sh`), so `-s`/`-g` are belt and braces rather than
+  the only thing standing between a passphrase and a shell.
+- The manager (uid 423) has no operation that writes, copies, reads, installs, or
+  removes anything at that path, and no endpoint that asks for one (R04).
+
+### Residual risk, accepted for v2
+
+1. **Forwarding cannot be denied by flag.** 2014.63's server has no option for
+   X11 or agent forwarding — they arrived in later releases. The only mechanism in
+   this binary is the per-key `no-X11-forwarding` / `no-agent-forwarding` /
+   `no-port-forwarding` options, and the staging path accepts only bare key lines,
+   because `factory/build.sh` rejects any line beginning with an option. So an
+   owner's key can request forwarding once it has authenticated as root. The
+   follow-up is either to let the staging path and the gate accept a *restricted*
+   option set (exactly those three, nothing else), or to replace the binary; both
+   touch `factory/build.sh`, which is outside R04. `TCPForwarding` is the one
+   posture `dropbear_instance` can enforce, and it does.
+2. **The algorithm allowlist is wider than the server's capability.** An owner who
+   stages an `ssh-ed25519` key — which is what most people have — will find it
+   cannot authenticate, and the gate will not tell them, because the gate matches
+   `build.sh`. Until the binary is replaced, an owner key for this device has to be
+   RSA. The Access page says so; `factory/build.sh` rejecting a type this build
+   cannot verify is the follow-up that would make it impossible to get wrong.
+3. **The pre-auth format-string class is still in the shipped binary.** The
+   mitigations are the conditional listener above and LAN/VPN-only reachability.
+   The fix is a current Dropbear built for `mips-linux-musl` big-endian, staged
+   from `factory/overlay` and only after it passes the qemu-mips authentication
+   smoke (`manager/tests/run_qemu_mips.sh`). That build was **not** produced in
+   the R04 branch; R04 removed the web-to-root authority chain, which is what R04
+   was scoped to, and the binary replacement is tracked as its own work item.
+
 ## Other components
 
 - **Zig 0.16.0 / musl:** pinned toolchain; reproducibility is proven by the
@@ -77,13 +175,14 @@ work; this pin is current and supported at the time of the bump.
   runtime-safety profile question is R15.
 - **UPX 4.2.4:** optional, measured; the immutable manager/fallback stay
   unpacked unless measurement justifies otherwise (R15).
-- **Dropbear 2014.63-2 (vendor binary):** ancient. Known-relevant issues
-  include the Terrapin prefix-truncation class (CVE-2023-48795, fixed upstream
-  in 2023.83) and older format-string/user-enumeration CVEs. Mitigations in
-  this design: key-only auth (no passwords), LAN/VPN-only reachability, no
-  internet exposure, and R04 removes all web→root SSH authority. A rebuilt
-  modern Dropbear for the MIPS target is the preferred fix and is tracked
-  under R04; until then the exposure restriction is the recorded mitigation.
+- **Dropbear 2014.63-2 (vendor binary):** audited above rather than
+  summarised here, because the applicable set turned out not to be the one
+  people quote: Terrapin does not apply to this build (no ChaCha20-Poly1305,
+  no encrypt-then-MAC), the 2016.74 format-string class does, and the binary
+  cannot verify the ed25519 keys an owner is most likely to stage. The R04
+  boundary work plus the conditional listener in `/etc/init.d/dropbear` are
+  the mitigations for this release; replacing the binary is tracked as its own
+  item.
 - **Linux 3.14 vendor kernel/userspace:** unpatched legacy OS vulnerabilities
   are documented, not fixable within this project (vendor kernel artifact is
   byte-pinned and proven on the board). The device must stay isolated from

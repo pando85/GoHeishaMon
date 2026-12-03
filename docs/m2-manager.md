@@ -12,6 +12,11 @@ key-only, see device status and redacted logs, manage the SSH key list, and ask
 a narrow privileged helper for five fixed operations. It also delivers the UI
 skeleton for the remaining pages, which answer `501` rather than pretending.
 
+**R04 took the key list and three of those five operations out again**
+([r04-root-side-audit.md](r04-root-side-audit.md)): the process that listens on
+the network must not be the thing that decides who may log in as root. Sections
+below that describe the removed surface say so where they describe it.
+
 What M2 deliberately does not deliver: network/MQTT configuration (M3), updates
 and bundle upload over the LAN (M4), persistence of anything beyond the one
 state file, or any non-HTTPS listener.
@@ -95,8 +100,8 @@ the status page, and only on hardware can we say what is actually free — see
 | `/etc/gh/identity/https-key.pem` | 0600 | `identity` (created once, never regenerated) |
 | `/etc/gh/identity/https-cert.pem` | 0600 | `identity` |
 | `/etc/gh/manager/state` | 0600 | enrolment, password change, lockout counters |
-| `/etc/gh/manager/authorized_keys` | 0600 | `POST /api/keys/add`, `/remove` |
-| `/etc/dropbear/authorized_keys` | 0600 | helper `install-ssh-keys` only |
+| `/etc/gh/manager/authorized_keys` | 0600 | the enrolment bundle, and nothing else since R04 |
+| `/etc/dropbear/authorized_keys` | 0600 | no manager path to it (R04): staged by the factory build, or written by a root the manager does not have |
 | `/run/goheishamon-helper.sock` | 0600 | helper |
 
 Directories are created with `mkdirPrivate` (0700) and files with 0600; both
@@ -185,16 +190,25 @@ first when replacing, so a power cut in the middle cannot leave the device with
 no credential at all), then clears the session table. It is the only thing that
 can create a password verifier.
 
+Since R04 the `ssh_key=` lines are kept as that record and nothing more: they
+describe the bundle the device was enrolled with, and no operation left on the
+manager carries them to `/etc/dropbear/authorized_keys`.
+
 ### Replacing a credential locally
 
 An enrolled device refuses a second bundle: `enroll: refused (already-enrolled)`,
 plus a line naming the way to proceed. Recovery for someone who still has an SSH
 key (or the console) is explicit:
 
-```
+```sh
 goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace
-goheishamon-manager helper-call --op install-ssh-keys
 ```
+
+R04 removed the second line that used to follow it (`helper-call --op
+install-ssh-keys`). Enrolment refreshes the bundle's key record, which is inert:
+what authorises a root login is `/etc/dropbear/authorized_keys`, and the only two
+ways onto that path are `FACTORY_SSH_KEYS_FILE` at build time and a console or
+SSH session somebody already had.
 
 `--confirm-replace` only ever exists on the command line — there is no API
 endpoint, so a browser session can never overwrite a credential it did not
@@ -258,9 +272,9 @@ HTTP/1.1 with `Connection: close`, no keep-alive, no chunked request bodies,
 | POST | `/api/logout` | session + CSRF | gated like any mutation |
 | GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail |
 | GET | `/api/cert` | session | PEM of the certificate (public only) |
-| GET/POST | `/api/keys`, `/api/keys/add`, `/api/keys/remove` | session + CSRF on writes | list, add, remove in `/etc/gh/manager/authorized_keys` |
+| GET/POST | ~~`/api/keys`, `/api/keys/add`, `/api/keys/remove`~~ | — | removed by R04; they answer `404 no-such-endpoint`, signed in or not |
 | POST | `/api/password` | session + CSRF | `current_password`, `new_password`, `confirm_password` |
-| POST | `/api/keys/apply`, `/api/ssh/start`, `/api/ssh/stop`, `/api/restart-app`, `/api/reboot` | session + CSRF | helper operations |
+| POST | `/api/restart-app`, `/api/reboot` | session + CSRF | helper operations (`/api/keys/apply`, `/api/ssh/start`, `/api/ssh/stop` removed by R04) |
 | any | `/api/network`, `/api/mqtt`, `/api/config`, `/api/update` | — | `501` with `not-implemented-in-M2:M3` / `:M4` / `not-implemented-before-M4` |
 | any | anything else | — | `404 no-such-endpoint` / `no-such-page` |
 
@@ -401,13 +415,19 @@ goheishamon-manager helper-call --socket PATH --op NAME
   be non-empty or the helper refuses to start. Unknown uid → exit 5 with
   `uid-not-allowed`, which `tests/run.sh` asserts with a deliberate foreign uid.
 * The argv for each operation is a compile-time constant table (`src/helper.zig`);
-  no request data ever reaches a program path, an argument, or a shell. Five
-  operations: `restart-app`, `reboot-module`, `install-ssh-keys`, `start-ssh`,
-  `stop-ssh`.
-* `install-ssh-keys` is one copy between two constant paths —
+  no request data ever reaches a program path, an argument, or a shell. M2 shipped
+  five operations: `restart-app`, `reboot-module`, `install-ssh-keys`, `start-ssh`,
+  `stop-ssh`. R04 deleted the last three from the `Op` enum rather than disabling
+  them behind a flag, so `helper-call` refuses them where it refuses a made-up
+  word — before it opens the socket. `tests/run.sh` asserts that identity, and
+  that every operation still reachable over a fully trusted connection runs one of
+  six packaged programs, none of which is the SSH server.
+* `install-ssh-keys` used to be one copy between two constant paths —
   `/etc/gh/manager/authorized_keys` → `/etc/dropbear/authorized_keys`. Under
-  `--dry-run` the planned command is logged (`helper: exec /bin/cp …`) and
-  nothing is executed, which is what lets the suite assert the exact argv.
+  `--dry-run` the planned command is logged (`helper: exec …`) and nothing is
+  executed, which is what lets the suite assert the exact argv. The copy was the
+  whole of M2's privilege escalation and R04 removed it: a fixed argv and a peer
+  check make a call *narrow*, they do not make the authority *separate*.
 * Framing: one newline-terminated line (`helper.framedRequest`), then
   `shutdown(SHUT_WR)`. Oversized request → `413`-equivalent refusal, unknown op
   → exit 2, denial → exit 5. No TLS, no secrets on the socket: the socket's
@@ -423,8 +443,11 @@ never recomputed), `manager_version`, `base_version` (`/etc/gh/base-version`),
 `uptime_sec`, `entropy_bits`, `mem_total_kb` / `mem_available_kb`,
 `overlay_free_bytes` / `overlay_total_bytes` (`statfs` on the overlay mount),
 `flash_total_bytes`, `daemon_running` / `daemon_pid` (a bounded `/proc/*/comm`
-scan for `taw2mqtt`), `sshd_running` / `sshd_listening`, `ssh_key_count`,
-`ssh_key_file_present`, `log` (tail) and `log_lines_dropped`.
+scan for `taw2mqtt`), `sshd_running` / `sshd_listening`, `log` (tail) and
+`log_lines_dropped`. `ssh_key_count` and `ssh_key_file_present` were removed by
+R04: the manager no longer reads the SSH server's key file, and `sshd_running`
+stays because observing whether the owner's own SSH is up is not authority over
+it.
 
 Missing data is reported as `unknown` / `unavailable` rather than as zero — the
 difference between "no daemon running" and "we could not look" is the whole
@@ -458,7 +481,9 @@ was reading the compile-time default `/etc/gh/manager/authorized_keys` for
 any other state directory the field described a different file from the count
 next to it. `apiStatus` now derives the path from the runtime configuration
 (`rt.keysPath`), and the re-run trace shows zero opens of the default path and
-two of the configured one.
+two of the configured one. R04 then removed both fields and the read with them,
+which retires the inconsistency by removing the thing it was inconsistent about:
+the status page now observes the daemon and nothing about the keys.
 
 ## 10. Test evidence
 
@@ -536,11 +561,13 @@ checked on a development host:
    responder runs on the LAN; nothing here verifies that. Certificate trust
    always requires the owner to import the exported pin — the UI says so instead
    of implying a CA.
-4. **dropbear key-only enablement.** The helper can install the key file and
-   start/stop the service; whether the device's dropbear actually honours
-   `PasswordAuthentication off` and reads `/etc/dropbear/authorized_keys` is a
-   configuration the manager does not own (M1/init scripts) and has not been
-   tested on hardware.
+4. **dropbear key-only enablement.** R04 removed the helper's ability to install
+   the key file or start and stop the service; `/etc/init.d/dropbear` now starts a
+   daemon only when a root-owned, bounded, public-key-only
+   `/etc/dropbear/authorized_keys` is already in place, and the packaged config
+   states the password and forwarding posture. What remains untested on hardware
+   is that the vendor binary honours those options — see the Dropbear section of
+   [dependency-audit.md](dependency-audit.md).
 5. **procd / privilege model.** The intended supervisor, uid allowlist value,
    socket path, and restart semantics are all defaults that must be set by the
    init script; `--allow-uid` refusing to start empty is the only guarantee.
@@ -569,6 +596,9 @@ checked on a development host:
   factory-reset work in M3. What it does support is a local, explicitly confirmed
   replacement of the credential and key list (§4), which is the case an owner
   with an SSH key actually needs.
-* Re-enrolment changes only `/etc/gh/manager/authorized_keys`. Making dropbear
-  use it is the helper's `install-ssh-keys` operation, and enabling key-only SSH
-  (password authentication off) belongs to the base image, not the manager (§12.4).
+* Re-enrolment changes only `/etc/gh/manager/authorized_keys`, and since R04 that
+  file changes nothing else: it is the bundle's record, not an input to root
+  access. Who may log in as root is decided by `/etc/dropbear/authorized_keys`,
+  which the manager cannot write and `/etc/init.d/dropbear` requires before it
+  will start a daemon at all. Key-only SSH is base-image configuration, not the
+  manager's (§12.4).
