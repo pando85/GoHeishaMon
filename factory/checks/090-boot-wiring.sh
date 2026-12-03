@@ -21,9 +21,11 @@
 #   5. The init script's root-side preflight refuses a pre-existing leaf it did not
 #      create, and issues no chown; the instances it registers are the helper as
 #      root:ghmsock and serve as ghmmanager through the wrapper.
-#   6. apply_bundle in the staged USB script refuses while the privilege gate is
-#      closed, and refuses before the mount is remounted writable and before the
-#      physical witness is written.
+#   6. apply_bundle in the staged USB script imports through the privilege drop, in the
+#      order export-dir -> witness -> manager, and refuses before any of them when the
+#      stick is not writable, when the drop is missing, when the kill switch is set, or
+#      when the manager is not installed; check_bundle enforces the v3 bundle rules; and
+#      the script contains no chown, no bare manager invocation and no code from the stick.
 #   7. The `ls -ldn` field layout the ownership checks parse is the same one the
 #      image's BusyBox produces, so the check is not relying on a GNU-only format.
 #
@@ -333,40 +335,223 @@ _host=$(ls -ldn "$_probe" | tail -1)
 [ "$(printf '%s' "$_host" | awk '{print $1}')" = "$(printf '%s' "$_device" | awk '{print $1}')" ] || {
 	echo "host ls and the image ls disagree on the mode string"; exit 1; }
 
-# --- 8: the USB privilege gate, executed ---------------------------------------
-# apply_bundle is called from the staged file with its side-effecting helpers traced.
-# The refusal must land before the remount, before the witness, before the manager.
+# --- 8: the USB import path, executed ----------------------------------------
+#
+# R02 replaced a build-time refusal with a privilege precondition, so this is no longer a test
+# that something refuses: it is a test that the import runs as the service account and that
+# everything still refuses *before* the side effects that make a recovery unsafe. apply_bundle is
+# called from the staged file with its side-effecting helpers traced, so the trace says what
+# would have touched the device, in the order it would have happened.
+#
+# The shape of the invocation is asserted as a fixed string rather than as a set of greps, for
+# the same reason 6e does it for the procd instances: `-c` with any argument, or `-S` missing,
+# or the manager binary reached without the drop, all look correct to a permissive pattern and
+# are exactly the ways this becomes a root write into /etc/gh/manager again.
 (
 _trace=$WB/trace/usb
 : >"$_trace"
 . "$QSCRATCH/rootfs/usr/bin/usb_recovery.sh"
-[ -n "$USB_ENROLL_PRIVILEGE_GATE" ] || exit 41
-# Point MANAGER_BIN at a binary that exists. Without this, apply_bundle would refuse
-# at its own "the manager is not installed" branch and the test would pass without
-# ever exercising the privilege gate.
-# Read by the sourced apply_bundle function.
+# Read by the sourced apply_bundle function. Both are existence-and-executable tests, so the
+# stand-ins have to look like installed programs; neither is ever run here, because run_manager is
+# stubbed and the trace is what the assertions read.
 # shellcheck disable=SC2034
 MANAGER_BIN=$WB/bin/goheishamon-manager
+# shellcheck disable=SC2034
+SSD_BIN=$WB/bin/start-stop-daemon
+printf '#!/bin/sh\nexit 0\n' >"$MANAGER_BIN"
+printf '#!/bin/sh\nexit 0\n' >"$SSD_BIN"
+chmod +x "$MANAGER_BIN" "$SSD_BIN"
 log_msg() { printf 'log:%s\n' "$*" >>"$_trace"; }
 prepare_export_dir() { printf 'export-dir\n' >>"$_trace"; return 0; }
 write_usb_witness() { printf 'witness\n' >>"$_trace"; return 0; }
 run_manager() { printf 'manager:%s\n' "$*" >>"$_trace"; return 0; }
+
+# 8a. the re-enrolment path: export, witness, then the import as the service account.
 _intent=re-enrol
-apply_bundle "$WB/bundle.txt" && exit 42
-grep -q 'REJECT' "$_trace" || exit 43
-# The refusal has to be the gate's, not some earlier check's.
-grep -q 'disabled in this build' "$_trace" || exit 49
-grep -q '^export-dir$' "$_trace" && exit 44
-grep -q '^witness$' "$_trace" && exit 45
-grep -q '^manager:' "$_trace" && exit 46
-# and the same for a plain enrol bundle: nothing about the gate is re-enrol specific.
+apply_bundle "$WB/bundle.txt" || exit 41
+grep -qF "manager:$SSD_BIN -S -c $MGR_USER:$MGR_GROUP -x $MANAGER_BIN -- import-bundle --bundle $WB/bundle.txt --witness $WITNESS_FILE --export $USB_MOUNT" "$_trace" || exit 42
+# The witness must precede the manager: the import reads the file this writes, so a run that
+# recorded presence after the fact would be a run whose physical gate was decided by its result.
+_w_export=$(grep -n '^export-dir$' "$_trace" | cut -d: -f1)
+_w_witness=$(grep -n '^witness$' "$_trace" | cut -d: -f1)
+_w_manager=$(grep -n '^manager:' "$_trace" | cut -d: -f1)
+[ -n "$_w_export" ] && [ -n "$_w_witness" ] && [ -n "$_w_manager" ] || exit 43
+[ "$_w_export" -lt "$_w_witness" ] || exit 44
+[ "$_w_witness" -lt "$_w_manager" ] || exit 45
+grep -q 'about to be destroyed' "$_trace" || exit 46
+
+# 8b. a read-only stick is a refusal with no side effects past the mount check: no witness for
+#     the boot, no manager, and therefore no destroyed credential.
+: >"$_trace"
+prepare_export_dir() { printf 'export-attempt\n' >>"$_trace"; return 1; }
+_intent=re-enrol
+apply_bundle "$WB/bundle.txt" && exit 47
+grep -q '^export-attempt$' "$_trace" || exit 48
+grep -q '^witness$' "$_trace" && exit 49
+grep -q '^manager:' "$_trace" && exit 50
+grep -q 'could not be handed over' "$_trace" || exit 51
+
+# 8c. no privilege drop means no import. This is the case the old gate covered by construction,
+#     and it has to stay covered by an argument rather than by a default.
+: >"$_trace"
+SSD_BIN=$WB/bin/no-start-stop-daemon
+prepare_export_dir() { printf 'export-dir\n' >>"$_trace"; return 0; }
+_intent=re-enrol
+apply_bundle "$WB/bundle.txt" && exit 52
+grep -q '^witness$' "$_trace" && exit 53
+grep -q '^manager:' "$_trace" && exit 54
+grep -q 'cannot run as the manager account' "$_trace" || exit 55
+
+# 8d. the kill switch still switches: with USB_ENROLL_PRIVILEGE_GATE set, the run refuses before
+#     it remounts, before it witnesses, and before it invokes anything.
+: >"$_trace"
+SSD_BIN=$WB/bin/start-stop-daemon
+USB_ENROLL_PRIVILEGE_GATE=yes
+_intent=re-enrol
+apply_bundle "$WB/bundle.txt" && exit 56
+grep -q '^export-dir$' "$_trace" && exit 57
+grep -q '^witness$' "$_trace" && exit 58
+grep -q '^manager:' "$_trace" && exit 59
+grep -q 'disabled in this build' "$_trace" || exit 60
+USB_ENROLL_PRIVILEGE_GATE=
+
+# 8e. and no manager binary, no import — with the same nothing-happened guarantee.
+: >"$_trace"
+MANAGER_BIN=$WB/bin/no-manager
+_intent=enrol
+apply_bundle "$WB/bundle.txt" && exit 61
+grep -q '^witness$|^manager:' "$_trace" && exit 62
+MANAGER_BIN=$WB/bin/goheishamon-manager
+
+# 8f. a plain enrol needs no handout, so it must not remount the stick writable: an import that
+#     turns a read-only recovery medium into a writable one for no reason is a side effect the
+#     operator never asked for.
 : >"$_trace"
 _intent=enrol
-apply_bundle "$WB/bundle.txt" && exit 47
-grep -q 'disabled in this build' "$_trace" || exit 48
-grep -q '^export-dir$|^witness$|^manager:' "$_trace" && exit 50
+apply_bundle "$WB/bundle.txt" || exit 63
+grep -q '^export-dir$' "$_trace" && exit 64
+grep -q '^witness$' "$_trace" || exit 65
+grep -qF -- "-- import-bundle --bundle $WB/bundle.txt --witness $WITNESS_FILE --export $USB_MOUNT" "$_trace" || exit 66
+
+# 8g. the repair intent (R08): the medium stays read-only, the witness is recorded, and the log
+#     says what the operation preserves. Which fields a repair bundle may not carry is enforced
+#     below in check_bundle and again inside the manager.
+: >"$_trace"
+_intent=repair-network
+apply_bundle "$WB/bundle.txt" || exit 67
+grep -q '^export-dir$' "$_trace" && exit 68
+grep -q '^manager:' "$_trace" || exit 69
+grep -q 'access path only' "$_trace" || exit 70
 exit 0
-) || { echo "the USB gate does not refuse before every side effect (rc $?)"; exit 1; }
+) || { echo "the USB import path does not run as the service account (rc $?)"; exit 1; }
+
+# --- 8: the bundle pre-check, v3 (R08) ---------------------------------------
+#
+# Nothing that fails here reaches the manager, so these refusals are the ones an operator sees
+# named on the console at the device. Each case is one key away from the accepted bundle next to
+# it: the point is that the rule is about that key and not about the fixture.
+(
+_trace=$WB/trace/bundle
+: >"$_trace"
+. "$QSCRATCH/rootfs/usr/bin/usb_recovery.sh"
+log_msg() { printf 'log:%s\n' "$*" >>"$_trace"; }
+IDENTITY_DIR=$WB/identity
+mkdir -p "$IDENTITY_DIR"
+printf 'aabbccddeeff00112233445566778899\n' >"$IDENTITY_DIR/device-id"
+_good="$WB/good-bundle.txt"
+
+_bundle_ok() {
+    printf 'ghm-bundle v=3\ndevice=aabbccddeeff00112233445566778899\n%s\n' "$1" >"$_bundle_ok_path"
+    check_bundle "$_bundle_ok_path"
+}
+_bundle_ok_path=$WB/case-bundle.txt
+
+# enrol with static provisioning is accepted: `ip=` is a v3 key and must not be an unknown one.
+_bundle_ok 'intent=enrol
+admin_password=CorrectHorseBatteryStaple1
+ssh_key=ssh-rsa AAAAB3NzaC1yc2E fixture@host
+network_ssid=LabNet
+network_psk=Passw0rd-for-the-lab-network
+ip=192.0.2.10
+netmask=255.255.255.0
+gateway=192.0.2.1
+dns=192.0.2.53' || exit 71
+# a repair, accepted: no credential, changes the access path, names this device.
+_bundle_ok 'intent=repair-network
+network_ssid=OtherNet
+network_psk=Passw0rd-for-the-other-network' || exit 72
+_bundle_ok 'intent=repair-network
+ip=192.0.2.44
+netmask=255.255.255.0' || exit 73
+# a repair that also carries a credential is not a repair.
+_bundle_ok 'intent=repair-network
+admin_password=CorrectHorseBatteryStaple1
+network_ssid=OtherNet
+network_psk=Passw0rd-for-the-other-network' && exit 74
+grep -q 'must not carry a credential' "$_trace" || exit 75
+_bundle_ok 'intent=repair-network
+ssh_key=ssh-rsa AAAAB3NzaC1yc2E fixture@host
+network_ssid=OtherNet
+network_psk=Passw0rd-for-the-other-network' && exit 76
+# a repair that changes nothing is a no-op pretending to be a recovery.
+: >"$_trace"
+_bundle_ok 'intent=repair-network
+hostname=ghm-lab' && exit 77
+grep -q 'changes nothing' "$_trace" || exit 78
+# repair needs v3: an older file cannot mean it, because the intent did not exist then.
+printf 'ghm-bundle v=2\nintent=repair-network\nnetwork_ssid=OtherNet\nnetwork_psk=Passw0rd-for-the-other-network\ndevice=aabbccddeeff00112233445566778899\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 79
+grep -q 'needs schema v3' "$_trace" || exit 80
+# a repair for no particular device is a stick in a random slot.
+printf 'ghm-bundle v=3\nintent=repair-network\nnetwork_ssid=OtherNet\nnetwork_psk=Passw0rd-for-the-other-network\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 81
+grep -q 'must name the device' "$_trace" || exit 82
+# and a repair written for another device never reaches the manager either.
+printf 'ghm-bundle v=3\nintent=repair-network\ndevice=ffffffffffffffffffffffffffffffff\nnetwork_ssid=OtherNet\nnetwork_psk=Passw0rd-for-the-other-network\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 83
+grep -q 'written for another device' "$_trace" || exit 84
+# an unknown key is still a hard refusal: the pre-check and bundle.zig have to agree about the
+# field list, and `dhcp=` is what a hand-edited bundle picks up.
+printf 'ghm-bundle v=3\nintent=enrol\nadmin_password=CorrectHorseBatteryStaple1\ndhcp=yes\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 85
+grep -q 'keys this device does not know' "$_trace" || exit 86
+# re-enrol keeps requiring its confirmation, on v3 as on v2.
+printf 'ghm-bundle v=3\nintent=re-enrol\nconfirm_wipe=no\ndevice=aabbccddeeff00112233445566778899\nadmin_password=CorrectHorseBatteryStaple1\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 87
+printf 'ghm-bundle v=1\nintent=re-enrol\nconfirm_wipe=yes\ndevice=aabbccddeeff00112233445566778899\nadmin_password=CorrectHorseBatteryStaple1\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 88
+grep -q 're-enrol needs schema v2 or v3' "$_trace" || exit 89
+# an invented intent is refused by name, not accepted as a default.
+printf 'ghm-bundle v=3\nintent=takeover\nadmin_password=CorrectHorseBatteryStaple1\n' >"$_bundle_ok_path"
+check_bundle "$_bundle_ok_path" && exit 90
+grep -q 'intent must be enrol, re-enrol or repair-network' "$_trace" || exit 91
+exit 0
+) || { echo "the bundle pre-check does not enforce the v3 rules (rc $?)"; exit 1; }
+
+# --- 8: what the USB script must never do ------------------------------------
+#
+# R02's negative half. The state tree belongs to the service account and the only correct way to
+# write it from a root shell is to stop being root first, so the file must not contain a
+# privilege-repair primitive at all: an assertion about absence, made against the active text
+# because the comments in this file explain what was removed and why.
+(
+_usb=$QSCRATCH/rootfs/usr/bin/usb_recovery.sh
+active_text() { sed 's/#.*$//' "$1"; }
+active_text "$_usb" | grep -Eq '(^|[/[:space:]])chown([[:space:]]|$)' && {
+	echo "usb_recovery.sh contains a chown; the state tree is the manager's to own"; exit 1; }
+active_text "$_usb" | grep -Eq '(^|[/[:space:]])(setpriv|runuser|nsenter)([[:space:]]|$)' && {
+	echo "usb_recovery.sh drops privilege with a tool the image does not ship"; exit 1; }
+# The manager is only ever started through the drop. A bare `run_manager "$MANAGER_BIN"` is a
+# root import: it succeeds, and the running service cannot read the result.
+active_text "$_usb" | grep -E 'run_manager "\$MANAGER_BIN"' && {
+	echo "usb_recovery.sh invokes the manager without the privilege drop"; exit 1; }
+# Nothing from the stick is executed, sourced or eval'd.
+active_text "$_usb" | grep -Eq '(^|[/[:space:]])(source|\.)[[:space:]]+"\$?(USB_MOUNT|_b|BUNDLE_FILE)' && {
+	echo "usb_recovery.sh reads code from the stick"; exit 1; }
+active_text "$_usb" | grep -Eq '(^|[[:space:]])eval([[:space:]]|$)' && {
+	echo "usb_recovery.sh evaluates constructed commands"; exit 1; }
+exit 0
+) || { echo "the USB path contains a primitive R02 forbids (rc $?)"; exit 1; }
 
 # --- 9: rc.d ordering, from the built image ------------------------------------
 boot_order() {

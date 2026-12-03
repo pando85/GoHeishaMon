@@ -165,14 +165,83 @@ else
 	fails=$((fails + 1))
 fi
 
-# --- the USB privilege gate ---------------------------------------------------
-case_run "usb: gate constant emptied" \
-	"does not refuse" usr/bin/usb_recovery.sh \
-	'USB_ENROLL_PRIVILEGE_GATE=${USB_ENROLL_PRIVILEGE_GATE:-yes}' 'USB_ENROLL_PRIVILEGE_GATE='
+# --- the USB import path (R02, R08) -------------------------------------------
+#
+# The gate these cases used to break is gone: what has to stay true is *how the import runs*, so
+# every mutation here is a way the script could go back to writing the manager's tree as root, or
+# to trusting a bundle it should not. Each one has to be caught by the executed section 8, not by
+# a comment saying not to do it.
 
-case_run "usb: gate bypassed inside apply_bundle" \
-	"does not refuse" usr/bin/usb_recovery.sh \
+# The privilege drop itself, in its three plausible half-measures.
+case_run "usb: import runs without the uid drop" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'-S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN"' '-S -x "$MANAGER_BIN"'
+
+case_run "usb: import forks instead of exec-ing" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'"$SSD_BIN" -S -c' '"$SSD_BIN" -x'
+
+case_run "usb: import drops to root" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'-c "$MGR_USER:$MGR_GROUP"' '-c root:root'
+
+case_run "usb: import bypasses start-stop-daemon" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN" -- \' \
+	'run_manager "$MANAGER_BIN" import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"; return $?'
+
+# Without the drop present, an import here is a root import. Refusing is the whole point.
+case_run "usb: missing privilege drop tolerated" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'if [ ! -x "$SSD_BIN" ]; then' 'if false; then'
+
+case_run "usb: read-only stick tolerated for re-enrol" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'if [ "$_intent" = "re-enrol" ] && ! prepare_export_dir; then' 'if false; then'
+
+case_run "usb: enrol remounts the stick writable" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'if [ "$_intent" = "re-enrol" ] && ! prepare_export_dir; then' \
+	'if ! prepare_export_dir; then'
+
+# The kill switch has to keep being a switch.
+case_run "usb: kill switch neutered" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
 	'if [ -n "$USB_ENROLL_PRIVILEGE_GATE" ]; then' 'if false; then'
+
+case_run "usb: manager presence unchecked" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	'if [ ! -x "$MANAGER_BIN" ]; then' 'if false; then'
+
+# The bundle pre-check (R08): each mutation turns one refused bundle into an accepted one.
+case_run "usb: repair bundle may carry a credential" \
+	"does not enforce the v3 rules" usr/bin/usb_recovery.sh \
+	'if [ "$_credential" -eq 1 ]; then' 'if false; then'
+
+case_run "usb: repair bundle may change nothing" \
+	"does not enforce the v3 rules" usr/bin/usb_recovery.sh \
+	'if [ "$_network" -eq 0 ]; then' 'if false; then'
+
+case_run "usb: unknown bundle keys tolerated" \
+	"does not enforce the v3 rules" usr/bin/usb_recovery.sh \
+	'*) _unknown="$_unknown $_key" ;;' '*) _unknown="" ;;'
+
+case_run "usb: v1 bundle may re-enrol" \
+	"does not enforce the v3 rules" usr/bin/usb_recovery.sh \
+	'            2 | 3) ;;' '            1 | 2 | 3) ;;'
+
+case_run "usb: repair needs no device binding" \
+	"does not enforce the v3 rules" usr/bin/usb_recovery.sh \
+	'if [ "$_intent" = "re-enrol" ] || [ "$_intent" = "repair-network" ]; then' \
+	'if [ "$_intent" = "re-enrol" ]; then'
+
+# The negative half of R02, made concrete: a chown is the primitive the finding is about, and it
+# is caught as text even though no executed case in 090 can run it.
+case_run "usb: recursive chown of the state tree reintroduced" \
+	"contains a chown" usr/bin/usb_recovery.sh \
+	'    if [ ! -x "$MANAGER_BIN" ]; then' \
+	'    chown -R "$MGR_USER:$MGR_GROUP" /etc/gh/manager
+    if [ ! -x "$MANAGER_BIN" ]; then'
 
 # --- the privilege drops the init script registers ----------------------------
 case_run "init: serve instance runs as root" \
