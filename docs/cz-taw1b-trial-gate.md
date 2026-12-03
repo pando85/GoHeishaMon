@@ -74,6 +74,7 @@ a spare board.
 | `factory/overlay/etc/init.d/ghm-trial-gate` | procd init script (START=1). |
 | `OS/RootFS/usr/bin/gh_factory_reset.sh` | Carries the three trial files across an owner reset. |
 | `scripts/build-preseed-overlay.sh` | Host tool to build the jffs2 preseed overlay. |
+| `scripts/extract-trial-revert-env.sh` | Derive `trial-revert-env` from the Phase A `fw_printenv` capture. |
 | `scripts/preseed-device-table.example` | Device table for mkfs.jffs2 ownership/mode. |
 | `scripts/test-preseed-overlay.sh` | Synthetic tests for the preseed builder. |
 | `factory/checks/095-trial-gate.sh` | Factory qualification check. |
@@ -89,6 +90,13 @@ trial-gate state files.
 ### Usage
 
 ```sh
+# 1. Derive the revert env from the Phase A capture (tier0_inventory.sh's
+#    fw_printenv.txt). Refuses anything the gate itself would refuse.
+scripts/extract-trial-revert-env.sh /path/to/dump/fw_printenv.txt \
+  /path/to/staging/etc/gh/trial-revert-env
+
+# 2. Build the overlay (staging also holds trial-state = "trial", the uci
+#    configs, collector TOML, TLS material and owner keys).
 scripts/build-preseed-overlay.sh \
   --staging /path/to/staging \
   --rootfs /path/to/rootfs-squashfs.bin \
@@ -237,6 +245,8 @@ naming that property.
 ## Not wired yet
 
 `factory/build.sh` stages the two scripts, the init script, and the S01 link, and
-`qualify.sh` picks up `factory/checks/095-trial-gate.sh` by glob. What is left to
-the operator is the Phase A capture that writes `trial-revert-env` from the live
-1.2.0 device, and the hardware rehearsal above.
+`qualify.sh` picks up `factory/checks/095-trial-gate.sh` by glob. The host-side
+capture path is committed (`tier0_inventory.sh` → `extract-trial-revert-env.sh` →
+`build-preseed-overlay.sh --validate-env`). What is left to the operator is
+running that capture against the live 1.2.0 device, and the hardware rehearsal
+above.
