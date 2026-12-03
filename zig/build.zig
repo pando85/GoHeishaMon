@@ -121,6 +121,7 @@ pub fn build(b: *std.Build) void {
         daemon_module.addImport("secure", secure_module);
 
         const main_module = b.createModule(.{
+            .strip = optimize != .Debug,
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,

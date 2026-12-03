@@ -125,6 +125,7 @@ fn buildExe(
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
+            .strip = optimize != .Debug,
             .root_source_file = b.path(root),
             .target = target,
             .optimize = optimize,
