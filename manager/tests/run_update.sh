@@ -143,6 +143,13 @@ cleanup() {
         p=$(sed -n '1p' "$f")
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null
     done
+    # The fixture's transaction is deliberately not one of the suite's tracked processes: a manager
+    # that dies must not take the transaction with it. That means it also outlives the helper that
+    # started it, so this is where it is stopped, and a run that ends mid-decision must not leave one
+    # writing into a directory about to be deleted.
+    if [ -f "$WORK/trial-runner.pid" ]; then
+        kill -9 "$(sed -n '1p' "$WORK/trial-runner.pid")" 2>/dev/null
+    fi
     wait 2>/dev/null
     if [ "${KEEP:-}" = 1 ]; then
         printf 'work directory kept: %s\n' "$WORK"
@@ -395,9 +402,10 @@ printf '%s\n' "$DEV" >"$ID/device-id"
 # 1. the device: enrolled, with an application to replace
 # ---------------------------------------------------------------------------
 
-# The "application" is any executable the manager can restart. A process whose comm is the
-# collector's name is what the progress sampler watches, and one that burns CPU is what "making
-# progress" means, so the fake daemon is a renamed busy loop rather than a sleep.
+# The "application" is any executable the manager can restart. What the host fixture judges is that a
+# collector is running and stays the same process (manager/tests/host_update_fixture.sh); the real
+# sampler's identity and advancing-progress checks are qualified by run_update_progress.sh. A renamed
+# busy loop is used so the stand-in is unmistakably alive rather than merely present.
 BUSY=$(command -v yes || command -v dd)
 [ -n "$BUSY" ] || die "no busy-loop helper (yes/dd) to stand in for the collector"
 cp "$BUSY" "$WORK/bin/goheishamon"
@@ -420,9 +428,10 @@ check "enroll: the device is commissioned" 0 $?
 check "fixtures: the private key is not readable by the group" "600" "$(mode_of "$REL/anchor-key.pem")"
 has "fixtures: the anchor is an ssh ed25519 line" "$REL/anchor.pub" "ssh-ed25519 "
 
-# The privileged half: the packaged script's own code, with this test's paths.
-# R03: the transaction is simulated by a host fixture. The packaged do_trial always
-# reports dispatch-failed (no manager binary in test). Restore uses the real packaged code.
+# The privileged half: the packaged script's own code, with this test's paths. The script's
+# locking, argument validation, report format and root gate are the packaged ones; only the three
+# verbs are the host fixture, because the device's transaction is the manager binary itself and
+# this suite runs a build of it that has no business writing to a real overlay.
 cp "$SCRIPTS/gh_update.sh" "$WORK/gh_update_source.sh"
 {
 echo '#!/bin/sh'
@@ -490,6 +499,13 @@ start_serve() { # start_serve TAG PORT EXTRA...
     # instance here shares the same state directory. Two of them writing it would make
     # each durability result below meaningless, because it would not be clear which one
     # answered. Ports differ (SPORT, PORT) but the state does not.
+    #
+    # The authoritative committed record travels with the state directory: `--update-counter-path` is
+    # what an instance adopts at boot and refuses a release against, so a section that serves a
+    # different state directory is describing a different device and has to move it too. The trial
+    # mirror cannot travel: one helper process serves every instance and its fixture writes one path,
+    # so a section that changes device has to clear that file instead of carrying the previous
+    # transaction's answer over.
     if [ -n "$SERVE_TAG" ]; then
         free_port "$SERVE_TAG" "$ss_port" || return 1
     fi
@@ -829,8 +845,10 @@ check "upload: the machine is pending" "pending" "$(jf "$WORK/m-fin" update_phas
 check "upload: the digest matches the manifest's promise" "$ARTIFACT_SHA" "$(jf "$WORK/m-fin" staged_digest)"
 check "upload: and the version is the one the manifest named" "9.9.1" "$(jf "$WORK/m-fin" pending_version)"
 
-# Approve is the only step that changes what runs. It is synchronous: the helper runs the
-# transaction, the report is read, the live file is the candidate, and the manager enters trial.
+# Approve is the only step that changes what runs. The dispatch is synchronous and the decision is
+# not: the helper records the transaction, the live file becomes the candidate, the report
+# acknowledges the request, and the manager enters trial. Whether it ends in a commit is published
+# afterwards, by the transaction.
 start_app
 ok "daemon: the fake collector is running with the right comm"
 
@@ -988,9 +1006,10 @@ check "fetch: 0 cookies reached the release host" 0 "$(grep -c ' cookie=[^-]' "$
 grep -q ' host=github.com ' "$WORK/access.log" && ok "fetch: the Host names the release host" || bad "fetch: no Host"
 grep -q ' ua=goheishamon-manager/' "$WORK/access.log" && ok "fetch: and the client identifies itself" || bad "fetch: no user agent"
 
-# Approving a downloaded release is the same activation path already proven above, so this
-# asserts only that it works from `github` rather than from `upload`. Probation needs a collector
-# that is actually running and making progress, so the fake daemon is started again here.
+# Approving a downloaded release is the same transaction path already proven above, so this asserts
+# only that it works from `github` rather than from `upload`. The transaction judges the candidate it
+# installed, so a collector has to be running for the trial to end in a commit; the fake daemon is
+# started again here for exactly that.
 start_app
 p "$WORK/f-approve" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "fetch: the downloaded release activates" 200 "$(status_of "$WORK/f-approve")"
@@ -1478,10 +1497,11 @@ check "and it still knows the release it committed" "$(rel_of next version)" \
     "$(jf "$WORK/c2-boot" known_good_version)"
 free_port c2b "$PORT" || die "crash2: c2b would not exit"
 
-# The wrappers for the two transaction crashes: the fixture transaction (the
-# packaged do_trial always refuses), run by the real helper, with the
-# manager killed either before or after the transaction runs. This is how
-# the suite reaches a state no orderly request can produce.
+# The wrappers for the two transaction crashes: the fixture transaction, run by the real helper,
+# with the manager killed either before the dispatch is recorded or just after it is acknowledged
+# while the transaction is still deciding. This is how the suite reaches a state no orderly request
+# can produce: on a device the manager can be rebooted or updated out from under a transaction, and
+# neither crash may change what root's records say.
 kill_wrapper() { # kill_wrapper NAME WHEN: WHEN is before or after the real transaction
     name=$1
     when=$2
@@ -1537,14 +1557,25 @@ use_helper() { # use_helper NAME SCRIPT: restart the privileged helper with a di
     [ -S "$SOCK" ] || die "use_helper: no socket after switching to $2"
 }
 
-# 7c. Killed at the moment of dispatch, before the transaction runs. The record says `trial` and the
-# live file says otherwise. The only honest answer is a failed attempt with the old release intact.
+# 7c. Killed at the moment of dispatch: the manager wrote a record promising a transaction, and the
+# request died before root ever saw it. The live file is unchanged and root holds no journal. The only
+# honest answer is an attempt that failed with the old release still intact and no candidate left
+# behind.
 kill_wrapper killbefore before >/dev/null
 use_helper killbefore "$WORK/gh_update_killbefore.sh"
 # 7b committed `next`, so a device at 9.9.3 cannot take 9.9.3 again: the host would be
 # answered `replay-rejected` and there would be no candidate to crash on. `last` is the
 # release this section installs.
 use_release last
+# Root's published evidence belongs to the transaction that wrote it. What 7b left behind describes
+# 7b, and this section is about a device root was never asked to change, so both files go: without
+# this, the crash below would be reconciled against someone else's commit and would prove nothing.
+rm -f "$WORK/trial-journal" "$WORK/trial-mirror" "$ST/update-txn.committed" "$WORK/trial-runner.pid"
+if [ -e "$WORK/trial-mirror" ] || [ -e "$ST/update-txn.committed" ]; then
+    bad "crash3: root still holds evidence from an earlier transaction"
+else
+    ok "crash3: root starts with no journal and no committed counter"
+fi
 start_serve c3 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash3: no instance"
 relogin c3
@@ -1564,23 +1595,27 @@ wait_ready "$PORT" || die "crash3: the manager did not come back"
 relogin c3
 p "$WORK/c3-after" --path /api/update --header "$SESS" >/dev/null
 check "crash3: the console answers after the crash" 200 "$(status_of "$WORK/c3-after")"
-check "crash3: an activation that never happened is not a success" "aborted" "$(jf "$WORK/c3-after" reconcile)"
+check "crash3: a dispatch that never reached root is not a success" "aborted" "$(jf "$WORK/c3-after" reconcile)"
 check "crash3: the attempt is closed, not waiting" "failed" "$(jf "$WORK/c3-after" update_phase)"
 check "crash3: it does not claim a committed update" 0 "$(grep -c '"update_phase":"committed"' "$WORK/c3-after")"
 check "crash3: the application that runs is still the previous one" "$(rel_of next version)" "$(jf "$WORK/c3-after" known_good_version)"
 [ -e "$STAGE/stage-app" ] && bad "crash3: partial bytes left behind" || ok "crash3: no candidate left in staging"
 free_port c3 "$PORT" || die "crash3: c3 would not exit"
 
-# 7d. Killed just after the switch. Here the device really is running the candidate and the record
-# was never updated. Boot has to work that out from the filesystem, reopen the observation window,
-# and finish the job rather than leaving the machine half-updated forever.
+# 7d. Killed just after the dispatch was acknowledged. The transaction is root's and outlived the
+# manager: the candidate is installed, the application was restarted, and root's journal says
+# `running` with the decision still to come. Boot has to reopen that window rather than judge the
+# candidate a second time, and the transaction has to finish the job it was already doing.
 kill_wrapper killafter after >/dev/null
 use_helper killafter "$WORK/gh_update_killafter.sh"
 start_serve c4 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash4: no instance"
 relogin c4
-# The wrapper named below is what the helper runs, so the kill lands inside the
-# activation step rather than around it.
+# The wrapper named below is what the helper runs, so the kill lands between the acknowledgement and
+# the answer rather than around the whole transaction. A collector has to be running for this: root
+# is the one that judges the candidate, and this section needs a transaction that ends in a commit.
+start_app
+: >"$WORK/trial-hold"
 c4_state=$(fetch_to_pending c4)
 check "crash4: a candidate stands ready" "pending" "$c4_state"
 pid=$(pid_of c4)
@@ -1593,14 +1628,18 @@ else
     bad "crash4: the manager survived (pid $pid), so the switch was not followed by a crash"
 fi
 check "crash4: the live file really is the candidate" "$(rel_of last sha256)" "$(sha_of "$WORK/app-live")"
+check "crash4: root's journal says the transaction is still running" "running" \
+    "$(sed -n 's/^state=//p' "$WORK/trial-journal" | head -1)"
 use_helper back "$WORK/gh_update_host.sh"
-start_app
 start_serve c4 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash4: the manager did not come back"
 relogin c4
 p "$WORK/c4-after" --path /api/update --header "$SESS" >/dev/null
 check "crash4: boot finds the candidate running and reopens the window" "continuing" "$(jf "$WORK/c4-after" reconcile)"
 check "crash4: and the machine is watching, not guessing" "trial" "$(jf "$WORK/c4-after" update_phase)"
+# Released: the transaction that survived the crash now makes its own decision, and the manager
+# closes its record from the evidence it publishes.
+rm -f "$WORK/trial-hold"
 if wait_phase committed c4 120; then
     p "$WORK/c4-fin" --path /api/update --header "$SESS" >/dev/null
     check "crash4: the interrupted update finishes as committed" "$(rel_of last version)" "$(jf "$WORK/c4-fin" known_good_version)"
@@ -1621,8 +1660,10 @@ COMMITTED_VER=$(rel_of last version)
 # that a release which fails after booting is walked away from automatically, with no partition
 # written and no reboot, and that the same way back is available on request.
 
-# 8a. A candidate that never becomes healthy. Probation samples the collector; a release with
-# nothing running behind it is unhealthy on the first sample, and the rollback is the response.
+# 8a. A candidate that never becomes healthy. R12: the transaction judges the candidate it installed,
+# and a release with nothing running behind it fails that judgement. The rollback is the
+# transaction's own response, published in root's records - not something the console has to ask for,
+# and not something the manager can decide for itself.
 require_no_collector
 free_port c4 "$PORT" || die "restore: c4 would not exit"
 use_release rolled
@@ -1662,7 +1703,22 @@ check "restore: a release with nothing running behind it fails its observation" 
 p "$WORK/rb-post" --path /api/update --header "$SESS" >/dev/null
 check "restore: and says why it rolled back" "health-check-failed" "$(jf "$WORK/rb-post" update_reason)"
 check "restore: the bytes running again are the factory ones" "$FACTORY_SHA" "$(sha_of "$WORK/app-live")"
-has "restore: the rollback reported what it did" "$WORK/gh-update-report" "op=update-restore"
+# What rolled the device back has to be visible in root's records, not in the manager's: the
+# dispatch was acknowledged over the report channel, and the rollback came afterwards, from the
+# transaction, as published evidence.
+has "restore: the dispatch was acknowledged" "$WORK/gh-update-report" "op=update-trial"
+has "restore: root's own journal says it rolled the candidate back" "$WORK/trial-journal" "state=restored"
+has "restore: and names the health check as the reason" "$WORK/trial-journal" "reason=health-check-failed"
+# A rollback must not move the authoritative counter. The honest form of that is "whatever root has
+# durably committed still names the release before this one": after 8a's crash4 the counter names
+# `last`, and a record for `rolled` here would mean a build that failed its trial was written down as
+# installed. An absent record is also acceptable - nothing was ever committed on this device.
+_committed_ver=$(sed -n 's/^version=//p' "$ST/update-txn.committed" 2>/dev/null | head -1)
+if [ "$_committed_ver" = "$(rel_of rolled version)" ]; then
+    bad "restore: the committed counter records a release that failed its trial"
+else
+    ok "restore: a candidate that failed never moved the authoritative counter (${_committed_ver:-none})"
+fi
 check "restore: the application was restarted for the rollback" 2 "$(grep -c restart "$WORK/restarts.log")"
 check "restore: the rollback is counted" 1 "$(jf "$WORK/rb-post" restore_count)"
 check "restore: known-good still names the last release that worked" "$COMMITTED_VER" "$(jf "$WORK/rb-post" known_good_version)"
@@ -1753,11 +1809,17 @@ ST2="$WORK/st2"
 STAGE2="$WORK/stage2"
 rm -rf "$ST2" "$STAGE2"
 cp -a "$ST" "$ST2" || die "gate: could not copy the state directory"
-rm -f "$ST2/update-txn" "$ST2/known-app"
+# A copy of the state directory is a different device, and 8b committed `rolled` on this one. Root's
+# authoritative counter travels with the state directory, so it is left behind here: this device has
+# never updated, which is the premise of every assertion below. So is root's published journal, which
+# one helper writes for the whole suite and no section here depends on.
+rm -f "$ST2/update-txn" "$ST2/known-app" "$ST2/update-txn.committed"
+rm -f "$WORK/trial-journal" "$WORK/trial-mirror" "$WORK/trial-runner.pid"
 mkdir -p "$STAGE2"
 free_port rf "$PORT" || die "gate: rf would not exit"
 use_release good
-start_serve gate "$PORT" --state-dir "$ST2" --stage-dir "$STAGE2" --stage-limit 1000
+start_serve gate "$PORT" --state-dir "$ST2" --stage-dir "$STAGE2" --stage-limit 1000 \
+    --update-counter-path "$ST2/update-txn.committed"
 wait_ready "$PORT" || die "gate: no instance"
 relogin gate
 p "$WORK/g-view" --path /api/update --header "$SESS" >/dev/null
@@ -1780,7 +1842,8 @@ check "gate: nothing is staged after the refusal" "none" "$(jf "$WORK/g-after" u
 [ -e "$ST2/update-txn" ] && bad "gate: a record was written anyway" || ok "gate: no transaction record for a refused candidate"
 # The same manifest on a device with room: the refusal was about the cap, not about the document.
 free_port gate "$PORT" || die "gate: the instance would not exit"
-start_serve gate2 "$PORT" --state-dir "$ST2" --stage-dir "$STAGE2"
+start_serve gate2 "$PORT" --state-dir "$ST2" --stage-dir "$STAGE2" \
+    --update-counter-path "$ST2/update-txn.committed"
 wait_ready "$PORT" || die "gate2: no instance"
 relogin gate2
 p "$WORK/g2-man" --method POST --path /api/update/manifest \
