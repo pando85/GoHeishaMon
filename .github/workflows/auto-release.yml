@@ -205,7 +205,7 @@ jobs:
 
       - name: Lint release scripts
         run: |
-          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh scripts/allocate-counter.sh
+          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh scripts/allocate-counter.sh scripts/publish-release.sh
           shellcheck -S warning -s sh manager/scripts/build_mbedtls.sh
 
       - name: Build Mbed TLS (native + mips)
@@ -289,54 +289,41 @@ jobs:
           print("published-signature anchor verification: OK")
           PYEOF
 
-      # Publish the signed release with exactly the asset names the device expects,
-      # read from publish-map.txt (which the bundle derived from the firmware itself).
+      # Publish the signed release using the immutable publisher.
+      # Never uses --clobber: identical bytes are idempotent, differing bytes fail.
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           cd /tmp/bundle-a
-          # Read only the asset-name keys; do NOT source the whole file (the hosts
-          # value is a space-separated list and would be parsed as a command).
+          # Remove the unsigned-bundle reminder so it is never uploaded.
           get() { sed -n "s/^$1=//p" publish-map.txt; }
-          artifact=$(get artifact); manifest=$(get manifest); signature=$(get signature)
-          latest_manifest=$(get latest_manifest); latest_signature=$(get latest_signature)
-          # Remove the unsigned-bundle reminder so it is never uploaded as an asset.
+          manifest=$(get manifest)
           rm -f "$manifest.sig.REQUIRED"
-          # The "latest" names are usually identical to the versioned names; only
-          # create/upload a separate asset when they actually differ (cp onto the
-          # same file would fail).
+          # Regenerate checksums to cover exactly the published, signed assets.
+          artifact=$(get artifact); signature=$(get signature)
+          latest_manifest=$(get latest_manifest); latest_signature=$(get latest_signature)
           extra=""
           if [ "$latest_manifest" != "$manifest" ]; then cp "$manifest" "$latest_manifest"; extra="$extra $latest_manifest"; fi
           if [ "$latest_signature" != "$signature" ]; then cp "$signature" "$latest_signature"; extra="$extra $latest_signature"; fi
-          # Regenerate checksums to cover exactly the published, signed assets
-          # (the bundle's pre-signing SHA256SUMS lists the removed .sig.REQUIRED
-          # placeholder and omits the new .sig).
           # shellcheck disable=SC2086
           sha256sum "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt > SHA256SUMS
-          flags="--prerelease"; [ "$REL_PRERELEASE" = "true" ] || flags=""
-          # Release body: prefer the generated notes file (auto-tag), else a summary.
+          # Build notes args.
+          notes_args=""
           if [ -n "${REL_NOTES_FILE:-}" ] && [ -f "$GITHUB_WORKSPACE/$REL_NOTES_FILE" ]; then
-            set -- --notes-file "$GITHUB_WORKSPACE/$REL_NOTES_FILE"
+            notes_args="--notes-file $GITHUB_WORKSPACE/$REL_NOTES_FILE"
           else
-            set -- --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
+            notes_args="--notes Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
           fi
+          prerelease_flag=""
+          [ "$REL_PRERELEASE" = "true" ] && prerelease_flag="--prerelease"
           # shellcheck disable=SC2086
-          if gh release view "v$REL_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Idempotent re-run: refresh assets and notes on the existing release.
-            gh release upload "v$REL_VERSION" \
-              "$artifact" "$manifest" "$signature" $extra \
-              SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
-              --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "v$REL_VERSION" --repo "$GITHUB_REPOSITORY" \
-              --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" "$@" $flags
-          else
-            gh release create "v$REL_VERSION" \
-              "$artifact" "$manifest" "$signature" $extra \
-              SHA256SUMS sbom.json buildinfo release-info publish-map.txt \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
-              "$@" $flags
-          fi
+          "$GITHUB_WORKSPACE/scripts/publish-release.sh" \
+            --tag "v$REL_VERSION" \
+            --artifacts /tmp/bundle-a \
+            --repo "$GITHUB_REPOSITORY" \
+            $prerelease_flag \
+            --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
+            $notes_args
           echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE)"
