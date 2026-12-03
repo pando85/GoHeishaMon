@@ -168,7 +168,7 @@ const Entropy = struct {
         if (!entropy_ready) return entropy.ReadError.Unavailable;
         const seed = "abcdefghijklmnopqrstuvwxyz012345"; // 32 bytes
         const avail = "4096\n";
-        const text: []const u8 = if (std.mem.indexOf(u8, path, "urandom") != null)
+        const text: []const u8 = if (std.mem.eql(u8, path, "/dev/random"))
             seed
         else if (std.mem.indexOf(u8, path, "entropy_avail") != null)
             avail
@@ -203,7 +203,6 @@ const Broker = struct {
     services: usize = 0,
     /// PUBACKs fed: a QoS 1 publish that never gets one holds the outbox slot, and
     /// the discovery tests need to know whether the harness answered.
-
     fn hook(self: *Broker) daemon.BrokerHook {
         return .{
             .ptr = @ptrCast(self),
@@ -444,7 +443,7 @@ const Harness = struct {
     fn comeOnline(self: *Harness) !void {
         var guard: usize = 0;
         while (!self.d.sess.isOnline() and guard < 20) : (guard += 1) self.step();
-    try testing.expect(self.d.sess.isOnline());
+        try testing.expect(self.d.sess.isOnline());
     }
 
     /// Delivers a message as if the broker had published it on a command topic.
@@ -763,7 +762,7 @@ test "a stop flushes, sends DISCONNECT and finishes" {
     const spent = h.finishStop();
     h.brk.frameAll();
     try testing.expect(spent >= 0);
-    const disconnect = std.mem.indexOf(u8, h.brk.written(), &[_]u8{0xE0, 0x00});
+    const disconnect = std.mem.indexOf(u8, h.brk.written(), &[_]u8{ 0xE0, 0x00 });
     try testing.expect(disconnect != null);
     try testing.expect(h.d.stopped());
     try testing.expect(h.logs.mentions("stopping"));
@@ -849,7 +848,7 @@ test "a gate that opens later reports the transition, not the boot state again" 
     var h: Harness = .{};
     h.build(base_config);
     h.step();
-    try testing.expect(h.logs.mentions("entropy gate closed: /dev/urandom unreadable"));
+    try testing.expect(h.logs.mentions("entropy gate closed: pool estimate unavailable"));
     try testing.expectEqual(@as(usize, 0), h.logs.mentions_count("entropy gate open"));
 
     // The daemon's device boots with an unseeded pool, so this is the line that says TLS

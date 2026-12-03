@@ -49,44 +49,80 @@ identity_exists() {
 
 # Check entropy readiness
 # On this kernel (3.14), getrandom is not available. We check:
-# 1. /dev/urandom is readable
-# 2. /proc/sys/kernel/random/entropy_avail >= threshold
-# 3. A test read from urandom succeeds
+# 1. /proc/sys/kernel/random/entropy_avail is readable and >= threshold
+# 2. /proc/sys/kernel/random/entropy_avail >= 8 * DEVICE_ID_BYTES (nonblocking assurance)
+# 3. /dev/random is readable and produces a full test read
+#
+# On Linux 3.14, /dev/random only returns kernel-credited entropy bits, so
+# requiring avail >= 8*N before an N-byte /dev/random read guarantees the
+# read cannot block. On modern Linux (>=5.6), /dev/random returns immediately
+# once the CRNG is initialized.
+#
+# Missing/malformed/low entropy_avail => NOT ready, fail closed, retry next boot.
+# Never treat a varying urandom read as readiness.
 check_entropy_ready() {
-    # Check /dev/urandom is readable
-    if [ ! -r /dev/urandom ]; then
-        log_msg "Entropy check FAILED: /dev/urandom not readable"
+    # Check entropy pool level — must be readable and well-formed
+    if [ ! -f /proc/sys/kernel/random/entropy_avail ]; then
+        log_msg "Entropy check FAILED: entropy_avail not readable"
         return 1
     fi
 
-    # Check entropy pool level if available
-    if [ -f /proc/sys/kernel/random/entropy_avail ]; then
-        _avail=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null)
-        if [ -n "$_avail" ] && [ "$_avail" -lt "$MIN_ENTROPY_AVAIL" ]; then
-            log_msg "Entropy check FAILED: entropy_avail=${_avail} < ${MIN_ENTROPY_AVAIL}"
-            return 1
-        fi
+    _avail=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null)
+    if [ -z "$_avail" ]; then
+        log_msg "Entropy check FAILED: entropy_avail empty or malformed"
+        return 1
     fi
 
-    # Test read: verify urandom actually produces data
-    _test=$(dd if=/dev/urandom bs="$ENTROPY_TEST_BYTES" count=1 2>/dev/null | wc -c)
+    # Check it's a valid number
+    case "$_avail" in
+        ''|*[!0-9]*)
+            log_msg "Entropy check FAILED: entropy_avail not a number: $_avail"
+            return 1
+            ;;
+    esac
+
+    if [ "$_avail" -lt "$MIN_ENTROPY_AVAIL" ]; then
+        log_msg "Entropy check FAILED: entropy_avail=${_avail} < ${MIN_ENTROPY_AVAIL}"
+        return 1
+    fi
+
+    # Nonblocking assurance: avail >= 8 * DEVICE_ID_BYTES
+    _required_bits=$((DEVICE_ID_BYTES * 8))
+    if [ "$_avail" -lt "$_required_bits" ]; then
+        log_msg "Entropy check FAILED: entropy_avail=${_avail} < ${_required_bits} (seed requirement)"
+        return 1
+    fi
+
+    # Check /dev/random is readable
+    if [ ! -r /dev/random ]; then
+        log_msg "Entropy check FAILED: /dev/random not readable"
+        return 1
+    fi
+
+    # Test read: verify /dev/random actually produces data
+    # On 3.14, this only returns kernel-credited bits; the avail check above
+    # ensures it cannot block.
+    _test=$(dd if=/dev/random bs="$ENTROPY_TEST_BYTES" count=1 2>/dev/null | wc -c)
     if [ "$_test" -ne "$ENTROPY_TEST_BYTES" ]; then
-        log_msg "Entropy check FAILED: urandom test read returned $_test bytes (expected $ENTROPY_TEST_BYTES)"
+        log_msg "Entropy check FAILED: random test read returned $_test bytes (expected $ENTROPY_TEST_BYTES)"
         return 1
     fi
 
     return 0
 }
 
-# Generate device ID from urandom
+# Generate device ID from /dev/random
+# On Linux 3.14, /dev/random only returns kernel-credited entropy bits.
+# The check_entropy_ready() function ensures avail >= 8 * DEVICE_ID_BYTES
+# before this is called, so the read cannot block.
 generate_device_id() {
     # Read raw bytes and convert to hex
     # Use hexdump (available on this platform) or od as fallback
     _hex=""
     if command -v hexdump >/dev/null 2>&1; then
-        _hex=$(dd if=/dev/urandom bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | hexdump -v -e '/1 "%02x"')
+        _hex=$(dd if=/dev/random bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | hexdump -v -e '/1 "%02x"')
     elif command -v od >/dev/null 2>&1; then
-        _hex=$(dd if=/dev/urandom bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | od -A n -t x1 | tr -d ' \n')
+        _hex=$(dd if=/dev/random bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | od -A n -t x1 | tr -d ' \n')
     else
         log_msg "ERROR: neither hexdump nor od available for hex conversion"
         return 1

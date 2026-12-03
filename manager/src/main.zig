@@ -383,7 +383,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
     ignoreSigPipe();
     watchSignals();
-    entropy.setUrandomPath(a.urandom);
+    entropy.setRandomPath(a.urandom);
 
     if (eq(command, "entropy-probe")) return cmdEntropyProbe(a);
     if (eq(command, "kdf-bench")) return cmdKdfBench(a);
