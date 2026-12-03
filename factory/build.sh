@@ -151,7 +151,7 @@ export_repo() {
 # --- 3. digest-verified dependency extraction ---------------------------------
 # Fresh extraction for every build, into scratch, from the verified archives.
 # $WORK may contain old or modified trees with the same directory names
-# (mbedtls-3.6.2/, coremqtt-2.1.1/); this step never looks at them.
+# (mbedtls-3.6.8/, coremqtt-2.3.1/); this step never looks at them.
 extract_deps() {
 	RUN "extract: pinned archives -> $DEPS"
 	rm -rf "$DEPS"

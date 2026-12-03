@@ -21,21 +21,20 @@
 
 set -eu
 
-MBEDTLS_VERSION=3.6.2
-# Digest of mbedtls-${MBEDTLS_VERSION}.tar.bz2 as published in the Mbed TLS
-# release. Re-derive it from the release page when the version is bumped, and
-# record the change in docs/m2-manager.md.
-MBEDTLS_SHA256=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
-RELEASE_URL=https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2
+SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || exit 1
+MANAGER_DIR=$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd) || exit 1
+REPO_DIR=$(cd "$MANAGER_DIR/.." 2>/dev/null && pwd) || exit 1
+CONFIG=$MANAGER_DIR/config/mbedtls_manager_config.h
+
+# Single source of truth for the pinned version and release-archive digest:
+# factory/factory.env. docs/dependency-audit.md records the audit and bumps.
+. "$REPO_DIR/factory/factory.env"
+RELEASE_URL=https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2
 
 WORK=${MBEDTLS_DIR:-/tmp/opencode}
 SRC=$WORK/mbedtls-$MBEDTLS_VERSION
 TARBALL=${MBEDTLS_TARBALL:-$WORK/mbedtls-$MBEDTLS_VERSION.tar.bz2}
 JOBS=${JOBS:-4}
-
-SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || exit 1
-MANAGER_DIR=$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd) || exit 1
-CONFIG=$MANAGER_DIR/config/mbedtls_manager_config.h
 
 # A clang wrapper for the target. zig cc needs no toolchain install and is what
 # the M1 spike proved out for this SoC.
@@ -104,7 +103,7 @@ build_tree() {
     cfg_digest=$(sha256sum "$CONFIG" | cut -d' ' -f1)
     dir=$SRC/build-$name-$cfg_digest
     printf 'configuring %s\n' "$dir"
-    # MBEDTLS_FATAL_WARNINGS=Off: upstream 3.6.2 trips clang's
+    # MBEDTLS_FATAL_WARNINGS=Off: upstream 3.6.x trips clang's
     # -Wuninitialized-const-pointer in x509_crt.c on MIPS (false positive: `now`
     # is filled by the callee). Warnings stay visible, they just do not abort.
     cmake -S "$SRC" -B "$dir" \

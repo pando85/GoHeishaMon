@@ -38,7 +38,7 @@ imports nothing from C, `zig/net/secure.zig` is the barrel that exports `broker`
 
 ```sh
 cd zig
-zig build test -Dmbedtls-src=/path/to/mbedtls-3.6.2 -Dcoremqtt-src=/path/to/coremqtt-2.1.1
+zig build test -Dmbedtls-src=/path/to/mbedtls-3.6.8 -Dcoremqtt-src=/path/to/coreMQTT-2.3.1
 zig build -Doptimize=ReleaseSmall -Dmbedtls-src=… -Dcoremqtt-src=…
 zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall -Dmbedtls-src=… -Dcoremqtt-src=…
 ```

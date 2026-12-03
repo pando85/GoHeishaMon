@@ -26,8 +26,9 @@ cd manager && zig build -p zig-out-mips \
     -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall
 ```
 
-* Zig `0.16.0` (`/usr/bin/zig`), Mbed TLS `3.6.2` pinned by source digest
-  `8b54fb9…ccdca` inside `scripts/build_mbedtls.sh`, which also fails if the
+* Zig `0.16.0` (`/usr/bin/zig`), Mbed TLS `3.6.8` pinned by source digest
+  `bc54b818…9595b` in `factory/factory.env` (the single source of truth read
+  by `scripts/build_mbedtls.sh`), which also fails if the
   expected symbols are missing from the produced archives.
 * `build.zig` selects the Mbed TLS tree by target architecture and passes the
   header directory with `addIncludePath`. This matters: a host

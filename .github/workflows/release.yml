@@ -54,6 +54,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # C dependency pins come from factory/factory.env, the single source of
+      # truth shared with the factory build and manager/scripts/build_mbedtls.sh.
+      - name: Resolve pinned dependency versions
+        run: |
+          . factory/factory.env
+          echo "MBEDTLS_VER=$MBEDTLS_VERSION" >> "$GITHUB_ENV"
+          echo "COREMQTT_VER=$COREMQTT_VERSION" >> "$GITHUB_ENV"
+          echo "COREMQTT_SHA256=$COREMQTT_SHA256" >> "$GITHUB_ENV"
+
       - name: Install Zig 0.16.0
         run: |
           ZIG_VER=0.16.0
@@ -88,14 +97,13 @@ jobs:
 
       # Fetch coreMQTT for the Zig daemon's secure transport. Pinned by digest, as in
       # .github/workflows/zig.yml, because a moved tag would change the binary without
-      # changing anything in this tree. Mbed TLS 3.6.2 is already at MBEDTLS_WORK.
-      - name: Fetch coreMQTT 2.1.1
+      # changing anything in this tree. Mbed TLS (factory.env pin) is already at MBEDTLS_WORK.
+      - name: Fetch coreMQTT (pinned in factory.env)
         run: |
-          COREMQTT_VER=2.1.1
           curl --fail --location --silent --show-error \
             "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v${COREMQTT_VER}.tar.gz" \
             -o /tmp/coremqtt.tar.gz
-          echo "de0b4106d15ebc17e84c9dc1d437d1854866bb0091ad8aef6713882f347af191  /tmp/coremqtt.tar.gz" | sha256sum -c -
+          echo "${COREMQTT_SHA256}  /tmp/coremqtt.tar.gz" | sha256sum -c -
           tar -xzf /tmp/coremqtt.tar.gz -C "$MBEDTLS_WORK"
           printf 'coreMQTT %s at %s\n' "$COREMQTT_VER" "$MBEDTLS_WORK/coreMQTT-${COREMQTT_VER}"
 
@@ -108,8 +116,8 @@ jobs:
       - name: Build Zig daemon (application component)
         working-directory: zig
         env:
-          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-3.6.2
-          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-2.1.1
+          MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-${{ env.MBEDTLS_VER }}
+          COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-${{ env.COREMQTT_VER }}
         run: |
           [ -d "$MBEDTLS_SRC" ] || { echo "Mbed TLS source not found at $MBEDTLS_SRC"; exit 1; }
           [ -d "$COREMQTT_SRC" ] || { echo "coreMQTT source not found at $COREMQTT_SRC"; exit 1; }
@@ -141,7 +149,7 @@ jobs:
             --counter "$REL_COUNTER" \
             --channel "$REL_CHANNEL" \
             --notes "$REL_NOTES" \
-            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-$MBEDTLS_VER" \
             --app-binary zig/zig-out/bin/goheishamon-zig \
             $pack \
             --output /tmp/bundle-a
@@ -161,7 +169,7 @@ jobs:
             --counter "$REL_COUNTER" \
             --channel "$REL_CHANNEL" \
             --notes "$REL_NOTES" \
-            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-3.6.2" \
+            --mbedtls-dir "$MBEDTLS_WORK/mbedtls-$MBEDTLS_VER" \
             --app-binary zig/zig-out/bin/goheishamon-zig \
             $pack \
             --output /tmp/bundle-b
