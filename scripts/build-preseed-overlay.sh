@@ -225,8 +225,15 @@ _AUTO_DEVTABLE=$(mktemp /tmp/opencode/preseed-devtable.XXXXXX)
 {
 	# Directories first (mindepth 1 excludes . itself).
 	# Device table format: name type mode uid gid major minor start inc count
+	# The mqtt-tls tree matches the factory layout: root:422 0750 so the
+	# collector group can traverse but nobody else can list the material.
 	(cd "$STAGING" && find . -mindepth 1 -type d | sed 's|^\./|/|' | sort) | while read -r _d; do
-		printf '%s\td\t755\t0\t0\t-\t-\t-\t-\t-\n' "$_d"
+		_dmode=755
+		_dgid=0
+		case "$_d" in
+			*/mqtt-tls|*/mqtt-tls/*) _dmode=750; _dgid=422 ;;
+		esac
+		printf '%s\td\t%s\t0\t%s\t-\t-\t-\t-\t-\n' "$_d" "$_dmode" "$_dgid"
 	done
 	# Files with ownership based on path.
 	(cd "$STAGING" && find . -mindepth 1 -type f | sed 's|^\./|/|' | sort) | while read -r _f; do
