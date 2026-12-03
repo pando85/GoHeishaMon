@@ -27,7 +27,7 @@ pub export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {
     const policy = @import("manifest.zig").Policy{ .target = "mips-linux-musleabi-mips32r2", .model = "cz-taw1b" };
     // Compile the actual fixed-path runner on both targets and verify its
     // unprivileged guard; do not make test paths callable by the shipped CLI.
-    if (std.mem.eql(u8, op, "root-guard")) return if (@import("update_root.zig").runTrial()) 1 else 0;
+    if (std.mem.eql(u8, op, "root-guard")) return if (@import("update_root.zig").dispatchTrial() == 0) 1 else 0;
     const result = if (std.mem.eql(u8, op, "activate"))
         tx.activate(paths, policy)
     else if (std.mem.eql(u8, op, "trial-healthy") or std.mem.eql(u8, op, "trial-unhealthy"))
