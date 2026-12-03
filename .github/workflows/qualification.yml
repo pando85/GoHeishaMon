@@ -167,15 +167,18 @@ jobs:
       - name: Build Mbed TLS (native)
         working-directory: manager
         run: |
+          set -eu
           mkdir -p /tmp/ghm-mbedtls
           MBEDTLS_DIR=/tmp/ghm-mbedtls scripts/build_mbedtls.sh native
+          . "$GITHUB_WORKSPACE/factory/factory.env"
+          # -Dmbedtls-dir is the SOURCE directory; build.zig locates the
+          # config-stamped build tree under it. The work dir is not the tree.
+          echo "MBEDTLS_SRC=/tmp/ghm-mbedtls/mbedtls-${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
 
       - name: Run manager native tests
         working-directory: manager
-        env:
-          MBEDTLS_DIR: /tmp/ghm-mbedtls
         run: |
-          zig build test -Dmbedtls-dir="$MBEDTLS_DIR" --summary all
+          zig build test -Dmbedtls-dir="$MBEDTLS_SRC" --summary all
 
   # --------------------------------------------------------------------------
   # Manager suites: sequential execution of all manager test scripts.
@@ -213,31 +216,34 @@ jobs:
       - name: Build Mbed TLS (native + mips)
         working-directory: manager
         run: |
+          set -eu
           mkdir -p /tmp/ghm-mbedtls
           MBEDTLS_DIR=/tmp/ghm-mbedtls scripts/build_mbedtls.sh all
+          . "$GITHUB_WORKSPACE/factory/factory.env"
+          # -Dmbedtls-dir is the SOURCE directory; build.zig locates the
+          # config-stamped build trees (native + mips) under it.
+          echo "MBEDTLS_SRC=/tmp/ghm-mbedtls/mbedtls-${MBEDTLS_VERSION}" >> "$GITHUB_ENV"
 
       - name: Build manager, fixtures and probes (native + MIPS)
         working-directory: manager
-        env:
-          MBEDTLS_DIR: /tmp/ghm-mbedtls
         run: |
           set -eu
           # Native Debug: run_update.sh's nm cert-date diagnostic inspects the
           # native tls-probe symbol table, which Debug keeps.
-          zig build -Dmbedtls-dir="$MBEDTLS_DIR"
+          zig build -Dmbedtls-dir="$MBEDTLS_SRC"
           # MIPS manager matches the shipping profile (R15: ReleaseSafe).
           zig build -p zig-out-mips \
             -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
-            -Dmbedtls-dir="$MBEDTLS_DIR"
+            -Dmbedtls-dir="$MBEDTLS_SRC"
           # The transaction fixture and the root-reader probe are explicit
           # build steps, never installed by default. Build them for both
           # architectures in the shipping profile; a missing artifact is a
           # hard failure, never a silent suite skip.
           zig build transaction-fixture update-probe \
-            -Doptimize=ReleaseSafe -Dmbedtls-dir="$MBEDTLS_DIR"
+            -Doptimize=ReleaseSafe -Dmbedtls-dir="$MBEDTLS_SRC"
           zig build transaction-fixture update-probe -p zig-out-mips \
             -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
-            -Dmbedtls-dir="$MBEDTLS_DIR"
+            -Dmbedtls-dir="$MBEDTLS_SRC"
           for f in \
             zig-out/bin/goheishamon-manager zig-out/bin/tls-probe \
             zig-out/bin/update-transaction-fixture zig-out/bin/update-probe \
