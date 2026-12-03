@@ -3822,6 +3822,145 @@ $_g
     done
 }
 
+# The host transaction fixture (manager/tests/host_update_fixture.sh) stands in for root, and the
+# manager parses what it publishes with manager/src/update_trial.zig. A state or reason this build
+# cannot read is indistinguishable from "root never wrote anything": a rollback would become a
+# phantom and a commit a stall, and run_update.sh would report those as device behaviour. The tables
+# are read out of the Zig source, so nothing is repeated here, and the fixture names every token
+# through one constant so there is exactly one place to check.
+case_trial_fixture_matches_the_codec() {
+    printf 'trial fixture: published records against update_trial.zig\n'
+    _fx="$TESTS/host_update_fixture.sh"
+    if [ ! -f "$_fx" ]; then
+        t_bad "the host transaction fixture is missing" "$_fx"
+        return
+    fi
+    _state_allow=$(zig_mapped_tokens "$SRC/update_trial.zig" '/pub fn name(self: State)/,/^    }/p')
+    _reason_allow=$(zig_mapped_tokens "$SRC/update_trial.zig" '/pub fn name(self: Reason)/,/^    }/p')
+    if [ -z "$_state_allow" ] || [ -z "$_reason_allow" ]; then
+        t_bad "the trial codec's token tables could not be read" "update_trial.zig"
+        return
+    fi
+    for _t in $(grep '^S_[A-Z]*=' "$_fx" | sed -e 's/^[^=]*=//' -e 's/[[:space:]]*$//'); do
+        case "
+$_state_allow
+" in
+            *"
+$_t
+"*) t_ok "the fixture publishes the known transaction state $_t" ;;
+            *) t_bad "the fixture publishes a state the codec cannot parse" "$_t" ;;
+        esac
+    done
+    for _t in $(grep '^R_[A-Z]*=' "$_fx" | sed -e 's/^[^=]*=//' -e 's/[[:space:]]*$//'); do
+        case "
+$_reason_allow
+" in
+            *"
+$_t
+"*) t_ok "the fixture publishes the known transaction reason $_t" ;;
+            *) t_bad "the fixture publishes a reason the codec cannot parse" "$_t" ;;
+        esac
+    done
+    # The fixture also writes reports, and config.parseReport drops any report whose op, result or
+    # detail it does not recognise. A discarded report is not a loud failure: the manager reads the
+    # helper's exit code and calls the operation failed, so a misspelled detail turns a refusal the
+    # operator can act on into a generic one. Same rule the packaged scripts are held to above,
+    # applied to the file that stands in for root here.
+    _detail_allow=$(zig_array_tokens "$SRC/config.zig" '/^const report_details = /,/^];/p')
+    _op_allow=$(zig_mapped_tokens "$SRC/helper.zig" '/pub fn name(self: Op)/,/^    };/p')
+    _reports=$(grep -hE '^[[:space:]]*report [a-z]' "$_fx")
+    if [ -z "$_reports" ]; then
+        t_bad "the fixture reports nothing at all" "a root operation that answers nothing is unanswered"
+    fi
+    for _t in $(printf '%s\n' "$_reports" |
+        sed -n -e 's/[[:space:]]*report[[:space:]]\{1,\}\([a-z0-9-]\{1,\}\)[[:space:]]\{1,\}.*/\1/p' | sort -u); do
+        case "
+$_op_allow
+" in
+            *"
+$_t
+"*) t_ok "the fixture reports the known operation $_t" ;;
+            *) t_bad "the fixture reports an operation the helper does not define" "$_t" ;;
+        esac
+    done
+    for _t in $(printf '%s\n' "$_reports" |
+        sed -n -e 's/.*[[:space:]]\(ok\|invalid\|failed\|restored\)[[:space:]]\{1,\}\([a-z0-9_-]\{1,\}\).*/\2/p' |
+        sort -u); do
+        case "
+$_detail_allow
+" in
+            *"
+$_t
+"*) t_ok "the fixture reports detail=$_t (allowlisted)" ;;
+            *) t_bad "the fixture reports a detail the manager discards" "$_t is not in config.zig" ;;
+        esac
+    done
+    # The result vocabulary is read out of the parser rather than repeated here, for the same reason
+    # the other two tables are: a token config.zig stops accepting must fail this file, not the device.
+    _result_allow=$(sed -n '/^fn resultOf/,/^}/p' "$SRC/config.zig" | grep -oE '"[a-z]+"' | tr -d '"' | sort -u)
+    for _t in $(printf '%s\n' "$_reports" |
+        sed -e 's/[[:space:]]*report[[:space:]]\{1,\}[a-z0-9-]\{1,\}[[:space:]]\{1,\}//' -e 's/[[:space:]].*//' |
+        sort -u); do
+        case "
+$_result_allow
+" in
+            *"
+$_t
+"*) t_ok "the fixture's report result $_t is one the parser knows" ;;
+            *) t_bad "the fixture writes a result the parser rejects" "$_t" ;;
+        esac
+    done
+    # Every record reaches the codec through those constants: a literal at a call site would be a
+    # token that no check below ever looked at.
+    if grep -nE 'journal_write .*"\$\(\(_seq \+ 1\)\)" [^"$]' "$_fx" | grep -q .; then
+        t_bad "a published record names its state as a literal" "use the checked S_* constants"
+    else
+        t_ok "every published record names its state through a checked constant"
+    fi
+    if grep -nE 'journal_write .*"\$S_[A-Z]+" [^"$]' "$_fx" | grep -q .; then
+        t_bad "a published record names its reason as a literal" "use the checked R_* constants"
+    else
+        t_ok "every published record names its reason through a checked constant"
+    fi
+    # The two headers are the other half of "parses at all", and the field names are the third: a
+    # renamed field is dropped, and a dropped seq or state reads as corruption rather than as absent.
+    for _pair in "ghm-root-trial:$SRC/update_trial.zig" "ghm-root-update:$SRC/update_verify.zig"; do
+        _want=${_pair%%:*}
+        if grep -oF "\"$_want v=1\\n\"" "${_pair#*:}" | grep -q .; then
+            t_ok "the codec reads the header $_want v=1"
+        else
+            t_bad "the codec no longer reads the header the fixture writes" "$_want"
+        fi
+    done
+    # And the reverse: a header the fixture invents, or one it stops writing, is a record nobody
+    # reads. Word-splitting would break `ghm-root-trial v=1` in two, so this reads a line at a time.
+    grep -oE 'ghm-root-(trial|update) v=1' "$_fx" | sort -u | while IFS= read -r _h; do
+        _src=$SRC/update_trial.zig
+        case "$_h" in
+            ghm-root-update*) _src=$SRC/update_verify.zig ;;
+        esac
+        if grep -qF "\"$_h" "$_src"; then
+            t_ok "the fixture writes $_h, which $_src parses"
+        else
+            t_bad "the fixture writes a header no reader knows" "$_h"
+        fi
+    done
+    for _k in seq state reason pid mono_ms deadline_ms retries counter size sha256 version boot; do
+        if grep -qE "printf '$_k=" "$_fx"; then
+            t_ok "the fixture writes the field $_k"
+        else
+            t_bad "the fixture's record has no $_k field" "parseEntry treats it as corrupt"
+        fi
+    done
+    for _k in $(grep -oE "printf '[a-z0-9_]+=" "$_fx" | sed -e "s/printf '//" -e 's/=//'); do
+        case "$_k" in
+            seq | state | reason | pid | mono_ms | deadline_ms | retries | counter | size | sha256 | version | boot)
+                ;;
+            *) t_bad "the fixture writes a field the codec does not know" "$_k" ;;
+        esac
+    done
+}
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -3922,6 +4061,7 @@ run_case case_scripts_publish_atomically
 run_case case_ap_refuses_a_planted_directory
 run_case case_settings_candidate_is_bounded
 run_case case_packaged_ssh_boundary
+run_case case_trial_fixture_matches_the_codec
 
 PASS=$(grep -c '^P$' "$COUNTS")
 FAIL=$(grep -c '^F$' "$COUNTS")
