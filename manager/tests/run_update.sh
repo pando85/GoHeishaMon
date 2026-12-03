@@ -3,9 +3,8 @@
 #
 # Black-box like manager/tests/run.sh: the manager runs as a real process, is reached over real
 # TLS by tls-probe, and the release channel is a real HTTPS server (python's `ssl`) with a
-# certificate for the pinned host. Nothing calls internal functions. The activation is the
-# packaged root script's own code, driven through a host wrapper that only replaces its paths, so
-# what runs here is what runs on the device.
+# certificate for the pinned host. Nothing calls internal functions. Activation and collector
+# health use local stand-ins; these tests do not qualify the device's privileged updater.
 #
 #   usage: manager/tests/run_update.sh
 #   env:   MANAGER_BIN  directory with goheishamon-manager and tls-probe
@@ -128,6 +127,7 @@ die() {
 }
 
 cleanup() {
+    stop_app
     for pid in ${PIDS:-}; do kill "$pid" 2>/dev/null; done
     i=0
     while [ "$i" -lt 40 ]; do
@@ -150,10 +150,38 @@ cleanup() {
         rm -rf "$WORK"
     fi
 }
-trap 'cleanup; exit 130' INT TERM
+PIDS=''
+APP_PID=''
+# The current production probe uses a global /proc name search. A concurrent
+# simulation (or a real collector) could skew both positive and negative checks.
+require_no_collector() {
+    for comm_path in /proc/[0-9]*/comm; do
+        comm_name=$(cat "$comm_path" 2>/dev/null) || continue
+        [ "$comm_name" != goheishamon ] || die "another collector is visible at $comm_path; use an isolated test host"
+    done
+}
+start_app() {
+    [ -z "$APP_PID" ] || die 'fake collector is already running'
+    "$WORK/bin/goheishamon" >/dev/null 2>&1 &
+    APP_PID=$!
+    app_wait=0
+    while [ "$(cat "/proc/$APP_PID/comm" 2>/dev/null)" != goheishamon ]; do
+        kill -0 "$APP_PID" 2>/dev/null || die 'fake collector exited during startup'
+        [ "$app_wait" -lt 30 ] || die 'fake collector did not exec'
+        app_wait=$((app_wait + 1))
+        sleep 0.1
+    done
+}
+stop_app() {
+    if [ -n "$APP_PID" ]; then
+        kill "$APP_PID" 2>/dev/null
+        wait "$APP_PID" 2>/dev/null || true
+        APP_PID=''
+    fi
+}
+trap 'exit 130' INT TERM
 trap 'cleanup' EXIT
 
-PIDS=''
 start() { # start TAG PROG...: background, log, remember the pid under TAG
     tag=$1
     shift
@@ -352,6 +380,7 @@ for f in "$MANAGER" "$PROBE"; do
 done
 command -v "$PY" >/dev/null 2>&1 || die "missing $PY"
 command -v nm >/dev/null 2>&1 || die "nm is required (§6b asserts certificate-date support in the linked library)"
+require_no_collector
 "$PY" -c 'import cryptography' >/dev/null 2>&1 || die "python cryptography is required (pip install cryptography)"
 [ -x "$SCRIPTS/gh_update.sh" ] || die "missing $SCRIPTS/gh_update.sh"
 for t in mkrelease.py m4server.py mkbundle.py; do
@@ -795,13 +824,8 @@ check "upload: and the version is the one the manifest named" "9.9.1" "$(jf "$WO
 
 # Approve is the only step that changes what runs. It is synchronous: the helper runs, the
 # report is read, the live file is the candidate, and probation starts.
-"$WORK/bin/goheishamon" >/dev/null 2>&1 &
-DAEMON=$!
-i=0
-while [ ! -e /proc/$DAEMON/comm ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 0.1; done
-comm=$(sed 's/\x00.*//' /proc/$DAEMON/comm 2>/dev/null)
-[ "$comm" = goheishamon ] && ok "daemon: the fake collector is running with the right comm" ||
-    bad "daemon: comm is $comm (want goheishamon)"
+start_app
+ok "daemon: the fake collector is running with the right comm"
 
 ls -la "$STAGE/" >"$WORK/stage-before-approve" 2>&1
 p "$WORK/m-appr" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
@@ -855,8 +879,7 @@ check "replay: an older release is refused" 400 "$(status_of "$WORK/m-old")"
 has "replay: naming the downgrade, not the signature" "$WORK/m-old" '"manifest_refusal":"downgrade-rejected"'
 
 # The daemon is still running; probation has nothing more to say.
-kill $DAEMON 2>/dev/null
-wait $DAEMON 2>/dev/null || true
+stop_app
 
 # ---------------------------------------------------------------------------
 # 5. the GitHub path: a fetch the device drives itself, and what the host sees
@@ -961,10 +984,7 @@ grep -q ' ua=goheishamon-manager/' "$WORK/access.log" && ok "fetch: and the clie
 # Approving a downloaded release is the same activation path already proven above, so this
 # asserts only that it works from `github` rather than from `upload`. Probation needs a collector
 # that is actually running and making progress, so the fake daemon is started again here.
-"$WORK/bin/goheishamon" >/dev/null 2>&1 &
-DAEMON=$!
-i=0
-while [ ! -e /proc/$DAEMON/comm ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 0.1; done
+start_app
 p "$WORK/f-approve" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "fetch: the downloaded release activates" 200 "$(status_of "$WORK/f-approve")"
 if wait_phase committed f 60; then
@@ -972,8 +992,7 @@ if wait_phase committed f 60; then
 else
     bad "fetch: the download never reached committed (phase $(jf "$WORK/f-poll-$i" update_phase))"
 fi
-kill $DAEMON 2>/dev/null
-wait $DAEMON 2>/dev/null || true
+stop_app
 # Probation passing *is* the commit. There is deliberately no endpoint that lets a console
 # declare an unobserved release good, because that would undo the observation window, so a
 # request for one is refused rather than pretended to.
@@ -1351,19 +1370,6 @@ REL_CA=""
 # with no cleanup, no flush and no goodbye, and the restarted manager has to land somewhere a
 # human would accept. Anything that cannot be trusted is discarded rather than run.
 
-start_app() { # start_app TAG: a busy process whose comm is the collector's name
-    "$WORK/bin/goheishamon" >/dev/null 2>&1 &
-    echo "$!" >"$WORK/app.pid.$1"
-    i=0
-    while [ ! -e "/proc/$!/comm" ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 0.1; done
-}
-stop_app() { # stop_app TAG
-    pid=$(sed -n '1p' "$WORK/app.pid.$1" 2>/dev/null)
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null
-    [ -n "$pid" ] && wait "$pid" 2>/dev/null
-    return 0
-}
-
 # 7a. Killed while bytes are arriving. Nothing durable was promised, so the device comes back
 # exactly as it was: no update, no record, no half a candidate.
 start_serve c1 "$PORT" --release-clock
@@ -1427,7 +1433,7 @@ check "crash2: the bytes on disk still hash to the promise" "$(rel_of next sha25
     "$(sha_of "$STAGE/stage-app")"
 staged_evidence_matches next &&
     ok "crash2: the exact signed fetch evidence is still available" || bad "crash2: missing or changed fetch evidence"
-start_app c2
+start_app
 p "$WORK/c2-ap" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "crash2: the recovered candidate still activates" 200 "$(status_of "$WORK/c2-ap")"
 if wait_phase committed c2 120; then
@@ -1443,7 +1449,7 @@ else
     p "$WORK/c2-fin" --path /api/update --header "$SESS" >/dev/null
     bad "crash2: never committed (phase $(jf "$WORK/c2-fin" update_phase))"
 fi
-stop_app c2
+stop_app
 free_port c2 "$PORT" || die "crash2: c2 would not exit"
 # A boot is the only place the durable half can be read: the memory of the commit is gone,
 # and the known-good record has to carry the release forward on its own.
@@ -1568,7 +1574,7 @@ else
 fi
 check "crash4: the live file really is the candidate" "$(rel_of last sha256)" "$(sha_of "$WORK/app-live")"
 use_helper back "$WORK/gh_update_host.sh"
-start_app c4
+start_app
 start_serve c4 "$PORT" --release-clock
 wait_ready "$PORT" || die "crash4: the manager did not come back"
 relogin c4
@@ -1585,7 +1591,7 @@ else
     p "$WORK/c4-fin" --path /api/update --header "$SESS" >/dev/null
     bad "crash4: never committed (phase $(jf "$WORK/c4-fin" update_phase))"
 fi
-stop_app c4
+stop_app
 COMMITTED_VER=$(rel_of last version)
 
 # ---------------------------------------------------------------------------
@@ -1597,6 +1603,7 @@ COMMITTED_VER=$(rel_of last version)
 
 # 8a. A candidate that never becomes healthy. Probation samples the collector; a release with
 # nothing running behind it is unhealthy on the first sample, and the rollback is the response.
+require_no_collector
 free_port c4 "$PORT" || die "restore: c4 would not exit"
 use_release rolled
 start_serve rb "$PORT" --release-clock
@@ -1668,7 +1675,7 @@ while [ "$i" -lt 120 ]; do
     sleep 1
 done
 check "retry after rollback: the candidate arrives again" "pending" "$(jf "$WORK/rb2-p-$i" update_phase)"
-start_app rb2
+start_app
 p "$WORK/rb2-ap" --method POST --path /api/update/approve --header "$SESS" --header "$CSRHDR" >/dev/null
 check "retry after rollback: and it installs when the app works" 200 "$(status_of "$WORK/rb2-ap")"
 if wait_phase committed rb2 120; then
@@ -1678,7 +1685,7 @@ else
     p "$WORK/rb2-fin" --path /api/update --header "$SESS" >/dev/null
     bad "retry after rollback: never committed (phase $(jf "$WORK/rb2-fin" update_phase))"
 fi
-stop_app rb2
+stop_app
 
 # 8c. And the operator can pull it back by hand, which is the same code path with a different cause.
 p "$WORK/rb3-rs" --method POST --path /api/update/restore --header "$SESS" --header "$CSRHDR" >/dev/null
