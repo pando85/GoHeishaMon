@@ -496,6 +496,54 @@ else
 	record "mqtt-tls: dirs 0750 / files 0640, gid 422" "fail" "$(tail -1 "$_t/build.log")"
 fi
 
+# --- Test 16: extract-trial-revert-env from a Phase A capture ---------------
+EXTRACT="$SCRIPT_DIR/extract-trial-revert-env.sh"
+_t=$SCRATCH/t16
+mkdir -p "$_t/staging/etc/gh"
+printf 'bootcmd=%s\nbootargs=%s\nother=value\n' "$VALID_BOOTCMD" "$VALID_BOOTARGS" > "$_t/capture.txt"
+if sh "$EXTRACT" "$_t/capture.txt" "$_t/staging/etc/gh/trial-revert-env" > "$_t/extract.log" 2>&1 &&
+	sh "$BUILDER" --staging "$_t/staging" --validate-env > /dev/null 2>&1; then
+	record "extract: valid capture produces gate-valid env" "ok"
+else
+	record "extract: valid capture produces gate-valid env" "fail" "$(tail -1 "$_t/extract.log")"
+fi
+
+# --- Test 16b: missing bootargs refused, no output --------------------------
+printf 'bootcmd=%s\n' "$VALID_BOOTCMD" > "$_t/bad1.txt"
+if sh "$EXTRACT" "$_t/bad1.txt" "$_t/bad1-env" > "$_t/bad1.log" 2>&1; then
+	record "extract: missing bootargs refused" "fail" "accepted"
+elif [ ! -e "$_t/bad1-env" ]; then
+	record "extract: missing bootargs refused" "ok"
+else
+	record "extract: missing bootargs refused" "fail" "output left behind"
+fi
+
+# --- Test 16c: duplicate bootcmd refused ------------------------------------
+printf 'bootcmd=%s\nbootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" "$VALID_BOOTCMD" "$VALID_BOOTARGS" > "$_t/bad2.txt"
+if sh "$EXTRACT" "$_t/bad2.txt" "$_t/bad2-env" > "$_t/bad2.log" 2>&1; then
+	record "extract: duplicate bootcmd refused" "fail" "accepted"
+else
+	record "extract: duplicate bootcmd refused" "ok"
+fi
+
+# --- Test 16d: invalid bootcmd value refused by the gate validator ----------
+printf 'bootcmd=bootm 0xdeadbeef\nbootargs=%s\n' "$VALID_BOOTARGS" > "$_t/bad3.txt"
+if sh "$EXTRACT" "$_t/bad3.txt" "$_t/bad3-env" > "$_t/bad3.log" 2>&1; then
+	record "extract: invalid bootcmd refused" "fail" "accepted"
+elif [ ! -e "$_t/bad3-env" ]; then
+	record "extract: invalid bootcmd refused" "ok"
+else
+	record "extract: invalid bootcmd refused" "fail" "output left behind"
+fi
+
+# --- Test 16e: CR contamination refused -------------------------------------
+printf 'bootcmd=%s\r\nbootargs=%s\n' "$VALID_BOOTCMD" "$VALID_BOOTARGS" > "$_t/bad4.txt"
+if sh "$EXTRACT" "$_t/bad4.txt" "$_t/bad4-env" > "$_t/bad4.log" 2>&1; then
+	record "extract: CR contamination refused" "fail" "accepted"
+else
+	record "extract: CR contamination refused" "ok"
+fi
+
 # --- summary ----------------------------------------------------------------
 printf '\npreseed overlay tests: %d/%d passed, %d failed\n' "$pass" "$total" "$fail"
 [ "$fail" -eq 0 ] || exit 1
