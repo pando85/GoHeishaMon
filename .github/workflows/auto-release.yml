@@ -103,18 +103,40 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             version="${GITHUB_REF_NAME#v}"
             case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid tag version"; exit 1;; esac
-            # Deterministic monotonic counter from the numeric version core. The owner
-            # must ensure it exceeds the last published counter; stable versions increase
-            # it. Tag-triggered releases are always prerelease while device gates are open.
-            base="${version%%-*}"
-            maj="${base%%.*}"; rest="${base#*.}"; min="${rest%%.*}"; pat="${rest#*.}"; pat="${pat%%.*}"
-            case "$maj$min$pat" in *[!0-9]*) echo "::error::cannot derive counter from version"; exit 1;; esac
-            counter=$(( maj*1000000 + min*10000 + pat*100 ))
+            # Read the counter from the ledger at the checked-out commit.
+            # The version MUST have a ledger entry and the counter MUST match.
+            sh scripts/allocate-counter.sh validate
+            counter=$(python3 -c "
+          import json, sys
+          d = json.load(open('release-counters.json'))
+          for e in d['entries']:
+              if e['version'] == sys.argv[1]:
+                  print(e['counter'])
+                  sys.exit(0)
+          print('::error::version ' + sys.argv[1] + ' not found in counter ledger', file=sys.stderr)
+          sys.exit(1)
+          " "$version")
             channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"
           else
             version="$IN_VERSION"; counter="$IN_COUNTER"
             channel="${IN_CHANNEL:-stable}"; prerelease="${IN_PRERELEASE:-true}"
             allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; notes_file="$IN_NOTES_FILE"; pack="${IN_PACK:-true}"
+            # For dispatch path: verify the counter matches the ledger.
+            sh scripts/allocate-counter.sh validate
+            ledger_counter=$(python3 -c "
+          import json, sys
+          d = json.load(open('release-counters.json'))
+          for e in d['entries']:
+              if e['version'] == sys.argv[1]:
+                  print(e['counter'])
+                  sys.exit(0)
+          print('::error::version ' + sys.argv[1] + ' not found in counter ledger', file=sys.stderr)
+          sys.exit(1)
+          " "$version")
+            if [ "$counter" != "$ledger_counter" ]; then
+              echo "::error::dispatched counter $counter does not match ledger counter $ledger_counter for $version"
+              exit 1
+            fi
           fi
           case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid version"; exit 1;; esac
           case "$counter" in ''|*[!0-9]*) echo "::error::counter must be a positive integer"; exit 1;; esac
@@ -160,7 +182,7 @@ jobs:
 
       - name: Lint release scripts
         run: |
-          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh
+          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh scripts/allocate-counter.sh
           shellcheck -S warning -s sh manager/scripts/build_mbedtls.sh
 
       - name: Build Mbed TLS (native + mips)
