@@ -60,20 +60,43 @@ on:
         required: false
         type: boolean
         default: true
+      qualify_only:
+        description: 'Run qualification only; stop before build/sign/publish (for gate testing)'
+        required: false
+        type: boolean
+        default: false
 
 env:
   MBEDTLS_WORK: ${{ github.workspace }}/mbedtls-work
 
-# contents:write is required only to create the GitHub Release in the publish job.
+# Default: read-only. The signing/publishing job overrides to contents: write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # --------------------------------------------------------------------------
+  # Qualification gate: runs the full test suite at the checked-out commit.
+  # Build/sign/publish are blocked until this passes.
+  # --------------------------------------------------------------------------
+  qualify:
+    name: Qualification gate
+    uses: ./.github/workflows/qualification.yml
+
+  # --------------------------------------------------------------------------
+  # Build, sign in CI, and publish. Gated on qualification passing.
+  # The signing step uses the release-signing environment (maintainer-created;
+  # secret stays repo-level until the owner re-adds it as an environment secret).
+  # --------------------------------------------------------------------------
   release:
     name: Build, sign in CI, and publish
+    needs: qualify
+    if: ${{ !inputs.qualify_only }}
     # Pin to 24.04: ubuntu-latest (26.04 "resolute") dropped qemu-user-static,
     # which build-release-bundle.sh needs to run the MIPS manager's release-info.
     runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
