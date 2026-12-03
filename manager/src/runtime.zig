@@ -18,6 +18,7 @@ const config = @import("config.zig");
 const txn = @import("txn.zig");
 const recovery = @import("recovery.zig");
 const update = @import("update.zig");
+const verify = @import("update_verify.zig");
 const manifest = @import("manifest.zig");
 const https = @import("https.zig");
 const status = @import("status.zig");
@@ -39,6 +40,12 @@ pub const Runtime = struct {
         /// Where the release script writes its report. A path, not a name: the tests point it
         /// somewhere they own, and a device uses the packaged one.
         update_report: []const u8 = app.update_report_path,
+        /// Where root publishes the OTA transaction mirror and the authoritative committed
+        /// counter. Paths, not names: the tests point them at files they own, and a device
+        /// uses the packaged ones. The root runner itself always writes the compile-time
+        /// constants; these only redirect what the manager reads.
+        update_status_path: []const u8 = verify.status_path,
+        update_counter_path: []const u8 = verify.counter_path,
         stage_limit_bytes: ?u64 = null,
         /// Where the board says what it is, and which base it runs. Both feed manifest
         /// policy; both are files the manager reads rather than values a request can set.
@@ -144,6 +151,8 @@ pub const Runtime = struct {
             .dir = self.cfg.state_dir,
             .stage_dir = self.cfg.stage_dir,
             .report_path = self.cfg.update_report,
+            .status_path = self.cfg.update_status_path,
+            .counter_path = self.cfg.update_counter_path,
             .live_path = self.cfg.app_live_path,
             .factory_path = self.cfg.app_factory_path,
             .target = app.target_id,
@@ -194,10 +203,10 @@ pub const Runtime = struct {
         const now = sys.monotonicMs();
 
         // Consult root status before trusting journal.
-        // Try to read the root counter file directly.
-        const verify = @import("update_verify.zig");
+        // Try to read the root counter file directly (the engine's configured path, so the
+        // host suites observe the same code path against a file they own).
         var counter_buf: [512]u8 = undefined;
-        if (sys.readSmallFile(verify.counter_path, &counter_buf)) |root_status| {
+        if (sys.readSmallFile(e.counter_path, &counter_buf)) |root_status| {
             // File exists: parse it.
             if (verify.parseRecord(root_status)) |root_rec| {
                 // If root counter > known.counter, adopt root evidence (root wins).

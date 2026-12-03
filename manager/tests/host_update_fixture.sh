@@ -64,12 +64,27 @@ fixture_trial() {
     # The staged file is consumed; the manager cleans its own staging area.
     rm -f "$STAGED_FILE"
 
-    # Publish the committed counter record (authoritative).
-    printf 'counter=%s\nversion=%s\ndigest=%s\n' "$_counter" "$_version" "$_digest" > "${UPDATE_TXN}.committed"
+    # Publish the committed counter record (authoritative). The format is the root
+    # counter's own: header, counter, size, sha256, version — exactly what
+    # update_verify.parseRecord accepts, because the manager reads this as root evidence.
+    _size=$(wc -c <"$LIVE_PATH" | tr -d ' ')
+    {
+        printf 'ghm-root-update v=1\n'
+        printf 'counter=%s\n' "$_counter"
+        printf 'size=%s\n' "$_size"
+        printf 'sha256=%s\n' "$_digest"
+        printf 'version=%s\n' "$_version"
+    } > "${UPDATE_TXN}.committed"
+
+    # The runner restarts the application under the new bytes; simulate that so the
+    # init stub records it exactly as the device would.
+    "$APP_INIT" restart
 
     # Publish the mirror the manager reads (trial state = committed).
     # The journal is root's own file; this is the copy the manager displays.
-    _size=$(wc -c <"$LIVE_PATH" | tr -d ' ')
+    # The boot id must be this host's real one: the manager refuses a mirror
+    # published for a different boot (monotonic time restarts at zero).
+    _boot=$(cat /proc/sys/kernel/random/boot_id)
     {
         printf 'ghm-root-trial v=1\n'
         printf 'seq=1\n'
@@ -83,7 +98,7 @@ fixture_trial() {
         printf 'size=%s\n' "$_size"
         printf 'sha256=%s\n' "$_digest"
         printf 'version=%s\n' "$_version"
-        printf 'boot=boot-aaaa\n'
+        printf 'boot=%s\n' "$_boot"
     } > "$WORK/trial-mirror"
 
     report update-trial ok none
@@ -103,7 +118,11 @@ fixture_restore() {
     fi
     sync
 
-    # Publish the restored mirror.
+    # The restore restarts the factory application; simulate the runner's restart.
+    "$APP_INIT" restart
+
+    # Publish the restored mirror (real boot id: the manager refuses foreign boots).
+    _boot=$(cat /proc/sys/kernel/random/boot_id)
     {
         printf 'ghm-root-trial v=1\n'
         printf 'seq=2\n'
@@ -117,7 +136,7 @@ fixture_restore() {
         printf 'size=0\n'
         printf 'sha256=\n'
         printf 'version=\n'
-        printf 'boot=boot-aaaa\n'
+        printf 'boot=%s\n' "$_boot"
     } > "$WORK/trial-mirror"
 
     report update-restore ok none
@@ -128,7 +147,7 @@ fixture_restore() {
 fixture_status() {
     if [ -f "${UPDATE_TXN}.committed" ]; then
         printf 'status=committed\n'
-        sed -n 's/^counter=/counter=/p; s/^version=/version=/p; s/^digest=/digest=/p' "${UPDATE_TXN}.committed"
+        sed -n 's/^counter=/counter=/p; s/^version=/version=/p; s/^sha256=/digest=/p' "${UPDATE_TXN}.committed"
     else
         printf 'status=factory\n'
     fi

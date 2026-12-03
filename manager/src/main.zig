@@ -143,6 +143,8 @@ const Args = struct {
     clock_ok: bool = false,
     release_port: u16 = app.release_port,
     update_report: []const u8 = "",
+    update_status_path: []const u8 = "",
+    update_counter_path: []const u8 = "",
 };
 
 /// Startup-only release material, held in module scope so the slices handed to the runtime
@@ -259,6 +261,12 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
         } else if (eq(arg, "--update-report")) {
             a.update_report = val(it) catch return error.Usage;
             if (a.update_report.len == 0 or a.update_report.len >= 512) return error.Usage;
+        } else if (eq(arg, "--update-status-path")) {
+            a.update_status_path = val(it) catch return error.Usage;
+            if (a.update_status_path.len == 0 or a.update_status_path.len >= 512) return error.Usage;
+        } else if (eq(arg, "--update-counter-path")) {
+            a.update_counter_path = val(it) catch return error.Usage;
+            if (a.update_counter_path.len == 0 or a.update_counter_path.len >= 512) return error.Usage;
         } else if (eq(arg, "--release-clock")) {
             a.clock_ok = true;
         } else if (eq(arg, "--release-anchor")) {
@@ -599,6 +607,8 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .app_factory_path = a.app_factory_path,
         .stage_dir = if (a.stage_dir.len > 0) a.stage_dir else a.state_dir,
         .update_report = if (a.update_report.len > 0) a.update_report else app.update_report_path,
+        .update_status_path = if (a.update_status_path.len > 0) a.update_status_path else update_verify.status_path,
+        .update_counter_path = if (a.update_counter_path.len > 0) a.update_counter_path else update_verify.counter_path,
         .stage_limit_bytes = if (a.stage_limit > 0) a.stage_limit else null,
         .ca_file = a.ca_file,
         .resolves = release_args.mappings(),
@@ -949,6 +959,7 @@ fn cmdFactoryReset(a: Args) u8 {
 // ---------------------------------------------------------------------------
 
 const update_root = @import("update_root.zig");
+const update_verify = @import("update_verify.zig");
 const tx = @import("update_transaction.zig");
 const progress = @import("update_progress.zig");
 const supervisor = @import("update_supervisor.zig");
