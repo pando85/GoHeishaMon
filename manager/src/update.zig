@@ -1,29 +1,35 @@
-//! Update state machine: stage, verify, activate, prove, commit (M4).
+//! Update state machine: stage, verify, dispatch one transaction, observe what root publishes (R03).
 //!
-//! Design source: docs/device-management.md "Update flow" and "Flash strategy". The
-//! whole flow, as implemented here:
+//! Design source: docs/v2-production-review.md R03 and R12, and docs/m4-ota.md. The whole flow, as
+//! implemented here:
 //!
 //! ```text
 //!   idle ──preflight──▶ staging ──bytes complete + digest──▶ staged
-//!     staging ──manifest verified + policy ok──▶ pending ──operator approves──▶ activating
-//!     activating ──helper activates + app restarted──▶ probation
-//!     probation ──local health proven──▶ committed        (known-good record written)
-//!     probation ──health failed / device rebooted──▶ restoring ──▶ restored
+//!     staging ──manifest verified + policy ok──▶ pending ──operator approves──▶ trial
+//!     trial ──root's own records prove a commit──▶ committed        (known-good record written)
+//!     trial ──root's own records prove a restore──▶ restored
+//!     trial ──root stops answering past its budget──▶ trial (stalled)
+//!     trial ──root publishes recovery and won't restore──▶ failed (recovery required)
 //! ```
 //!
 //! The order of the two irreversible-ish steps is the reason this file exists:
 //!
-//!   * the digest is checked BEFORE anything is activated, by re-reading the staged file
+//!   * the digest is checked BEFORE anything is dispatched, by re-reading the staged file
 //!     rather than by trusting an incremental hash that a crash would invalidate;
-//!   * the durable record is written BEFORE the activation step, so a process killed at
+//!   * the durable record is written BEFORE the dispatch step, so a process killed at
 //!     any point either has a record saying what it was doing (reconciled at boot) or has
 //!     changed nothing at all;
-//!   * activation is a same-filesystem rename of one file plus a directory fsync, so the
-//!     live path is always either the old binary or the new one, never a half-written
-//!     file;
+//!   * the transaction itself is one root-owned process that installs, restarts, probes and
+//!     commits or restores, so a manager that dies in the middle leaves a transaction that
+//!     is still deciding, not a half-activated device;
 //!   * nothing here writes to the other firmware side and nothing reboots the device:
 //!     the app is a file on the overlay, and the recovery for a bad file is the factory
 //!     copy in the read-only squashfs.
+//!
+//! The manager does not decide whether a candidate is healthy. It reads what root published
+//! about the transaction - the authoritative counter record, the live file, and the journal -
+//! and closes its record when the evidence is provable (R12). A poll is not an operation: it
+//! never restarts anything and never writes a state the owner has not published.
 //!
 //! Known-good is a separate durable record (`known-app`), because "what is proven to
 //! work" must survive both the candidate and the manager's own restart. The security
@@ -46,6 +52,8 @@ const trust = @import("trust.zig");
 const helper = @import("helper.zig");
 const status = @import("status.zig");
 const config = @import("config.zig");
+const trial = @import("update_trial.zig");
+const verify = @import("update_verify.zig");
 const mb = @import("mbedtls.zig");
 const https = @import("https.zig");
 
@@ -69,10 +77,12 @@ pub const Phase = enum {
     staged,
     /// manifest verified and policy accepted; waiting for the operator
     pending,
-    /// approved; the activation step is running or about to run
-    activating,
-    /// candidate is live; local health is being proven
-    probation,
+    /// R03: one durable root-owned transaction is in flight. Root installs the verified
+    /// snapshot, restarts it, decides its own health and then commits or restores; the manager
+    /// dispatched it and displays what root publishes. This one phase replaces the pair of
+    /// manager-owned steps that used to live here, which is the point: there is no longer a
+    /// moment where the device is running an unproven candidate that nobody owns.
+    trial,
     /// candidate proven, known-good rewritten
     committed,
     /// factory app being put back
@@ -88,8 +98,7 @@ pub const Phase = enum {
             .staging => "staging",
             .staged => "staged",
             .pending => "pending",
-            .activating => "activating",
-            .probation => "probation",
+            .trial => "trial",
             .committed => "committed",
             .restoring => "restoring",
             .restored => "restored",
@@ -98,6 +107,11 @@ pub const Phase = enum {
     }
 
     pub fn parse(text: []const u8) ?Phase {
+        // R03 retired the two manager-owned activation phases. A record written by an older
+        // version describes a transaction that, from here, is exactly one in-flight root-owned
+        // trial, so both old spellings read as `trial`: the surviving record gets reconciled
+        // against root's evidence instead of wedging the updater as unreadable.
+        if (std.mem.eql(u8, text, "activating") or std.mem.eql(u8, text, "probation")) return .trial;
         for (std.enums.values(Phase)) |p| {
             if (std.mem.eql(u8, p.name(), text)) return p;
         }
@@ -107,7 +121,7 @@ pub const Phase = enum {
     /// A phase that still expects something to happen.
     pub fn live(self: Phase) bool {
         return switch (self) {
-            .staging, .staged, .pending, .activating, .probation, .restoring => true,
+            .staging, .staged, .pending, .trial, .restoring => true,
             else => false,
         };
     }
@@ -116,7 +130,7 @@ pub const Phase = enum {
     /// here must trigger reconciliation, not just deletion of a temp file.
     pub fn activated(self: Phase) bool {
         return switch (self) {
-            .activating, .probation, .committed => true,
+            .trial, .committed, .restoring => true,
             else => false,
         };
     }
@@ -172,6 +186,11 @@ pub const Reason = enum {
     too_soon,
     bad_request,
     operator_requested,
+    /// R03: root owns the transaction, so these are about the transaction as a whole rather than
+    /// about a step the manager performed.
+    trial_stalled,
+    recovery_required,
+    trial_unacknowledged,
 
     pub fn name(self: Reason) []const u8 {
         return switch (self) {
@@ -201,6 +220,9 @@ pub const Reason = enum {
             .too_soon => "check-too-soon",
             .bad_request => "bad-request",
             .operator_requested => "operator-requested",
+            .trial_stalled => "trial-stalled",
+            .recovery_required => "recovery-required",
+            .trial_unacknowledged => "trial-unacknowledged",
         };
     }
 };
@@ -249,9 +271,12 @@ pub const Record = struct {
     /// schedule has to survive a request that arrives late and a process that restarts.
     next_ms: u64 = 0,
     boot: Text = .{},
-    /// probation bookkeeping
+    /// root-transaction bookkeeping: how many times the manager asked root what the transaction
+    /// had done, and the sequence number of the transaction record it last saw. `seq` only ever
+    /// increases, so a reply the manager has already acted on cannot be mistaken for progress.
     samples: u32 = 0,
-    healthy_samples: u32 = 0,
+    trial_seq: u64 = 0,
+    /// restoration retries the manager asked root for, bounded by `app.trial_restore_retries`
     attempts: u32 = 0,
     /// last refusal, for the console; `ok` when the record is progressing normally
     reason: Reason = .ok,
@@ -391,7 +416,7 @@ pub fn format(rec: *Record, dst: []u8) Error![]const u8 {
     try w.line("next_ms={d}", .{rec.next_ms});
     try w.line("boot={s}", .{rec.bootText()});
     try w.line("samples={d}", .{rec.samples});
-    try w.line("healthy={d}", .{rec.healthy_samples});
+    try w.line("trial_seq={d}", .{rec.trial_seq});
     try w.line("attempts={d}", .{rec.attempts});
     try w.line("reason={s}", .{rec.reason.name()});
     try w.line("writes={d}", .{rec.writes});
@@ -419,7 +444,7 @@ const RKey = enum {
     next_ms,
     boot,
     samples,
-    healthy,
+    trial_seq,
     attempts,
     reason,
     writes,
@@ -442,7 +467,7 @@ const RKey = enum {
             .next_ms => "next_ms",
             .boot => "boot",
             .samples => "samples",
-            .healthy => "healthy",
+            .trial_seq => "trial_seq",
             .attempts => "attempts",
             .reason => "reason",
             .writes => "writes",
@@ -451,6 +476,11 @@ const RKey = enum {
 };
 
 fn rkeyOf(name: []const u8) ?RKey {
+    // R03 renamed the probation counter. The value it carried (samples the manager had taken)
+    // says nothing about a root-owned transaction, so an old record's number is read as a
+    // transaction sequence the manager has already acted on rather than rejected as corrupt:
+    // the phase, the digest and the deadline are what reconciliation actually trusts.
+    if (std.mem.eql(u8, name, "healthy")) return .trial_seq;
     for (std.enums.values(RKey)) |k| {
         if (std.mem.eql(u8, k.text(), name)) return k;
     }
@@ -541,14 +571,14 @@ pub fn parseRecord(store: []u8, text: []const u8) Error!Record {
                     else => rec.writes = n,
                 }
             },
-            .samples, .healthy, .attempts => {
+            .samples, .attempts => {
                 const n = ct.parseU64Strict(val, std.math.maxInt(u32)) orelse return error.Corrupt;
                 switch (k) {
                     .samples => rec.samples = @intCast(n),
-                    .healthy => rec.healthy_samples = @intCast(n),
                     else => rec.attempts = @intCast(n),
                 }
             },
+            .trial_seq => rec.trial_seq = ct.parseU64Strict(val, std.math.maxInt(u64)) orelse return error.Corrupt,
         }
     }
     if (!header) return error.Corrupt;
@@ -556,7 +586,6 @@ pub fn parseRecord(store: []u8, text: []const u8) Error!Record {
     // every writer here maintains, so a file that breaks them came from something else.
     if (rec.phase.activated() and rec.digest_len == 0 and rec.phase != .none) return error.Corrupt;
     if (rec.received > rec.size) return error.Corrupt;
-    if (rec.healthy_samples > rec.samples) return error.Corrupt;
     if (rec.size > app.max_artifact_bytes) return error.Corrupt;
     return rec;
 }
@@ -862,68 +891,50 @@ pub const Actor = struct {
     }
 };
 
-/// The health signal probation waits for, and nothing else. Local daemon readiness:
-/// running, and making progress. docs/device-management.md is explicit that broker
-/// availability and a heat pump on the wire are not part of this, and neither is anything
-/// that requires the network — a device that cannot reach the internet is healthy.
-pub const Health = struct {
-    running: bool = false,
-    progressing: bool = false,
-
-    pub fn good(self: Health) bool {
-        return self.running and self.progressing;
-    }
-};
-
+/// Everything the machine can make happen. R03 leaves exactly one seam: ask root to run its own
+/// transaction, ask root what happened, and put the factory application back. The machine no
+/// longer reaches for a health signal of its own, because it is not the thing that owns the trial.
 pub const Hooks = struct {
     actor: Actor,
-    health: *const fn (ctx: *anyopaque) Health,
-    health_ctx: *anyopaque,
 };
 
-/// The real health sampler, for the server. Two things must be true, and they are different
-/// questions: the process exists, and its CPU time advanced since the last sample.
-///
-/// `prev_cpu` is the previous sample's jiffies (0 when unknown). A daemon that is running
-/// but wedged in a serial read has a static CPU counter, and that is precisely the failure
-/// probation must catch: the manager restarts the app, the app starts, and then it hangs.
-pub fn procHealth(ctx: *anyopaque) Health {
-    const prev: *u64 = @ptrCast(@alignCast(ctx));
-    const pid = status.findDaemon(&.{app.collector_daemon}) orelse return .{ .running = false };
-    var path: [64]u8 = undefined;
-    const p = std.fmt.bufPrint(&path, "/proc/{d}/stat", .{pid}) catch return .{ .running = true };
-    var buf: [512]u8 = undefined;
-    const text = sys.readSmallFile(p, &buf) catch return .{ .running = true };
-    const cpu = procCpuTime(text) orelse return .{ .running = true };
-    const was = prev.*;
-    prev.* = cpu;
-    // First sample after a start says nothing: no basis for a comparison yet, so it counts
-    // as progress rather than as a failure, and the required sample count absorbs it.
-    return .{ .running = true, .progressing = was == 0 or cpu > was };
-}
+/// Root's published transaction state, read as data and never as permission. The writer is a
+/// root-owned file the manager cannot change (`update_trial.zig`), and every field this machine
+/// acts on is checked against its own durable record before it means anything.
+pub const RootState = union(enum) {
+    /// no transaction has ever been recorded here
+    absent,
+    /// the file exists but this version cannot read it
+    unreadable,
+    /// a transaction root still owns
+    running: trial.Entry,
+    /// root committed a candidate, and this is the record it committed
+    committed: trial.Entry,
+    /// the factory application is live again
+    restored: trial.Entry,
+    /// root could not reach a proven state and says so
+    recovery: trial.Entry,
 
-/// utime + stime from /proc/<pid>/stat: fields 14 and 15 of a space-separated line whose
-/// first field is the pid and whose second is a comm in parentheses that may contain
-/// spaces. Parsing after the closing parenthesis is what makes a name with spaces harmless.
-fn procCpuTime(text: []const u8) ?u64 {
-    const close = std.mem.indexOfScalar(u8, text, ')') orelse return null;
-    var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    var index: usize = 0; // field 3 is the first token after ")"
-    var total: u64 = 0;
-    var found: usize = 0;
-    while (it.next()) |tok| : (index += 1) {
-        const field = index + 3;
-        if (field == 14 or field == 15) {
-            const n = ct.parseU64Strict(tok, std.math.maxInt(u64)) orelse return null;
-            total += n;
-            found += 1;
-        }
-        if (field > 15) break;
+    pub fn terminal(self: RootState) bool {
+        return switch (self) {
+            .committed, .restored, .recovery => true,
+            else => false,
+        };
     }
-    if (found != 2) return null;
-    return total;
-}
+};
 
+/// R12: there is no health sampler in this file any more. CPU jiffies were never evidence of
+/// useful work: a healthy low-CPU collector that has no broker and no heat pump on the wire can
+/// sit at a constant count, and a wedged one that spins a retry loop looks perfectly alive. The
+/// authoritative criterion is the root-side progress sampler (update_progress.zig), which binds
+/// kernel credentials, the supervisor's PID, the process start ticks, the executable inode of the
+/// verified snapshot and this boot to event-loop steps that are actually advancing. It is the only
+/// thing a commit can rest on, and it runs inside the root transaction that owns the candidate.
+///
+/// The supervisor's own restart-on-hang behaviour (procd respawning a dead or wedged collector) is
+/// a different question, on a different timescale, and must stay independent of OTA probation: an
+/// update that has to wait for a runtime watchdog to decide whether a release is good would be
+/// borrowing a signal that exists to keep the service up.
 pub const Scratch = struct {
     rec: [app.max_update_file_bytes]u8 = [_]u8{0} ** app.max_update_file_bytes,
     known: [app.max_update_file_bytes]u8 = [_]u8{0} ** app.max_update_file_bytes,
@@ -935,7 +946,6 @@ pub const Scratch = struct {
     digest: [hex_len]u8 = [_]u8{0} ** hex_len,
     digest2: [hex_len]u8 = [_]u8{0} ** hex_len,
     report: [app.max_update_report_bytes]u8 = [_]u8{0} ** app.max_update_report_bytes,
-    proc_cpu: u64 = 0,
     // Release fetch buffers: the published manifest and its signature, exactly as signed,
     // plus the URL pieces and whatever Mbed TLS needs for one bounded connection.
     man: [app.max_manifest_bytes]u8 = [_]u8{0} ** app.max_manifest_bytes,
@@ -993,6 +1003,13 @@ pub const Engine = struct {
     /// Where the release script writes its report. A field, not only the constant, so the
     /// tests observe the same code path against a file they own.
     report_path: []const u8 = app.update_report_path,
+    /// Where root publishes the state of the OTA transaction it owns (R03). Root-owned and
+    /// world-readable; the manager displays it and treats it as data, never as authority. A field
+    /// so the same code path can be observed against a file a test owns.
+    status_path: []const u8 = verify.status_path,
+    /// Root's authoritative committed-counter record. A commit is accepted only when this names
+    /// the same release the transaction state says it committed.
+    counter_path: []const u8 = verify.counter_path,
     /// /proc/sys/kernel/random/boot_id, as in src/txn.zig: monotonic time alone restarts at
     /// zero, boot id alone says nothing about elapsed time.
     boot: []const u8 = "",
@@ -1238,17 +1255,24 @@ pub const Engine = struct {
         self.rec = .{};
     }
 
-    // -- activation ----------------------------------------------------------
+    // -- the root-owned transaction ------------------------------------------
 
-    /// The one step that changes what runs. Manual by design: no tick, no timer and no
-    /// network response reaches it. Order is durable-then-act, and the act is a fixed-argv
-    /// call to the release script, so the version string of a release is never an argument.
+    /// The one step that changes what runs, and the only one: it dispatches a single durable
+    /// root-owned transaction (install the verified snapshot, restart it, prove it, then commit or
+    /// restore it) and returns. Manual by design: no tick, no timer and no network response reaches
+    /// it.
     ///
-    /// Recheck staging for corruption since `completeStaging`. This is not a
-    /// trust boundary: the manager controls both the record and the staged file.
-    /// The packaged privileged helper refuses until it can verify independently.
+    /// R03 removed the split version of this, which was a conversation — activate, then restart,
+    /// then sample CPU time by the manager's own clock, then commit — where every request was a
+    /// place the transaction could lose its owner. A reply lost here no longer means a decision
+    /// lost: root holds the device until it has published an answer.
+    ///
+    /// Recheck staging for corruption since `completeStaging`. This is not a trust boundary: the
+    /// manager controls both the record and the staged file, and root independently verifies the
+    /// signature, the compatibility policy, the counter, the size, the digest and the free space
+    /// before it installs anything.
     pub fn approve(self: *Engine, now: u64) Reason {
-        if (self.rec.phase == .probation or self.rec.phase == .activating) return .already_active;
+        if (self.rec.phase == .trial) return .already_active;
         if (self.rec.phase != .pending) return .not_pending;
         const path = self.stagePath(&self.sc.path3) orelse return .stage_missing;
         const have = sys.fileSize(path) orelse return .stage_missing;
@@ -1257,65 +1281,99 @@ pub const Engine = struct {
         if (!std.mem.eql(u8, self.sc.digest[0..], self.rec.digestText())) return .digest_mismatch;
 
         self.rec.approved_ms = now;
-        self.transition(.activating, .ok) catch return .storage;
-        const result = self.hooks.actor.run(.update_activate);
-        switch (result) {
-            .ok => {},
-            .denied, .failed => return self.failActivation(.helper_failed),
-        }
-        // The script reports what it did, in the shared allowlisted shape. A missing or
-        // malformed report is a failure: silence is not evidence that a root script worked.
-        if (!self.reportSays("update-activate")) return self.failActivation(.helper_failed);
-        // And the claim is checked against the filesystem: the live binary must now be the
-        // bytes the manifest described, whatever the script believed it did.
-        if (!self.liveIsCandidate()) return self.failActivation(.digest_mismatch);
-        // The candidate is the file that will run, but the process still in memory is the old
-        // binary: without a restart nothing about the release has actually happened, and
-        // probation would be sampling a collector that never ran the new bytes. The restart is
-        // the same fixed-argv helper operation the console's restart button uses, so no part of
-        // a manifest reaches a command line here.
-        switch (self.hooks.actor.run(.restart_app)) {
-            .ok => {},
-            .denied, .failed => return self.failActivation(.helper_failed),
-        }
         self.rec.activated_ms = now;
-        self.rec.deadline_ms = now +% app.probe_timeout_ms;
-        self.rec.next_ms = now +% app.probe_ready_delay_ms;
+        // The manager's observation budget outlasts root's own transaction budget on purpose: it
+        // exists to notice that root stopped answering, not to declare a working transaction dead.
+        self.rec.deadline_ms = now +% app.trial_budget_ms;
+        self.rec.next_ms = now +% app.probe_interval_ms;
         self.rec.samples = 0;
-        self.rec.healthy_samples = 0;
+        self.rec.trial_seq = 0;
         self.rec.attempts = 0;
         _ = self.rec.boot.set(self.boot);
-        self.transition(.probation, .ok) catch return .storage;
-        return .ok;
+        // Durable before the act. A record that says a trial was owed, on a device that received
+        // none, is a state reconcile() closes by asking root. The reverse — a device running a
+        // candidate the record does not mention — is the one this order cannot produce.
+        self.transition(.trial, .ok) catch return .storage;
+        switch (self.hooks.actor.run(.update_trial)) {
+            .ok => {},
+            .denied, .failed => return self.dispatchRefused(.helper_failed),
+        }
+        // The script reports what it did, in the shared allowlisted shape. A missing or malformed
+        // report is not evidence that a root script worked.
+        const report = self.trialReport() orelse return self.dispatchRefused(.helper_failed);
+        if (report.accepted) return .ok;
+        // A clean refusal (root said no, and root's own journal proves nothing started) returns the
+        // update to `pending`: the candidate is still staged and the operator can fix the cause and
+        // try again. Anything uncertain keeps the `.trial` record and keeps being polled.
+        return self.dispatchRefused(report.reason);
     }
 
-    /// Activation did not complete as claimed. What happens next depends on the filesystem,
-    /// not on the report, because the two disagree and only one of them is what runs:
-    ///
-    ///   * the candidate IS live -> the switch happened. Rolling back is the only answer
-    ///     that leaves the device running something proven, so probation is skipped and the
-    ///     factory app goes back.
-    ///   * the candidate is NOT live -> nothing changed. The update is simply failed, the
-    ///     staged bytes stay for the operator to look at, and no rollback is needed.
-    ///
-    /// The failure mode this exists to close is the first one: an unproven binary left
-    /// running with a record that says `failed` and nobody watching probation.
-    fn failActivation(self: *Engine, reason: Reason) Reason {
-        if (self.liveIsCandidate()) return self.restore(reason, self.rec.approved_ms);
-        self.transition(.failed, reason) catch return .storage;
-        return reason;
+    /// The dispatch did not come back as accepted. The answer is not "it failed": the reply and the
+    /// device are two different sources, and when they disagree the device wins.
+    fn dispatchRefused(self: *Engine, cause: Reason) Reason {
+        switch (self.readRootState()) {
+            // Root is running one, or finished one, whatever the reply said. Stay in `.trial` and
+            // let the tick find out the rest; going back to `.pending` would have the manager
+            // offering to dispatch a second transaction over a device root already owns.
+            .running, .committed, .restored => return .ok,
+            .recovery => {
+                self.transition(.failed, .recovery_required) catch return .storage;
+                return .recovery_required;
+            },
+            .absent, .unreadable => {},
+        }
+        if (self.liveIsCandidate()) {
+            // A candidate is live with no transaction behind it: nobody owns this device. Put the
+            // fallback back rather than leave an unproven binary running with a record that says
+            // nothing is happening.
+            return self.restore(cause, self.rec.approved_ms);
+        }
+        // Nothing changed and nothing is owed. Back to pending, with the reason, so the operator
+        // sees why and can retry the same verified candidate.
+        self.transition(.pending, cause) catch return .storage;
+        return cause;
+    }
+
+    /// What root's own transaction report says about the dispatch it just accepted or refused. Only
+    /// the allowlisted detail token is read; a report this version cannot parse is treated as no
+    /// report, which is the same answer as silence.
+    const TrialReport = struct {
+        accepted: bool = false,
+        reason: Reason = .helper_failed,
+    };
+
+    fn trialReport(self: *Engine) ?TrialReport {
+        if (!self.reportSays("update-trial")) {
+            // Either it refused, or it never spoke. The detail token tells them apart, and the
+            // refusal vocabulary is a fixed list: `busy` is another transaction owning the device,
+            // everything else is a refusal of this one.
+            const detail = self.reportDetail("update-trial") orelse return null;
+            const why: Reason = if (std.mem.eql(u8, detail, "busy")) .busy else .helper_failed;
+            return .{ .accepted = false, .reason = why };
+        }
+        return .{ .accepted = true, .reason = .ok };
     }
 
     fn reportSays(self: *Engine, op: []const u8) bool {
-        const text = sys.readSmallFile(self.report_path, &self.sc.report) catch return false;
-        // The report is read from a file the script rewrote, so the parse buffer must not be
-        // the same one that still holds its text.
+        const r = self.readReport(op) orelse return false;
+        return r.result == .ok;
+    }
+
+    fn reportDetail(self: *Engine, op: []const u8) ?[]const u8 {
+        const r = self.readReport(op) orelse return null;
+        return r.detail;
+    }
+
+    fn readReport(self: *Engine, op: []const u8) ?config.Report {
+        const text = sys.readSmallFile(self.report_path, &self.sc.report) catch return null;
+        // The report is read from a file the script rewrote, so the parse buffer must not be the
+        // same one that still holds its text.
         var store: [app.max_update_report_bytes]u8 = undefined;
         const copy = if (text.len <= store.len) text else text[0..0];
         @memcpy(store[0..copy.len], copy);
-        const r = config.parseReport(&store, store[0..copy.len]) orelse return false;
-        if (!std.mem.eql(u8, r.op, op)) return false;
-        return r.result == .ok;
+        const r = config.parseReport(&store, store[0..copy.len]) orelse return null;
+        if (!std.mem.eql(u8, r.op, op)) return null;
+        return r;
     }
 
     /// Whether the live application is currently the staged candidate. Boot reconciliation
@@ -1331,114 +1389,211 @@ pub const Engine = struct {
         return true;
     }
 
-    // -- probation -----------------------------------------------------------
+    // -- observing the transaction -------------------------------------------
 
-    /// Drive probation one step. Called from the server's tick, never from a request: the
-    /// deadline, the sampling interval and the reboot detection all need the same clock the
-    /// machine is running on, and a request that arrives late must not change the outcome.
-    pub fn tick(self: *Engine, now: u64) Reason {
-        if (self.rec.phase != .probation) return .ok;
-        // A reboot during probation is not a failure of the candidate — the device may have
-        // lost power — but it does end the evidence: the process whose CPU time we were
-        // comparing died with the boot. Re-open the window in the new boot.
-        if (self.boot.len > 0 and self.rec.boot.len > 0 and !std.mem.eql(u8, self.rec.bootText(), self.boot)) {
-            if (!self.liveIsCandidate()) return self.restore(.reboot_during_probation, now);
-            self.rec.samples = 0;
-            self.rec.healthy_samples = 0;
-            self.rec.deadline_ms = now +% app.probe_timeout_ms;
-            self.rec.next_ms = now +% app.probe_ready_delay_ms;
-            _ = self.rec.boot.set(self.boot);
-            self.transition(.probation, .reboot_during_probation) catch return .storage;
-            return .reboot_during_probation;
-        }
-        if (now >= self.rec.deadline_ms) return self.restore(.activation_timeout, now);
-        if (now < self.rec.next_ms) return .ok;
-        self.rec.next_ms = now +% app.probe_interval_ms;
-        self.rec.samples += 1;
-        const h = self.hooks.health(self.healthCtx());
-        if (h.good()) {
-            self.rec.healthy_samples += 1;
-            if (self.rec.healthy_samples >= app.probe_required_samples) {
-                self.commit(now) catch return .storage;
-                return .ok;
-            }
-            return .ok;
-        }
-        // Unhealthy. `probe_max_restarts` is 0 on purpose: restarting a daemon that just
-        // failed to prove itself would hide a bad binary behind a retry loop, and the
-        // rollback is already known to work.
-        if (self.rec.attempts < app.probe_max_restarts) {
+    /// The device is in a state root cannot prove and will not leave on its own. Only root can put
+    /// the fallback back, so the manager asks - a bounded number of times, because an operator's
+    /// console that polls forever must not be able to spawn unlimited privileged work - and when the
+    /// asking is used up it stops claiming anything happened and says recovery is required.
+    fn askRootToRestore(self: *Engine) Reason {
+        if (self.rec.attempts < app.trial_restore_retries) {
             self.rec.attempts += 1;
-            _ = self.hooks.actor.run(.restart_app);
+            _ = self.hooks.actor.run(.update_restore);
             return .ok;
         }
-        return self.restore(.health_failed, now);
+        self.transition(.failed, .recovery_required) catch return .storage;
+        return .recovery_required;
     }
 
-    fn healthCtx(self: *Engine) *anyopaque {
-        return self.hooks.health_ctx;
-    }
-
-    /// Candidate proven. The root transaction is committed FIRST via the helper:
-    /// the root-owned counter and digest are written before the manager's known-good
-    /// record. If the root commit fails, the manager does NOT write known-app.
-    pub fn commit(self: *Engine, now: u64) Error!void {
-        // The root transaction commit: this is the authoritative evidence.
-        const result = self.hooks.actor.run(.update_commit);
-        switch (result) {
-            .ok => {},
-            .denied, .failed => return self.failCommit(.helper_failed),
+    /// Drive one observation step. Called from the server's tick, never from a request: the
+    /// deadline and the retry schedule need the same clock the machine is running on, and a
+    /// request that arrives late must not change the outcome.
+    ///
+    /// The manager does not decide whether the candidate is healthy. It asks root what the
+    /// transaction did, and it believes that answer only when root's evidence names the exact
+    /// candidate this record describes.
+    pub fn tick(self: *Engine, now: u64) Reason {
+        if (self.rec.phase != .trial) return .ok;
+        if (now < self.rec.next_ms) return .ok;
+        self.rec.samples += 1;
+        self.rec.next_ms = now +% app.probe_interval_ms;
+        const state = self.readRootState();
+        switch (state) {
+            .running => |e| {
+                // `seq` increases, so seeing a larger one is proof the answer is new; seeing the
+                // same one twice is not progress and must not restart any timer.
+                if (e.seq > self.rec.trial_seq) self.rec.trial_seq = e.seq;
+                if (now < self.rec.deadline_ms) return .ok;
+                // Past the budget root was given, the transaction has stopped answering. That is not
+                // a commit and not a rollback: the owner may be gone with the candidate installed and
+                // running. Record the stall once - the one phase that keeps a second update from
+                // being staged onto a device somebody may still own - then ask root to put the
+                // fallback back, and say so out loud when the asking is used up.
+                if (self.rec.reason != .trial_stalled) {
+                    self.transition(.trial, .trial_stalled) catch return .storage;
+                    return .trial_stalled;
+                }
+                return self.askRootToRestore();
+            },
+            .committed => |e| return self.settleCommitted(e, now),
+            .restored => |e| {
+                if (e.seq > self.rec.trial_seq) self.rec.trial_seq = e.seq;
+                self.rec.reason = if (e.reason == .none) .health_failed else switch (e.reason) {
+                    .unhealthy => .health_failed,
+                    .restart_failed => .helper_failed,
+                    .restore_failed => .restore_failed,
+                    .no_space => .storage,
+                    .interrupted => .reboot_during_probation,
+                    .stalled => .trial_stalled,
+                    else => .health_failed,
+                };
+                self.known.restores += 1;
+                _ = self.known.boot.set(self.boot);
+                self.saveKnown() catch {};
+                self.transition(.restored, self.rec.reason) catch return .storage;
+                self.dropStaged();
+                if (self.previousPath(&self.sc.path2)) |p| sys.remove(p);
+                // `restore_ran` stays false: it answers "did the request you are serving now roll
+                // the device back?", and this request only read what root had already done. Root ran
+                // the transaction; the manager is a witness. Reporting it as this request's work
+                // would let a status poll claim credit for a rollback it never asked for.
+                return self.rec.reason;
+            },
+            .recovery => |e| {
+                if (e.seq > self.rec.trial_seq) self.rec.trial_seq = e.seq;
+                return self.askRootToRestore();
+            },
+            .absent, .unreadable => {
+                if (now < self.rec.deadline_ms) return .ok;
+                // No answer at all, forever, is not a commit. The device may be running a
+                // candidate nobody proved, which is exactly the state recovery exists for.
+                self.transition(.failed, .recovery_required) catch return .storage;
+                return .recovery_required;
+            },
         }
-        // The script reports what it did. A missing or malformed report is a failure.
-        if (!self.reportSays("update-commit")) return self.failCommit(.helper_failed);
+    }
 
+    /// Root says the candidate is committed. The manager accepts that only on evidence it can
+    /// check itself: the published transaction state, the authoritative counter record, and this
+    /// record's own digest and counter all naming the same release.
+    fn settleCommitted(self: *Engine, e: trial.Entry, now: u64) Reason {
+        if (e.seq > self.rec.trial_seq) self.rec.trial_seq = e.seq;
+        if (e.counter != self.rec.counter or e.digest_len != self.rec.digest_len or
+            !std.mem.eql(u8, e.digestText(), self.rec.digestText()))
+        {
+            // Root committed something else. This record's release is not what is running, so
+            // nothing here may be written as known-good.
+            self.transition(.failed, .recovery_required) catch return .storage;
+            return .recovery_required;
+        }
+        // The counter record is the authority (docs/m4-ota.md): a transaction state that claims a
+        // commit root did not durably record is refused.
+        if (!self.rootCounterMatches()) {
+            if (sys.monotonicMs() < self.rec.deadline_ms) return .ok;
+            self.transition(.failed, .recovery_required) catch return .storage;
+            return .recovery_required;
+        }
         const restores = self.known.restores;
         self.known = .{};
         self.known.restores = restores;
-        if (!self.known.version.set(self.rec.versionText())) return error.NoSpace;
+        if (!self.known.version.set(self.rec.versionText())) return .storage;
         self.known.counter = self.rec.counter;
-        if (self.rec.digest_len != 0 and !self.known.digestSet(self.rec.digestText())) return error.NoSpace;
+        if (self.rec.digest_len != 0 and !self.known.digestSet(self.rec.digestText())) return .storage;
         self.known.committed_ms = now;
         _ = self.known.boot.set(self.boot);
         self.known.factory = false;
-        try self.saveKnown();
+        self.saveKnown() catch {
+            self.transition(.failed, .recovery_required) catch {};
+            return .storage;
+        };
         self.dropStaged();
         if (self.previousPath(&self.sc.path2)) |p| sys.remove(p);
         self.dropRec();
         // Kept in memory for the console until the next load; nothing depends on the file.
         self.rec.phase = .committed;
         self.rec.reason = .ok;
+        return .ok;
     }
 
-    /// Root commit did not complete as claimed. The candidate is live but the root
-    /// counter was not advanced, so the manager must not write known-good.
-    fn failCommit(self: *Engine, reason: Reason) Error!void {
-        // The candidate is live but uncommitted at root. Transition to failed.
-        self.transition(.failed, reason) catch return error.Io;
-        return error.Io;
+    /// Reads root's authoritative counter and checks it names this candidate.
+    fn rootCounterMatches(self: *Engine) bool {
+        var buf: [512]u8 = undefined;
+        const text = sys.readSmallFile(self.counter_path, &buf) catch return false;
+        const rec = verify.parseRecord(text) catch return false;
+        if (rec.counter != self.rec.counter or rec.size != self.rec.size) return false;
+        return std.mem.eql(u8, rec.digestText(), self.rec.digestText());
     }
 
-    /// Put the factory app back. The known-good record is deliberately not rewritten, and the
-    /// consequence differs by how the device got here:
+    /// Asks root to re-derive and republish its transaction state, then reads what it published.
     ///
-    ///  - a candidate that was committed and is then rolled back: the counter already names it,
-    ///    so the same release is refused as a replay and cannot come back on its own;
-    ///  - a candidate that failed before committing: the counter still names the release before
-    ///    it, so an operator may offer the same build again (a wedged service, not a bad binary)
-    ///    while nothing automatic does so silently.
+    /// The helper call is what makes this an answer rather than a memory: a published file the
+    /// manager happens to be able to read is display data, and root re-deriving from its own
+    /// durable records is evidence. To keep that from costing a privileged process per interval,
+    /// the file is read first and root is only asked when the file has not already settled.
+    fn readRootState(self: *Engine) RootState {
+        if (self.readPublished(false)) |st| {
+            switch (st) {
+                .running, .absent => {},
+                else => return self.refreshRootState(),
+            }
+            return st;
+        }
+        return self.refreshRootState();
+    }
+
+    fn refreshRootState(self: *Engine) RootState {
+        // Only a settled answer is re-derived by root; a running one is already known from the
+        // mirror, and asking root to hash the live binary twice a second buys nothing.
+        if (self.hooks.actor.run(.update_status) != .ok) return self.readPublished(true) orelse .unreadable;
+        return self.readPublished(true) orelse .unreadable;
+    }
+
+    /// The published transaction state, read as data. `refresh` means root was just asked to write
+    /// it, so an unreadable file is a real answer rather than a stale one.
+    fn readPublished(self: *Engine, refresh: bool) ?RootState {
+        _ = refresh;
+        var buf: [1024]u8 = undefined;
+        const text = sys.readSmallFile(self.status_path, &buf) catch return if (sys.fileSize(self.status_path) == null) .absent else .unreadable;
+        const e = trial.parseEntry(text) catch return .unreadable;
+        // A state published for a different boot is not this boot's answer: monotonic time
+        // restarts, and a transaction that "ran" three days ago in clock terms may have died here.
+        if (e.boot_len > 0 and self.boot.len > 0 and !std.mem.eql(u8, e.bootText(), self.boot)) return .unreadable;
+        return switch (e.state) {
+            .running => .{ .running = e },
+            .committed => .{ .committed = e },
+            .restored => .{ .restored = e },
+            .recovery => .{ .recovery = e },
+        };
+    }
+
+    /// Put the factory app back, as one root-owned operation. The known-good record is
+    /// deliberately not rewritten, and the consequence differs by how the device got here:
     ///
-    /// The rollback is the same fixed-argv script call either way: no partition write, no reboot.
+    ///  - a candidate that was committed and is then rolled back: the counter already names it, so
+    ///    the same release is refused as a replay and cannot come back on its own;
+    ///  - a candidate that failed before committing: the counter still names the release before it,
+    ///    so an operator may offer the same build again (a wedged service, not a bad binary) while
+    ///    nothing automatic does so silently.
+    ///
+    /// R03: the restore and the restart that follows it are one operation on the root side. They
+    /// used to be two helper calls, which meant a manager that died in between left factory bytes
+    /// on disk under a collector still running the candidate in memory — a rollback that rolled
+    /// nothing back. No partition write, no reboot.
     pub fn restore(self: *Engine, reason: Reason, now: u64) Reason {
-        // A rollback needs somewhere to roll back to. If the factory copy is gone the device
-        // cannot promise a way back at all, and writing `restoring` first would leave a durable
-        // record claiming an operation that was never possible. Refuse before anything is written.
+        // A rollback needs something to roll back to. If the factory copy is gone the device
+        // cannot promise a way at all, and writing `restoring` first would leave a durable record
+        // claiming an operation that was never possible. Refuse before anything is written.
         self.restore_ran = false;
         const factory_bytes = sys.fileSize(self.factory_path) orelse 0;
         if (factory_bytes == 0) return .factory_missing;
+        // R03: a transaction that is running owns the device, and a rollback does not cut in front
+        // of it. Asking root to re-derive its answer (rather than reading the last mirror) is what
+        // makes this safe: a stale "running" would refuse a legitimate rollback, and root is the one
+        // that knows whether the process behind that record is still there.
+        if (self.refreshRootState() == .running) return .busy;
         self.rec.reason = reason;
         self.transition(.restoring, reason) catch return .storage;
-        const result = self.hooks.actor.run(.update_restore);
-        switch (result) {
+        switch (self.hooks.actor.run(.update_restore)) {
             .ok => {},
             .denied, .failed => {
                 self.transition(.failed, .restore_failed) catch {};
@@ -1455,16 +1610,6 @@ pub const Engine = struct {
             self.transition(.failed, .factory_missing) catch {};
             return .factory_missing;
         }
-        // The file is back; the process is not necessarily. A candidate that wedged is still
-        // running in memory with factory bytes on disk, and a rollback that leaves it there has
-        // rolled nothing back, so the restart is part of restoring rather than a courtesy.
-        switch (self.hooks.actor.run(.restart_app)) {
-            .ok => {},
-            .denied, .failed => {
-                self.transition(.failed, .restore_failed) catch {};
-                return .restore_failed;
-            },
-        }
         self.known.restores += 1;
         _ = self.known.boot.set(self.boot);
         self.saveKnown() catch {};
@@ -1472,7 +1617,7 @@ pub const Engine = struct {
         self.transition(.restored, reason) catch return .storage;
         self.dropStaged();
         if (self.previousPath(&self.sc.path2)) |p| sys.remove(p);
-        // The bytes are back and the application was restarted for it. Recorded separately from
+        // The bytes are back and root restarted the application for it. Recorded separately from
         // the record because the record is history: a device that rolled back once and is then
         // asked to roll back again with no factory copy holds a `restored` record from the first
         // one, and a handler that reads that as this request's answer reports success for an
@@ -1480,7 +1625,6 @@ pub const Engine = struct {
         self.restore_ran = true;
         return reason;
     }
-
     /// A `restored` record is history, not state: it is kept only long enough to be seen.
     /// Called when an update is started while a previous one ended in a rollback.
     pub fn clearHistory(self: *Engine) void {
@@ -1502,10 +1646,14 @@ pub const Reconcile = union(enum) {
     discarded: Reason,
     /// the pending candidate survived the restart and can still be approved
     pending,
-    /// activation happened and the candidate is live: probation restarts, honestly
-    reprobated,
-    /// the record said activating but the live file is unchanged: nothing to roll back
+    /// R03: root still owns the transaction that was running when this process stopped, so
+    /// observation resumes in this boot rather than being re-decided here.
+    continuing,
+    /// the record said a transaction was owed and root says nothing ran: nothing to roll back
     aborted: Reason,
+    /// R03: root answered for a transaction that outlived the manager's restart, and the record was
+    /// closed according to that answer. The token is what root reported.
+    settled: Reason,
     /// the record says the candidate may be live and the filesystem says it is not: a
     /// restore has to run before anything else is possible
     needs_restore: Reason,
@@ -1552,48 +1700,7 @@ pub fn reconcile(e: *Engine, now: u64, live_matches_candidate: bool) Reconcile {
             }
             return .pending;
         },
-        .activating => {
-            // The helper call may never have run, or may have run and died afterwards.
-            // Either way, the live file answers: if it is the candidate, the switch happened
-            // and probation must begin; if not, nothing changed and the attempt is over.
-            if (live_matches_candidate) {
-                e.rec.deadline_ms = now +% app.probe_timeout_ms;
-                e.rec.next_ms = now +% app.probe_ready_delay_ms;
-                e.rec.samples = 0;
-                e.rec.healthy_samples = 0;
-                _ = e.rec.boot.set(e.boot);
-                e.transition(.probation, .ok) catch return .corrupt;
-                return .reprobated;
-            }
-            e.transition(.failed, .helper_failed) catch return .corrupt;
-            // The candidate's bytes are worth nothing here — the release they describe is not
-            // running and the attempt is closed — but the record is worth keeping. It is the only
-            // evidence the device has that an activation was attempted and did not complete, and
-            // it is what the live path leaves behind when the helper answers badly. Same answer,
-            // whether the failure was seen or survived.
-            e.dropStaged();
-            if (e.previousPath(&e.sc.path2)) |prev| sys.remove(prev);
-            return .{ .aborted = .helper_failed };
-        },
-        .probation, .restoring => {
-            if (live_matches_candidate) {
-                // Still the candidate: the evidence is not over, it just has to be gathered
-                // again in this boot.
-                e.rec.deadline_ms = now +% app.probe_timeout_ms;
-                e.rec.next_ms = now +% app.probe_ready_delay_ms;
-                e.rec.samples = 0;
-                e.rec.healthy_samples = 0;
-                _ = e.rec.boot.set(e.boot);
-                e.transition(.probation, .reboot_during_probation) catch return .corrupt;
-                return .reprobated;
-            }
-            // The live file is not what was activated: either the restore script finished
-            // its work or the device lost power mid-way. Put the factory app back either
-            // way: it is the only binary this record guarantees exists and is readable.
-            const why: Reason = if (e.rec.phase == .restoring) .restore_failed else .health_failed;
-            e.transition(.restoring, why) catch return .corrupt;
-            return .{ .needs_restore = why };
-        },
+        .trial, .restoring => return reconcileTrial(e, now, live_matches_candidate),
         // A failed attempt is history the operator is still reading days later, so it is kept and
         // reported without being re-decided. A rollback that finished is different: the device is
         // on bytes the record guarantees work, there is nothing left to decide, and `restored`
@@ -1605,6 +1712,74 @@ pub fn reconcile(e: *Engine, now: u64, live_matches_candidate: bool) Reconcile {
             const why = e.rec.reason;
             e.clearHistory();
             return .{ .discarded = why };
+        },
+    }
+}
+
+/// R03: what a restart means for a transaction root owns.
+///
+/// The manager's record is a promise; root's journal and the live file are the facts. After a
+/// restart of the manager — or of the device, where root's own boot recovery has already decided
+/// what may run and rewrote its journal from the durable records — the only honest move is to ask
+/// root and close the record accordingly. Nothing here re-probes the candidate: that was the
+/// transaction's job, and a second opinion from a process that cannot see the collector's event loop
+/// is how the shipped path ended up with two health criteria that disagreed.
+fn reconcileTrial(e: *Engine, now: u64, live_matches_candidate: bool) Reconcile {
+    switch (e.readRootState()) {
+        .running => |t| {
+            // Root still owns the device (the manager restarted, not the device). Keep the same
+            // deadline discipline: the window is not extended, because a transaction that got a
+            // fresh one after every manager restart would never end.
+            if (t.seq > e.rec.trial_seq) e.rec.trial_seq = t.seq;
+            e.rec.next_ms = now +% app.probe_interval_ms;
+            _ = e.rec.boot.set(e.boot);
+            e.transition(.trial, .ok) catch return .corrupt;
+            return .continuing;
+        },
+        .committed => |t| {
+            const why = e.settleCommitted(t, now);
+            return .{ .settled = why };
+        },
+        .restored => |t| {
+            const why: Reason = switch (t.reason) {
+                .restore_failed => .restore_failed,
+                .interrupted => .reboot_during_probation,
+                .no_space => .storage,
+                .restart_failed => .helper_failed,
+                else => .health_failed,
+            };
+            if (t.seq > e.rec.trial_seq) e.rec.trial_seq = t.seq;
+            _ = e.rec.boot.set(e.boot);
+            e.known.restores += 1;
+            e.saveKnown() catch {};
+            e.transition(.restored, why) catch return .corrupt;
+            e.dropStaged();
+            if (e.previousPath(&e.sc.path2)) |prev| sys.remove(prev);
+            return .{ .settled = why };
+        },
+        .recovery => |t| {
+            // Root could not reach a verified state and said so. The manager does not pretend to
+            // know better by restoring again from here: the recovery is root's to retry, and the
+            // console shows the state until it succeeds.
+            if (t.seq > e.rec.trial_seq) e.rec.trial_seq = t.seq;
+            e.transition(.failed, .recovery_required) catch return .corrupt;
+            return .{ .settled = .recovery_required };
+        },
+        .absent, .unreadable => {
+            // Root has no journal this version can read. If the live file is the candidate, that is
+            // the worst case the review describes: an unproven binary running with nobody keeping
+            // evidence for it. Put the fallback back before anything else is possible.
+            if (live_matches_candidate) {
+                const why: Reason = if (e.rec.phase == .restoring) .restore_failed else .recovery_required;
+                e.transition(.restoring, why) catch return .corrupt;
+                return .{ .needs_restore = why };
+            }
+            // Nothing is live and nothing was recorded: the attempt never landed. The record stays
+            // as history, and the staged bytes stay for the operator to look at.
+            e.transition(.failed, .helper_failed) catch return .corrupt;
+            e.dropStaged();
+            if (e.previousPath(&e.sc.path2)) |prev| sys.remove(prev);
+            return .{ .aborted = .helper_failed };
         },
     }
 }
@@ -1998,21 +2173,63 @@ fn digestHex(bytes: []const u8) [hex_len]u8 {
     return out;
 }
 
+/// What the simulated root does with the device when it is handed one durable transaction (R03).
+/// This is the whole privileged side of the contract as the manager sees it: it installs, it
+/// decides, and it publishes. The manager only ever learns the outcome from root's published
+/// evidence, which is exactly the position the shipped device puts it in.
+const Root = enum {
+    /// the progress probe passed and the candidate is durably committed
+    committed,
+    /// the probe refused the candidate, so root restored the factory application
+    unhealthy,
+    /// root is still working: the candidate is installed and pending with no commit
+    running,
+    /// root could not reach a provable state and said so
+    recovery,
+    /// another transaction owns the device, so this request was refused outright
+    busy,
+    /// the dispatch reported nothing at all
+    silent,
+};
+
 const Sim = struct {
     live: []const u8 = "",
     stage: []const u8 = "",
     factory: []const u8 = "",
     report: []const u8 = "",
-    calls: [16]helper.Op = [_]helper.Op{.restart_app} ** 16,
+    /// root's own transaction journal: the manager must never read this, and the tests never make
+    /// it readable, so a pass cannot depend on it.
+    journal: []const u8 = "",
+    /// the mirror root publishes for the manager to display
+    status: []const u8 = "",
+    /// the authoritative committed-counter record
+    counter: []const u8 = "",
+    root: Root = .committed,
+    /// whether the transaction reaches its own records at all: false models a dispatcher that
+    /// installed bytes and died before publishing anything, the one case R03 leaves the manager no
+    /// choice about.
+    publish: bool = true,
+    boot: []const u8 = "boot-aaaa",
+    seq: u64 = 0,
+    /// what root would have read off the signed manifest it verified
+    counter_value: u64 = 2_000_001,
+    version: []const u8 = "2.0.0",
+    calls: [24]helper.Op = [_]helper.Op{.restart_app} ** 24,
     call_count: usize = 0,
+    /// the helper never reaches the script at all (a dead socket, a refused operation)
     fail_helper: bool = false,
     skip_report: bool = false,
     report_result: []const u8 = "ok",
-    /// The rollback is a separate claim from the activation: a script can report that it
-    /// failed to activate and still restore correctly, and the test has to be able to say so.
+    report_detail: []const u8 = "none",
+    /// a rollback can fail on its own terms: the file is restorable, the service is not restartable
     restore_result: []const u8 = "ok",
-    health: Health = .{ .running = true, .progressing = true },
-    health_calls: usize = 0,
+    /// what an operator-requested rollback does: put the bytes back, admit it could not, or refuse
+    /// because a transaction owns the device
+    restore_effect: enum { restored, recovery, refused } = .restored,
+    restore_restarts: usize = 0,
+    /// the bytes root installs: normally the staged candidate, and the factory copy when a test
+    /// needs a script that reports success without having put the right bytes live.
+    install_from: []const u8 = "",
 
     fn opCount(self: *const Sim, op: helper.Op) usize {
         var n: usize = 0;
@@ -2020,6 +2237,71 @@ const Sim = struct {
             if (c == op) n += 1;
         }
         return n;
+    }
+
+    fn source(self: *const Sim) []const u8 {
+        return if (self.install_from.len > 0) self.install_from else self.stage;
+    }
+
+    /// The transaction's durable record, written and then mirrored. Both are root's files: the
+    /// manager only ever has the second one.
+    fn announce(self: *Sim, state: trial.State, reason: trial.Reason, rec: ?verify.Record) void {
+        self.seq += 1;
+        self.announceAt(self.seq, state, reason, rec);
+    }
+
+    /// Publishes a record at a chosen sequence, which is what a refusal needs: the transaction that
+    /// was refused did not advance anything, and neither did the one that refused it.
+    fn announceAt(self: *Sim, seq: u64, state: trial.State, reason: trial.Reason, rec: ?verify.Record) void {
+        var e = trial.Entry{
+            .seq = seq,
+            .state = state,
+            .reason = reason,
+            .pid = trial.selfPid(),
+            .mono_ms = sys.monotonicMs(),
+            .deadline_ms = sys.monotonicMs() +% app.trial_budget_ms,
+        };
+        _ = trial.setBoot(&e, self.boot);
+        if (rec) |r| e = trial.entryFromRecord(e, &r);
+        self.write(e);
+    }
+
+    fn write(self: *Sim, e: trial.Entry) void {
+        if (!self.publish) return;
+        var buf: [1024]u8 = undefined;
+        const text = trial.formatEntry(&e, &buf) catch return;
+        sys.writePrivateFile(self.journal, text) catch {};
+        sys.writePrivateFile(self.status, text) catch {};
+    }
+
+    /// Re-derives the published state from root's own evidence, which is what the status verb is
+    /// for: a mirror nobody refreshed is not an answer.
+    fn refresh(self: *Sim) void {
+        var buf: [1024]u8 = undefined;
+        const text = sys.readSmallFile(self.journal, &buf) catch return;
+        const e = trial.parseEntry(text) catch return;
+        self.write(e);
+    }
+
+    /// The record for the bytes that are live now, hashed the way root hashes them.
+    fn recordOf(path: []const u8, counter: u64, version: []const u8) ?verify.Record {
+        const fd = sys.openRead(path) catch return null;
+        defer sys.closeFd(fd);
+        const hashed = verify.streamHashBounded(fd, null, app.max_artifact_bytes) orelse return null;
+        var rec = verify.Record{ .counter = counter, .size = hashed.size, .digest_len = verify.hex_len };
+        _ = verify.digestHex(&rec.digest, &hashed.digest) orelse return null;
+        var out = rec;
+        if (version.len <= out.version.len) {
+            @memcpy(out.version[0..version.len], version);
+            out.version_len = version.len;
+        }
+        return out;
+    }
+
+    fn publishCounter(self: *Sim, rec: *const verify.Record) void {
+        var buf: [512]u8 = undefined;
+        const text = verify.formatRecord(rec, &buf) catch return;
+        sys.writePrivateFile(self.counter, text) catch {};
     }
 };
 
@@ -2029,36 +2311,103 @@ fn simRun(ctx: *anyopaque, op: helper.Op) helper.CallResult {
     self.call_count += 1;
     if (self.fail_helper) return .{ .failed = "exit-nonzero" };
     switch (op) {
-        .update_activate => {
-            // What the release script does: put the staged file at the live path, then
-            // report. The manager checks the result against the filesystem itself.
-            copyFile(self.stage, self.live) catch return .{ .failed = "copy-failed" };
-            if (!self.skip_report) writeReport(self, "update-activate") catch {};
+        // R03: one call, and the call only dispatches. Everything after it is root's own work, and
+        // the manager learns of it only from what root publishes afterwards.
+        .update_trial => {
+            switch (self.root) {
+                .busy => {
+                    // A second request while a transaction owns the device: refused outright, and the
+                    // other transaction's record is left exactly as it was. The owner has installed
+                    // the same candidate (this is a console retrying the release it already approved),
+                    // which is precisely why a second transaction must not be started on top of it.
+                    copyFile(self.source(), self.live) catch return .{ .failed = "copy-failed" };
+                    self.restore_restarts += 1;
+                    self.announceAt(if (self.seq == 0) 1 else self.seq, .running, .none, null);
+                    return simReportRefused(self, "update-trial", "busy");
+                },
+                // The script ran and acknowledged the dispatch, but it never reached its records: no
+                // journal, no mirror. The candidate was not installed either, which is what makes
+                // this recoverable rather than dangerous.
+                .silent => {
+                    if (!self.skip_report) writeReport(self, "update-trial") catch {};
+                    return .ok;
+                },
+                .committed => {
+                    copyFile(self.source(), self.live) catch return .{ .failed = "copy-failed" };
+                    const rec = Sim.recordOf(self.live, self.counter_value, self.version);
+                    if (rec) |r| self.publishCounter(&r);
+                    self.announce(.committed, .none, rec);
+                },
+                .unhealthy => {
+                    // Installed, probed, refused, restored, restarted: all of it inside root, with no
+                    // further request from the manager in between.
+                    copyFile(self.source(), self.live) catch return .{ .failed = "copy-failed" };
+                    self.restore_restarts += 1;
+                    copyFile(self.factory, self.live) catch return .{ .failed = "copy-failed" };
+                    self.restore_restarts += 1;
+                    self.announce(.restored, .unhealthy, null);
+                },
+                .running => {
+                    copyFile(self.source(), self.live) catch return .{ .failed = "copy-failed" };
+                    self.restore_restarts += 1;
+                    self.announce(.running, .none, null);
+                },
+                .recovery => {
+                    // Bytes that no record of root's names: the state a manager must never be
+                    // allowed to report as committed.
+                    var junk: [256]u8 = undefined;
+                    @memset(junk[0..], 'X');
+                    sys.writePrivateFile(self.live, junk[0..]) catch return .{ .failed = "copy-failed" };
+                    _ = std.c.chmod(sys.pathZ(self.live).constPtr(), 0o755);
+                    self.announce(.recovery, .live_mismatch, null);
+                },
+            }
+            if (!self.skip_report) writeReport(self, "update-trial") catch {};
             return .ok;
         },
+        // A status poll re-derives and republishes. It changes no device state, so nothing here
+        // moves a file or restarts a service.
+        .update_status => {
+            self.refresh();
+            if (!self.skip_report) writeReport(self, "update-status") catch {};
+            return .ok;
+        },
+        // An operator-requested rollback is restore AND restart, as one operation (R03).
         .update_restore => {
+            switch (self.restore_effect) {
+                // The transaction lock is held by a trial: one operation, one owner, and a rollback
+                // cannot cut in front of it.
+                .refused => return simReportRefused(self, "update-restore", "busy"),
+                .recovery => {
+                    self.announce(.recovery, .restore_failed, null);
+                    if (!self.skip_report) writeRestoreReport(self) catch {};
+                    return .ok;
+                },
+                .restored => {},
+            }
             copyFile(self.factory, self.live) catch return .{ .failed = "copy-failed" };
+            self.restore_restarts += 1;
+            self.announce(.restored, .operator_requested, null);
             if (!self.skip_report) writeRestoreReport(self) catch {};
-            return .ok;
-        },
-        .update_commit => {
-            // The root commit: in simulation, just write the report.
-            if (!self.skip_report) writeReport(self, "update-commit") catch {};
             return .ok;
         },
         else => return .ok,
     }
 }
 
-fn simHealth(ctx: *anyopaque) Health {
-    const self: *Sim = @ptrCast(@alignCast(ctx));
-    self.health_calls += 1;
-    return self.health;
+/// A refusal that still exits nonzero: the report is how the manager learns which refusal it was.
+fn simReportRefused(self: *Sim, op: []const u8, detail: []const u8) helper.CallResult {
+    writeReportWith(self, op, "failed", detail) catch {};
+    return .{ .failed = "exit-nonzero" };
 }
 
 fn writeReport(sim: *const Sim, op: []const u8) !void {
+    try writeReportWith(sim, op, sim.report_result, sim.report_detail);
+}
+
+fn writeReportWith(sim: *const Sim, op: []const u8, result: []const u8, detail: []const u8) !void {
     var buf: [256]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "ghm-report v=1\nop={s}\nresult={s}\ndetail=none\nsequence=1\n", .{ op, sim.report_result });
+    const text = try std.fmt.bufPrint(&buf, "ghm-report v=1\nop={s}\nresult={s}\ndetail={s}\nsequence=1\n", .{ op, result, detail });
     try sys.writePrivateFile(sim.report, text);
 }
 
@@ -2074,10 +2423,11 @@ fn copyFile(from: []const u8, to: []const u8) !void {
     defer _ = std.os.linux.close(src);
     const n = sys.readSome(src, &buf) orelse return error.Io;
     try sys.writePrivateFile(to, buf[0..n]);
+    if (std.c.chmod(sys.pathZ(to).constPtr(), 0o755) != 0) return error.Io;
 }
 
 const Harness = struct {
-    arena: [2048]u8 = undefined,
+    arena: [4096]u8 = undefined,
     used: usize = 0,
     root: []const u8 = "",
     dir: []const u8 = "",
@@ -2086,6 +2436,12 @@ const Harness = struct {
     factory: []const u8 = "",
     report: []const u8 = "",
     stage_file: []const u8 = "",
+    /// The three files that make up root's side of the transaction: its own journal, the mirror it
+    /// publishes, and the authoritative counter record. The engine under test is given only the
+    /// last two paths, and reads the mirror rather than the journal.
+    journal: []const u8 = "",
+    status: []const u8 = "",
+    counter: []const u8 = "",
     sc: Scratch = .{},
     sim: Sim = .{},
 
@@ -2119,7 +2475,22 @@ const Harness = struct {
         self.report = self.take(try std.fmt.bufPrint(&b5, "{s}/report", .{self.root}));
         var b6: [192]u8 = undefined;
         self.stage_file = self.take(try sys.joinInto(&b6, self.stage_dir, app.stage_app_file_name));
-        self.sim = .{ .live = self.live, .stage = self.stage_file, .factory = self.factory, .report = self.report };
+        var b7: [192]u8 = undefined;
+        self.journal = self.take(try std.fmt.bufPrint(&b7, "{s}/trial", .{self.dir}));
+        var b8: [192]u8 = undefined;
+        self.status = self.take(try std.fmt.bufPrint(&b8, "{s}/update-status", .{self.root}));
+        var b9: [192]u8 = undefined;
+        self.counter = self.take(try std.fmt.bufPrint(&b9, "{s}/update-counter", .{self.root}));
+        self.sim = .{
+            .live = self.live,
+            .stage = self.stage_file,
+            .factory = self.factory,
+            .report = self.report,
+            .journal = self.journal,
+            .status = self.status,
+            .counter = self.counter,
+            .boot = "boot-aaaa",
+        };
         // A previous run of this test left its records and files behind. Starting from a
         // known-empty set of paths is the only way a pass means anything: these tests assert
         // on what is on disk, so stale bytes on disk would be asserted on instead.
@@ -2135,6 +2506,9 @@ const Harness = struct {
         sys.remove(self.live);
         sys.remove(self.factory);
         sys.remove(self.report);
+        sys.remove(self.journal);
+        sys.remove(self.status);
+        sys.remove(self.counter);
         for ([_][]const u8{ app.update_txn_file_name, app.known_app_file_name }) |f| {
             var pb: [192]u8 = undefined;
             const q = sys.joinInto(&pb, self.dir, f) catch continue;
@@ -2154,14 +2528,37 @@ const Harness = struct {
             .live_path = self.live,
             .factory_path = self.factory,
             .report_path = self.report,
+            .status_path = self.status,
+            .counter_path = self.counter,
             .boot = "boot-aaaa",
-            .hooks = .{
-                .actor = .{ .ptr = @ptrCast(&self.sim), .call = simRun },
-                .health = simHealth,
-                .health_ctx = @ptrCast(&self.sim),
-            },
+            // R03: the machine has one seam to the privileged side, and it carries no health
+            // sampler. Anything that made the manager able to decide whether a candidate was
+            // working is deliberately absent, and the tests below pass without it.
+            .hooks = .{ .actor = .{ .ptr = @ptrCast(&self.sim), .call = simRun } },
             .sc = &self.sc,
         };
+    }
+
+    /// Tells the simulated root which release is on its way, so the record it commits carries the
+    /// counter and version the manifest signed.
+    fn candidate(self: *Harness, m: *const manifest.Manifest) void {
+        self.sim.counter_value = m.counter;
+        self.sim.version = m.version.text();
+    }
+
+    /// Puts bytes at the live path without root's knowledge: what a test uses to model a device
+    /// whose filesystem and published evidence disagree.
+    fn putLive(self: *Harness, bytes: []const u8) !void {
+        try sys.writePrivateFile(self.live, bytes);
+        if (std.c.chmod(sys.pathZ(self.live).constPtr(), 0o755) != 0) return error.Io;
+    }
+
+    /// The state a root reaches when its own probe proved the live candidate: an authoritative
+    /// record published for the manager, and a transaction journal that names it.
+    fn rootCommit(self: *Harness) !void {
+        const rec = Sim.recordOf(self.live, self.sim.counter_value, self.sim.version) orelse return error.TestUnexpectedResult;
+        self.sim.publishCounter(&rec);
+        self.sim.announce(.committed, .none, rec);
     }
 
     /// A manifest for the candidate, built the way production builds one: parsed from the
@@ -2257,7 +2654,7 @@ test "record format round-trips and refuses corruption" {
     var store: [app.max_update_file_bytes]u8 = undefined;
     var out: [app.max_update_file_bytes]u8 = undefined;
     var rec = Record{};
-    rec.phase = .probation;
+    rec.phase = .trial;
     rec.source = .github;
     _ = rec.version.set("2.0.3");
     rec.counter = 200300;
@@ -2274,7 +2671,7 @@ test "record format round-trips and refuses corruption" {
     rec.writes = 7;
     _ = rec.boot.set("boot-aaaa");
     rec.samples = 2;
-    rec.healthy_samples = 1;
+    rec.trial_seq = 4;
     rec.attempts = 0;
     rec.reason = .reboot_during_probation;
 
@@ -2293,7 +2690,7 @@ test "record format round-trips and refuses corruption" {
     try std.testing.expectEqual(rec.next_ms, back.next_ms);
     try std.testing.expectEqual(rec.writes, back.writes);
     try std.testing.expectEqual(rec.samples, back.samples);
-    try std.testing.expectEqual(rec.healthy_samples, back.healthy_samples);
+    try std.testing.expectEqual(rec.trial_seq, back.trial_seq);
     try std.testing.expectEqual(rec.reason, back.reason);
 
     store = [_]u8{0} ** app.max_update_file_bytes;
@@ -2311,7 +2708,7 @@ test "record format round-trips and refuses corruption" {
         "ghm-upd v=1\nphase=probation\ndigest=short\n",
         "ghm-upd v=1\nphase=probation\ndigest=none\n", // activated without a digest to compare
         "ghm-upd v=1\nsize=10\nreceived=11\n", // received past the declared size
-        "ghm-upd v=1\nsamples=1\nhealthy=2\n", // healthier than it sampled
+        "ghm-upd v=1\nsamples=99999999999\n", // a poll counter wider than a counter
         "ghm-upd v=1\nsize=99999999999\n", // over the artifact bound
         "ghm-upd v=1\nversion=../../etc/passwd\n",
         "ghm-upd v=1\nreason=not-a-reason\n",
@@ -2396,7 +2793,7 @@ test "preflight refuses before a byte is written" {
 
     inp.busy_phase = .staging;
     try std.testing.expectEqual(Reason.busy, preflight(&inp).reason);
-    inp.busy_phase = .probation;
+    inp.busy_phase = .trial;
     try std.testing.expectEqual(Reason.busy, preflight(&inp).reason);
     inp.busy_phase = .none;
 
@@ -2434,7 +2831,7 @@ test "preflight refuses before a byte is written" {
     _ = m;
 }
 
-test "happy path: stage, verify, approve, prove, commit" {
+test "happy path: stage, verify, dispatch one transaction, observe the commit" {
     var h = Harness{};
     try h.init("happy");
     var e = h.engine();
@@ -2463,23 +2860,32 @@ test "happy path: stage, verify, approve, prove, commit" {
     // Nothing is live yet, and nothing is live until the operator says so.
     try std.testing.expectEqualStrings(&h.liveDigestHex(), &digestHex(&factoryBytes()));
 
+    h.candidate(&m);
     try std.testing.expectEqual(Reason.ok, e.approve(2000));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
-    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_activate));
-    try std.testing.expectEqual(@as(u64, 2000 + app.probe_timeout_ms), e.rec.deadline_ms);
-    try std.testing.expectEqual(@as(u64, 2000 + app.probe_ready_delay_ms), e.rec.next_ms);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    // One request for the whole activation. R03 removed the conversation that used to follow it, so
+    // the manager owns no step in which the device could be left running an unproven binary.
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.restart_app));
+    try std.testing.expectEqual(@as(u64, 2000 + app.trial_budget_ms), e.rec.deadline_ms);
+    try std.testing.expectEqual(@as(u64, 2000 + app.probe_interval_ms), e.rec.next_ms);
     // The candidate is live: the byte-level proof, not just the phase.
-    try std.testing.expectEqualStrings(&h.liveDigestHex(), m.digestText());
+    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+    // The manager has not yet seen a single transaction record: it has only the request it made.
+    try std.testing.expectEqual(@as(u64, 0), e.rec.trial_seq);
 
-    // Probation needs `probe_required_samples` healthy samples and no fewer ticks.
-    var now: u64 = 2000 + app.probe_ready_delay_ms;
+    // Observation, not decision: a tick asks root what the transaction did, and closes the record
+    // only when root's authoritative counter names these exact bytes.
+    var now: u64 = 2000 + app.probe_interval_ms;
     var guard: usize = 0;
-    while (e.rec.phase == .probation and guard < 40) : (guard += 1) {
-        _ = e.tick(now);
+    while (e.rec.phase == .trial and guard < 40) : (guard += 1) {
+        try std.testing.expectEqual(Reason.ok, e.tick(now));
         now += app.probe_interval_ms;
     }
-    try std.testing.expectEqual(@as(usize, app.probe_required_samples), h.sim.health_calls);
     try std.testing.expectEqual(Phase.committed, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.restart_app));
     try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
 
     // Known-good is durable and carries the counter that orders every later release.
@@ -2594,59 +3000,145 @@ test "refusals: sequence, bounds and the wrong bytes" {
     try std.testing.expectEqual(Phase.failed, e.rec.phase);
     try std.testing.expect(!stageExists(&h));
     e.discard();
-    // Nothing was activated on any of these paths.
+    // Nothing was dispatched on any of these paths.
     const want_factory = digestHex(&factoryBytes());
     try std.testing.expectEqualStrings(&want_factory, &h.liveDigestHex());
     try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
-    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_activate));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_trial));
 }
 
-test "a failed activation leaves the factory app running" {
+test "a dispatch that never reached root leaves the candidate approvable" {
     var h = Harness{};
-    try h.init("activate-fail");
+    try h.init("dispatch-fail");
     var e = h.engine();
     const m = try toPending(&e);
+    h.candidate(&m);
 
+    // The helper does not answer at all. That is a refusal of the request, not a verdict on the
+    // release: the bytes stay staged and the record goes back to being approvable.
     h.sim.fail_helper = true;
     try std.testing.expectEqual(Reason.helper_failed, e.approve(2000));
-    try std.testing.expectEqual(Phase.failed, e.rec.phase);
+    try std.testing.expectEqual(Phase.pending, e.rec.phase);
     try std.testing.expectEqualStrings(&h.liveDigestHex(), &digestHex(&factoryBytes()));
     // The refusal is durable: a console that restarts still shows why.
     const on_disk = h.recorded() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(Phase.failed, on_disk.phase);
+    try std.testing.expectEqual(Phase.pending, on_disk.phase);
     try std.testing.expectEqual(Reason.helper_failed, on_disk.reason);
-    // The candidate stays staged (nothing was proven bad about it) and a retry is allowed
-    // once the operator starts a new attempt.
+    // root published nothing: the mirror does not exist. An absent file and an unreadable one are
+    // different answers to the manager, and this is the absent one.
+    try std.testing.expect(sys.fileSize(h.status) == null);
+
+    // A retry works without re-staging anything, because the candidate was never doubted.
     h.sim.fail_helper = false;
-    e.clearHistory();
-    try std.testing.expectEqual(Reason.ok, e.begin(&m, .upload, Harness.gate(test_candidate_size), 2100));
-    try std.testing.expectEqual(Reason.ok, stageAll(&e, &m));
-    try std.testing.expectEqual(Reason.ok, e.completeStaging(2200));
     try std.testing.expectEqual(Reason.ok, e.approve(2300));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 2), h.sim.opCount(.update_trial));
+    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+}
+
+test "a duplicate request is refused without a second transaction" {
+    var h = Harness{};
+    try h.init("duplicate");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .busy;
+    // root answers "another transaction owns this device". The manager must not pretend the request
+    // was carried out, and must not start a second one either: it takes over observation of the
+    // transaction that is actually running.
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
+    const on_disk = h.recorded() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Phase.trial, on_disk.phase);
+    // Approving twice in a row is refused on the manager's own record as well.
+    try std.testing.expectEqual(Reason.already_active, e.approve(2100));
+    // And the other transaction's answer closes this record like any other.
+    try h.rootCommit();
+    try std.testing.expectEqual(Reason.ok, e.tick(2000 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.committed, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
 }
 
 test "a device with no factory copy does not promise a rollback" {
     var h = Harness{};
     try h.init("no-factory");
     var e = h.engine();
-    _ = try toPending(&e);
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
     try std.testing.expectEqual(Reason.ok, e.approve(2000));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
 
-    // The safety net is gone: the file the rollback would copy does not exist. Asking for one
-    // has to be a refusal, not a record that claims `restoring` and then fails.
+    // The safety net is gone: the file a rollback would copy does not exist. Asking for one has to
+    // be a refusal, not a record that claims `restoring` and then fails.
     sys.remove(h.factory);
     try std.testing.expectEqual(Reason.factory_missing, e.restore(.operator_requested, 2100));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
     try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
     // Nothing durable was written about a rollback that did not happen.
     const on_disk = h.recorded() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(Phase.probation, on_disk.phase);
-    // The observation window is still open, so the device keeps judging the candidate rather
-    // than sitting in a state only a reboot can leave. The refusal is repeatable and inert.
+    try std.testing.expectEqual(Phase.trial, on_disk.phase);
+    // The transaction keeps being observed, so the device is still being judged rather than parked
+    // in a state only a reboot can leave. The refusal is repeatable and inert.
     try std.testing.expectEqual(Reason.factory_missing, e.restore(.operator_requested, 2102));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+}
+
+test "an operator rollback is one root operation that restarts what it restored" {
+    var h = Harness{};
+    try h.init("operator-restore");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .committed;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    try std.testing.expectEqual(Reason.ok, e.tick(2000 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.committed, e.rec.phase);
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+
+    // The console asks for the way back. One request carries both halves of it: the bytes and the
+    // process, which used to be two calls with a place to die in between.
+    try std.testing.expectEqual(Reason.operator_requested, e.restore(.operator_requested, 2300));
+    try std.testing.expectEqual(Phase.restored, e.rec.phase);
+    try std.testing.expect(e.restore_ran);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(usize, 1), h.sim.restore_restarts);
+    try std.testing.expectEqualStrings(&digestHex(&factoryBytes()), &h.liveDigestHex());
+    // The authoritative counter is not rewound by a rollback, so the same release cannot come back
+    // by itself: the device refuses it as a replay until an operator offers a newer one.
+    const k = h.knownFile() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(m.counter, k.counter);
+    try std.testing.expectEqual(@as(u32, 1), k.restores);
+    const on_disk = h.recorded() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Phase.restored, on_disk.phase);
+    try std.testing.expectEqual(Reason.operator_requested, on_disk.reason);
+}
+
+test "a rollback cannot cut in front of a transaction that owns the device" {
+    var h = Harness{};
+    try h.init("restore-busy");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    // root holds the device for the whole transaction, so it refuses to have a rollback interleaved
+    // with it. Refused is the truth; claiming a rollback the device did not perform would not be.
+    h.sim.restore_effect = .refused;
+    try std.testing.expectEqual(Reason.busy, e.restore(.operator_requested, 2100));
+    try std.testing.expect(!e.restore_ran);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+    // The transaction goes on owning the device, and the record still says so.
+    try h.rootCommit();
+    try std.testing.expectEqual(Reason.ok, e.tick(2102 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.committed, e.rec.phase);
+    const k = h.knownFile() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(m.counter, k.counter);
+    try std.testing.expectEqual(@as(u32, 0), k.restores);
 }
 
 test "a second refusal does not inherit the first rollback's success" {
@@ -2657,13 +3149,16 @@ test "a second refusal does not inherit the first rollback's success" {
     var h = Harness{};
     try h.init("restale");
     var e = h.engine();
-    _ = try toPending(&e);
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .unhealthy;
     try std.testing.expectEqual(Reason.ok, e.approve(2100));
-    h.sim.health = .{ .running = true, .progressing = false };
-    try std.testing.expectEqual(Reason.health_failed, e.tick(2100 + app.probe_ready_delay_ms));
+    // root restored the device by itself; the manager learns it from the published evidence and
+    // performs no rollback of its own.
+    try std.testing.expectEqual(Reason.health_failed, e.tick(2100 + app.probe_interval_ms));
     try std.testing.expectEqual(Phase.restored, e.rec.phase);
-    // The per-call verdict, which is what a handler has to answer from.
-    try std.testing.expect(e.restore_ran);
+    try std.testing.expect(!e.restore_ran);
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
 
     // The safety net is gone. Asking again is refused, and the device changes nothing at all.
     sys.remove(h.factory);
@@ -2672,8 +3167,7 @@ test "a second refusal does not inherit the first rollback's success" {
     // History survives a refusal: the device did not roll back again, so it must not claim it
     // failed to, and it must not overwrite the record that explains why the factory bytes run.
     try std.testing.expectEqual(Phase.restored, e.rec.phase);
-    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_restore));
-    try std.testing.expectEqual(@as(usize, 2), h.sim.opCount(.restart_app));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
     const k = h.knownFile() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), k.restores);
 }
@@ -2683,39 +3177,63 @@ test "silence from the root script is not evidence" {
         var h = Harness{};
         try h.init(if (skip) "silent-1" else "silent-2");
         var e = h.engine();
-        _ = try toPending(&e);
+        const m = try toPending(&e);
+        h.candidate(&m);
+        // Either the script never wrote its report, or it wrote one that says it failed. In both
+        // cases the transaction is not trusted: nothing was announced, so the candidate stays
+        // staged and uninstalled, and the device is still running the factory application.
+        h.sim.root = .silent;
         h.sim.skip_report = skip;
         h.sim.report_result = "failed";
-        // With a report present but negative, the rollback is provable and the answer is
-        // `helper_failed`; with no report at all, the manager cannot even prove its own
-        // rollback worked, so it says `restore_failed` instead of pretending. Both terminal.
-        const want_reason: Reason = if (skip) .restore_failed else .helper_failed;
-        try std.testing.expectEqual(want_reason, e.approve(2000));
-        // Either the script never wrote its report, or it wrote one that says it failed. In
-        // both cases the activation is not trusted: if the candidate got live anyway, it is
-        // rolled back; if it did not, the update is failed. Neither leaves it running.
-        const settled = e.rec.phase == .failed or e.rec.phase == .restored;
-        try std.testing.expect(settled);
-        // Even when the script says it copied the file, the manager checks the bytes:
-        // a report that does not match the filesystem is a failed update.
-        const want = digestHex(&factoryBytes());
-        try std.testing.expectEqualStrings(&want, &h.liveDigestHex());
+        try std.testing.expectEqual(Reason.helper_failed, e.approve(2000));
+        try std.testing.expectEqual(Phase.pending, e.rec.phase);
+        try std.testing.expectEqualStrings(&digestHex(&factoryBytes()), &h.liveDigestHex());
         try std.testing.expectEqual(@as(u64, 0), e.known.counter);
+        try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
     }
 }
 
-test "a lying report is caught by the digest" {
+test "a commit the manager cannot prove is not a commit" {
     var h = Harness{};
     try h.init("lying-report");
     var e = h.engine();
     const m = try toPending(&e);
-    // The helper claims success and writes a valid report, but the live file is not the
-    // candidate: a corrupted copy, a wrong path, a race with something else writing /usr/bin.
-    h.sim.stage = h.factory; // "activate" copies the factory bytes over
-    try std.testing.expectEqual(Reason.digest_mismatch, e.approve(2000));
+    h.candidate(&m);
+    h.sim.root = .committed;
+    // The helper claims a transaction completed and publishes a journal that agrees with itself, but
+    // the bytes it installed are not the ones the manifest signed. Root's own counter is what says
+    // so, and a commit that does not name this release can never be written as known-good.
+    h.sim.install_from = h.factory;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    try std.testing.expectEqual(Reason.recovery_required, e.tick(2000 + app.probe_interval_ms));
     try std.testing.expectEqual(Phase.failed, e.rec.phase);
+    try std.testing.expectEqual(Reason.recovery_required, e.rec.reason);
     const live_hex = h.liveDigestHex();
     try std.testing.expect(!std.mem.eql(u8, live_hex[0..], m.digestText()));
+    try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
+    try std.testing.expectEqual(@as(u64, 0), e.known.counter);
+    // And the machine stops asking: an unprovable state is reported, not retried into a success.
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+}
+
+test "a counter that names an older release is never accepted as this commit" {
+    var h = Harness{};
+    try h.init("wrong-counter");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .committed;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    // The published commit is real, but the authoritative record behind it names a different
+    // counter: two root files that disagree mean root cannot say what happened.
+    h.sim.seq += 1;
+    var buf: [512]u8 = undefined;
+    const older = Sim.recordOf(h.factory, m.counter - 1, "1.9.9") orelse return error.TestUnexpectedResult;
+    h.sim.publishCounter(&older);
+    const text = verify.formatRecord(&older, &buf) catch return error.TestUnexpectedResult;
+    try std.testing.expect(text.len > 0);
+    try std.testing.expectEqual(Reason.recovery_required, e.tick(2000 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.failed, e.rec.phase);
     try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
 }
 
@@ -2735,7 +3253,7 @@ test "approve re-verifies the staged digest before calling the helper" {
     // does not, and the manager's own re-hash is the gate.
     try std.testing.expectEqual(Reason.digest_mismatch, e.approve(2000));
     // The helper was never called: the refusal happened before the privileged step.
-    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_activate));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_trial));
     // The live file is still the factory app: nothing was activated.
     try std.testing.expectEqualStrings(&digestHex(&factoryBytes()), &h.liveDigestHex());
     // And a different size is still caught by the size check first, before the digest.
@@ -2744,35 +3262,30 @@ test "approve re-verifies the staged digest before calling the helper" {
     _ = try toPending(&e2);
     try sys.writePrivateFile(h.stage_file, junk[0..100]); // wrong size
     try std.testing.expectEqual(Reason.size_mismatch, e2.approve(3000));
-    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_activate));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_trial));
 }
 
-test "probation that cannot prove health restores the factory app" {
+test "a candidate the root probe refuses is restored by root, and recorded by the manager" {
     var h = Harness{};
     try h.init("unhealthy");
     var e = h.engine();
     const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .unhealthy;
     try std.testing.expectEqual(Reason.ok, e.approve(2000));
-    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
-
-    // Running but wedged: no CPU progress is precisely the failure probation exists for.
-    h.sim.health = .{ .running = true, .progressing = false };
-    const why = e.tick(2000 + app.probe_ready_delay_ms);
-    try std.testing.expectEqual(Reason.health_failed, why);
+    try std.testing.expectEqual(Reason.health_failed, e.tick(2000 + app.probe_interval_ms));
     try std.testing.expectEqual(Phase.restored, e.rec.phase);
     try std.testing.expectEqualStrings(&h.liveDigestHex(), &digestHex(&factoryBytes()));
-    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_restore));
-    // Two restarts, and the sequence is the point: one when the candidate went live (nothing
-    // about a release has happened until its binary is the running process) and one after the
-    // rollback put the factory file back. What does NOT happen is a restart between the health
-    // samples -- `probe_max_restarts` is 0, so a daemon that failed to prove itself is never
-    // poked into looking healthy.
-    try std.testing.expectEqual(@as(usize, 2), h.sim.opCount(.restart_app));
-    const want_ops = [_]helper.Op{ .update_activate, .restart_app, .update_restore, .restart_app };
+    // The whole trial, including the restarts, happened on the root side. The manager made one
+    // request and then read an answer: R12's sampler is the only thing that decided any of this, and
+    // it runs where the candidate is, not here.
+    const want_ops = [_]helper.Op{ .update_trial, .update_status };
     try std.testing.expectEqual(want_ops.len, h.sim.call_count);
-    for (want_ops[0..], 0..) |want, i| {
-        try std.testing.expectEqual(want, h.sim.calls[i]);
-    }
+    for (want_ops[0..], 0..) |want, i| try std.testing.expectEqual(want, h.sim.calls[i]);
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.restart_app));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(usize, 2), h.sim.restore_restarts);
+    try std.testing.expectEqual(@as(u64, 1), e.rec.trial_seq);
 
     // Rollback does not rewrite the security counter: the failed release cannot be replayed
     // with a newer timestamp, and the device records that it had to restore.
@@ -2783,64 +3296,126 @@ test "probation that cannot prove health restores the factory app" {
     try std.testing.expectEqual(@as(u64, 0), h.stagedSize());
 }
 
-test "probation that never becomes healthy times out" {
+test "a transaction that stops answering ends stalled, never committed" {
     var h = Harness{};
-    try h.init("timeout");
+    try h.init("stalled");
     var e = h.engine();
-    _ = try toPending(&e);
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
     try std.testing.expectEqual(Reason.ok, e.approve(2000));
-    h.sim.health = .{ .running = false, .progressing = false };
-    // Still inside the window and before the first sample: nothing decided yet.
+    // Before the next poll is due, and before the budget runs out: nothing decided yet.
     try std.testing.expectEqual(Reason.ok, e.tick(2000 + 1));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
-    try std.testing.expectEqual(Reason.activation_timeout, e.tick(2000 + app.probe_timeout_ms));
-    try std.testing.expectEqual(Phase.restored, e.rec.phase);
-    try std.testing.expectEqualStrings(&h.liveDigestHex(), &digestHex(&factoryBytes()));
-}
-
-test "a reboot during probation re-opens the evidence window" {
-    var h = Harness{};
-    try h.init("reboot");
-    var e = h.engine();
-    _ = try toPending(&e);
-    try std.testing.expectEqual(Reason.ok, e.approve(2000));
-    const deadline = e.rec.deadline_ms;
-
-    // The device lost power and came back with the candidate still live (the overlay
-    // survived). The candidate is not proven bad; it is proven nothing yet, so the window
-    // restarts honestly instead of inheriting a stale deadline or a stale CPU comparison.
-    e.boot = "boot-bbbb";
-    try std.testing.expectEqual(Reason.reboot_during_probation, e.tick(500));
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
     try std.testing.expectEqual(@as(u32, 0), e.rec.samples);
-    // The window restarts from the clock of this boot: it is not an extension of the old
-    // deadline, which was measured against a boot whose monotonic clock no longer exists.
-    try std.testing.expectEqual(@as(u64, 500 + app.probe_timeout_ms), e.rec.deadline_ms);
-    try std.testing.expect(deadline > e.rec.deadline_ms);
-    try std.testing.expectEqualStrings("boot-bbbb", e.rec.bootText());
+    // Past the budget root was given: that is not a commit and not a rollback. The record stays in
+    // the one phase that keeps a second update from being staged onto a device somebody may still
+    // own, and it says what is true: the transaction stopped answering.
+    try std.testing.expectEqual(Reason.trial_stalled, e.tick(2000 + app.trial_budget_ms));
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
     const on_disk = h.recorded() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(Phase.probation, on_disk.phase);
-    try std.testing.expectEqual(Reason.reboot_during_probation, on_disk.reason);
-    // And it can still commit in the new boot.
-    var now: u64 = 500 + app.probe_ready_delay_ms;
+    try std.testing.expectEqual(Phase.trial, on_disk.phase);
+    try std.testing.expectEqual(Reason.trial_stalled, on_disk.reason);
+
+    // root then admits it cannot prove the device. The manager asks it to restore, a bounded number
+    // of times, and only then says so out loud.
+    h.sim.restore_effect = .recovery;
+    var now: u64 = 2000 + app.trial_budget_ms + app.probe_interval_ms;
     var guard: usize = 0;
-    while (e.rec.phase == .probation and guard < 40) : (guard += 1) {
+    while (e.rec.phase == .trial and guard < 40) : (guard += 1) {
         _ = e.tick(now);
         now += app.probe_interval_ms;
     }
-    try std.testing.expectEqual(Phase.committed, e.rec.phase);
-    const k = h.knownFile() orelse return error.TestUnexpectedResult;
-    try std.testing.expect(!k.factory);
+    try std.testing.expectEqual(Phase.failed, e.rec.phase);
+    try std.testing.expectEqual(Reason.recovery_required, e.rec.reason);
+    // Exactly the bound, no more: a console polling forever must not be able to spawn unbounded
+    // privileged work.
+    try std.testing.expectEqual(@as(u32, app.trial_restore_retries), e.rec.attempts);
+    try std.testing.expectEqual(@as(usize, app.trial_restore_retries), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
 }
 
-test "a restart of the manager resumes from the durable record" {
+test "a stalled transaction that root later recovers is closed as a rollback" {
+    var h = Harness{};
+    try h.init("stalled-recover");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    try std.testing.expectEqual(Reason.trial_stalled, e.tick(2000 + app.trial_budget_ms));
+    // root comes back and publishes the restoration it performed on its own.
+    h.sim.announce(.restored, .interrupted, null);
+    try std.testing.expectEqual(Reason.reboot_during_probation, e.tick(2000 + app.trial_budget_ms + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.restored, e.rec.phase);
+    try std.testing.expectEqual(@as(u32, 1), e.known.restores);
+    // A rollback needs no counter to move: the release that failed is still refused by policy, and
+    // the device is back on the application that shipped with it.
+    try std.testing.expectEqual(@as(u64, 0), e.known.counter);
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+}
+
+test "a reboot during a transaction is closed by root's answer, not a second opinion" {
+    var h = Harness{};
+    try h.init("reboot");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
+    try std.testing.expectEqual(Reason.ok, e.approve(2000));
+    const deadline = e.rec.deadline_ms;
+
+    // The device lost power with the candidate installed and no durable commit. Root's boot
+    // reconciliation ran first: it refuses to boot unproven overlay bytes, so it restored the factory
+    // application and rewrote its journal for this boot. The manager does not re-judge a candidate
+    // after a reboot -- judging was the transaction's job, and the process that did it is gone.
+    h.sim.boot = "boot-bbbb";
+    h.sim.announce(.restored, .interrupted, null);
+    try h.putLive(&factoryBytes());
+    var e2 = h.engine();
+    e2.boot = "boot-bbbb";
+    try std.testing.expectEqual(Reason.ok, e2.load());
+    try std.testing.expectEqual(Phase.trial, e2.rec.phase);
+    const r = reconcile(&e2, 500, false);
+    try std.testing.expectEqual(Reason.reboot_during_probation, r.settled);
+    try std.testing.expectEqual(Phase.restored, e2.rec.phase);
+    try std.testing.expectEqual(@as(u32, 1), e2.known.restores);
+    // The deadline belonged to the boot that measured it and is gone with it: nothing of that window
+    // was carried into this one.
+    try std.testing.expect(deadline > 500);
+    try std.testing.expectEqual(Reason.reboot_during_probation, e2.rec.reason);
+    try std.testing.expectEqualStrings("boot-bbbb", e2.rec.bootText());
+
+    // The other half of the same story: the commit had become durable just before power was lost.
+    // Root boots those bytes because its own record names them, and the manager closes its record as
+    // a commit from that evidence rather than from the journal's word alone.
+    var j = Harness{};
+    try j.init("reboot-committed");
+    var je = j.engine();
+    const jm = try toPending(&je);
+    j.candidate(&jm);
+    j.sim.root = .committed;
+    try std.testing.expectEqual(Reason.ok, je.approve(2000));
+    try std.testing.expectEqual(Reason.ok, je.tick(2000 + app.probe_interval_ms));
+    try std.testing.expectEqual(Phase.committed, je.rec.phase);
+    // A reboot after the commit: the record is already gone, so this boot has nothing to reconcile.
+    var je2 = j.engine();
+    try std.testing.expectEqual(Reason.ok, je2.load());
+    try std.testing.expectEqual(Phase.none, je2.rec.phase);
+    try std.testing.expectEqual(jm.counter, je2.known.counter);
+    try std.testing.expectEqual(@as(usize, 0), j.sim.opCount(.update_restore));
+}
+
+test "a restart of the manager keeps observing the transaction root owns" {
     var h = Harness{};
     try h.init("resume");
     var e = h.engine();
     const m = try toPending(&e);
+    h.candidate(&m);
 
-    // Kill the process at the point of no return: the file says what it was doing, and the
-    // bytes on disk still hash to what the manifest signed.
+    // Kill the process at the point of no return: the file says what it was doing, and the bytes on
+    // disk still hash to what the manifest signed.
     var e2 = h.engine();
     try std.testing.expectEqual(Reason.ok, e2.load());
     try std.testing.expectEqual(Phase.pending, e2.rec.phase);
@@ -2848,24 +3423,104 @@ test "a restart of the manager resumes from the durable record" {
     try std.testing.expectEqualStrings(m.version.text(), e2.rec.versionText());
     try std.testing.expectEqual(m.counter, e2.rec.counter);
     try std.testing.expectEqualStrings(e.rec.idText(), e2.rec.idText());
-    // Approval is still manual after the restart, and it still works.
+    // Approval is still manual after the restart, and it still dispatches exactly one transaction.
+    h.sim.root = .running;
     try std.testing.expectEqual(Reason.ok, e2.approve(9000));
-    try std.testing.expectEqual(Phase.probation, e2.rec.phase);
-    var now: u64 = 9000 + app.probe_ready_delay_ms;
-    var guard: usize = 0;
-    while (e2.rec.phase == .probation and guard < 40) : (guard += 1) {
-        _ = e2.tick(now);
-        now += app.probe_interval_ms;
-    }
-    try std.testing.expectEqual(Phase.committed, e2.rec.phase);
-    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+    try std.testing.expectEqual(Phase.trial, e2.rec.phase);
+    const deadline = e2.rec.deadline_ms;
 
-    // Killed again, after the commit: the known-good record is what survives, and there is
-    // nothing left to roll back.
+    // The manager dies again and comes back. root still owns the device, so observation resumes in
+    // this boot: the same transaction, the same window, and no second dispatch.
     var e3 = h.engine();
     try std.testing.expectEqual(Reason.ok, e3.load());
-    try std.testing.expectEqual(Phase.none, e3.rec.phase);
-    try std.testing.expectEqual(m.counter, e3.known.counter);
+    try std.testing.expectEqual(Phase.trial, e3.rec.phase);
+    try std.testing.expect(reconcile(&e3, 10000, true) == .continuing);
+    try std.testing.expectEqual(Phase.trial, e3.rec.phase);
+    try std.testing.expectEqual(deadline, e3.rec.deadline_ms);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
+
+    // root then proves the candidate, and the restarted manager closes its record from that answer.
+    // Resuming scheduled the next observation, so this is the first poll that is actually due.
+    try h.rootCommit();
+    try std.testing.expectEqual(Reason.ok, e3.tick(12000));
+    try std.testing.expectEqual(Phase.committed, e3.rec.phase);
+    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+    const k = h.knownFile() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(m.counter, k.counter);
+
+    // Killed again, after the commit: the known-good record is what survives, and there is nothing
+    // left to roll back.
+    var e4 = h.engine();
+    try std.testing.expectEqual(Reason.ok, e4.load());
+    try std.testing.expectEqual(Phase.none, e4.rec.phase);
+    try std.testing.expectEqual(m.counter, e4.known.counter);
+}
+
+test "a manager that dies mid-transaction never leaves the candidate unowned" {
+    // The failure R03 is about: the process that asked for an update is not the process that has to
+    // finish it. root's transaction outlives the manager here, and the new manager closes its own
+    // record from root's published evidence instead of guessing from what it remembers.
+    var h = Harness{};
+    try h.init("orphan");
+    var e = h.engine();
+    const m = try toPending(&e);
+    h.candidate(&m);
+    h.sim.root = .running;
+    try std.testing.expectEqual(Reason.ok, e.approve(3000));
+    try std.testing.expectEqualStrings(m.digestText(), &h.liveDigestHex());
+    // The first poll is where root's number enters the record: the manager adopts the sequence root
+    // published, it never counts observations as transactions.
+    try std.testing.expectEqual(Reason.ok, e.tick(3000 + app.probe_interval_ms));
+    const seq = e.rec.trial_seq;
+    try std.testing.expectEqual(@as(u64, 1), seq);
+
+    var e2 = h.engine();
+    try std.testing.expectEqual(Reason.ok, e2.load());
+    try std.testing.expectEqual(Phase.trial, e2.rec.phase);
+    // root's answer arrived while nobody was watching: a terminal state is still an answer.
+    h.sim.root = .unhealthy;
+    h.sim.announce(.restored, .unhealthy, null);
+    try h.putLive(&factoryBytes());
+    const r = reconcile(&e2, 3500, false);
+    try std.testing.expectEqual(Reason.health_failed, r.settled);
+    try std.testing.expectEqual(Phase.restored, e2.rec.phase);
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_trial));
+    try std.testing.expectEqual(@as(usize, 0), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(u64, 0), e2.known.counter);
+    // The sequence it reports is the one root published, not one the manager invented or kept from
+    // its own dispatch: the record was closed by root's answer, at root's number.
+    try std.testing.expectEqual(h.sim.seq, e2.rec.trial_seq);
+    try std.testing.expect(seq < e2.rec.trial_seq);
+}
+
+test "an older record's activation phases read as one transaction" {
+    // R03 retired the two manager-owned steps. A device interrupted inside one of them must not come
+    // back with an unreadable journal and a wedged updater: what such a record describes is exactly
+    // one in-flight root-owned transaction, so that is what the phase has to read as.
+    for ([_][]const u8{ "activating", "probation" }) |legacy| {
+        var h = Harness{};
+        try h.init("legacy");
+        var pb: [192]u8 = undefined;
+        const p = sys.joinInto(&pb, h.dir, app.update_txn_file_name) catch return error.TestUnexpectedResult;
+        var buf: [384]u8 = undefined;
+        var cand_bytes = candidateBytes();
+        const cand_hex = digestHex(&cand_bytes);
+        const text = try std.fmt.bufPrint(&buf, "ghm-upd v=1\nphase={s}\nsource=upload\nversion=2.0.0\ncounter=2000001\ndigest={s}\nsize={d}\nreceived={d}\nid=00112233445566778899aabbccddeeff\ncreated_ms=1000\nstaged_ms=1200\napproved_ms=1300\ndeadline_ms=99000\nnext_ms=1500\nboot=boot-aaaa\nhealthy=1\nattempts=0\nreason=ok\nwrites=1\n", .{ legacy, cand_hex[0..], @as(u64, test_candidate_size), @as(u64, test_candidate_size) });
+        try sys.writePrivateFile(p, text);
+        var store: [app.max_update_file_bytes]u8 = undefined;
+        const back = try parseRecord(&store, text);
+        try std.testing.expectEqual(Phase.trial, back.phase);
+        try std.testing.expect(back.phase.activated());
+        try std.testing.expect(back.phase.live());
+        // The wire key is history, so it has to survive being read: this is the record whose
+        // candidate root may still be committing.
+        try std.testing.expectEqual(@as(u64, 1), back.trial_seq);
+        // And the machine loads it and keeps observing rather than calling it corruption.
+        var e = h.engine();
+        try std.testing.expectEqual(Reason.ok, e.load());
+        try std.testing.expectEqual(Phase.trial, e.rec.phase);
+        try std.testing.expectEqual(@as(u64, 1), e.rec.trial_seq);
+    }
 }
 
 test "a corrupt record keeps the machine closed" {
@@ -2894,6 +3549,7 @@ test "reconcile maps every phase a reboot can leave behind" {
     try h.init("reconcile");
     var e = h.engine();
     const m = try toPending(&e);
+    h.candidate(&m);
     const factory = digestHex(&factoryBytes());
 
     // staging: half-received bytes are never a candidate
@@ -2916,10 +3572,16 @@ test "reconcile maps every phase a reboot can leave behind" {
     r = reconcile(&e, 6100, false);
     try std.testing.expectEqual(@as(Reason, .size_mismatch), r.discarded);
 
-    // activating: the helper call may never have run
+    // A transaction was dispatched and root never answered: nothing installed, nothing to roll back.
+    // Note the difference from a refusal: root said it had taken the job (the report is ok), so the
+    // manager recorded `trial`, and it is the *reboot* that finds no journal behind it.
     e.discard();
     _ = try toPending(&e);
-    try std.testing.expectEqual(Reason.ok, e.transitionIn(.activating, .ok, 6200));
+    h.sim.root = .silent;
+    h.sim.skip_report = false;
+    h.sim.report_result = "ok";
+    try std.testing.expectEqual(Reason.ok, e.approve(6200));
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
     r = reconcile(&e, 6300, false);
     try std.testing.expectEqual(@as(Reason, .helper_failed), r.aborted);
     try std.testing.expectEqualStrings(&factory, &h.liveDigestHex());
@@ -2934,27 +3596,38 @@ test "reconcile maps every phase a reboot can leave behind" {
     // Closed does not mean stuck: the next release can still be offered from here.
     try std.testing.expectEqual(Reason.ok, e.begin(&m, .upload, Harness.gate(test_candidate_size), 6400));
 
-    // activating, and the live file IS the candidate: the switch happened
+    // A dispatched transaction root is still running: observation continues in this boot, and the
+    // window is not reopened.
     e.discard();
     _ = try toPending(&e);
+    h.sim.root = .running;
+    h.sim.skip_report = false;
     try std.testing.expectEqual(Reason.ok, e.approve(7000));
-    try std.testing.expectEqual(Reason.ok, e.transitionIn(.activating, .ok, 7001));
+    const trial_deadline = e.rec.deadline_ms;
     r = reconcile(&e, 7100, true);
-    try std.testing.expect(r == .reprobated);
-    try std.testing.expectEqual(Phase.probation, e.rec.phase);
-    try std.testing.expect(e.rec.deadline_ms > 7100);
+    try std.testing.expect(r == .continuing);
+    try std.testing.expectEqual(Phase.trial, e.rec.phase);
+    try std.testing.expectEqual(trial_deadline, e.rec.deadline_ms);
 
-    // probation, and the candidate is gone from the live path: restore first, decide later
+    // The candidate is live and root has no transaction record for it at all: the worst case the
+    // review describes, an unproven binary with nobody keeping evidence. A rollback has to happen
+    // before anything else is possible, and the manager cannot make the device look proven.
     e.discard();
     _ = try toPending(&e);
+    h.sim.root = .running;
     try std.testing.expectEqual(Reason.ok, e.approve(8000));
-    try sys.writePrivateFile(h.live, factory[0..]);
-    r = reconcile(&e, 8100, false);
-    try std.testing.expectEqual(@as(Reason, .health_failed), r.needs_restore);
+    sys.remove(h.status);
+    sys.remove(h.journal);
+    r = reconcile(&e, 8100, true);
+    try std.testing.expectEqual(@as(Reason, .recovery_required), r.needs_restore);
+    // `restoring`, not `trial`: the record now describes an operation the manager asked root to
+    // perform and has not seen an answer for. It is still a live phase, so a second update cannot be
+    // staged onto a device whose state is being repaired.
     try std.testing.expectEqual(Phase.restoring, e.rec.phase);
-    // restore() answers with the reason it acted on, not with `ok`: the console has to keep
-    // saying why the device rolled back after the rollback finished.
-    try std.testing.expectEqual(Reason.health_failed, e.restore(.health_failed, 8200));
+    try std.testing.expect(e.rec.phase.live());
+    // The restore is root's to perform; the manager asked and the device came back.
+    h.sim.restore_effect = .restored;
+    try std.testing.expectEqual(Reason.recovery_required, e.restore(.recovery_required, 8200));
     try std.testing.expectEqual(Phase.restored, e.rec.phase);
     try std.testing.expectEqualStrings(&h.liveDigestHex(), &digestHex(&factoryBytes()));
     // A finished rollback is history, and boot is where it becomes history rather than state: the
@@ -2962,7 +3635,7 @@ test "reconcile maps every phase a reboot can leave behind" {
     // this device has needed stays written down. Keeping `restored` on screen would make a recovery
     // from last month indistinguishable from one still being watched.
     r = reconcile(&e, 8300, false);
-    try std.testing.expectEqual(Reason.health_failed, r.discarded);
+    try std.testing.expectEqual(Reason.recovery_required, r.discarded);
     try std.testing.expectEqual(Phase.none, e.rec.phase);
     try std.testing.expectEqual(@as(?Record, null), h.recorded());
     try std.testing.expectEqual(@as(u32, 1), e.known.restores);
@@ -2973,20 +3646,15 @@ test "reconcile maps every phase a reboot can leave behind" {
     // committed: known-good was already written; there is nothing left to do
     e.discard();
     _ = try toPending(&e);
+    h.sim.root = .committed;
     try std.testing.expectEqual(Reason.ok, e.approve(9000));
-    var now: u64 = 9000 + app.probe_ready_delay_ms;
-    var guard: usize = 0;
-    while (e.rec.phase == .probation and guard < 40) : (guard += 1) {
-        _ = e.tick(now);
-        now += app.probe_interval_ms;
-    }
+    try std.testing.expectEqual(Reason.ok, e.tick(9000 + app.probe_interval_ms));
     try std.testing.expectEqual(Phase.committed, e.rec.phase);
     r = reconcile(&e, 12000, true);
     try std.testing.expect(r == .discarded);
     try std.testing.expectEqual(@as(?Record, null), h.recorded());
     try std.testing.expectEqual(m.counter, e.known.counter);
 }
-
 // ---------------------------------------------------------------------------
 // the release paths: signed bundles and the fetch loop
 // ---------------------------------------------------------------------------
@@ -3389,45 +4057,59 @@ fn countSink(ctx: *anyopaque, bytes: []const u8) bool {
 }
 
 test "the report is read from the path the manager was started with" {
-    // The regression this exists for: `--update-report` (or its absence) decides which file
-    // holds the root script's claim. If the parsed flag were dropped, the manager would keep
-    // reading the packaged default while the operator believes it is reading a chosen path --
-    // and every activation would then fail with "no report", or, worse, succeed against a
-    // leftover report from some other run. So both directions are asserted here: a claim at an
-    // unselected path proves nothing, and a claim at the selected one proves everything.
+    // The regression this exists for: `--update-report` (or its absence) decides which file holds the
+    // root script's claim about what it did. If the parsed flag were dropped, the manager would keep
+    // reading the packaged default while the operator believes it is reading a chosen path -- and
+    // every dispatch would then be judged against a leftover report from some other run.
     var h = Harness{};
     try h.init("report-path");
     var e = h.engine();
-    _ = try toPending(&e);
+    const m = try toPending(&e);
+    h.candidate(&m);
 
-    // The script writes its report somewhere else: an operator-selected location that this
-    // manager instance was never told about.
+    // The script writes its claim somewhere else: a path this manager instance was never told about.
+    // Nothing is published about the transaction either, so the manager has a candidate on disk and
+    // no evidence that anybody owns it -- the one case R03 leaves it no choice about.
     var stray_buf: [256]u8 = undefined;
     const stray = try std.fmt.bufPrint(&stray_buf, "{s}/other-report", .{h.root});
     sys.remove(stray);
     h.sim.report = stray;
+    h.sim.publish = false;
 
     try std.testing.expectEqual(Reason.restore_failed, e.approve(2000));
     try std.testing.expectEqual(Phase.failed, e.rec.phase);
-    // The candidate did get live (the script really did copy it), so the only acceptable answer
-    // is to put the factory app back -- and this asserts that happened, not just that the
-    // machine claims it did.
+    try std.testing.expectEqual(Reason.restore_failed, e.rec.reason);
+    // The candidate is off the slot: root did put the factory application back. What is refused is
+    // the *claim*, not the bytes - a rollback this manager cannot read an answer for is a rollback
+    // it may not report as done.
     try std.testing.expectEqualStrings(&digestHex(&factoryBytes()), &h.liveDigestHex());
-    // The claim exists on disk; it is simply not where this instance was told to look, and that
-    // is what made the activation untrusted.
     try std.testing.expect(sys.fileSize(stray) != null);
     try std.testing.expect(sys.fileSize(h.report) == null);
+    try std.testing.expectEqual(@as(?KnownGood, null), h.knownFile());
+    // The rollback is one root operation that also restarted the application, and none of the
+    // decisions above read the stray file: the configured path is the only report this trusts.
+    try std.testing.expectEqual(@as(usize, 1), h.sim.opCount(.update_restore));
+    try std.testing.expectEqual(@as(usize, 1), h.sim.restore_restarts);
 
-    // Now the same machine with the script writing to the selected location: nothing else about
-    // the run changes, and the activation is accepted.
+    // The same device and the same script, with the claim now landing where the manager was told to
+    // look: the rollback becomes provable and the record closes. Nothing else about the run changed,
+    // which is the whole point of the flag.
+    h.sim.report = h.report;
+    try std.testing.expectEqual(Reason.operator_requested, e.restore(.operator_requested, 2100));
+    try std.testing.expectEqual(Phase.restored, e.rec.phase);
+    try std.testing.expect(e.restore_ran);
+    try std.testing.expect(sys.fileSize(h.report) != null);
+    try std.testing.expectEqual(@as(usize, 2), h.sim.opCount(.update_restore));
+
+    // Now the same machine with the script writing where it was told to: nothing else about the run
+    // changes, and the dispatch is acknowledged.
     var h2 = Harness{};
     try h2.init("report-path-ok");
     var e2 = h2.engine();
-    _ = try toPending(&e2);
+    const m2 = try toPending(&e2);
+    h2.candidate(&m2);
     try std.testing.expectEqual(Reason.ok, e2.approve(2000));
-    try std.testing.expectEqual(Phase.probation, e2.rec.phase);
-    const cand = candidateBytes();
-    try std.testing.expectEqualStrings(&digestHex(cand[0..test_candidate_size]), &h2.liveDigestHex());
-    // And it read exactly the file named by its own configuration.
+    try std.testing.expectEqual(Phase.trial, e2.rec.phase);
+    try std.testing.expectEqual(@as(usize, 0), h2.sim.opCount(.update_restore));
     try std.testing.expect(sys.fileSize(h2.report) != null);
 }

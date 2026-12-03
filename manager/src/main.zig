@@ -359,22 +359,32 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return if (@import("mqtt_material.zig").copyToStdout(kind)) app.Exit.ok else app.Exit.usage;
     }
 
-    // Root-only updater commands: these dispatch to update_root.zig using fixed paths.
-    // All refuse non-root (uid!=0 → exit nonzero). No request args.
-    if (eq(command, "update-activate")) {
+    // R03: the root-only updater commands, dispatched to `update_root.zig` over fixed paths. Four of
+    // them, and the middle one is not reachable from any request: `update-trial-run` is the role the
+    // dispatcher's detached runner re-execs itself into, which is how a transaction keeps running
+    // after the helper, the manager and the browser tab that started it are all gone.
+    //
+    // The two steps that used to live here (`update-activate`, `update-commit`) are removed rather
+    // than deprecated: an operation the unprivileged manager can call is an operation whose ordering
+    // it can get wrong, and the ordering was the bug.
+    if (eq(command, "update-trial")) {
         if (it.next() != null) return app.Exit.usage;
-        return cmdUpdateActivate();
+        if (refuseNonRoot()) return app.Exit.config;
+        return update_root.dispatchTrial();
     }
-    if (eq(command, "update-commit")) {
+    if (eq(command, "update-trial-run")) {
         if (it.next() != null) return app.Exit.usage;
-        return cmdUpdateCommit();
+        if (refuseNonRoot()) return app.Exit.config;
+        return if (update_root.trialRunner()) app.Exit.ok else app.Exit.update;
     }
     if (eq(command, "update-restore")) {
         if (it.next() != null) return app.Exit.usage;
-        return cmdUpdateRestore();
+        if (refuseNonRoot()) return app.Exit.config;
+        return update_root.restoreTrial();
     }
     if (eq(command, "update-status")) {
         if (it.next() != null) return app.Exit.usage;
+        if (refuseNonRoot()) return app.Exit.config;
         return cmdUpdateStatus();
     }
 
@@ -953,106 +963,15 @@ fn refuseNonRoot() bool {
     return false;
 }
 
-/// update-activate: activate the staged candidate using fixed paths.
-fn cmdUpdateActivate() u8 {
-    if (refuseNonRoot()) return app.Exit.config;
-    const paths: tx.Paths = .{
-        .root_dir = verify.root_dir,
-        .live_dir = "/usr/bin",
-        .stage_dir = app.default_state_dir,
-        .stage_uid = 423,
-        .factory = app.default_app_factory_path,
-        .counter_path = verify.counter_path,
-    };
-    var base_buf: [64]u8 = undefined;
-    const base_raw = sys.readSmallFile("/rom/etc/gh/base-version", &base_buf) catch "none";
-    const base = std.mem.trim(u8, base_raw, " \r\n");
-    const policy = manifest.Policy{
-        .target = app.target_id,
-        .model = "cz-taw1b",
-        .base_version = base,
-        .manager_version = app.manager_version,
-    };
-    tx.activate(paths, policy) catch |err| {
-        const line = std.fmt.bufPrint(&out_buf, "update-activate: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
-        printLine(line);
-        return app.Exit.update;
-    };
-    printLine("update-activate: ok\n");
-    return app.Exit.ok;
-}
-
-/// update-commit: commit the pending transaction after health check.
-fn cmdUpdateCommit() u8 {
-    if (refuseNonRoot()) return app.Exit.config;
-    const paths: tx.Paths = .{
-        .root_dir = verify.root_dir,
-        .live_dir = "/usr/bin",
-        .stage_dir = app.default_state_dir,
-        .stage_uid = 423,
-        .factory = app.default_app_factory_path,
-        .counter_path = verify.counter_path,
-    };
-    var unused: u8 = 0;
-    tx.commit(paths, &unused, healthCheck) catch |err| {
-        const line = std.fmt.bufPrint(&out_buf, "update-commit: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
-        printLine(line);
-        return app.Exit.update;
-    };
-    printLine("update-commit: ok\n");
-    return app.Exit.ok;
-}
-
-/// Health check for commit: uses progress.probation with supervisor.supervisedPid.
-fn healthCheck(_: *anyopaque, live: sys.Fd) bool {
-    return progress.probation(live, supervisor.supervisedPid, 422, 422);
-}
-
-/// update-restore: restore the factory application.
-fn cmdUpdateRestore() u8 {
-    if (refuseNonRoot()) return app.Exit.config;
-    const paths: tx.Paths = .{
-        .root_dir = verify.root_dir,
-        .live_dir = "/usr/bin",
-        .stage_dir = app.default_state_dir,
-        .stage_uid = 423,
-        .factory = app.default_app_factory_path,
-        .counter_path = verify.counter_path,
-    };
-    tx.restore(paths) catch |err| {
-        const line = std.fmt.bufPrint(&out_buf, "update-restore: failed ({s})\n", .{@errorName(err)}) catch return app.Exit.update;
-        printLine(line);
-        return app.Exit.update;
-    };
-    printLine("update-restore: ok\n");
-    return app.Exit.ok;
-}
-
-/// update-status: print committed record fields or `factory` when none.
+/// update-status: re-derive the transaction state from root's own records, republish it, and print
+/// what the operator would want to see. The manager does not parse this output; it reads the mirror
+/// file this verb just refreshed (R03), because a reply channel that carries no payload cannot be the
+/// transport for state.
 fn cmdUpdateStatus() u8 {
-    if (refuseNonRoot()) return app.Exit.config;
-    const counter_path = verify.counter_path;
-    var buf: [512]u8 = undefined;
-    const text = sys.readSmallFile(counter_path, &buf) catch {
-        // No counter file means factory state.
-        printLine("status=factory\n");
-        return app.Exit.ok;
-    };
-    const rec = verify.parseRecord(text) catch {
-        printLine("status=corrupt\n");
-        return app.Exit.update;
-    };
-    // Machine-parseable fixed keys.
-    var n: usize = 0;
-    const line1 = std.fmt.bufPrint(out_buf[n..], "status=committed\n", .{}) catch return app.Exit.config;
-    n += line1.len;
-    const line2 = std.fmt.bufPrint(out_buf[n..], "counter={d}\n", .{rec.counter}) catch return app.Exit.config;
-    n += line2.len;
-    const line3 = std.fmt.bufPrint(out_buf[n..], "version={s}\n", .{rec.versionText()}) catch return app.Exit.config;
-    n += line3.len;
-    const line4 = std.fmt.bufPrint(out_buf[n..], "digest={s}\n", .{rec.digestText()}) catch return app.Exit.config;
-    n += line4.len;
-    printLine(out_buf[0..n]);
+    if (!update_root.statusTrial()) return app.Exit.update;
+    var buf: [1024]u8 = undefined;
+    const text = update_root.writeStatusReport(&buf) orelse return app.Exit.config;
+    printLine(text);
     return app.Exit.ok;
 }
 

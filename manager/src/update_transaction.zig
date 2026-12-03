@@ -1,5 +1,6 @@
 //! Offline-qualified building block for a privileged app-only transaction.
-//! No helper dispatch until boot recovery and exact procd probation are wired.
+//! R03 dispatches it as one durable root-owned trial (update_trial.zig), after boot recovery
+//! and the exact supervised progress probe were wired.
 //! Caller supplies only fixed, trusted directory paths; the manager leaf and
 //! its two inputs are untrusted. Mutation uses checked directory descriptors.
 const std = @import("std");
@@ -32,6 +33,10 @@ pub const Paths = struct {
     /// Optional path where root publishes the committed record for the manager to read.
     /// Empty string means no publish (keeps existing fixture calls working).
     counter_path: [:0]const u8 = "",
+    /// Optional path where root publishes the state of the OTA transaction it owns (R03). Same
+    /// rule as `counter_path`: empty means the manager gets no mirror, which it must read as
+    /// "root has not answered", never as "nothing happened".
+    status_path: [:0]const u8 = "",
 };
 
 const Txn = struct {
@@ -229,22 +234,22 @@ pub fn trial(paths: Paths, policy: manifest.Policy, hooks: TrialHooks) Error!voi
     // Do not mistake someone else's interrupted transaction for our own.
     if (try tx.read(pending_name) != null) return error.Pending;
     activateLocked(tx, paths, policy) catch |err| {
-        if (try tx.read(pending_name) != null) try restoreAndRestart(tx, paths, hooks);
+        if (try tx.read(pending_name) != null) try restoreAndRestartLocked(tx, paths, hooks);
         return err;
     };
     if (!hooks.restart(hooks.context)) {
-        try restoreAndRestart(tx, paths, hooks);
+        try restoreAndRestartLocked(tx, paths, hooks);
         return error.NotHealthy;
     }
     commitLocked(tx, hooks.context, hooks.healthy) catch |err| {
         // If a counter rename became visible before an fsync error, never
         // delete or decrease it. Restore still returns to immutable v2.
-        try restoreAndRestart(tx, paths, hooks);
+        try restoreAndRestartLocked(tx, paths, hooks);
         return err;
     };
 }
 
-fn restoreAndRestart(tx: Txn, paths: Paths, hooks: TrialHooks) Error!void {
+fn restoreAndRestartLocked(tx: Txn, paths: Paths, hooks: TrialHooks) Error!void {
     try restoreLocked(tx, paths.factory);
     if (!hooks.restart(hooks.context)) return error.Io;
 }
@@ -253,6 +258,81 @@ pub fn restore(paths: Paths) Error!void {
     const tx = try Txn.open(paths);
     defer tx.close();
     try restoreLocked(tx, paths.factory);
+}
+
+/// Put the factory application back and restart it, as one operation. R03: the manager has no
+/// part in this. An operator-requested rollback that restored the file and then issued a separate
+/// restart could lose the restart to a dying manager and leave the previous candidate running in
+/// memory against factory bytes on disk.
+pub fn restoreAndRestart(paths: Paths, hooks: TrialHooks) Error!void {
+    const tx = try Txn.open(paths);
+    defer tx.close();
+    try restoreAndRestartLocked(tx, paths, hooks);
+}
+
+/// What the transaction's own durable records and the live file say right now. Read-only: no
+/// lock is taken, because a reader must never be able to block the transaction or be refused by
+/// it, and every mutation in this module publishes by atomic rename, so a reader sees either the
+/// old file or the new one.
+///
+/// `unknown` is a real answer and means "this program cannot prove anything here": unreadable
+/// directory, unreadable records, an unopenable live file. Nothing may treat it as committed.
+pub const EvidenceState = enum {
+    /// the factory application is live. This is also the state after a deliberate rollback, where
+    /// the authoritative counter still names a release that is no longer running.
+    factory,
+    /// a durable committed record describes the bytes that are live
+    committed,
+    /// a candidate is installed and pending, with no committed record for it: unproven
+    candidate,
+    /// the live file is neither the factory app nor any record's bytes
+    foreign,
+    unknown,
+};
+
+pub const Evidence = struct {
+    state: EvidenceState,
+    /// The durable committed record, when there is one. This is the authoritative counter:
+    /// it is never decreased, and it is the only thing that can name a release as installed.
+    committed: ?verify.Record = null,
+    /// A pending, uncommitted candidate. Present while a trial is running.
+    pending: ?verify.Record = null,
+
+    /// Whether the committed record is exactly the identity the caller holds.
+    pub fn names(self: *const Evidence, rec: *const verify.Record) bool {
+        const c = self.committed orelse return false;
+        return c.counter == rec.counter and c.size == rec.size and std.mem.eql(u8, c.digestText(), rec.digestText());
+    }
+};
+
+pub fn inspect(paths: Paths) Evidence {
+    const owner = sys.uidSelf();
+    const root = ghm_open_update_directory(paths.root_dir, owner, 1);
+    if (root < 0) return .{ .state = .unknown };
+    defer sys.closeFd(root);
+    const live_dir = ghm_open_update_directory(paths.live_dir, owner, 0);
+    if (live_dir < 0) return .{ .state = .unknown };
+    defer sys.closeFd(live_dir);
+    const tx = Txn{ .root = root, .live = live_dir, .owner = owner, .counter_path = paths.counter_path };
+    const committed = tx.read(counter_name) catch return .{ .state = .unknown };
+    const pending = tx.read(pending_name) catch return .{ .state = .unknown };
+    const fd = openLive(tx) orelse return .{ .state = .unknown };
+    defer sys.closeFd(fd);
+    // A committed record is the only thing that can make bytes authoritative, and it has to
+    // describe the file that is actually live: the counter naming bytes that are not running is
+    // a torn transaction, not a commit.
+    if (committed) |rec| {
+        if (matches(fd, &rec)) return .{ .state = .committed, .committed = rec, .pending = pending };
+    }
+    if (pending) |rec| {
+        if (matches(fd, &rec)) return .{ .state = .candidate, .committed = committed, .pending = rec };
+    }
+    // The factory application being live is not a contradiction of a committed record: a deliberate
+    // rollback puts the factory app back and the authoritative counter stays where it was (it is
+    // never decreased). So this is checked before anything is called foreign, or every rolled-back
+    // device would read as an unexplained binary.
+    if (matchesFactory(fd, paths.factory)) return .{ .state = .factory, .committed = committed, .pending = pending };
+    return .{ .state = .foreign, .committed = committed, .pending = pending };
 }
 
 /// Must run before the collector is started after a reboot. Without a durably
