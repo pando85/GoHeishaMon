@@ -24,9 +24,17 @@ const sys = @import("sys.zig");
 pub const Op = enum {
     restart_app,
     reboot_module,
-    install_keys,
-    start_ssh,
-    stop_ssh,
+    // R04: `install_keys`, `start_ssh` and `stop_ssh` are gone, and they are gone from
+    // this enum rather than disabled behind a flag. The question they answered was
+    // "may this request from the network-facing manager put a key in place for root and
+    // start the daemon that reads it?" — and the answer cannot be yes, because the
+    // manager is exactly the thing that must not be able to grant root. Fixed argv and
+    // the peer check made each call *narrow*; they never made the authority *separate*.
+    // Owner root access is now decided at the only two places where the owner is
+    // present: the factory build (`FACTORY_SSH_KEYS_FILE`) and a preseeded overlay.
+    // /etc/init.d/dropbear starts the daemon only when such a root-owned key file
+    // already exists, and nothing on the manager's side of this socket can create one.
+    //
     // M3: the configuration and recovery operations. Every one of them is still
     // exactly "run this fixed script with this fixed argument": the candidate
     // file, the rollback file and the report path are compile-time constants the
@@ -52,9 +60,6 @@ pub const Op = enum {
         return switch (self) {
             .restart_app => "restart-app",
             .reboot_module => "reboot-module",
-            .install_keys => "install-ssh-keys",
-            .start_ssh => "start-ssh",
-            .stop_ssh => "stop-ssh",
             .snapshot_network => "snapshot-network",
             .apply_network => "apply-network",
             .restore_network => "restore-network",
@@ -107,11 +112,7 @@ pub fn parseOp(text: []const u8) ?Op {
 /// never through request data.
 pub const Paths = struct {
     app_init: [*:0]const u8 = app.default_app_init_script,
-    ssh_init: [*:0]const u8 = app.default_ssh_init_script,
     reboot: [*:0]const u8 = app.default_reboot_program,
-    copy: [*:0]const u8 = app.default_copy_program,
-    key_source: [*:0]const u8 = app.ssh_key_source_path,
-    key_dest: [*:0]const u8 = app.ssh_key_dest_path,
     settings: [*:0]const u8 = app.default_settings_program,
     ap: [*:0]const u8 = app.default_ap_program,
     reset: [*:0]const u8 = app.default_reset_program,
@@ -144,21 +145,6 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.reboot, null, null, null },
             .label = "reboot-module",
             .op = .reboot_module,
-        },
-        .install_keys => Exec{
-            .argv = .{ paths.copy, paths.key_source, paths.key_dest, null },
-            .label = "install-ssh-keys",
-            .op = .install_keys,
-        },
-        .start_ssh => Exec{
-            .argv = .{ paths.ssh_init, "start", null, null },
-            .label = "start-ssh",
-            .op = .start_ssh,
-        },
-        .stop_ssh => Exec{
-            .argv = .{ paths.ssh_init, "stop", null, null },
-            .label = "stop-ssh",
-            .op = .stop_ssh,
         },
         .snapshot_network => Exec{
             .argv = .{ paths.settings, "snapshot-network", null, null },
@@ -491,12 +477,99 @@ test "request framing is one terminated line" {
 test "op parsing is exact" {
     try std.testing.expectEqual(@as(?Op, .restart_app), parseOp("restart-app"));
     try std.testing.expectEqual(@as(?Op, .reboot_module), parseOp("reboot-module"));
-    try std.testing.expectEqual(@as(?Op, .install_keys), parseOp("install-ssh-keys"));
     try std.testing.expectEqual(@as(?Op, null), parseOp("restart-app; rm -rf /"));
     try std.testing.expectEqual(@as(?Op, null), parseOp("RESTART-APP"));
     try std.testing.expectEqual(@as(?Op, null), parseOp("restart app"));
     try std.testing.expectEqual(@as(?Op, null), parseOp(""));
     try std.testing.expectEqual(@as(?Op, null), parseOp("reboot"));
+}
+
+// R04: the three SSH-authorizing verbs are not "disabled", they do not exist. Each
+// one is asserted in its wire form, so a re-addition under the same name fails here:
+// parseOp yields null, which decide() turns into the existing unknown-op refusal, and
+// no operation name in the enum can ever produce one of these strings.
+test "the removed SSH verbs are refused as unknown operations" {
+    const Form = struct { wire: []const u8, trailing: []const u8, prefixed: []const u8 };
+    const removed = [_]Form{
+        .{ .wire = "install-ssh-keys", .trailing = "install-ssh-keys ", .prefixed = "ap-install-ssh-keys" },
+        .{ .wire = "start-ssh", .trailing = "start-ssh ", .prefixed = "restart-ssh" },
+        .{ .wire = "stop-ssh", .trailing = "stop-ssh ", .prefixed = "stop-ssh-now" },
+    };
+    const policy = Policy{ .allow_uids = .{ 423, 0, 0, 0 }, .allow_count = 1 };
+    for (removed) |f| {
+        try std.testing.expectEqual(@as(?Op, null), parseOp(f.wire));
+        // Also refused in the shapes a client might actually send.
+        try std.testing.expectEqual(@as(?Op, null), parseOp(f.trailing));
+        try std.testing.expectEqual(@as(?Op, null), parseOp(f.prefixed));
+        switch (decide(&policy, .{ .uid = 423, .gid = 423, .pid = 1 }, f.wire)) {
+            .deny => |why| try std.testing.expectEqual(DenyReason.unknown_op, why),
+            .allow => return error.TestUnexpectedResult,
+        }
+        // An allowed uid asking for a removed verb is refused for the operation, never for
+        // the uid: the ordering that made this chain work in the first place is intact.
+        for (std.enums.values(Op)) |op| {
+            try std.testing.expect(!std.mem.eql(u8, op.name(), f.wire));
+        }
+    }
+}
+
+test "no operation reaches the SSH server or the key file" {
+    // The names are gone from the enum, so there is nothing to plan for them. Asserted
+    // against the enum's own spellings rather than a hardcoded list of what should be
+    // absent: a new operation that names ssh, dropbear or authorized_keys trips here.
+    for (std.enums.values(Op)) |op| {
+        const n = op.name();
+        for ([_][]const u8{ "ssh", "dropbear", "key", "authorized" }) |bad| {
+            try std.testing.expect(std.mem.indexOf(u8, n, bad) == null);
+        }
+        if (plan(.{}, op)) |e| {
+            const prog = std.mem.sliceTo(e.argv[0].?, 0);
+            for ([_][]const u8{ "dropbear", "/bin/cp", "sshd" }) |bad| {
+                try std.testing.expect(std.mem.indexOf(u8, prog, bad) == null);
+            }
+            // Every surviving program is one of the packaged fixed-path constants, and
+            // every one of them is a script the manager cannot write.
+            const known = [_][]const u8{
+                app.default_app_init_script,
+                app.default_reboot_program,
+                app.default_settings_program,
+                app.default_ap_program,
+                app.default_reset_program,
+                app.default_update_program,
+            };
+            var found = false;
+            for (known) |k| {
+                if (std.mem.eql(u8, k, prog)) found = true;
+            }
+            try std.testing.expect(found);
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "every operation's argv is program plus fixed subcommand" {
+    // The claim this defends: a request carries no data that can become an argument.
+    // Shape is checked for all of them, so an operation added later with an argument
+    // derived from anything but a compile-time constant has to break this test.
+    for (std.enums.values(Op)) |op| {
+        const e = plan(.{}, op) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(e.argv[0] != null);
+        const prog = std.mem.sliceTo(e.argv[0].?, 0);
+        try std.testing.expectEqual(@as(u8, '/'), prog[0]);
+        try std.testing.expectEqualStrings(op.name(), e.label);
+        switch (op) {
+            // reboot-module is the one operation that takes no subcommand at all.
+            .reboot_module => try std.testing.expectEqual(@as(?[*:0]const u8, null), e.argv[1]),
+            else => {
+                const arg = std.mem.sliceTo(e.argv[1].?, 0);
+                try std.testing.expect(arg.len > 0);
+                try std.testing.expect(std.mem.indexOfAny(u8, arg, " /\t\n") == null);
+            },
+        }
+        try std.testing.expectEqual(@as(?[*:0]const u8, null), e.argv[2]);
+        try std.testing.expectEqual(@as(?[*:0]const u8, null), e.argv[3]);
+    }
 }
 
 test "the reply wait always outlasts the operation" {
@@ -517,14 +590,15 @@ test "plan uses fixed absolute argv only" {
     try std.testing.expectEqualStrings("restart", std.mem.sliceTo(p.argv[1].?, 0));
     try std.testing.expectEqual(@as(?[*:0]const u8, null), p.argv[2]);
 
-    const k = plan(.{}, .install_keys).?;
-    try std.testing.expectEqualStrings(app.default_copy_program, std.mem.sliceTo(k.argv[0].?, 0));
-    try std.testing.expectEqualStrings(app.ssh_key_source_path, std.mem.sliceTo(k.argv[1].?, 0));
-    try std.testing.expectEqualStrings(app.ssh_key_dest_path, std.mem.sliceTo(k.argv[2].?, 0));
+    const s = plan(.{}, .apply_mqtt).?;
+    try std.testing.expectEqualStrings(app.default_settings_program, std.mem.sliceTo(s.argv[0].?, 0));
+    try std.testing.expectEqualStrings("apply-mqtt", std.mem.sliceTo(s.argv[1].?, 0));
 
-    // Operation data can never change the program that is executed.
-    const custom = plan(.{ .ssh_init = "/tmp/zzz-test-init" }, .start_ssh).?;
-    try std.testing.expectEqualStrings("/tmp/zzz-test-init", std.mem.sliceTo(custom.argv[0].?, 0));
+    // Operation data can never change the program that is executed: Paths is operator
+    // configuration given to the helper at startup, and the only paths it holds are the
+    // packaged scripts. A caller cannot supply one.
+    const custom = plan(.{ .settings = "/tmp/zzz-test-script" }, .apply_network).?;
+    try std.testing.expectEqualStrings("/tmp/zzz-test-script", std.mem.sliceTo(custom.argv[0].?, 0));
 }
 
 test "policy denies by default and in a fixed order" {

@@ -30,8 +30,6 @@ pub const Sources = struct {
     sshd_names: []const []const u8 = &sshd_names,
     sshd_port: u16 = 22,
     net_tcp_paths: []const []const u8 = &net_tcp_paths,
-    /// The key file the manager owns and the helper installs.
-    ssh_key_path: []const u8 = app.ssh_key_source_path,
 };
 
 const daemon_names = [_][]const u8{ "goheishamon", "taw2mqtt" };
@@ -55,8 +53,12 @@ pub const Snapshot = struct {
     sshd_pid: ?u32 = null,
     sshd_running: bool = false,
     sshd_listening: bool = false,
-    ssh_key_file_present: bool = false,
-    ssh_key_count: usize = 0,
+    // R04: no key-file field. What root will accept for login is decided by
+    // /etc/dropbear/authorized_keys, which is root-owned 0600 and outside every directory
+    // this uid may read — and reporting the manager's own key list instead would be worse
+    // than reporting nothing: `ssh_key_count: 2` next to `sshd_running: false` would tell
+    // an operator their owner keys were in place when the file the server reads may not
+    // even exist. The Access page states the policy, and /etc/init.d/dropbear enforces it.
     overlay_total_bytes: ?u64 = null,
     log_lines: []const u8 = "",
     log_dropped: usize = 0,
@@ -120,13 +122,12 @@ pub fn collect(scratch: *Scratch, src: Sources, identity_dir: []const u8, enroll
     }
 
     // SSH is answered from what the daemon can actually see, never from what a
-    // config file claims: the process, the listener, and the key file it reads.
+    // config file claims: the process and the listener. The key file the server reads is
+    // deliberately not part of this (see the note on Snapshot): root owns it, this uid
+    // cannot read it, and no operation left on the helper socket can write it either.
     s.sshd_pid = findDaemon(src.sshd_names);
     s.sshd_running = s.sshd_pid != null;
     s.sshd_listening = if (s.sshd_pid != null) listeningOn(src.net_tcp_paths, src.sshd_port) else false;
-    s.ssh_key_file_present = sys.regularFile(src.ssh_key_path, &scratch.proc);
-    var key_buf: [app.max_authkeys_bytes]u8 = undefined;
-    s.ssh_key_count = countAuthKeys(src.ssh_key_path, &key_buf) orelse 0;
 
     s.entropy_bits = entropyBits();
 
@@ -291,20 +292,6 @@ fn hasListen(text: []const u8, port: u16) bool {
     return false;
 }
 
-/// Keys in an authorized_keys file: non-empty, non-comment lines. Read whole under
-/// a fixed bound; an oversize file reports no count rather than a partial one.
-pub fn countAuthKeys(path: []const u8, buf: []u8) ?usize {
-    const text = sys.readSmallFile(path, buf) catch return null;
-    var n: usize = 0;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        const t = std.mem.trim(u8, line, " \t\r");
-        if (t.len == 0 or t[0] == '#') continue;
-        n += 1;
-    }
-    return n;
-}
-
 fn allDigits(name: []const u8) bool {
     if (name.len == 0 or name.len > 8) return false;
     for (name) |ch| {
@@ -436,19 +423,23 @@ test "tcp LISTEN parsing" {
     try std.testing.expect(hasListen("   0: 00000000:1F90 00000000:0000 0A 0 0 0 0 0 0\n", 8080));
 }
 
-test "authorized_keys counting" {
-    var pbuf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&pbuf, "/tmp/ghm-ak-{d}", .{sys.pidSelf()}) catch return;
-    const content =
-        \\# managed by goheishamon-manager
-        \\
-        \\ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOz comment one
-        \\ssh-rsa AAAAB3NzaC1yc2E= comment two
-        \\
-    ;
-    sys.writePrivateFile(path, content) catch return;
-    defer _ = sys.remove(path);
-    var buf: [app.max_authkeys_bytes]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, 2), countAuthKeys(path, &buf));
-    try std.testing.expectEqual(@as(?usize, null), countAuthKeys("/nonexistent/authorized_keys", &buf));
+// R04: the manager no longer reports on any authorized_keys file. This is asserted from
+// the struct itself rather than from a list of removed names, because the failure worth
+// preventing is a later re-addition: a field that claims to describe root's key file
+// invites the same chain this change deletes.
+test "the status surface describes no key material" {
+    const T = struct {
+        fn check(comptime S: type, comptime label: []const u8) !void {
+            inline for (std.meta.fields(S)) |f| {
+                for ([_][]const u8{ "key", "auth", "authorized" }) |bad| {
+                    if (std.mem.indexOf(u8, f.name, bad) != null) {
+                        std.debug.print("{s}.{s} mentions {s}\n", .{ label, f.name, bad });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+        }
+    };
+    try T.check(Snapshot, "Snapshot");
+    try T.check(Sources, "Sources");
 }

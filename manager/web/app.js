@@ -197,51 +197,9 @@ function errCode(r) {
 
 /* ------------------------------------------------------------------ access */
 
-async function loadKeys() {
-  const r = await api('/api/keys');
-  const list = document.getElementById('keys');
-  if (!list) return;
-  list.textContent = '';
-  if (r.status !== 200) { note('keys-note', 'Key list unavailable: ' + r.status, 'bad'); return; }
-  const keys = (r.data && r.data.keys) || [];
-  if (keys.length === 0) {
-    const li = document.createElement('li');
-    li.textContent = 'No SSH keys authorized. Recovery access requires at least one.';
-    list.appendChild(li);
-  }
-  for (const k of keys) {
-    const li = document.createElement('li');
-    const algo = document.createElement('span');
-    algo.className = 'key-algo';
-    algo.textContent = (k.line || '').split(' ')[0] || 'key';
-    const comment = document.createElement('span');
-    comment.className = 'key-comment';
-    comment.textContent = k.comment || '(no comment)';
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = 'Remove';
-    button.addEventListener('click', async function () {
-      const res = await api('/api/keys/remove', { method: 'POST', form: { key: k.line } });
-      note('keys-note', res.status === 200 ? 'Key removed.' : ('Refused: ' + errCode(res)),
-        res.status === 200 ? 'ok' : 'bad');
-      if (res.status === 200) await loadKeys();
-    });
-    li.appendChild(algo);
-    li.appendChild(comment);
-    li.appendChild(button);
-    list.appendChild(li);
-  }
-}
-
-async function addKey(event) {
-  event.preventDefault();
-  const form = event.target;
-  const line = form.key.value.trim();
-  if (!line) return;
-  const r = await api('/api/keys/add', { method: 'POST', form: { key: line } });
-  note('keys-note', r.status === 200 ? 'Key added.' : ('Refused: ' + errCode(r)), r.status === 200 ? 'ok' : 'bad');
-  if (r.status === 200) { form.reset(); await loadKeys(); }
-}
+// R04: `loadKeys`, `addKey` and the key-install / SSH start-stop handlers are gone with the
+// endpoints they called. Nothing on the access page has dynamic SSH behaviour any more: what
+// it says about owner keys is static text, and no code here can change them.
 
 async function changePassword(event) {
   event.preventDefault();
@@ -651,7 +609,8 @@ async function factoryReset(event) {
 }
 
 async function loadAccess() {
-  await loadKeys();
+  // R04: only the recovery-AP view is dynamic on this page. Key staging is not a web
+  // concern, so there is nothing to load for it.
   await loadRecovery();
 }
 
@@ -862,20 +821,13 @@ document.addEventListener('DOMContentLoaded', function () {
   if (restartForm) restartForm.addEventListener('submit', doRestartApp);
   const rebootForm = document.getElementById('reboot-form');
   if (rebootForm) rebootForm.addEventListener('submit', doReboot);
-  const keyForm = document.getElementById('add-key-form');
-  if (keyForm) keyForm.addEventListener('submit', addKey);
   const passwordForm = document.getElementById('password-form');
   if (passwordForm) passwordForm.addEventListener('submit', changePassword);
   const refresh = document.getElementById('refresh');
   if (refresh) refresh.addEventListener('click', function () { loadStatus(); });
   const cert = document.getElementById('export-cert');
   if (cert) cert.addEventListener('click', exportCert);
-  const apply = document.getElementById('apply-keys-form');
-  if (apply) apply.addEventListener('submit', postOp('/api/keys/apply', 'keys-note', 'Key file installed for the SSH server.'));
-  const sshStart = document.getElementById('ssh-start-form');
-  if (sshStart) sshStart.addEventListener('submit', postOp('/api/ssh/start', 'keys-note', 'SSH server started (key-only).'));
-  const sshStop = document.getElementById('ssh-stop-form');
-  if (sshStop) sshStop.addEventListener('submit', postOp('/api/ssh/stop', 'keys-note', 'SSH server stopped.'));
+  // R04: no key-install and no SSH start/stop wiring: those routes do not exist.
 
   // M3
   const protocol = document.getElementById('protocol');
