@@ -73,7 +73,10 @@ jobs:
   # compiles, passes every mock, and never finishes a TLS handshake.
   integration:
     name: Daemon integration scenarios
-    runs-on: ubuntu-latest
+    # Pin to 24.04 like qualification.yml: ubuntu-latest (26.04) changed the
+    # AppArmor profile layout (the mosquitto confinement step below cannot
+    # find the 24.04 profile file there) and dropped qemu-user-static.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -90,20 +93,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mosquitto mosquitto-clients
 
-      # The runner image confines /usr/sbin/mosquitto with an AppArmor profile that
-      # only lets the packaged broker read the packaged config, so every scenario's
-      # generated config and test certificates come back EACCES (the profile is not in
-      # the mosquitto package; it comes with this image). Remove that one profile for
-      # the disposable test broker. Do NOT install apparmor-utils for aa-complain: its
-      # postinst reloads every profile and dies on the ubuntu-24.04 runner image's
-      # duplicate firefox profile. apparmor_parser ships with the preinstalled apparmor
-      # package. A developer running the same scenarios needs none of this.
+      # The disposable test broker must not be confined by the runner image's
+      # mosquitto AppArmor profile (scenario configs would come back EACCES).
+      # A developer running the same scenarios needs none of this.
       - name: Let the test broker read its config
         run: |
-          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
-            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto \
-              || echo "mosquitto profile not loaded; continuing"
-          fi
+          # Remove any AppArmor profile confining the test broker: the runner
+          # image confines /usr/sbin/mosquitto so scenario configs and test
+          # certificates come back EACCES. Profile file names vary by image,
+          # so find every file that mentions mosquitto. Do NOT install
+          # apparmor-utils for aa-complain: its postinst reloads every profile
+          # and dies on the ubuntu-24.04 image's duplicate firefox profile.
+          # apparmor_parser ships with the preinstalled apparmor package.
+          found=0
+          for f in /etc/apparmor.d/*; do
+            [ -f "$f" ] || continue
+            if grep -q mosquitto "$f" 2>/dev/null; then
+              found=1
+              echo "removing AppArmor profile file: $f"
+              sudo apparmor_parser -R "$f" || echo "removal failed for $f"
+            fi
+          done
+          [ "$found" = 1 ] || echo "no mosquitto AppArmor profile file found"
+          sudo cat /sys/kernel/security/apparmor/profiles 2>/dev/null \
+            | grep -i mosquitto || echo "no mosquitto profile loaded"
 
       - name: Fetch coreMQTT and Mbed TLS
         run: |

@@ -105,17 +105,25 @@ jobs:
 
       - name: Let the test broker read its config
         run: |
-          # The runner image confines /usr/sbin/mosquitto with an AppArmor
-          # profile that only allows the packaged config path, so scenario
-          # configs and test certificates come back EACCES. Remove that one
-          # profile instead of installing apparmor-utils: its postinst reloads
-          # every profile and dies on the ubuntu-24.04 image's duplicate
-          # firefox profile. apparmor_parser ships with the preinstalled
-          # apparmor package.
-          if [ -f /etc/apparmor.d/usr.sbin.mosquitto ]; then
-            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mosquitto \
-              || echo "mosquitto profile not loaded; continuing"
-          fi
+          # Remove any AppArmor profile confining the test broker: the runner
+          # image confines /usr/sbin/mosquitto so scenario configs and test
+          # certificates come back EACCES. Profile file names vary by image,
+          # so find every file that mentions mosquitto. Do NOT install
+          # apparmor-utils for aa-complain: its postinst reloads every profile
+          # and dies on the ubuntu-24.04 image's duplicate firefox profile.
+          # apparmor_parser ships with the preinstalled apparmor package.
+          found=0
+          for f in /etc/apparmor.d/*; do
+            [ -f "$f" ] || continue
+            if grep -q mosquitto "$f" 2>/dev/null; then
+              found=1
+              echo "removing AppArmor profile file: $f"
+              sudo apparmor_parser -R "$f" || echo "removal failed for $f"
+            fi
+          done
+          [ "$found" = 1 ] || echo "no mosquitto AppArmor profile file found"
+          sudo cat /sys/kernel/security/apparmor/profiles 2>/dev/null \
+            | grep -i mosquitto || echo "no mosquitto profile loaded"
 
       - name: Fetch coreMQTT and Mbed TLS
         run: |
