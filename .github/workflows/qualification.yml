@@ -115,7 +115,9 @@ jobs:
       - name: Build the daemon
         working-directory: zig
         run: |
-          zig build -Doptimize=ReleaseSmall \
+          # Shipping profile (docs/runtime-profile.md): ReleaseSafe, stripped
+          # by the build graph. Safety checks are active in the CI daemon too.
+          zig build -Doptimize=ReleaseSafe \
             -Dcoremqtt-src="$GITHUB_WORKSPACE/coreMQTT-${COREMQTT_VER}" \
             -Dmbedtls-src="$GITHUB_WORKSPACE/mbedtls-${MBEDTLS_VER}"
 
@@ -190,6 +192,11 @@ jobs:
           sudo add-apt-repository -y universe
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck upx qemu-user-static python3-cryptography openssl
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor;
+          # run_update_progress.sh needs them for its mapped-root socket tests.
+          # Absent sysctl (older kernel) is fine; a blocked namespace fails the
+          # suite loudly below.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
 
       - name: Build Mbed TLS (native + mips)
         working-directory: manager
@@ -197,15 +204,36 @@ jobs:
           mkdir -p /tmp/ghm-mbedtls
           MBEDTLS_DIR=/tmp/ghm-mbedtls scripts/build_mbedtls.sh all
 
-      - name: Build manager (native + mips)
+      - name: Build manager, fixtures and probes (native + MIPS)
         working-directory: manager
         env:
           MBEDTLS_DIR: /tmp/ghm-mbedtls
         run: |
+          set -eu
+          # Native Debug: run_update.sh's nm cert-date diagnostic inspects the
+          # native tls-probe symbol table, which Debug keeps.
           zig build -Dmbedtls-dir="$MBEDTLS_DIR"
+          # MIPS manager matches the shipping profile (R15: ReleaseSafe).
           zig build -p zig-out-mips \
-            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSmall \
+            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
             -Dmbedtls-dir="$MBEDTLS_DIR"
+          # The transaction fixture and the root-reader probe are explicit
+          # build steps, never installed by default. Build them for both
+          # architectures in the shipping profile; a missing artifact is a
+          # hard failure, never a silent suite skip.
+          zig build transaction-fixture update-probe \
+            -Doptimize=ReleaseSafe -Dmbedtls-dir="$MBEDTLS_DIR"
+          zig build transaction-fixture update-probe -p zig-out-mips \
+            -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
+            -Dmbedtls-dir="$MBEDTLS_DIR"
+          for f in \
+            zig-out/bin/goheishamon-manager zig-out/bin/tls-probe \
+            zig-out/bin/update-transaction-fixture zig-out/bin/update-probe \
+            zig-out-mips/bin/goheishamon-manager zig-out-mips/bin/tls-probe \
+            zig-out-mips/bin/update-transaction-fixture zig-out-mips/bin/update-probe
+          do
+            [ -x "$f" ] || { echo "::error::missing build artifact $f"; exit 1; }
+          done
 
       - name: Fetch coreMQTT and Mbed TLS sources (for bundle builds)
         run: |
@@ -234,9 +262,16 @@ jobs:
         run: sh manager/tests/test_scripts.sh
 
       - name: MIPS execution suite
+        shell: bash
         env:
           QEMU_MIPS: /usr/bin/qemu-mips-static
-        run: sh manager/tests/run_qemu_mips.sh
+        run: |
+          set -euo pipefail
+          sh manager/tests/run_qemu_mips.sh | tee /tmp/mips-suite.log
+          # Qualification is fail-closed: every prerequisite is installed
+          # above, so any skip means the gate did not actually run.
+          grep -Eq '^mips checks: [0-9]+ passed, 0 failed, 0 skipped$' /tmp/mips-suite.log \
+            || { echo "::error::MIPS suite had failures or skips"; exit 1; }
 
       - name: Download rc2 assets for transaction tests
         env:
@@ -244,43 +279,39 @@ jobs:
         run: |
           set -eu
           mkdir -p /tmp/ghm-rc2-assets
-          gh release download v2.0.0-rc2 --repo "$GITHUB_REPOSITORY" --dir /tmp/ghm-rc2-assets \
-            || { echo "::warning::rc2 assets not available; transaction tests will be skipped"; exit 0; }
+          # rc2 is published and pinned; a download failure fails the gate.
+          # The transaction suite is never silently skipped.
+          gh release download v2.0.0-rc2 --repo "$GITHUB_REPOSITORY" --dir /tmp/ghm-rc2-assets
+          [ -f /tmp/ghm-rc2-assets/manifest-stable.json ] \
+            || { echo "::error::rc2 manifest-stable.json missing from download"; exit 1; }
 
-      - name: Root transaction suite
+      - name: Root transaction suite (native + MIPS)
         run: |
           set -eu
-          if [ -d /tmp/ghm-rc2-assets ] && [ -f /tmp/ghm-rc2-assets/manifest-stable.json ]; then
-            sh manager/tests/run_root_transaction.sh /tmp/ghm-rc2-assets \
-              manager/zig-out-mips/bin/goheishamon-manager \
-              /usr/bin/qemu-mips-static
-          else
-            echo "Skipping: rc2 assets not available"
-          fi
+          sh manager/tests/run_root_transaction.sh /tmp/ghm-rc2-assets \
+            manager/zig-out/bin/update-transaction-fixture
+          sh manager/tests/run_root_transaction.sh /tmp/ghm-rc2-assets \
+            manager/zig-out-mips/bin/update-transaction-fixture \
+            /usr/bin/qemu-mips-static
 
       - name: Update progress suite
         run: |
           set -eu
-          # Build the native probe (manager test binary)
-          NATIVE_PROBE=manager/zig-out/bin/update-progress-probe
-          MIPS_PROBE=manager/zig-out-mips/bin/update-progress-probe
-          # The probes are built as part of the manager test build; if they exist, run.
-          if [ -x "$NATIVE_PROBE" ]; then
-            if [ -x "$MIPS_PROBE" ]; then
-              sh manager/tests/run_update_progress.sh "$NATIVE_PROBE" "$MIPS_PROBE"
-            else
-              sh manager/tests/run_update_progress.sh "$NATIVE_PROBE"
-            fi
-          else
-            echo "Skipping: probe binaries not found (built by manager test step)"
-          fi
+          # update-probe is built explicitly above for both architectures.
+          sh manager/tests/run_update_progress.sh \
+            manager/zig-out/bin/update-probe \
+            manager/zig-out-mips/bin/update-probe
 
       - name: Signed update suite
+        shell: bash
         run: |
-          set -eu
-          # run_update.sh needs the manager and tls-probe built.
+          set -euo pipefail
+          # MANAGER_BIN is the directory holding goheishamon-manager and
+          # tls-probe (native Debug, unstripped for the nm diagnostic).
           export MANAGER_BIN=manager/zig-out/bin
-          sh manager/tests/run_update.sh
+          sh manager/tests/run_update.sh | tee /tmp/update-suite.log
+          grep -Eq '^[0-9]+ checks passed, 0 failed, 0 skipped$' /tmp/update-suite.log \
+            || { echo "::error::signed update suite had failures or skips"; exit 1; }
 
   # --------------------------------------------------------------------------
   # Factory: build + qualify
@@ -291,10 +322,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Zig 0.16.0
+        run: |
+          ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/.local"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.local"
+          echo "$HOME/.local/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
+
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static squashfs-tools shellcheck python3-cryptography
+          sudo apt-get install -y -qq qemu-user-static squashfs-tools shellcheck python3-cryptography cmake make binutils
 
       - name: Resolve pinned dependency versions
         run: |

@@ -7,6 +7,7 @@ set -eu
 assets=$1
 fixture=$2
 qemu=${3:-}
+mkdir -p /tmp/opencode
 work=$(mktemp -d /tmp/opencode/ghm-txn-XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM

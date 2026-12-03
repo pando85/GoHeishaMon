@@ -68,73 +68,65 @@ jobs:
           echo "REL_COUNTER=$counter" >> "$GITHUB_ENV"
           echo "Allocated counter $counter for $VERSION"
 
-      - name: Generate changelog and release notes
+      - name: Generate and commit changelog, notes and ledger
         env:
           SINCE: ${{ inputs.since }}
         run: |
           set -eu
-          args="--version $REL_VERSION"
-          [ -n "$SINCE" ] && args="$args --since $SINCE"
-          # shellcheck disable=SC2086
-          sh scripts/generate-changelog.sh $args > /tmp/section.md
-          since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "the beginning")
-          echo "changelog base: $since"
-          # Prepend the new section before the first existing "## " heading.
-          awk -v sf=/tmp/section.md '
-            !done && /^## / { while ((getline l < sf) > 0) print l; print ""; done=1 }
-            { print }
-            END { if (!done) { while ((getline l < sf) > 0) print l } }
-          ' CHANGELOG.md > CHANGELOG.new
-          mv CHANGELOG.new CHANGELOG.md
-          # Release notes file used by auto-release as the GitHub Release body.
-          mkdir -p docs/releases
-          {
-            printf '# GoHeishaMon %s\n\n' "$REL_VERSION"
-            printf 'Signed in CI (channel: stable). Experimental prerelease while the v2 device\n'
-            printf 'install/enrollment/recovery gates are open; not a production upgrade and not\n'
-            printf 'promoted to Latest (1.2.0 remains the stable release).\n\n'
-            printf '## Changes since %s\n\n' "$since"
-            tail -n +3 /tmp/section.md
-          } > "docs/releases/v$REL_VERSION.md"
-          echo "--- new CHANGELOG head ---"; head -15 CHANGELOG.md
-
-      - name: Commit changelog and ledger to main
-        run: |
-          set -eu
-          # Allocate the counter in the ledger (atomic with the changelog commit).
-          sh scripts/allocate-counter.sh add "$REL_VERSION" "$REL_COUNTER"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Bounded retry loop for push rejection (concurrent auto-tag run).
+          # Every attempt starts from a fresh origin/main and regenerates the
+          # changelog, notes and counter allocation from that tree: a pulled
+          # concurrent changelog commit must never collide with staged edits.
           attempt=0
           max_attempts=3
+          pushed=false
           while [ "$attempt" -lt "$max_attempts" ]; do
             attempt=$((attempt + 1))
-            git pull --ff-only origin main || {
-              echo "::error::push attempt $attempt: ff-only pull failed"
-              exit 1
-            }
+            git fetch origin main
+            git reset --hard origin/main
+            if git ls-remote --tags origin "refs/tags/v$REL_VERSION" | grep -q .; then
+              echo "::error::tag v$REL_VERSION appeared concurrently"; exit 1
+            fi
+            sh scripts/allocate-counter.sh validate
+            counter=$(sh scripts/allocate-counter.sh next)
+            args="--version $REL_VERSION"
+            [ -n "$SINCE" ] && args="$args --since $SINCE"
+            # shellcheck disable=SC2086
+            sh scripts/generate-changelog.sh $args > /tmp/section.md
+            since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "the beginning")
+            echo "changelog base: $since (attempt $attempt, counter $counter)"
+            # Prepend the new section before the first existing "## " heading.
+            awk -v sf=/tmp/section.md '
+              !done && /^## / { while ((getline l < sf) > 0) print l; print ""; done=1 }
+              { print }
+              END { if (!done) { while ((getline l < sf) > 0) print l } }
+            ' CHANGELOG.md > CHANGELOG.new
+            mv CHANGELOG.new CHANGELOG.md
+            # Release notes file used by auto-release as the GitHub Release body.
+            mkdir -p docs/releases
+            {
+              printf '# GoHeishaMon %s\n\n' "$REL_VERSION"
+              printf 'Signed in CI (channel: stable). Experimental prerelease while the v2 device\n'
+              printf 'install/enrollment/recovery gates are open; not a production upgrade and not\n'
+              printf 'promoted to Latest (1.2.0 remains the stable release).\n\n'
+              printf '## Changes since %s\n\n' "$since"
+              tail -n +3 /tmp/section.md
+            } > "docs/releases/v$REL_VERSION.md"
+            # The ledger entry is committed atomically with the changelog.
+            sh scripts/allocate-counter.sh add "$REL_VERSION" "$counter"
             git add CHANGELOG.md "docs/releases/v$REL_VERSION.md" release-counters.json
-            git commit -m "docs: changelog, release notes and counter ledger for v$REL_VERSION"
+            git commit -q -m "docs: changelog, release notes and counter ledger for v$REL_VERSION"
             if git push origin main; then
-              echo "Committed changelog and ledger (attempt $attempt)."
+              echo "REL_COUNTER=$counter" >> "$GITHUB_ENV"
+              echo "Committed changelog and ledger (attempt $attempt, counter $counter)."
+              pushed=true
               break
             fi
-            # Push rejected — concurrent run. Reset and retry.
-            echo "::warning::push rejected (attempt $attempt/$max_attempts), retrying..."
-            git reset --soft HEAD~1
-            git reset HEAD -- release-counters.json
-            git checkout -- release-counters.json
-            # Re-validate, re-allocate.
-            sh scripts/allocate-counter.sh validate
-            new_counter=$(sh scripts/allocate-counter.sh next)
-            if [ "$new_counter" != "$REL_COUNTER" ]; then
-              echo "Counter changed from $REL_COUNTER to $new_counter after rebase"
-              echo "REL_COUNTER=$new_counter" >> "$GITHUB_ENV"
-            fi
-            sh scripts/allocate-counter.sh add "$REL_VERSION" "$new_counter"
+            echo "::warning::push rejected (attempt $attempt/$max_attempts), retrying from fresh main..."
           done
-          if [ "$attempt" -ge "$max_attempts" ]; then
+          if [ "$pushed" != true ]; then
             echo "::error::failed to push after $max_attempts attempts (concurrent runs?)"
             exit 1
           fi
