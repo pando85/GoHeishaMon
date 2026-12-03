@@ -9,3 +9,4 @@
 //! src/trust.zig asserts that the two agree.
 
 pub const release_signing_pub = @embedFile("release-signing.pub");
+pub const generation = 1;

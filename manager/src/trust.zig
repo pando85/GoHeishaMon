@@ -74,51 +74,16 @@ pub const Key = struct {
     }
 };
 
-/// Builds a compile-time anchor. Every field is checked here rather than at runtime, so
-/// a malformed table is a build failure and not a device that cannot verify releases.
-fn anchor(comptime id: []const u8, comptime generation: u8, comptime hex: []const u8, comptime label: []const u8) Key {
-    comptime {
-        if (id.len == 0 or id.len > max_id_bytes) @compileError("anchor id must be 1..32 bytes");
-        var k = Key{ .generation = generation, .bytes = hexKey(hex), .label = label };
-        @memcpy(k.id_buf[0..id.len], id);
-        k.id_len = @intCast(id.len);
-        return k;
-    }
-}
-
-/// The release trust anchor for GoHeishaMon: raw 32-byte Ed25519 public keys.
-///
-/// `ghm-release-2026-a` is the public half of the owner's release keypair, mirrored in
-/// manager/trust/release-signing.pub. The test at the bottom decodes that file and
-/// compares it with this constant, so the two cannot drift apart silently.
-pub const keys = [_]Key{anchor(
-    "ghm-release-2026-a",
-    1,
-    "7b6ed79f5d5e84a9995643c6e077dcb692ab3ea430cf40799ea0eba75cc51163",
-    "GoHeishaMon release signing key 2026-A",
-)};
-
-fn hexKey(comptime hex: []const u8) [key_bytes]u8 {
-    comptime {
-        if (hex.len != key_bytes * 2) @compileError("anchor must be 64 hex characters");
-        var out: [key_bytes]u8 = undefined;
-        var i: usize = 0;
-        while (i < key_bytes) : (i += 1) {
-            const hi = hexNibble(hex[i * 2]) orelse @compileError("non-hex anchor");
-            const lo = hexNibble(hex[i * 2 + 1]) orelse @compileError("non-hex anchor");
-            out[i] = hi * 16 + lo;
-        }
-        return out;
-    }
-}
-
-fn hexNibble(ch: u8) ?u8 {
-    return switch (ch) {
-        '0'...'9' => ch - '0',
-        'a'...'f' => ch - 'a' + 10,
-        else => null, // uppercase is refused: anchors have exactly one spelling
-    };
-}
+/// The immutable pin comes from the same public key file CI uses. Its OpenSSH
+/// comment is the manifest key ID, not an informational label.
+pub const keys = [_]Key{blk: {
+    @setEvalBranchQuota(10_000);
+    var key = parseSshPublicKey(pin.release_signing_pub) orelse @compileError("invalid release public key");
+    if (std.mem.eql(u8, key.id(), "unknown-anchor")) @compileError("release public key must name its manifest key ID");
+    key.generation = pin.generation;
+    key.label = "GoHeishaMon pinned release signing key";
+    break :blk key;
+}};
 
 // ---------------------------------------------------------------------------
 // operator-supplied extra anchors (test seam, see module header)
@@ -277,7 +242,7 @@ pub fn parseSshBlob(blob: []const u8) ?[key_bytes]u8 {
     const klen = u32At(blob, 4 + tlen) orelse return null;
     if (klen != key_bytes) return null;
     const start = 4 + tlen + 4;
-    if (blob.len < start + key_bytes) return null;
+    if (blob.len != start + key_bytes) return null;
     var out: [key_bytes]u8 = undefined;
     @memcpy(&out, blob[start .. start + key_bytes]);
     return out;
@@ -309,7 +274,7 @@ fn validToken(s: []const u8) bool {
 
 test "the pinned anchor matches the published public key file" {
     const parsed = parseSshPublicKey(pin.release_signing_pub) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("ghm-release-2026-a", keys[0].id());
+    try std.testing.expectEqualStrings(parsed.id(), keys[0].id());
     try std.testing.expectEqualSlices(u8, &keys[0].bytes, &parsed.bytes);
 }
 

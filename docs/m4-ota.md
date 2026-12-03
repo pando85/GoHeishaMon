@@ -231,8 +231,9 @@ One Ed25519 public key, compiled in:
 
 - id `ghm-release-2026-a`
 - raw key `7b6ed79f5d5e84a9995643c6e077dcb692ab3ea430cf40799ea0eba75cc51163`
-- pinned in `manager/src/trust.zig`, mirrored as an OpenSSH authorized_keys line in
-  `manager/trust/release-signing.pub`
+- pinned in `manager/trust/pin.zig` (generation counter) and
+  `manager/trust/release-signing.pub` (OpenSSH authorized_keys line); `manager/src/trust.zig`
+  derives the compiled anchor from those two files at build time
 
 The mirror exists so a human and a script can check the same thing the binary does.
 It is a 51-byte blob — `4+11` for the string `ssh-ed25519`, then `4+32` for the key — so the
@@ -285,7 +286,10 @@ anchor left. So:
   process the owner starts.
 - **Retiring** a key requires a manager build that no longer pins it, which means a base
   image update. Until that ships, `ghm-release-2026-a` is the root of trust and its
-  private half lives only in the owner's pass store.
+  private half lives only in the owner's pass store. A rotation increments the generation
+  in `manager/trust/pin.zig` and replaces `manager/trust/release-signing.pub`; the
+  superseded public key survives only in `manager/tests/fixtures/rc2-pin.zig`, a
+  non-shipped module the transaction test fixture imports for historical verification.
 - **Revoking** a release is done with the counter, not the key: a manifest's `counter`
   must exceed what the device has committed, so withdrawing a release means publishing a
   later one. There is no negative list.

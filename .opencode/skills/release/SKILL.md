@@ -11,7 +11,7 @@ Run commands from the repository root (`git rev-parse --show-toplevel`). This sk
 
 - The automated v2 release is an **experimental, app-only prerelease**, not a factory image or a supported stock-to-v2 upgrade. The `stable` manifest channel name is not GitHub's `Latest` status. Keep `prerelease=true` and `allow_stable=false` while enrollment/USB import, stock installation, network-only USB repair, and hardware acceptance remain open. See [CZ-TAW1B release gates](../../../docs/cz-taw1b-v2-release.md) for device qualification.
 - Keep production Go 1.2.0 and `cz-taw1b.iot.grigri` untouched. Signing and verifying an artifact do not qualify it for installation. The [legacy migration guide](../../../docs/cz-taw1b-legacy-migration.md) covers the separate one-time flash and config restore; the signed app bundle is for subsequent updates only.
-- CI signs with the existing `GHM_RELEASE_SIGNING_KEY` repository secret and must fail if its public key differs from the pinned device anchor, `manager/trust/release-signing.pub` (`ghm-release-2026-a`). Never retrieve, print, or reprovision the key during a normal release. Owner-only provisioning, if needed, is documented in [scripts/README.md](../../../scripts/README.md#provisioning-the-ci-signing-secret-owner). Do not use the owner-local signer in CI.
+- CI signs with `GHM_RELEASE_SIGNING_KEY` and must fail if the public key or manifest key ID differs from `manager/trust/release-signing.pub`. Never retrieve, print, or reprovision the key during a normal release. If exposure is suspected, stop publication pending owner-controlled key rotation. See [scripts/README.md](../../../scripts/README.md#provisioning-the-ci-signing-secret-owner). Do not use the owner-local signer in CI.
 
 ## Release integrity (R06, R13, R14)
 
@@ -104,12 +104,14 @@ manifest = Path('manifest-stable.json').read_bytes()
 signature = Path('manifest-stable.json.sig').read_bytes()
 if len(signature) != 64 or manifest.endswith(b'\n'):
     raise SystemExit('Invalid wire format for manifest or signature')
-load_ssh_public_key(Path(anchor).read_bytes().strip()).verify(signature, manifest)
+public_line = Path(anchor).read_bytes().strip()
+load_ssh_public_key(public_line).verify(signature, manifest)
+anchor_id = public_line.split()[2].decode('ascii')
 meta = json.loads(manifest)
 expected = {
     'ghm_release': 1, 'version': version, 'channel': 'stable', 'component': 'app',
     'target': 'mips-linux-musleabi-mips32r2', 'models': 'cz-taw1b',
-    'artifact': 'goheishamon-mips-linux-softfloat', 'key': 'ghm-release-2026-a',
+    'artifact': 'goheishamon-mips-linux-softfloat', 'key': anchor_id,
 }
 for key, value in expected.items():
     if meta.get(key) != value:

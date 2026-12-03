@@ -65,6 +65,7 @@ GHM_SIGFILE="$sigfile_tmp" \
 GHM_PINNED_PUB="$pinned_pub" \
 python3 -u <<'PYEOF'
 import base64
+import json
 import os
 import sys
 
@@ -129,10 +130,16 @@ print("    self-verification with the signing key: OK")
 
 # MANDATORY cross-check against the anchor compiled into the device. Unlike the
 # owner-local testing path, there is no warning-only mode here: a signature that
-# does not match ghm-release-2026-a must never leave CI.
+# does not match the device pin must never leave CI.
 parts = open(pinned_pub).read().strip().split()
-if len(parts) < 2 or parts[0] != "ssh-ed25519":
-    fail("the pinned public key is not an `ssh-ed25519 <base64>` line")
+if len(parts) != 3 or parts[0] != "ssh-ed25519":
+    fail("the pinned public key is not an `ssh-ed25519 <base64> <key-id>` line")
+try:
+    meta = json.loads(manifest_bytes)
+except (UnicodeError, ValueError):
+    fail("the manifest is not valid JSON")
+if not isinstance(meta, dict) or meta.get("key") != parts[2]:
+    fail("the manifest key ID does not match the pinned release anchor")
 blob = base64.b64decode(parts[1])
 if len(blob) != 4 + 11 + 4 + 32 or blob[:4] != b"\x00\x00\x00\x0b":
     fail("the pinned public key blob has an unexpected length")
@@ -144,8 +151,7 @@ try:
     print("    pinned-anchor verification: OK")
 except Exception:
     fail(
-        "the signature does not match the pinned release anchor. The CI key is valid "
-        "but is not ghm-release-2026-a; do not publish this bundle."
+        "the signature does not match the pinned release anchor; do not publish this bundle."
     )
 
 with open(sigfile_path, "wb") as handle:
