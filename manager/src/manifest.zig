@@ -79,6 +79,9 @@ pub const Reason = enum {
     replay_rejected,
     downgrade_rejected,
     artifact_mismatch,
+    // root boundary: the bytes root holds differ from the signed promise
+    candidate_size_mismatch,
+    candidate_digest_mismatch,
 
     pub fn name(self: Reason) []const u8 {
         return switch (self) {
@@ -121,6 +124,8 @@ pub const Reason = enum {
             .replay_rejected => "replay-rejected",
             .downgrade_rejected => "downgrade-rejected",
             .artifact_mismatch => "artifact-unexpected",
+            .candidate_size_mismatch => "candidate-size-mismatch",
+            .candidate_digest_mismatch => "candidate-digest-mismatch",
         };
     }
 };
@@ -246,10 +251,26 @@ pub const Policy = struct {
 /// Steps 1 to 3 plus policy. `signature` is the raw 64 Ed25519 bytes over exactly
 /// `manifest`.
 pub fn verifyAndParse(manifest: []const u8, signature: [trust.sig_bytes]u8, policy: *const Policy) Result {
+    return verifyAndParseWith(manifest, signature, policy, trust.verify);
+}
+
+/// The privileged activation boundary's variant: identical framing, parse and policy,
+/// but the signature is checked against the compile-time pinned anchor only. A runtime
+/// adopted extra anchor can never authorize root to publish an executable.
+pub fn verifyAndParsePinned(manifest: []const u8, signature: [trust.sig_bytes]u8, policy: *const Policy) Result {
+    return verifyAndParseWith(manifest, signature, policy, trust.verifyPinned);
+}
+
+fn verifyAndParseWith(
+    manifest: []const u8,
+    signature: [trust.sig_bytes]u8,
+    policy: *const Policy,
+    verifyFn: *const fn ([]const u8, [trust.sig_bytes]u8) ?[]const u8,
+) Result {
     if (manifest.len == 0) return .{ .bad = .empty };
     if (manifest.len > app.max_manifest_bytes) return .{ .bad = .too_large };
     if (framing(manifest)) |r| return .{ .bad = r };
-    const signer = trust.verify(manifest, signature) orelse return .{ .bad = .bad_signature };
+    const signer = verifyFn(manifest, signature) orelse return .{ .bad = .bad_signature };
     // The trimmed document is what gets interpreted. The signature above was checked over the
     // bytes exactly as they arrived, so whitespace around them cannot smuggle anything: it is
     // only the parse layer that must not trip over a trailing newline from an editor, a `cat`, or

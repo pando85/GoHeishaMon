@@ -15,6 +15,7 @@ const txn = @import("txn.zig");
 const trust = @import("trust.zig");
 const manifest = @import("manifest.zig");
 const update = @import("update.zig");
+const update_verify = @import("update_verify.zig");
 const https = @import("https.zig");
 const settings = @import("settings.zig");
 const config = @import("config.zig");
@@ -44,6 +45,7 @@ test {
     _ = trust;
     _ = manifest;
     _ = update;
+    _ = update_verify;
     _ = https;
     _ = settings;
     _ = config;
