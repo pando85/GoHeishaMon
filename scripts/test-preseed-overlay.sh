@@ -363,6 +363,99 @@ else
 	record "validate-env: invalid env refused" "ok"
 fi
 
+# --- Test 12: symlinks in staging are refused -------------------------------
+_t=$SCRATCH/t12
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+ln -s /etc/passwd "$_t/staging/etc/config/extra"
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	record "symlink refusal" "fail" "builder accepted a symlink"
+elif grep -q "symlinks are not allowed" "$_t/build.log"; then
+	record "symlink refusal" "ok"
+else
+	record "symlink refusal" "fail" "refused, but not for the symlink: $(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 13: non-regular entries (fifo) are refused ------------------------
+_t=$SCRATCH/t13
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+mkfifo "$_t/staging/etc/config/fifo"
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	record "fifo refusal" "fail" "builder accepted a fifo"
+elif grep -q "non-regular entries" "$_t/build.log"; then
+	record "fifo refusal" "ok"
+else
+	record "fifo refusal" "fail" "refused, but not for the fifo: $(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 14: explicit --device-table overrides the auto table --------------
+_t=$SCRATCH/t14
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+make_rootfs "$_t/rootfs.bin" 5414912
+# The builder writes trial-window before generating ownership; include it.
+printf '1800' > "$_t/staging/etc/gh/trial-window"
+# authorized_keys 0644 here vs 0600 in the auto table: the readback proves
+# which table was actually used.
+{
+	printf '/etc\td\t755\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/config\td\t755\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/dropbear\td\t755\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/gh\td\t755\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/config/network\tf\t644\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/config/wireless\tf\t644\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/config/dropbear\tf\t644\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/config/goheishamon.toml\tf\t640\t0\t422\t-\t-\t-\t-\t-\n'
+	printf '/etc/dropbear/authorized_keys\tf\t644\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/gh/trial-state\tf\t600\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/gh/trial-revert-env\tf\t600\t0\t0\t-\t-\t-\t-\t-\n'
+	printf '/etc/gh/trial-window\tf\t600\t0\t0\t-\t-\t-\t-\t-\n'
+} > "$_t/custom.table"
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	--device-table "$_t/custom.table" > "$_t/build.log" 2>&1; then
+	_verb=$("$JFFS2DUMP" -c -v -b "$_t/out/overlay.jffs2" 2>/dev/null)
+	_dump=$("$JFFS2DUMP" -c -b "$_t/out/overlay.jffs2" 2>/dev/null)
+	_keys_ino=$(printf '%s\n' "$_dump" | grep "name authorized_keys" | sed 's/.*#ino *\([0-9]*\).*/\1/' | tr -d ' ')
+	_keys_inode_line=$(printf '%s\n' "$_verb" | grep "Inode" | grep "#ino *$_keys_ino," | head -1)
+	_keys_inode_off=$(printf '%s' "$_keys_inode_line" | sed 's/.*node at 0x\([0-9a-fA-F]*\).*/\1/')
+	if [ -n "$_keys_inode_off" ]; then
+		_kmode=$(dd if="$_t/out/overlay.jffs2" bs=1 skip=$((0x$_keys_inode_off + 20)) count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		# mode=000081a4 (0o100644): the custom table, not the auto 0600.
+		if [ "$_kmode" = "000081a4" ]; then
+			record "device-table override honored" "ok"
+		else
+			record "device-table override honored" "fail" "mode=$_kmode (auto table used?)"
+		fi
+	else
+		record "device-table override honored" "fail" "could not find inode offset"
+	fi
+else
+	record "device-table override honored" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 14b: unreadable --device-table is refused -------------------------
+_t=$SCRATCH/t14b
+mkdir -p "$_t/staging"
+write_valid_staging "$_t/staging"
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out.jffs2" \
+	--device-table "$_t/missing.table" > "$_t/build.log" 2>&1; then
+	record "missing device-table refusal" "fail" "builder accepted a missing table"
+elif grep -q "device table does not exist" "$_t/build.log"; then
+	record "missing device-table refusal" "ok"
+else
+	record "missing device-table refusal" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
 # --- summary ----------------------------------------------------------------
 printf '\npreseed overlay tests: %d/%d passed, %d failed\n' "$pass" "$total" "$fail"
 [ "$fail" -eq 0 ] || exit 1
