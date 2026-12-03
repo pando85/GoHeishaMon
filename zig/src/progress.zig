@@ -1340,6 +1340,122 @@ pub const Signal = struct {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Test helper: discover a verified volatile directory for tests.
+/// Tries candidates ($TMPDIR if set, /dev/shm, /run, /tmp), fstatfs each,
+/// accepts only TMPFS_MAGIC/RAMFS_MAGIC. Creates a unique private subdirectory
+/// (pid-based, mode 0700) under the first volatile candidate. Returns the
+/// sentinel-terminated path or null if no volatile filesystem is found.
+/// The caller must clean up the returned directory with `linux.rmdir`.
+fn findVolatileTestDir(buf: []u8) ?[:0]const u8 {
+    // Build candidate list: $TMPDIR first (if set), then standard candidates.
+    var tmpdir_buf: [256]u8 = undefined;
+    var tmpdir_slice: ?[]const u8 = null;
+    if (std.c.getenv("TMPDIR")) |env| {
+        const env_str = std.mem.span(env);
+        if (env_str.len > 0 and env_str.len < tmpdir_buf.len) {
+            @memcpy(tmpdir_buf[0..env_str.len], env_str);
+            tmpdir_slice = tmpdir_buf[0..env_str.len];
+        }
+    }
+
+    const standard = [_][]const u8{ "/dev/shm", "/run", "/tmp" };
+    var all: [4][]const u8 = undefined;
+    var n: usize = 0;
+    if (tmpdir_slice) |td| {
+        all[n] = td;
+        n += 1;
+    }
+    for (standard) |c| {
+        all[n] = c;
+        n += 1;
+    }
+
+    for (all[0..n]) |cand| {
+        // Open the candidate directory. Tolerate ENOENT/EACCES — not every
+        // system has all candidates.
+        var cand_z: [256:0]u8 = undefined;
+        if (cand.len >= cand_z.len) continue;
+        @memcpy(cand_z[0..cand.len], cand);
+        cand_z[cand.len] = 0;
+        const cand_slice = cand_z[0..cand.len :0];
+
+        const cand_fd = posix.openat(posix.AT.FDCWD, cand_slice, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+        }, 0) catch continue;
+
+        const is_vol = isVolatileFs(cand_fd);
+        _ = linux.close(cand_fd);
+        if (!is_vol) continue;
+
+        // Create a unique private subdirectory under this volatile candidate.
+        const sub = std.fmt.bufPrint(buf, "{s}/ghm-test-{d}", .{ cand, linux.getpid() }) catch continue;
+        if (sub.len >= 256) continue;
+
+        var sub_z: [256:0]u8 = undefined;
+        @memcpy(sub_z[0..sub.len], sub);
+        sub_z[sub.len] = 0;
+        const sub_slice = sub_z[0..sub.len :0];
+
+        const mkdir_rc = linux.mkdir(sub_slice, 0o700);
+        const mkdir_err = linux.errno(mkdir_rc);
+        if (mkdir_err != .SUCCESS and mkdir_err != .EXIST) continue;
+
+        // Re-verify the subdirectory is on a volatile filesystem.
+        const sub_fd = posix.openat(posix.AT.FDCWD, sub_slice, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+        }, 0) catch {
+            _ = linux.rmdir(sub_slice);
+            continue;
+        };
+        const sub_volatile = isVolatileFs(sub_fd);
+        _ = linux.close(sub_fd);
+
+        if (!sub_volatile) {
+            _ = linux.rmdir(sub_slice);
+            continue;
+        }
+
+        buf[sub.len] = 0;
+        return buf[0..sub.len :0];
+    }
+
+    return null;
+}
+
+/// Test helper: find or create a directory on a non-volatile filesystem.
+/// Uses the current working directory, which is almost always on a real
+/// filesystem when running `zig build test`. Returns null if CWD is volatile.
+fn findNonVolatileTestDir(buf: []u8) ?[:0]const u8 {
+    const cwd = posix.openat(posix.AT.FDCWD, ".", .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+    }, 0) catch return null;
+    const is_vol = isVolatileFs(cwd);
+    _ = linux.close(cwd);
+    if (is_vol) return null;
+
+    const sub = std.fmt.bufPrint(buf, "./ghm-reject-{d}", .{linux.getpid()}) catch return null;
+    if (sub.len >= 256) return null;
+
+    var sub_z: [256:0]u8 = undefined;
+    @memcpy(sub_z[0..sub.len], sub);
+    sub_z[sub.len] = 0;
+    const sub_slice = sub_z[0..sub.len :0];
+
+    const mkdir_rc = linux.mkdir(sub_slice, 0o700);
+    const mkdir_err = linux.errno(mkdir_rc);
+    if (mkdir_err != .SUCCESS and mkdir_err != .EXIST) return null;
+
+    buf[sub.len] = 0;
+    return buf[0..sub.len :0];
+}
+
 test "render is one line of flat JSON and every field reads back" {
     var id = Identity{ .pid = 4211, .uid = 0, .start_ticks = 12_345 };
     const boot = "b1d6f0e2-0000-4000-8000-aabbccddeeff";
@@ -1574,13 +1690,12 @@ test "retry backs off and stays bounded" {
 }
 
 test "a real record: atomicity, sequence and cleanup" {
-    var dir: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-write-{d}", .{linux.getpid()}) catch
-        return error.SkipZigTest;
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
     var file: [256:0]u8 = undefined;
     const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
         return error.SkipZigTest;
-    _ = linux.mkdir(dir_text, 0o700);
     defer {
         _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
         _ = linux.rmdir(dir_text);
@@ -1627,14 +1742,12 @@ test "a real record: atomicity, sequence and cleanup" {
 }
 
 test "finish removes only our own record" {
-    var dir: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-finish-{d}", .{linux.getpid()}) catch
-        return error.SkipZigTest;
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
     var file: [256:0]u8 = undefined;
     const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
         return error.SkipZigTest;
-    _ = linux.mkdir(dir_text, 0o700);
-    defer _ = linux.rmdir(dir_text);
 
     const lines = Log{ .ptr = undefined, .write = discard };
     var readbuf: [MAX_TEXT + 16]u8 = undefined;
@@ -1647,13 +1760,12 @@ test "finish removes only our own record" {
 }
 
 test "a stale record from a previous run is gone before the first write" {
-    var dir: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-signal-stale-{d}", .{linux.getpid()}) catch
-        return error.SkipZigTest;
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
     var file: [256:0]u8 = undefined;
     const file_text = std.fmt.bufPrintZ(&file, "{s}/record.json", .{dir_text}) catch
         return error.SkipZigTest;
-    _ = linux.mkdir(dir_text, 0o700);
     defer {
         _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
         _ = linux.rmdir(dir_text);
@@ -1802,15 +1914,9 @@ test "a target on persistent storage is refused outright" {
 test "the filesystem of an opened directory is read from the kernel, not the name" {
     // isVolatileFs answers for a live descriptor: a real tmpfs directory is volatile
     // whatever it is called, and it is the check the writer relies on before any write.
-    var dir: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir, "/tmp/ghm-fsprobe-{d}", .{linux.getpid()}) catch
-        return error.SkipZigTest;
-    _ = linux.mkdir(dir_text, 0o700);
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
     defer _ = linux.rmdir(dir_text);
-
-    var mounts: [MOUNTS_MAX]u8 = undefined;
-    const text = readSmall("/proc/mounts", &mounts) orelse return error.SkipZigTest;
-    if (volatileMount(text, "/tmp/probe") != true) return error.SkipZigTest;
 
     const fd = posix.openat(posix.AT.FDCWD, dir_text, .{
         .ACCMODE = .RDONLY,
@@ -1964,6 +2070,8 @@ test "DgramSender disables dumpability on open and restores it" {
     // Save the current dumpability state
     const prior_rc = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
     const prior = @as(i32, @intCast(@as(usize, @bitCast(@as(isize, @bitCast(prior_rc))))));
+    // Restore dumpability on ALL exit paths, including assertion failures.
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), @intCast(prior), 0, 0, 0);
 
     var dg = DgramSender{};
     const lines = Log{ .ptr = undefined, .write = discard };
@@ -1981,17 +2089,15 @@ test "DgramSender disables dumpability on open and restores it" {
     try std.testing.expectEqual(@as(i32, 0), current);
 
     dg.close();
-
-    // Restore the prior dumpability state
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), @intCast(prior), 0, 0, 0);
 }
 
 test "Signal.begin works with socket only (no file)" {
-    // Create a temp directory under /tmp/opencode for the test
-    var dir_buf: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir_buf, "/tmp/opencode/ghm-sock-{d}", .{linux.getpid()}) catch unreachable;
-    _ = linux.mkdir("/tmp/opencode", 0o755);
-    _ = linux.mkdir(dir_text, 0o700);
+    // Discover a verified volatile directory; skip if none available (CI with disk-backed /tmp).
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse {
+        // No volatile filesystem found — skip with an explanation.
+        return error.SkipZigTest;
+    };
     defer _ = linux.rmdir(dir_text);
 
     // Create a receiver socket
@@ -2010,6 +2116,8 @@ test "Signal.begin works with socket only (no file)" {
         .socket_path = sock_text,
         .interval_ms = 250,
     }, 1_000, lines) orelse return error.SignalBeginFailed;
+    // Restore dumpability on ALL exit paths, including assertion failures.
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
     defer sig.finish(lines);
 
     // Dgram should be non-null (connected to receiver).
@@ -2028,17 +2136,17 @@ test "Signal.begin works with socket only (no file)" {
     try std.testing.expect(std.mem.indexOf(u8, received, "\"v\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, received, "\"steps\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, received, "\"seq\":1") != null);
-
-    // Restore dumpability
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
 }
 
 test "Signal.begin works with both file and socket" {
-    // Create a temp directory under /tmp/opencode for the test
-    var dir_buf: [128:0]u8 = undefined;
-    const dir_text = std.fmt.bufPrintZ(&dir_buf, "/tmp/opencode/ghm-both-{d}", .{linux.getpid()}) catch unreachable;
-    _ = linux.mkdir("/tmp/opencode", 0o755);
-    _ = linux.mkdir(dir_text, 0o700);
+    // Discover a verified volatile directory; skip if none available (CI with disk-backed /tmp).
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse {
+        // No volatile filesystem found — skip with an explanation.
+        // The writer requires tmpfs/ramfs; on a runner where no candidate is
+        // volatile the test cannot exercise the file writer path.
+        return error.SkipZigTest;
+    };
     defer _ = linux.rmdir(dir_text);
 
     // Create a receiver socket
@@ -2063,6 +2171,8 @@ test "Signal.begin works with both file and socket" {
         .socket_path = sock_text,
         .interval_ms = 250,
     }, 1_000, lines) orelse return error.SignalBeginFailed;
+    // Restore dumpability on ALL exit paths, including assertion failures.
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
     defer sig.finish(lines);
 
     // Both should be active
@@ -2080,17 +2190,27 @@ test "Signal.begin works with both file and socket" {
     var recv_buf: [MAX_TEXT]u8 = undefined;
     const received = receiveDatagram(recv_fd, &recv_buf) orelse return error.ReceiveFailed;
     try std.testing.expect(std.mem.indexOf(u8, received, "\"steps\":2") != null);
-
-    // Restore dumpability
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
 }
 
 test "Signal.begin fails gracefully when socket does not exist" {
+    // Use a volatile directory for the socket path prefix. The socket path
+    // need not exist (DGRAM connect tolerates ENOENT), but the path must be
+    // on a volatile filesystem for the sender to attempt the connection.
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse {
+        // No volatile filesystem found — skip with an explanation.
+        return error.SkipZigTest;
+    };
+    defer _ = linux.rmdir(dir_text);
+
+    var sock_buf: [256:0]u8 = undefined;
+    const sock_path = std.fmt.bufPrintZ(&sock_buf, "{s}/nonexistent-ghm-test.sock", .{dir_text}) catch unreachable;
+
     const lines = Log{ .ptr = undefined, .write = discard };
 
     // Try to create a signal with a nonexistent socket path
     const sig = Signal.begin(.{
-        .socket_path = "/tmp/opencode/nonexistent-ghm-test.sock",
+        .socket_path = sock_path,
         .interval_ms = 250,
     }, 1_000, lines);
 
@@ -2098,13 +2218,94 @@ test "Signal.begin fails gracefully when socket does not exist" {
     // The sender will retry on send()
     try std.testing.expect(sig != null);
     if (sig) |s| {
+        // Restore dumpability on ALL exit paths, including assertion failures.
+        defer _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
         try std.testing.expect(s.dgram != null);
         var mutable = s;
         mutable.finish(lines);
     }
+}
 
-    // Restore dumpability
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
+test "Writer refuses file path on non-volatile filesystem" {
+    // This test exercises the REJECTION path: a file path on a non-volatile
+    // filesystem must be refused by the writer. Uses the current working
+    // directory which is almost always on a real (non-tmpfs) filesystem.
+    var nv_buf: [256]u8 = undefined;
+    const dir_text = findNonVolatileTestDir(&nv_buf) orelse {
+        // CWD is on a volatile filesystem — cannot test rejection here.
+        // This is rare but possible (e.g. running tests from /tmp on a tmpfs host).
+        return error.SkipZigTest;
+    };
+    defer _ = linux.rmdir(dir_text);
+
+    var file_buf: [256:0]u8 = undefined;
+    const file_path = std.fmt.bufPrintZ(&file_buf, "{s}/record.json", .{dir_text}) catch unreachable;
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    // Signal.begin with only a file path on non-volatile fs must return null
+    // (the writer refuses, and there is no socket fallback).
+    const sig = Signal.begin(.{
+        .path = file_path,
+        .interval_ms = 250,
+    }, 1_000, lines);
+
+    // The signal must be null: the writer refused the non-volatile path, and
+    // no socket was configured as a fallback.
+    try std.testing.expect(sig == null);
+}
+
+test "Writer refuses non-volatile file but socket-only signal still works" {
+    // When a file path is on non-volatile storage but a socket is also
+    // configured, the writer refuses the file but the socket sender still
+    // operates. This verifies the partial-fallback semantics of Signal.begin.
+    var nv_buf: [256]u8 = undefined;
+    const dir_text = findNonVolatileTestDir(&nv_buf) orelse {
+        return error.SkipZigTest;
+    };
+    defer _ = linux.rmdir(dir_text);
+
+    // Also need a volatile directory for the socket
+    var vol_buf: [256]u8 = undefined;
+    const vol_dir = findVolatileTestDir(&vol_buf) orelse {
+        return error.SkipZigTest;
+    };
+    defer _ = linux.rmdir(vol_dir);
+
+    var file_buf: [256:0]u8 = undefined;
+    const file_path = std.fmt.bufPrintZ(&file_buf, "{s}/record.json", .{dir_text}) catch unreachable;
+
+    var sock_buf: [256:0]u8 = undefined;
+    const sock_path = std.fmt.bufPrintZ(&sock_buf, "{s}/progress.sock", .{vol_dir}) catch unreachable;
+    const recv_fd = bindReceiverSocket(sock_path) orelse return error.ReceiverFailed;
+    defer {
+        _ = linux.close(recv_fd);
+        _ = linux.unlinkat(posix.AT.FDCWD, sock_path, 0);
+    }
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+
+    // Signal.begin with a non-volatile file path AND a valid socket:
+    // the file writer should be refused, but the socket sender should work.
+    var sig = Signal.begin(.{
+        .path = file_path,
+        .socket_path = sock_path,
+        .interval_ms = 250,
+    }, 1_000, lines) orelse return error.SignalBeginFailed;
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 2, 0, 0, 0);
+    defer sig.finish(lines);
+
+    // File writer must be refused (dirfd < 0)
+    try std.testing.expect(sig.w.dirfd < 0);
+    // Socket sender must be active
+    try std.testing.expect(sig.dgram != null);
+
+    // Service and verify the datagram was received despite file refusal
+    sig.service(1_000, .{ .steps = 2, .polls = 2, .up_ms = 1_000 }, lines);
+
+    var recv_buf: [MAX_TEXT]u8 = undefined;
+    const received = receiveDatagram(recv_fd, &recv_buf) orelse return error.ReceiveFailed;
+    try std.testing.expect(std.mem.indexOf(u8, received, "\"steps\":2") != null);
 }
 
 fn discard(_: *anyopaque, _: loop.Level, _: []const u8) void {}
