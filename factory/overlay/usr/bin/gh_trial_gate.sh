@@ -65,8 +65,9 @@ read_state() {
 	if [ ! -r "$TRIAL_STATE_FILE" ]; then
 		return 1
 	fi
-	# Read exactly one line; any extra content means not committed.
-	_val=$(head -n 1 "$TRIAL_STATE_FILE" 2>/dev/null) || return 1
+	# Read the whole marker, bounded: anything beyond the exact word (extra
+	# lines, trailing garbage) means not committed. Fail-safe direction.
+	_val=$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null) || return 1
 	[ "$_val" = "committed" ] && return 0
 	return 1
 }
@@ -272,11 +273,22 @@ do_revert() {
 		done
 	fi
 
-	# Verify readback.
-	if ! verify_env; then
-		log "CRITICAL: fw_setenv readback verification failed"
-		return 1
-	fi
+	# Verify readback. A mismatch may be transient (env block mid-wear); retry
+	# the write+verify a bounded number of times. Never reboot on a mismatch:
+	# an unverified environment could name a corrupt kernel entry point.
+	_verify_attempt=0
+	while ! verify_env; do
+		_verify_attempt=$((_verify_attempt + 1))
+		if [ "$_verify_attempt" -ge 3 ]; then
+			log "CRITICAL: fw_setenv readback verification failed after $_verify_attempt attempts; not rebooting"
+			return 1
+		fi
+		log "readback mismatch; rewriting (attempt $_verify_attempt/3)"
+		if ! write_env; then
+			log "CRITICAL: rewrite after readback mismatch failed"
+			return 1
+		fi
+	done
 
 	log "revert env written and verified; rebooting"
 	reboot
