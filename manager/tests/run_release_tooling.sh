@@ -86,14 +86,16 @@ upx -V 2>/dev/null | sed -n '1p' | grep -qi '^upx 4\.' \
 say "the release scripts pass shellcheck"
 # ---------------------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then
+    # -S warning matches the CI lint standard (auto-release.yml): info-level
+    # notes (SC1091 not-following-sourced-file, SC2015 style) are not defects.
     for s in scripts/build-release-bundle.sh scripts/sign-release.sh; do
-        shellcheck "$ROOT/$s" >/dev/null 2>&1 && ok "shellcheck: $s" ||
+        shellcheck -S warning "$ROOT/$s" >/dev/null 2>&1 && ok "shellcheck: $s" ||
             bad "shellcheck: $s reports problems"
     done
     # These two run under busybox ash on the device and in a plain /bin/sh elsewhere;
     # -s sh is the dialect they are actually written for.
     for s in manager/scripts/build_mbedtls.sh OS/RootFS/usr/bin/gh_update.sh; do
-        shellcheck -s sh "$ROOT/$s" >/dev/null 2>&1 && ok "shellcheck: $s" ||
+        shellcheck -S warning -s sh "$ROOT/$s" >/dev/null 2>&1 && ok "shellcheck: $s" ||
             bad "shellcheck: $s reports problems"
     done
 else
@@ -206,9 +208,9 @@ refuses() { # refuses DESC -- env-var assignments then the command
     fi
 }
 refuses "signing requires the owner-local switch" \
-    env GHM_OWNER_LOCAL_SIGNING= sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem"
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING= sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem"
 refuses "and it requires that switch to say exactly yes" \
-    env GHM_OWNER_LOCAL_SIGNING=yes-please sh "$SIGN" --manifest "$man" \
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes-please sh "$SIGN" --manifest "$man" \
     --key-file "$WORK/dev-key.pem"
 for var in CI GITHUB_ACTIONS; do
     refuses "signing refuses to run inside CI ($var=true)" \
@@ -216,21 +218,21 @@ for var in CI GITHUB_ACTIONS; do
         --key-file "$WORK/dev-key.pem"
 done
 refuses "signing refuses a key file that does not exist" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/missing"
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/missing"
 refuses "signing takes exactly one key source" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" \
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" \
     --key-file "$WORK/dev-key.pem" --pass-entry anything
 refuses "signing needs a manifest" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --key-file "$WORK/dev-key.pem"
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --key-file "$WORK/dev-key.pem"
 # The path that publishes is the pass path, and it must require a person. This suite's stdin
 # is a pipe or /dev/null, which is exactly what a pipeline looks like.
 refuses "the pass path requires a terminal, so no automation can sign" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --pass-entry ghm/release
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --pass-entry ghm/release
 printf 'not a key at all\n' >"$WORK/garbage.txt"
 refuses "signing refuses input that is not a private key" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/garbage.txt"
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/garbage.txt"
 refuses "signing refuses a public key as the signing key" \
-    env GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$PUB"
+    env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$PUB"
 # A refusal must not leave a signature that a later upload step could pick up.
 check "a refused signing left no .sig behind" "0" "$([ -e "$man.sig" ] && echo 1 || echo 0)"
 
@@ -238,7 +240,7 @@ check "a refused signing left no .sig behind" "0" "$([ -e "$man.sig" ] && echo 1
 say "a signature is produced, verified, and labelled with the right severity"
 # ---------------------------------------------------------------------------
 out="$WORK/sign.out"
-if GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem" \
+if env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem" \
     >"$out" 2>&1; then
     ok "signing with an ephemeral test key works"
 else
@@ -299,7 +301,7 @@ m = re.search(rb'"counter":(\d+)', raw)
 assert m, raw[:200]
 open(dst, "wb").write(raw[:m.start(1)] + str(int(m.group(1)) + 1).encode() + raw[m.end(1):])
 PYEOF
-GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$WORK/tampered.json" \
+env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$WORK/tampered.json" \
     --key-file "$WORK/dev-key.pem" >/dev/null 2>&1 || bad "signing the tampered manifest failed"
 check "a one-byte change signs to different bytes" "different" \
     "$([ "$good_sig" != "$(sha "$WORK/tampered.json.sig")" ] && echo different || echo same)"
@@ -311,7 +313,7 @@ check "and the old signature no longer fits the new document" "rejected" \
 { cat "$man"; printf '\n'; } >"$WORK/padded.json"
 check "the fixture manifest does not already end in a newline" "0" \
     "$($PY -c 'import sys; sys.stdout.write("1" if open(sys.argv[1],"rb").read().endswith(b"\n") else "0")' "$man")"
-GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$WORK/padded.json" \
+env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$WORK/padded.json" \
     --key-file "$WORK/dev-key.pem" >/dev/null 2>&1 || bad "signing a padded manifest failed"
 check "so a padded document does not verify under the other signature" "rejected" \
     "$(verify_with "$WORK/dev-raw.bin" "$WORK/padded.json" "$man.sig")"
@@ -342,7 +344,7 @@ if [ -s "$WORK/throwaway-anchor.pub" ] && head -1 "$WORK/throwaway-anchor.pub" |
     cp "$WORK/throwaway-anchor.pub" "$PUB"
     rm -f "$man.sig"
     swapout="$WORK/sign-swapped.out"
-    if GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" \
+    if env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" \
         --key-file "$WORK/dev-key.pem" >"$swapout" 2>&1; then
         ok "the script signed with the anchor in the device's role"
         has "and its cross-check reports acceptance, not a warning" "$swapout" \
@@ -366,7 +368,7 @@ fi
 printf 'ssh-rsa AAAAB3NzaC1yc2E= comment\n' >"$PUB"
 badanchor="$WORK/badanchor.out"
 rm -f "$man.sig"
-if GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem" \
+if env -u CI -u GITHUB_ACTIONS GHM_OWNER_LOCAL_SIGNING=yes sh "$SIGN" --manifest "$man" --key-file "$WORK/dev-key.pem" \
     >"$badanchor" 2>&1; then
     bad "signing continued with an anchor it could not parse"
 else
@@ -397,6 +399,12 @@ build_bundle() { # build_bundle DIR VERSION COUNTER EXTRA...
     ver=$2
     cnt=$3
     shift 3
+    # CI qualification exports MBEDTLS_SRC (the pinned source dir its manager
+    # trees were built from); locally the bundle script's factory.env-derived
+    # default applies.
+    if [ -n "${MBEDTLS_SRC:-}" ]; then
+        set -- --mbedtls-dir "$MBEDTLS_SRC" "$@"
+    fi
     (
         cd "$ROOT" &&
             SOURCE_DATE_EPOCH="$EPOCH" sh scripts/build-release-bundle.sh \
@@ -709,6 +717,9 @@ say "the bundle script refuses what devices refuse"
 build_flags() { # build_flags OUT ARGS...
     out=$1
     shift
+    if [ -n "${MBEDTLS_SRC:-}" ]; then
+        set -- --mbedtls-dir "$MBEDTLS_SRC" "$@"
+    fi
     (
         cd "$ROOT" &&
             SOURCE_DATE_EPOCH="$EPOCH" sh scripts/build-release-bundle.sh \
@@ -776,9 +787,13 @@ fi
 # to supply the Zig daemon via --app-binary. A missing --app-binary is a configuration
 # error, not a silent fallback to Go. The build_bundle helper always passes --app-binary,
 # so this test calls the script directly.
-if (cd "$ROOT" && SOURCE_DATE_EPOCH="$EPOCH" sh scripts/build-release-bundle.sh \
-        --version 1.0.0 --counter 1 --channel stable --notes "no app binary" \
-        --component app --allow-dirty --output "$WORK/no-app-binary") >"$WORK/no-app-binary.log" 2>&1; then
+if (
+    cd "$ROOT" || exit 1
+    set -- --version 1.0.0 --counter 1 --channel stable --notes "no app binary" \
+        --component app --allow-dirty --output "$WORK/no-app-binary"
+    if [ -n "${MBEDTLS_SRC:-}" ]; then set -- --mbedtls-dir "$MBEDTLS_SRC" "$@"; fi
+    SOURCE_DATE_EPOCH="$EPOCH" sh scripts/build-release-bundle.sh "$@"
+) >"$WORK/no-app-binary.log" 2>&1; then
     bad "component=app without --app-binary built (it should have failed)"
 else
     ok "component=app without --app-binary is refused"

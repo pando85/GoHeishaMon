@@ -406,6 +406,11 @@ jobs:
       - name: Factory qualify
         env:
           FACTORY_OUT: /tmp/ghm-factory-out
+          FACTORY_WORK: /tmp/ghm-factory-work
         run: |
           set -eu
+          # Qualify scratch defaults (070-repro's second build, QSCRATCH) use
+          # the repo's /tmp/opencode convention; the pinned input archives live
+          # in FACTORY_WORK, which the checks and the repro build must inherit.
+          mkdir -p /tmp/opencode
           factory/qualify.sh "$FACTORY_OUT"
