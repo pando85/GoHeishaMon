@@ -169,6 +169,12 @@ pub fn build(b: *std.Build) void {
     const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options);
     b.installArtifact(probe);
 
+    // Explicit, non-shipped harness. It runs only in operator-created scratch directories.
+    const txn_probe = buildExe(b, "update-transaction-fixture", "src/update_transaction_fixture.zig", target, optimize, mb, options);
+    txn_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
+    const txn_install = b.addInstallArtifact(txn_probe, .{});
+    b.step("transaction-fixture", "Build the offline update transaction fixture (not installed by default)").dependOn(&txn_install.step);
+
     // Native unit tests always run on the host with the native Mbed TLS tree.
     const native = mbedtlsFor(base, @as(?[]const u8, null), b, b.graph.host.result.cpu.arch);
     const test_exe = b.addTest(.{

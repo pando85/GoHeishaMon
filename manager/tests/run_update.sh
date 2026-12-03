@@ -717,9 +717,17 @@ check "upload: the source is recorded as upload" "upload" "$(jf "$WORK/m-man" up
 has "upload: the record file was written" "$ST/update-txn" "ghm-upd v=1"
 has "upload: the record names the digest" "$ST/update-txn" "digest=$ARTIFACT_SHA"
 check "upload: the record mode is 600" "600" "$(mode_of "$ST/update-txn")"
-# Accepting a manifest writes a record and nothing else. Any candidate left by an earlier
-# attempt is deleted, because the bytes on disk must mean what this record says they mean:
-# an old file plus a new promise is exactly the mismatch that a digest check exists to catch.
+# The staged evidence preserves exact wire bytes, not a reconstruction of parsed JSON.
+"$PY" - "$REL/releases/good/manifest.json" "$STAGE/stage-evidence" <<'PY' &&
+import pathlib, sys
+manifest = pathlib.Path(sys.argv[1])
+expected = bytes.fromhex(manifest.with_suffix('.json.hex').read_text().strip()) + manifest.read_bytes()
+assert pathlib.Path(sys.argv[2]).read_bytes() == expected
+PY
+    ok "upload: evidence is the original raw signature and manifest" || bad "upload: wrong staged evidence"
+check "upload: the evidence mode is 600" "600" "$(mode_of "$STAGE/stage-evidence")"
+# Any artifact left by an earlier attempt is deleted, because an old file plus a new
+# promise is exactly the mismatch that a digest check exists to catch.
 [ -e "$STAGE/stage-app" ] && bad "upload: the manifest alone staged bytes" ||
     ok "upload: a manifest is a promise, not yet any bytes"
 check "upload: and the record counts none" 0 "$(jf "$WORK/m-man" received_bytes)"

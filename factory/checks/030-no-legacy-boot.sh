@@ -21,6 +21,13 @@ if ls etc/rc.d/S*telnet 2>/dev/null | grep -q .; then
 	exit 1
 fi
 
+# The inactive-side rehearsal relies on a v2 boot not importing and erasing
+# the vendor shared config archive; keep the Go-era S09fw out of the v2 image.
+if [ -e etc/rc.d/S09fw ] || [ -L etc/rc.d/S09fw ]; then
+	echo "vendor shared-config boot importer is enabled"
+	exit 1
+fi
+
 # --- manager and buttons are enabled via rc.d links --------------------------
 # The factory image enables the manager and button handler via rc.d links.
 # The base image starts an unsupervised button handler from rc.local; the factory
