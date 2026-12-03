@@ -456,6 +456,46 @@ else
 	record "missing device-table refusal" "fail" "$(tail -1 "$_t/build.log")"
 fi
 
+# --- Test 15: mqtt-tls tree ownership (root:422, dirs 0750, files 0640) -----
+_t=$SCRATCH/t15
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+mkdir -p "$_t/staging/etc/gh/mqtt-tls/a"
+printf 'ca\n' > "$_t/staging/etc/gh/mqtt-tls/a/ca.pem"
+printf 'client\n' > "$_t/staging/etc/gh/mqtt-tls/a/client.pem"
+printf 'key\n' > "$_t/staging/etc/gh/mqtt-tls/a/client.key"
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	_verb=$("$JFFS2DUMP" -c -v -b "$_t/out/overlay.jffs2" 2>/dev/null)
+	_dump=$("$JFFS2DUMP" -c -b "$_t/out/overlay.jffs2" 2>/dev/null)
+	# Directory inode: mode 0o40750 = 000041e8, gid 422 = 000001a6.
+	_dir_ino=$(printf '%s\n' "$_dump" | grep "name mqtt-tls" | sed 's/.*#ino *\([0-9]*\).*/\1/' | tr -d ' ')
+	_dir_line=$(printf '%s\n' "$_verb" | grep "Inode" | grep "#ino *$_dir_ino," | head -1)
+	_dir_off=$(printf '%s' "$_dir_line" | sed 's/.*node at 0x\([0-9a-fA-F]*\).*/\1/')
+	# File inode: mode 0o100640 = 000081a0, gid 422.
+	_pem_ino=$(printf '%s\n' "$_dump" | grep "name ca.pem" | sed 's/.*#ino *\([0-9]*\).*/\1/' | tr -d ' ')
+	_pem_line=$(printf '%s\n' "$_verb" | grep "Inode" | grep "#ino *$_pem_ino," | head -1)
+	_pem_off=$(printf '%s' "$_pem_line" | sed 's/.*node at 0x\([0-9a-fA-F]*\).*/\1/')
+	if [ -n "$_dir_off" ] && [ -n "$_pem_off" ]; then
+		_dmode=$(dd if="$_t/out/overlay.jffs2" bs=1 skip=$((0x$_dir_off + 20)) count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		_dgid=$(dd if="$_t/out/overlay.jffs2" bs=1 skip=$((0x$_dir_off + 24)) count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		_fmode=$(dd if="$_t/out/overlay.jffs2" bs=1 skip=$((0x$_pem_off + 20)) count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		_fgid=$(dd if="$_t/out/overlay.jffs2" bs=1 skip=$((0x$_pem_off + 24)) count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		if [ "$_dmode" = "000041e8" ] && [ "$_dgid" = "000001a6" ] &&
+			[ "$_fmode" = "000081a0" ] && [ "$_fgid" = "000001a6" ]; then
+			record "mqtt-tls: dirs 0750 / files 0640, gid 422" "ok"
+		else
+			record "mqtt-tls: dirs 0750 / files 0640, gid 422" "fail" "dir=$_dmode/$_dgid file=$_fmode/$_fgid"
+		fi
+	else
+		record "mqtt-tls: dirs 0750 / files 0640, gid 422" "fail" "inode offsets not found"
+	fi
+else
+	record "mqtt-tls: dirs 0750 / files 0640, gid 422" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
 # --- summary ----------------------------------------------------------------
 printf '\npreseed overlay tests: %d/%d passed, %d failed\n' "$pass" "$total" "$fail"
 [ "$fail" -eq 0 ] || exit 1

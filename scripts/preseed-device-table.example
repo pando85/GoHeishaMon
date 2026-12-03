@@ -5,8 +5,11 @@
 # Types: f=file, d=directory. See mkfs.jffs2 -D documentation.
 #
 # This table encodes the ownership and mode of every file in the preseed overlay.
-# The builder uses this with mkfs.jffs2 -D to set correct ownership without
-# requiring root on the build host.
+# It is the ownership REFERENCE: the builder auto-generates an equivalent table
+# from the actual staging contents by default (so optional files like MQTT TLS
+# material are only referenced when present). Pass it with --device-table to
+# override the auto-generation; mkfs.jffs2 -D then applies it without requiring
+# root on the build host.
 #
 # Ownership rules:
 #   - Collector TOML: root:422 (goheishamon) mode 0640
