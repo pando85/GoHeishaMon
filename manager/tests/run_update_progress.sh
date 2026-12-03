@@ -23,6 +23,7 @@ qemu=""
 if [ -n "$mips" ]; then
     qemu=$(command -v qemu-mips-static || command -v qemu-mips)
 fi
+mkdir -p /tmp/opencode
 work=$(mktemp -d /tmp/opencode/ghm-probe-XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/ota"
