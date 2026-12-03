@@ -66,9 +66,8 @@ fn prepare() bool {
 
 /// The compatibility policy, read from the read-only partition. Every field but the base version is
 /// compiled in, so a manifest cannot ask to be compatible with something else.
-fn policy() manifest.Policy {
-    var base_buf: [64]u8 = undefined;
-    const base_raw = sys.readSmallFile("/rom/etc/gh/base-version", &base_buf) catch "none";
+fn policy(base_buf: *[64]u8) manifest.Policy {
+    const base_raw = sys.readSmallFile("/rom/etc/gh/base-version", base_buf) catch "none";
     return .{
         .target = app.target_id,
         .model = "cz-taw1b",
@@ -91,9 +90,8 @@ fn health(_: *anyopaque, live: sys.Fd) bool {
     return progress.probation(live, supervisor.supervisedPid, 422, 422);
 }
 
-fn hooks() tx.TrialHooks {
-    var unused: u8 = 0;
-    return .{ .context = &unused, .restart = restart, .healthy = health };
+fn hooks(context: *u8) tx.TrialHooks {
+    return .{ .context = context, .restart = restart, .healthy = health };
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +231,9 @@ pub fn dispatchTrial() u8 {
 /// the request path has been answered.
 pub fn trialRunner() bool {
     if (!prepare()) return false;
-    switch (trial.run(paths, policy(), hooks())) {
+    var base_buf: [64]u8 = undefined;
+    var context: u8 = 0;
+    switch (trial.run(paths, policy(&base_buf), hooks(&context))) {
         // Both are proven states: root recorded them from its own evidence, and the manager will read
         // the same thing from the published mirror.
         .committed, .restored => return true,
@@ -256,7 +256,8 @@ pub fn trialRunner() bool {
 /// running process move together or the state says it could not be proved.
 pub fn restoreTrial() u8 {
     if (!prepare()) return Exit.failed;
-    return switch (trial.restoreNow(paths, hooks())) {
+    var context: u8 = 0;
+    return switch (trial.restoreNow(paths, hooks(&context))) {
         .restored => Exit.accepted,
         .busy => Exit.busy,
         .failed => Exit.failed,

@@ -133,6 +133,8 @@ pub const Reason = enum {
     pub fn fromError(err: anyerror) Reason {
         return switch (err) {
             error.NotHealthy => .unhealthy,
+            error.RestartFailed => .restart_failed,
+            error.RestoreFailed => .restore_failed,
             error.Space => .no_space,
             error.Input => .bad_input,
             error.SignatureOrPolicy => .signature,
@@ -427,6 +429,11 @@ fn publish(paths: tx.Paths, entry: *const Entry) void {
     if (paths.status_path.len == 0) return;
     var buf: [1024]u8 = undefined;
     const text = formatEntry(entry, &buf) catch return;
+    // Avoid rewriting flash for repeated status reads of the same state.
+    var current_buf: [1024]u8 = undefined;
+    if (sys.readSmallFile(paths.status_path, &current_buf)) |current| {
+        if (std.mem.eql(u8, text, current)) return;
+    } else |_| {}
     const dir = sys.dirName(paths.status_path) catch return;
     sys.writePublicFileAtomic(dir, paths.status_path, text) catch {};
 }
@@ -540,6 +547,36 @@ pub const Settled = struct {
 pub fn settle(paths: tx.Paths, base: Entry, repair: bool, hooks: ?tx.TrialHooks, owned: bool) Settled {
     var out = base;
     const evidence = tx.inspect(paths);
+    // Factory bytes on disk do not prove that the fallback restarted. A
+    // same-boot observation must not erase a failed rollback just because
+    // its rename succeeded. Pending survives until the restart succeeds;
+    // an operator restore records its intent even when there is no pending.
+    const unfinished_restore = base.reason == .restore_failed or
+        (evidence.state == .factory and evidence.pending != null);
+    if (unfinished_restore and !owned) {
+        out.state = .recovery;
+        out.reason = .restore_failed;
+        if (!repair or hooks == null) {
+            // Boot recovery already tried to clear pending. It can reconcile
+            // a root journal with factory bytes only if that repair completed.
+            if (!repair or evidence.state != .factory or evidence.pending != null) {
+                return .{ .entry = out, .changed = out.state != base.state or out.reason != base.reason };
+            }
+            out.state = .restored;
+            out.reason = .interrupted;
+            out.counter = if (evidence.committed) |rec| rec.counter else 0;
+            return .{ .entry = out, .changed = true };
+        }
+        out.retries +|= 1;
+        if (restoreWithRetries(paths, hooks.?)) {
+            out.state = .restored;
+            out.reason = .interrupted;
+            out.digest_len = 0;
+            out.size = 0;
+            out.counter = if (evidence.committed) |rec| rec.counter else 0;
+        }
+        return .{ .entry = out, .changed = true };
+    }
     // A `committed` claim is the one state that can never rest on the journal alone. If the live
     // bytes and the authoritative counter do not show it, the claim is false, and it stays false even
     // while a transaction holds the device: this is the case where an owner wrote a commit and
@@ -670,7 +707,7 @@ pub fn run(paths: tx.Paths, policy: manifest.Policy, hooks: tx.TrialHooks) Outco
     // before a new candidate is installed.
     var retries: u32 = 0;
     if (previous) |p| {
-        if (p.state == .running) {
+        if (p.state == .running or (p.state == .recovery and p.reason == .restore_failed)) {
             const healed = settle(paths, p, true, hooks, false);
             record(paths, &healed.entry) catch return .{ .refused = .{ .reason = .io, .entry = p } };
             retries = healed.entry.retries;
@@ -832,28 +869,19 @@ pub const Status = struct {
 /// is what `run` (a new dispatch) or boot recovery does, and an operator asking "where are we?"
 /// must not be able to restart a service.
 pub fn status(paths: tx.Paths) Status {
-    const journal = read(paths) catch return .{ .proved = false };
-    var boot_buf: [app.max_boot_id_bytes]u8 = undefined;
-    const boot = bootId(&boot_buf) orelse return .{ .proved = false };
-    // No journal at all is a genuine answer: this device has never run a trial. It is not the same
-    // as a journal that could not be read, which reports `proved = false`.
-    const entry = journal orelse return .{ .proved = true };
-    // Whether the transaction this record describes is still being run. A running entry whose
-    // owner is gone is not a promise, and the device it leaves behind must not be reported as if
-    // somebody were still deciding what happens to it. The lock covers the opposite case too: an
-    // owner that has already written a terminal entry and has not released yet, where the reader is
-    // looking at work in progress and any state it derived from a half-finished transaction would be
-    // a guess about what the owner does next.
-    const owned = Lock.held(paths) or inFlight(paths, &entry, boot);
-    const settled = settle(paths, entry, false, null, owned);
-    if (settled.changed) {
-        // A correction is a write, and a write belongs to whoever owns the device. If a transaction
-        // holds the lock, this reader is looking at work in progress and must publish nothing: the
-        // transaction's own writer is the only one allowed to advance the sequence.
-        const acquired = Lock.tryAcquire(paths);
-        if (acquired.lock) |l| {
-            record(paths, &settled.entry) catch {};
-            l.release();
+    // Acquire before reading, so a status correction cannot overwrite a
+    // newer journal published by a runner that finished between read and lock.
+    const acquired = Lock.tryAcquire(paths);
+    defer if (acquired.lock) |l| l.release();
+    if (!acquired.ok() and !acquired.busy) return .{ .proved = false };
+    const entry = (read(paths) catch return .{ .proved = false }) orelse return .{ .proved = true };
+    const settled = if (acquired.busy) Settled{ .entry = entry } else settle(paths, entry, false, null, false);
+    if (acquired.ok()) {
+        if (settled.changed) {
+            record(paths, &settled.entry) catch return .{ .proved = false };
+        } else {
+            // Retry publication if the original mirror write failed.
+            publish(paths, &settled.entry);
         }
     }
     const now = sys.monotonicMs();
@@ -889,31 +917,28 @@ pub fn restoreNow(paths: tx.Paths, hooks: tx.TrialHooks) Restore {
     defer lock.release();
 
     var boot_buf: [app.max_boot_id_bytes]u8 = undefined;
-    const previous = read(paths) catch null;
+    const previous = read(paths) catch return .failed;
     var base = Entry{
         .seq = if (previous) |p| p.seq +| 1 else 1,
-        .state = .restored,
-        .reason = .operator_requested,
+        // Persist an unproven outcome before replacing bytes. If this process
+        // dies after the rename but before restart, a poll cannot claim success.
+        .state = .recovery,
+        .reason = .restore_failed,
         .pid = selfPid(),
         .mono_ms = sys.monotonicMs(),
         .retries = if (previous) |p| p.retries else 0,
     };
     if (bootId(&boot_buf)) |boot| _ = setField(&base.boot, &base.boot_len, boot);
-
-    tx.restoreAndRestart(paths, hooks) catch {
-        var failed = base;
-        failed.state = .recovery;
-        failed.reason = .restore_failed;
-        failed.retries = base.retries +| 1;
-        record(paths, &failed) catch {};
-        return .failed;
-    };
-    const settled = settle(paths, base, false, null, false);
-    record(paths, &settled.entry) catch {};
-    return switch (settled.entry.state) {
-        .restored, .committed => .restored,
-        else => .failed,
-    };
+    base.retries +|= 1;
+    record(paths, &base) catch return .failed;
+    tx.restoreAndRestart(paths, hooks) catch return .failed;
+    const evidence = tx.inspect(paths);
+    if (evidence.state != .factory and evidence.state != .committed) return .failed;
+    base.state = .restored;
+    base.reason = .operator_requested;
+    base.counter = if (evidence.committed) |rec| rec.counter else 0;
+    record(paths, &base) catch return .failed;
+    return .restored;
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,6 +1499,36 @@ test "a rollback that cannot be proved says so and keeps the counter" {
     var buf: [512]u8 = undefined;
     const counter = try f.readCounter(&buf);
     try std.testing.expectEqualStrings(was, counter);
+    // Polling must not turn a successful rename into a successful restart.
+    const st = status(f.paths());
+    try std.testing.expectEqual(State.recovery, st.entry.state);
+    try std.testing.expectEqual(Reason.restore_failed, st.entry.reason);
+    try std.testing.expectEqual(@as(usize, 1), h.restarts);
+    h.restart_ok = true;
+    try std.testing.expectEqual(Restore.restored, restoreNow(f.paths(), h.hooks()));
+    try std.testing.expectEqual(State.restored, status(f.paths()).entry.state);
+}
+
+test "an interrupted rollback with factory bytes but pending restart requires recovery" {
+    var f = Fix{};
+    try f.init("restore-pending-restart");
+    const paths = f.paths();
+    try f.writeLive(&candidate_bytes);
+    const rec = try recordFor(f.liveFile(), 400_003);
+    try f.writeRecord("pending", &rec);
+    const fac = factoryBytes();
+    try f.writeLive(&fac);
+    try f.seed(&deadEntryAt(.running, .none, 3));
+
+    const st = status(paths);
+    try std.testing.expectEqual(State.recovery, st.entry.state);
+    try std.testing.expectEqual(Reason.restore_failed, st.entry.reason);
+    try std.testing.expectEqual(@as(u64, 3), st.entry.seq);
+    // Boot recovery may finish the interrupted restore before starting the service.
+    try tx.recoverInterrupted(paths);
+    const after = (try reconcileAtBoot(paths)).?;
+    try std.testing.expectEqual(State.restored, after.state);
+    try std.testing.expectEqual(Reason.interrupted, after.reason);
 }
 
 test "a rollback does not interrupt a transaction that owns the device" {
@@ -1500,7 +1555,11 @@ test "a status poll never restarts a service and never keeps a dead promise" {
     try f.writeRecord("pending", &rec);
     const running = entryAt(.running, .none, 1);
     try f.seed(&running);
-    var st = status(f.paths());
+    var st = blk: {
+        const held = (Lock.tryAcquire(f.paths()).lock).?;
+        defer held.release();
+        break :blk status(f.paths());
+    };
     try std.testing.expect(st.proved);
     try std.testing.expectEqual(State.running, st.entry.state);
     try std.testing.expect(!st.overdue);
@@ -1543,6 +1602,12 @@ test "status corrects the journal and republishes the mirror from root's evidenc
     try std.testing.expect(std.mem.indexOf(u8, text, "counter=900001") != null);
     const back = (try read(f.paths())).?;
     try std.testing.expectEqual(State.committed, back.state);
+    // A mirror write can fail independently of the journal. Status repairs
+    // a missing mirror even when it did not need to correct the journal.
+    sys.remove(f.statusPath());
+    try std.testing.expect(status(f.paths()).proved);
+    const republished = try sys.readSmallFile(f.statusPath(), &buf);
+    try std.testing.expect(std.mem.indexOf(u8, republished, "seq=4") != null);
     // While a transaction owns the device, a poll publishes nothing of its own: writing here would
     // hand the manager an answer that overtakes the transaction's own sequence.
     const held = (Lock.tryAcquire(f.paths()).lock).?;

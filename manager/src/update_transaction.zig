@@ -22,7 +22,7 @@ const counter_name = "committed";
 const record_temp = "record.new";
 const restore_temp = "factory.new";
 
-pub const Error = error{ UnsafeDirectory, Busy, Input, SignatureOrPolicy, Space, Digest, Pending, NoPending, LiveMismatch, NotHealthy, Corrupt, Io };
+pub const Error = error{ UnsafeDirectory, Busy, Input, SignatureOrPolicy, Space, Digest, Pending, NoPending, LiveMismatch, NotHealthy, RestartFailed, RestoreFailed, Corrupt, Io };
 
 pub const Paths = struct {
     root_dir: [:0]const u8,
@@ -239,7 +239,7 @@ pub fn trial(paths: Paths, policy: manifest.Policy, hooks: TrialHooks) Error!voi
     };
     if (!hooks.restart(hooks.context)) {
         try restoreAndRestartLocked(tx, paths, hooks);
-        return error.NotHealthy;
+        return error.RestartFailed;
     }
     commitLocked(tx, hooks.context, hooks.healthy) catch |err| {
         // If a counter rename became visible before an fsync error, never
@@ -250,8 +250,11 @@ pub fn trial(paths: Paths, policy: manifest.Policy, hooks: TrialHooks) Error!voi
 }
 
 fn restoreAndRestartLocked(tx: Txn, paths: Paths, hooks: TrialHooks) Error!void {
-    try restoreLocked(tx, paths.factory);
-    if (!hooks.restart(hooks.context)) return error.Io;
+    copyFactoryLocked(tx, paths.factory) catch return error.RestoreFailed;
+    // Keep pending durable until the fallback restart succeeds. A runner that
+    // dies between rename and restart has not finished restoring the device.
+    if (!hooks.restart(hooks.context)) return error.RestoreFailed;
+    finishRestoreLocked(tx) catch return error.RestoreFailed;
 }
 
 pub fn restore(paths: Paths) Error!void {
@@ -389,6 +392,11 @@ fn matchesFactory(live: sys.Fd, factory: []const u8) bool {
 }
 
 fn restoreLocked(tx: Txn, factory: []const u8) Error!void {
+    try copyFactoryLocked(tx, factory);
+    try finishRestoreLocked(tx);
+}
+
+fn copyFactoryLocked(tx: Txn, factory: []const u8) Error!void {
     const in = sys.openRead(factory) catch return error.Input;
     defer sys.closeFd(in);
     const out = try create(tx.live, restore_temp);
@@ -398,6 +406,9 @@ fn restoreLocked(tx: Txn, factory: []const u8) Error!void {
     if (copied.size == 0) return error.Input;
     if (std.c.fchmod(out, 0o755) != 0 or !sys.syncFd(out)) return error.Io;
     if (std.c.renameat(tx.live, restore_temp, tx.live, live_name) != 0 or !sys.syncFd(tx.live)) return error.Io;
+}
+
+fn finishRestoreLocked(tx: Txn) Error!void {
     try remove(tx.root, pending_name);
     try remove(tx.root, snapshot_name);
     if (!sys.syncFd(tx.root)) return error.Io;
