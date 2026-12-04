@@ -32,7 +32,9 @@ report() {
 	fi
 }
 
-printf 'checks/097 negative test (%s branch)\n\n' "$([ "$hk" = absent-firstboot-generates" ] && echo generic || echo embedded)"
+branch=embedded
+if [ "$hk" = "absent-firstboot-generates" ]; then branch=generic; fi
+printf 'checks/097 negative test (%s branch)\n\n' "$branch"
 
 fresh
 _out=$(run_check)
