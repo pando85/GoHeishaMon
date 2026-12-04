@@ -138,8 +138,21 @@ esac
 EOF
 
 # fw_printenv stub: returns what fw_setenv stored, or a lie on request.
+# Supports GHM_PRINTENV_LIE_CALLS: lie for the first N calls, then return truth.
 cat >"$WB/bin/fw_printenv" <<'EOF'
 #!/bin/sh
+# Check if we should lie for this call.
+if [ -n "${GHM_PRINTENV_LIE_CALLS:-}" ]; then
+	_call_count_file="$GHM_ENV_DIR/.printenv_call_count"
+	_current=$(cat "$_call_count_file" 2>/dev/null || echo 0)
+	_current=$((_current + 1))
+	printf '%s' "$_current" > "$_call_count_file"
+	if [ "$_current" -le "$GHM_PRINTENV_LIE_CALLS" ]; then
+		# Lie: return garbage
+		printf '%s=garbage\n' "$1"
+		exit 0
+	fi
+fi
 if [ -n "${GHM_PRINTENV_BROKEN:-}" ]; then
 	printf '%s=garbage\n' "$1"
 	exit 0
@@ -174,6 +187,7 @@ run_gate() {
 	GH_TRIAL_RETRY_LIMIT="${GH_TRIAL_RETRY_LIMIT:-2}" \
 	GHM_COMMIT_AFTER="${GHM_COMMIT_AFTER:-}" \
 	GHM_PRINTENV_BROKEN="${GHM_PRINTENV_BROKEN:-}" \
+	GHM_PRINTENV_LIE_CALLS="${GHM_PRINTENV_LIE_CALLS:-}" \
 	GH_FW_ENV_CANONICAL="$WB/rom/etc/fw_env.config" \
 	GH_FW_ENV_CONFIG="$WB/root/etc/fw_env.config" \
 	GH_FW_ENV_DEVICE="$WB/root/dev/mtd1" \
@@ -570,4 +584,71 @@ grep -q 'flash lock present' "$TRACE" || {
 # Clean up
 rmdir "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null
 
-echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition"
+# --- 12: readback verification and bounded rewrite ---------------------------
+# These tests exercise the verify_env failure/rewrite path, which was broken
+# in commit 84cf6ff due to self-held lock blocking rewrite.
+
+# 12a. Readback lies once then truth → gate REWRITES and reboots.
+# This is the regression test for the self-held lock bug. On 84cf6ff, this
+# test FAILS because write_env acquires the lock, verify_env mismatches,
+# then the rewrite calls write_env again which tries mkdir and fails.
+# After the fix, write_env is lock-free, so rewrite succeeds.
+armed
+# Reset the printenv call counter
+rm -f "$WB/env/.printenv_call_count"
+# Lie for the first 2 calls (bootcmd and bootargs readback), then return truth
+: >"$TRACE"
+if ! GHM_PRINTENV_LIE_CALLS=2 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate failed when readback lied once then returned truth"; exit 1
+fi
+# Verify the gate rewrote (should see multiple fw_setenv calls)
+_setenv_count=$(grep -c '^fw_setenv:bootcmd:' "$TRACE" || echo 0)
+[ "$_setenv_count" -ge 2 ] || {
+	echo "gate did not rewrite after readback mismatch (saw $_setenv_count writes, expected >=2)"; exit 1; }
+# Verify the gate rebooted
+grep -q '^reboot$' "$TRACE" || {
+	echo "gate did not reboot after successful rewrite"; exit 1; }
+
+# 12b. Readback always lies → gate NEVER reboots, gives up after bounded attempts.
+# The gate should try 3 times (bounded), then give up and NOT reboot.
+armed
+# Reset the printenv call counter
+rm -f "$WB/env/.printenv_call_count"
+# Lie for all calls (set a very high limit)
+: >"$TRACE"
+if GHM_PRINTENV_LIE_CALLS=999 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded when readback always lied"; exit 1
+fi
+# Verify the gate did NOT reboot
+grep -q '^reboot$' "$TRACE" && {
+	echo "gate rebooted despite readback always lying"; exit 1; }
+# Verify the gate gave up after bounded attempts (should see 3 writes: initial + 2 rewrites)
+_setenv_count=$(grep -c '^fw_setenv:bootcmd:' "$TRACE" || echo 0)
+[ "$_setenv_count" -eq 3 ] || {
+	echo "gate did not give up after bounded attempts (saw $_setenv_count writes, expected 3)"; exit 1; }
+# Verify the lock was released (gate should rmdir on failure)
+[ ! -d "$WB/root/tmp/gh-trial-gate-flash.lock" ] || {
+	echo "gate did not release lock after giving up"; exit 1; }
+
+# 12c. Commit refuses while gate holds the lock across a rewrite.
+# This tests that the lock is held during the entire write+verify+rewrite sequence.
+armed
+# Reset the printenv call counter
+rm -f "$WB/env/.printenv_call_count"
+# Lie for the first 2 calls to trigger a rewrite
+: >"$TRACE"
+# Start the gate in background (it will hold the lock during rewrite)
+GHM_PRINTENV_LIE_CALLS=2 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 &
+_gate_pid=$!
+# Give the gate time to acquire the lock and start writing
+sleep 0.1
+# Try to commit while gate holds the lock
+if run_commit >/dev/null 2>&1; then
+	echo "commit succeeded while gate held the lock during rewrite"; exit 1
+fi
+# Wait for gate to finish
+wait $_gate_pid 2>/dev/null || true
+# Verify commit did NOT write state
+[ ! -f "$STATE" ] || { echo "commit wrote state while gate held lock"; exit 1; }
+
+echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly"

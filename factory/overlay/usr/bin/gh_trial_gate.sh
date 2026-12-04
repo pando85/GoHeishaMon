@@ -353,26 +353,8 @@ _poll=0
 # --- fw_setenv paired write via -s - -----------------------------------------
 # Use fw_setenv -s - for atomic paired write of both bootcmd and bootargs.
 # Captures stderr and exit status. Requires clean exact readback.
+# NOTE: This function is lock-free. The caller (do_revert) holds the flash lock.
 write_env() {
-	# Acquire flash lock using mkdir (POSIX-atomic) to prevent late commit.
-	# mkdir is atomic: if it succeeds, we have exclusive access; if it fails,
-	# someone else holds the lock.
-	if ! mkdir "$FLASH_LOCK" 2>/dev/null; then
-		log "refuse: cannot acquire flash lock $FLASH_LOCK (already held)"
-		return 1
-	fi
-	# Store PID inside the lock directory for debugging.
-	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
-
-	# CRITICAL: After acquiring the lock, re-check state. A commit may have
-	# landed between the deadline check and lock acquisition. If committed,
-	# release the lock and disarm.
-	if read_state; then
-		log "state became committed during lock acquisition; disarming"
-		rmdir "$FLASH_LOCK" 2>/dev/null
-		exit 0
-	fi
-
 	# Paired write via -s -.
 	_stderr=$(printf 'bootcmd %s\nbootargs %s\n' "$VALIDATED_BOOTCMD" "$VALIDATED_BOOTARGS" | \
 		fw_setenv -s - 2>&1)
@@ -380,7 +362,6 @@ write_env() {
 
 	if [ $_rc -ne 0 ]; then
 		log "fw_setenv -s - failed (exit $_rc): $_stderr"
-		rmdir "$FLASH_LOCK" 2>/dev/null
 		return 1
 	fi
 
@@ -391,7 +372,6 @@ write_env() {
 		case "$_stderr" in
 			*CRC*|*error*|*Error*)
 				log "refuse: fw_setenv reported CRC or error"
-				rmdir "$FLASH_LOCK" 2>/dev/null
 				return 1
 				;;
 		esac
@@ -455,6 +435,30 @@ do_revert() {
 	fi
 
 	log "deadline reached: reverting to 1.2.0 (bootcmd='$VALIDATED_BOOTCMD')"
+
+	# Acquire flash lock ONCE using mkdir (POSIX-atomic) to prevent late commit.
+	# mkdir is atomic: if it succeeds, we have exclusive access; if it fails,
+	# someone else holds the lock.
+	if ! mkdir "$FLASH_LOCK" 2>/dev/null; then
+		# Lock acquisition failed. Check if commit landed.
+		if read_state; then
+			log "state became committed; cannot acquire lock but disarming"
+			exit 0
+		fi
+		log "refuse: cannot acquire flash lock $FLASH_LOCK (already held by commit)"
+		return 1
+	fi
+	# Store PID inside the lock directory for debugging.
+	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
+
+	# CRITICAL: After acquiring the lock, re-check state. A commit may have
+	# landed between the deadline check and lock acquisition. If committed,
+	# release the lock and disarm.
+	if read_state; then
+		log "state became committed during lock acquisition; disarming"
+		rmdir "$FLASH_LOCK" 2>/dev/null
+		exit 0
+	fi
 
 	_write_ok=0
 	_retries=0
