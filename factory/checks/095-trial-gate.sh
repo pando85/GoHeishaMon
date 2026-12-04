@@ -369,7 +369,7 @@ fi
 # files (trial-state, trial-revert-env, trial-window) across the wipe. This test
 # verifies the ordering: preserve < wipe < restore.
 RESET=$QSCRATCH/rootfs/usr/bin/gh_factory_reset.sh
-[ -f "$RESET" ] || { echo "factory reset script missing"; exit 1; }
+[ -f "$RESET" ] || { echo "missing $QSCRATCH/rootfs/usr/bin/gh_factory_reset.sh"; exit 1; }
 
 # Extract do_reset body and verify ordering of trial_files_preserve, wipe, trial_files_restore.
 _body=$(sed -n '/^do_reset()/,/^}/p' "$RESET")
