@@ -45,8 +45,13 @@ record() {
 [ -f "$SRC" ] || die "source not found at $SRC"
 [ -f "$SHIM_SRC" ] || die "shim source not found at $SHIM_SRC"
 
-# Compile helper and shim
-if ! cc -O2 -o "$BIN" "$SRC" 2>/dev/null; then
+# Compile helper and shim.
+# Fortify must stay off for the helper: glibc _FORTIFY_SOURCE (enabled by
+# default on Ubuntu CI hosts) redirects read() to __read_chk(), which bypasses
+# the LD_PRELOAD shim and silently turns every injection test into a real
+# /dev/random read. This suite tests syscall-level behavior; the shipped
+# helper is musl-static and has no glibc fortify.
+if ! cc -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o "$BIN" "$SRC" 2>/dev/null; then
 	die "failed to compile $SRC"
 fi
 if ! cc -O2 -shared -fPIC -o "$SHIM" "$SHIM_SRC" -ldl 2>/dev/null; then
