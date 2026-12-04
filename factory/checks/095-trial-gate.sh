@@ -355,7 +355,7 @@ if run_commit >/dev/null 2>&1; then
 	echo "commit succeeded during flash write"; exit 1
 fi
 grep -q 'flash lock present' "$TRACE" || { echo "flash lock not checked"; exit 1; }
-rmdir "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null
+rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null || true
 
 # Normal commit succeeds.
 : >"$TRACE"
