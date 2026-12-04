@@ -1,6 +1,6 @@
 # Independent OTA engine and manager updates (v2.1 proposal)
 
-Status: draft implementation, not installable. The current patch extracts the existing collector root transaction into an explicitly built standalone executable, scopes the manifest policy to a trusted component, and separates fixed live/staging filenames. It does NOT enable manager OTA, package the new engine into the factory image, or change the current collector update path. CI builds the new binary and runs the CLI boundary smoke test for native and MIPS; the existing suites continue to exercise collector transactions. No production device access is required for this work.
+Status: draft implementation, not installable. The current patch extracts the existing collector root transaction into an explicitly built standalone executable, scopes the manifest policy to a trusted component, and separates fixed live/staging filenames. The draft now packages the engine into the factory image, dispatches collector OTA through the immutable copy, and reconciles manager bytes before starting either manager process. Manager activation remains disabled pending independent runtime health and storage qualification. CI builds the new binary and runs the CLI boundary smoke test for native and MIPS; the existing suites continue to exercise collector transactions. No production device access is required for this work.
 
 ## Scope and invariants
 
@@ -10,14 +10,14 @@ Status: draft implementation, not installable. The current patch extracts the ex
 - Keep the existing app release schema, asset names, counter, and on-disk records compatible. Manager gets a separate monotonic counter and exact fixed artifact name. Never infer counter from semver or lower it after rollback.
 - Preserve owner credentials, TLS key/cert, device ID, network/MQTT config, SSH keys and Home Assistant IDs. No schema migration that makes the immutable fallback unable to read state. Versioned migration and rollback of state are a separate prerequisite if ever needed.
 
-## P1: independent executable (started)
+## P1: independent executable
 
 Build from manager/ with:
 
     zig build updater -Doptimize=ReleaseSafe -Dmbedtls-dir=/path/to/pinned/mbedtls
     zig build updater -p zig-out-mips -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe -Dmbedtls-dir=/path/to/pinned/mbedtls
 
-The fixed CLI delegates to update_root.zig, including its detached runner, and refuses non-root and extra arguments. It has no manager serve/helper verbs or network interface. Existing production callers remain untouched until qualification. Keep tests using the same real engine, including the existing signed collector fixture. Check binary footprint, linkage and syscall compatibility; do not assume the separate executable fits merely because the previous manager did.
+The fixed CLI delegates to update_root.zig, including its detached runner, and refuses non-root and extra arguments. It has no manager serve/helper verbs or network interface. Existing installed devices remain untouched. Candidate factory builds now route through the immutable updater. Keep tests using the same real engine, including the existing signed collector fixture. Check binary footprint, linkage and syscall compatibility; do not assume the separate executable fits merely because the previous manager did.
 
 ## P2: immutable integration and component transactions
 
@@ -44,4 +44,4 @@ The current manager rejects manager manifests, so a one-time owner-authorized SS
 
 ## Current review boundaries
 
-Only P1 scaffolding and component-aware library refactor are implemented. P2–P4 remain follow-up work within this draft before it can be advertised as manager OTA. No production wiring, manager activation, signing changes, release, or hardware writes. Do not merge as a completed updater feature until the missing pieces are implemented and qualified.
+P1 and the immutable packaging/boot recovery portions of P2 are implemented in this draft. The component transaction fixture now exercises signed manager and collector transactions independently on native and MIPS, including interrupted recovery and replay refusal; the fixture uses synthetic health and is not evidence of real supervisor/TLS/helper readiness. Global mutation locking, runtime manager activation/health, flash-space optimisation, P3 and P4 remain required. No deployed device has been modified, and no manager activation, signing changes, release, or hardware writes are enabled. Do not merge as a completed updater feature until the missing pieces are implemented and qualified.
