@@ -157,11 +157,11 @@ fi
 
 # Init script validation disabled.
 case_run "init: device validation disabled" \
-	"did not refuse a wrong device" etc/init.d/ghm-fw-env \
+	"succeeded with a wrong device\|did not refuse a wrong device" etc/init.d/ghm-fw-env \
 	'if [ "$_dev" != "$EXPECTED_DEVICE" ]; then' 'if false; then'
 
 case_run "init: offset validation disabled" \
-	"did not refuse a wrong offset" etc/init.d/ghm-fw-env \
+	"succeeded with a wrong offset\|did not refuse a wrong offset" etc/init.d/ghm-fw-env \
 	'if [ "$_off" != "$EXPECTED_OFFSET" ]; then' 'if false; then'
 
 # Init script uses an absent tool.

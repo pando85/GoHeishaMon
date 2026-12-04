@@ -94,14 +94,16 @@ cp "$IMMUTABLE" "$WB/root/etc/gh/fw_env.config"
 TRACE=$WB/trace/main
 : >"$TRACE"
 
+# Set the environment variables before sourcing the init script.
+export GHM_TRACE="$TRACE"
+export GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config"
+export GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config"
+export GH_FW_ENV_LOCK_DIR="$WB/root/var/lock"
+export PATH="$WB/bin:/usr/bin:/bin"
+
 # Source the init script and call start_service.
 (
 	. "$QSCRATCH/rootfs/$INIT"
-	GHM_TRACE="$TRACE" \
-	GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config" \
-	GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_LOCK_DIR="$WB/root/var/lock" \
-	PATH="$WB/bin:/usr/bin:/bin" \
 	start_service
 ) || {
 	echo "the init script's start_service failed: $(tr '\n' '|' <"$TRACE")"
@@ -130,13 +132,13 @@ grep -q 'installed fw_env.config' "$TRACE" || {
 rm -f "$WB/root/etc/gh/fw_env.config"
 : >"$TRACE"
 rm -f "$WB/root/etc/fw_env.config"
+export GHM_TRACE="$TRACE"
+export GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config"
+export GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config"
+export GH_FW_ENV_LOCK_DIR="$WB/root/var/lock"
+export PATH="$WB/bin:/usr/bin:/bin"
 if (
 	. "$QSCRATCH/rootfs/$INIT"
-	GHM_TRACE="$TRACE" \
-	GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config" \
-	GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_LOCK_DIR="$WB/root/var/lock" \
-	PATH="$WB/bin:/usr/bin:/bin" \
 	start_service
 ); then
 	echo "the init script succeeded with a missing immutable config"
@@ -151,13 +153,9 @@ grep -q 'immutable config missing' "$TRACE" || {
 printf '/dev/mtd99 0x0 0x10000 0x10000\n' >"$WB/root/etc/gh/fw_env.config"
 : >"$TRACE"
 rm -f "$WB/root/etc/fw_env.config"
+export GHM_TRACE="$TRACE"
 if (
 	. "$QSCRATCH/rootfs/$INIT"
-	GHM_TRACE="$TRACE" \
-	GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config" \
-	GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_LOCK_DIR="$WB/root/var/lock" \
-	PATH="$WB/bin:/usr/bin:/bin" \
 	start_service
 ); then
 	echo "the init script succeeded with a wrong device"
@@ -172,13 +170,9 @@ grep -q 'device is /dev/mtd99' "$TRACE" || {
 printf '/dev/mtd1 0x999 0x10000 0x10000\n' >"$WB/root/etc/gh/fw_env.config"
 : >"$TRACE"
 rm -f "$WB/root/etc/fw_env.config"
+export GHM_TRACE="$TRACE"
 if (
 	. "$QSCRATCH/rootfs/$INIT"
-	GHM_TRACE="$TRACE" \
-	GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config" \
-	GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_LOCK_DIR="$WB/root/var/lock" \
-	PATH="$WB/bin:/usr/bin:/bin" \
 	start_service
 ); then
 	echo "the init script succeeded with a wrong offset"
@@ -192,13 +186,9 @@ rm -f "$WB/root/etc/gh/fw_env.config"
 ln -s /etc/passwd "$WB/root/etc/gh/fw_env.config"
 : >"$TRACE"
 rm -f "$WB/root/etc/fw_env.config"
+export GHM_TRACE="$TRACE"
 if (
 	. "$QSCRATCH/rootfs/$INIT"
-	GHM_TRACE="$TRACE" \
-	GH_FW_ENV_IMMUTABLE="$WB/root/etc/gh/fw_env.config" \
-	GH_FW_ENV_INSTALLED="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_LOCK_DIR="$WB/root/var/lock" \
-	PATH="$WB/bin:/usr/bin:/bin" \
 	start_service
 ); then
 	echo "the init script succeeded with a symlink"
