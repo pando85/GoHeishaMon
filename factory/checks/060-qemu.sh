@@ -37,6 +37,11 @@ else
 	exit 1
 fi
 
+# --- immutable updater entrypoint, no device changes -------------------------
+qemu-mips-static -L "$QSCRATCH/rootfs" "$UPDATER_BIN" --help | grep -q '^usage: goheishamon-updater ' || {
+	echo "updater CLI failed under qemu"; exit 1;
+}
+
 # --- buttons --self-test: diagnostics only, no GPIO writes or scripts --------
 # The v2 buttons watcher supports --self-test for factory qualification: it prints
 # "goheishamon-buttons self-test ok" to stderr and exits 0. No GPIO writes, no
