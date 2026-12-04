@@ -174,6 +174,12 @@ pub fn build(b: *std.Build) void {
     manager.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     b.installArtifact(manager);
 
+    // Explicit qualification target; not shipped until independent recovery is proven.
+    const updater = buildExe(b, "goheishamon-updater", "src/updater_main.zig", target, optimize, mb, options, "trust/pin.zig");
+    updater.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
+    const updater_install = b.addInstallArtifact(updater, .{});
+    b.step("updater", "Build the independent root OTA engine (qualification only)").dependOn(&updater_install.step);
+
     // Real TLS client used by the integration tests (no curl/openssl dependency).
     const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options, "trust/pin.zig");
     b.installArtifact(probe);
