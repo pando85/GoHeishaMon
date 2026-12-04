@@ -24,17 +24,24 @@ ok()   { pass=$((pass + 1)); printf 'ok    %s\n' "$1"; }
 bad()  { fail=$((fail + 1)); printf 'FAIL  %s\n' "$1"; }
 die()  { printf 'SETUP FAIL: %s\n' "$1" >&2; exit 2; }
 
-WORK=$(mktemp -d /tmp/opencode/ghm-ledger-test.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ghm-ledger-test.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-# Helper: create a ledger copy and run allocate-counter.sh against it.
+# Keep the historical starting point fixed as the live ledger grows.
+# The real ledger is checked separately, without mutating it.
+cat > "$WORK/historical.json" <<'EOF'
+{"schema":1,"entries":[
+  {"version":"2.0.0-rc1","counter":2000000},
+  {"version":"2.0.0-rc2","counter":2000000},
+  {"version":"2.0.0-rc3","counter":2000000}
+]}
+EOF
+
 setup_ledger() {
-    name=$1
-    shift
-    dir="$WORK/$name"
+    dir="$WORK/$1"
     mkdir -p "$dir"
-    cp "$REPO_ROOT/release-counters.json" "$dir/release-counters.json"
-    echo "$dir"
+    cp "$WORK/historical.json" "$dir/release-counters.json"
+    printf '%s\n' "$dir"
 }
 
 run_alloc() {

@@ -130,6 +130,9 @@ jobs:
             } > "docs/releases/v$REL_VERSION.md"
             # The ledger entry is committed atomically with the changelog.
             sh scripts/allocate-counter.sh add "$REL_VERSION" "$counter"
+            # Run the same ledger suite as the release gate against the
+            # post-allocation tree, before publishing an immutable tag.
+            sh scripts/test-counter-ledger.sh
             git add CHANGELOG.md "docs/releases/v$REL_VERSION.md" release-counters.json
             git commit -q -m "docs: changelog, release notes and counter ledger for v$REL_VERSION"
             if git push origin main; then
