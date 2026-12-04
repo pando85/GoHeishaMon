@@ -24,31 +24,5 @@ logger -t rc.local "Execute nextboot.sh"
 logger -t rc.local "Clean nextboot.sh"
 echo "" > /etc/gh/nextboot.sh
 
-# --- TEMPORARY cutover boot-diagnostic (remove before production commit) ---
-# Captures a full boot/network snapshot ~60 s after rc.local to the PERSISTENT
-# overlay (/etc/gh/boot-diag.log survives the trial auto-revert on mtd2) and to
-# the serial console. This is how we get the v2 network root cause even when
-# SSH/WiFi are down. Read it back after revert by dumping the mtd2 overlay
-# region (block 83+) and extracting the file with jffs2 tools.
-(
-	sleep 60
-	{
-		echo "=== boot-diag $(date 2>/dev/null) up:$(uptime) ==="
-		echo "--- cmdline ---"; cat /proc/cmdline
-		echo "--- mtd ---"; cat /proc/mtd
-		echo "--- mounts ---"; mount
-		echo "--- lsmod ---"; lsmod
-		echo "--- ip addr ---"; ip addr 2>/dev/null
-		echo "--- wlan carrier/operstate ---"
-		cat /sys/class/net/wlan0/carrier 2>/dev/null
-		cat /sys/class/net/wlan0/operstate 2>/dev/null
-		echo "--- iwinfo ---"; iwinfo 2>/dev/null
-		echo "--- dmesg ---"; dmesg
-		echo "--- logread ---"; logread
-	} > /etc/gh/boot-diag.log 2>&1
-	cat /etc/gh/boot-diag.log > /dev/ttyS0 2>/dev/null
-	logger -t boot-diag "snapshot written to /etc/gh/boot-diag.log"
-) &
-
 #/usr/bin/a2wmain > /dev/ttyS0
 #exit 0
