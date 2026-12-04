@@ -373,7 +373,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static squashfs-tools mtd-utils shellcheck python3-cryptography cmake make binutils
+          sudo apt-get install -y -qq qemu-user-static squashfs-tools mtd-utils shellcheck python3-cryptography cmake make binutils openssl
 
       - name: Preseed image and immutable rollback pairing
         run: |

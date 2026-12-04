@@ -218,9 +218,12 @@ FACTORY_NEG_ROOT=/tmp/opencode/factory-qualify/rootfs \
 	sh factory/checks-negative/boot-wiring-mutations.sh
 ```
 
-`checks/090` needs `qemu-mips-static` (or `$QEMU_MIPS`) to run the staged launcher
-under the image's own shell; it is the only check that executes MIPS code. The
-negative suite needs write access to its scratch copy and nothing else.
+The runtime checks need `qemu-mips-static`. `checks/090` runs the staged
+launcher under the image's own shell; `checks/100` starts the packed manager
+with a synthetic device ID and uses the `openssl` CLI to verify its generated
+certificate and HTTPS response over loopback. QEMU user mode uses the host
+kernel and UID, so this does not prove first-boot entropy timing or privilege
+drop on the device. The negative suite needs write access to its scratch copy.
 
 The build requires:
 - Zig 0.16.0 (pinned)
@@ -255,8 +258,8 @@ ships plain ELFs. The writable overlay can only be measured on the board.
 
 ## Qualification
 
-`factory/qualify.sh` runs the 9 checks below and then the negative suite (10 result
-lines total; `FACTORY_NEG=0` skips the negative suite):
+`factory/qualify.sh` runs all executable checks in `factory/checks/`, then the
+negative suite (`FACTORY_NEG=0` skips the latter):
 
 | Check | What it proves |
 | --- | --- |
@@ -269,6 +272,7 @@ lines total; `FACTORY_NEG=0` skips the negative suite):
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
 | 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
 | 090-boot-wiring | Executes the staged launcher under the image's own BusyBox ash: leaf checks refuse, identity precedes serve, retry is bounded, gate closes USB, rc.d order and ids hold, every tool the path invokes exists |
+| 100-manager-tls | Runs the actual packed manager under QEMU: generate a first-start certificate, then verify the certificate, hostname, and HTTP response over TLS 1.2 on loopback |
 
 Checks 010 and 060–070 need the compiled artifacts, so they run only against a full
 `build.sh` output. Checks 020, 030, 040 and 090 read the extracted tree.
