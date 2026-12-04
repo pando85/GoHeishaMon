@@ -87,6 +87,9 @@ printf 'preseed overlay builder tests\n\n'
 _t=$SCRATCH/t1
 mkdir -p "$_t/staging" "$_t/out"
 write_valid_staging "$_t/staging"
+# The old default mkfs mode must compress this fixture, so the regression
+# check cannot pass by accident with files too short to compress.
+awk 'BEGIN { for (i=0; i<128; i++) print "# wireless preseed fixture" }' > "$_t/staging/etc/config/wireless"
 make_rootfs "$_t/rootfs.bin" 5001216  # ReleaseSmall size
 
 if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
@@ -98,6 +101,21 @@ if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/ou
 	fi
 else
 	record "happy path: builds successfully" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# Reproduce the old mkfs default and ensure both checks reject the output.
+"$MKFS_JFFS2" -b -m priority -e 65536 -s 256 -q -r "$_t/staging" -o "$_t/compressed.jffs2" || die "could not build compressed fixture"
+if python3 "$SCRIPT_DIR/check-preseed-jffs2.py" "$_t/compressed.jffs2" > "$_t/compressed.log" 2>&1 ||
+   ! grep -q 'compressed inode (type 0x06)' "$_t/compressed.log"; then
+	record "default zlib output rejected" "fail" "expected rejection of type 0x06"
+else
+	record "default zlib output rejected" "ok"
+fi
+if sh "$SCRIPT_DIR/build-full-slot-image.sh" "$_t/rootfs.bin" "$_t/compressed.jffs2" "$_t/full.bin" > "$_t/full.log" 2>&1 ||
+   [ -e "$_t/full.bin" ] || ! grep -q 'incompatible preseed' "$_t/full.log"; then
+	record "full-slot builder refuses compressed preseed" "fail"
+else
+	record "full-slot builder refuses compressed preseed" "ok"
 fi
 
 # --- Test 2: jffs2dump shows correct structure ------------------------------
@@ -578,6 +596,71 @@ elif grep -q 'immutable trial revert env as a regular file' "$_t/build.log" && [
 	record "symlinked immutable capture refused" ok
 else
 	record "symlinked immutable capture refused" fail "unexpected failure"
+fi
+
+# --- Test 19: etc/config/system is accepted in staging ----------------------
+_t=$SCRATCH/t19
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+# Seed a hostname into the staging directory.
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" --hostname "test-pump" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	record "etc/config/system accepted in staging" "ok"
+else
+	record "etc/config/system accepted in staging" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 20: hostname preserved through JFFS2 (binary grep) ----------------
+_t=$SCRATCH/t20
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" --hostname "my-goheishamon" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	if grep -qao 'my-goheishamon' "$_t/out/overlay.jffs2"; then
+		record "hostname preserved through JFFS2" "ok"
+	else
+		record "hostname preserved through JFFS2" "fail" "hostname not in binary"
+	fi
+else
+	record "hostname preserved through JFFS2" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 21: etc/config/system appears in jffs2dump Dirent -----------------
+if [ -x "$JFFS2DUMP" ] && [ -f "$_t/out/overlay.jffs2" ]; then
+	_dump=$("$JFFS2DUMP" -c -b "$_t/out/overlay.jffs2" 2>&1) || true
+	if printf '%s' "$_dump" | grep -q "name system"; then
+		record "jffs2dump: shows etc/config/system" "ok"
+	else
+		record "jffs2dump: shows etc/config/system" "fail" "not found in dump"
+	fi
+else
+	record "jffs2dump: shows etc/config/system" "fail" "jffs2dump not available or no image"
+fi
+
+# --- Test 22: fallback hostname (no --hostname) builds successfully ---------
+_t=$SCRATCH/t22
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+# Seed without hostname → factory default (OpenWrt).
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	# The factory default hostname "OpenWrt" should be in the image.
+	if grep -qao 'OpenWrt' "$_t/out/overlay.jffs2"; then
+		record "fallback hostname: OpenWrt in JFFS2" "ok"
+	else
+		record "fallback hostname: OpenWrt in JFFS2" "fail" "OpenWrt not in binary"
+	fi
+else
+	record "fallback hostname: OpenWrt in JFFS2" "fail" "$(tail -1 "$_t/build.log")"
 fi
 
 # --- summary ----------------------------------------------------------------

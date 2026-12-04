@@ -47,6 +47,7 @@ ALLOWED_PATHS="
 etc/config/network
 etc/config/wireless
 etc/config/dropbear
+etc/config/system
 etc/config/goheishamon.toml
 etc/dropbear/authorized_keys
 etc/gh/trial-state
@@ -296,14 +297,17 @@ printf 'rootfs: %d bytes, aligned: %d, overlay capacity: %d bytes (%d erase bloc
 _tmp_out="${OUT}.tmp"
 rm -f "$_tmp_out"
 
-# -b forces big-endian node headers: the MIPS BE target mounts jffs2 BE.
-"$MKFS_JFFS2" -b -e "$ERASE_BLOCK" -s "$PAGE_SIZE" -q \
+# This MIPS BE target's JFFS2 has LZMA/RTIME, but not zlib, which
+# mkfs.jffs2 normally selects for config files. Small uncompressed files
+# (like the trial window) can still work while the network config is unreadable.
+"$MKFS_JFFS2" -b -m none -e "$ERASE_BLOCK" -s "$PAGE_SIZE" -q \
 	-r "$STAGING" -D "$DEVICE_TABLE" -o "$_tmp_out" || die "mkfs.jffs2 failed"
 
-# Fail closed on endianness: a little-endian image is unreadable on the target.
-_jffs2_magic=$(od -An -tx1 -N2 "$_tmp_out" | tr -d ' \n')
-[ "$_jffs2_magic" = "1985" ] ||
-	die "image magic $_jffs2_magic is not big-endian jffs2 (1985); target requires BE"
+# Inspect the actual output, not just the tool flags or JFFS2 magic.
+if ! python3 "$SCRIPT_DIR/check-preseed-jffs2.py" "$_tmp_out"; then
+	rm -f "$_tmp_out"
+	die "expected an uncompressed big-endian JFFS2 preseed"
+fi
 
 # Check size against capacity.
 _out_size=$(wc -c < "$_tmp_out")

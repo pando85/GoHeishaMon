@@ -4,7 +4,19 @@
 set -eu
 ROOT=$QSCRATCH/rootfs
 fail() { echo "$*"; exit 1; }
-[ "$(readlink "$ROOT/etc/rc.d/S19firewall")" = ../init.d/firewall ] || fail 'firewall is not enabled before manager startup'
+# Owner decision 2026-12-04: ship no active firewall, matching the proven legacy
+# runtime (empty ACCEPT chains). The hardened policy remains shipped as an
+# inactive fallback; the service must stay disabled so outbound-initiated
+# connections (MQTT) are never state-filtered on this kernel.
+for entry in "$ROOT"/etc/rc.d/*firewall*; do
+    [ ! -e "$entry" ] && [ ! -L "$entry" ] || fail "firewall service is enabled: $entry"
+done
+# The hotplug hook must be inert: the vendor enabled() is unreliable and
+# `fw3 -q network` succeeds on the fallback config, which silently reloaded
+# rules on ifup in Attempt 7 even with the rc.d link removed.
+if grep -v '^[[:space:]]*#' "$ROOT/etc/hotplug.d/iface/20-firewall" | grep -q 'fw3'; then
+    fail 'hotplug firewall hook still invokes fw3'
+fi
 for path in etc/rc.d/S95miniupnpd etc/init.d/miniupnpd etc/hotplug.d/iface/50-miniupnpd etc/uci-defaults/99-miniupnpd usr/sbin/miniupnpd; do
     [ ! -e "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "automatic port forwarding remains: $path"
 done
@@ -56,8 +68,17 @@ printf '%s\n' "$policy" | awk '
             expect(r ".src_port", "67")
             expect(r ".dest_port", "68")
             expect(r ".target", "ACCEPT")
+            r = "firewall.@rule[" (6+i) "]"
+            expect(r, "rule")
+            expect(r ".name", "Allow Ping on " area)
+            expect(r ".src", name)
+            expect(r ".family", "ipv4")
+            expect(r ".proto", "icmp")
+            expect(r ".icmp_type", "echo-request")
+            expect(r ".limit", "100/sec")
+            expect(r ".target", "ACCEPT")
         }
-        r = "firewall.@rule[6]"
+        r = "firewall.@rule[8]"
         expect(r, "rule")
         expect(r ".name", "IPv6 control traffic")
         expect(r ".src", "*")
@@ -70,4 +91,4 @@ printf '%s\n' "$policy" | awk '
         exit bad
     }
 ' || fail 'factory management ingress policy failed'
-echo 'S19 firewall policy: only lan/wlan management, DHCP and IPv6 control exceptions; no forwarding or UPnP entry points'
+echo 'Firewall service disabled (legacy-equivalent empty ACCEPT chains); inactive fallback policy parses: only lan/wlan management, DHCP and IPv6 control exceptions; no forwarding or UPnP entry points'

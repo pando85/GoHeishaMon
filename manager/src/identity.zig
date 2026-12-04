@@ -85,11 +85,11 @@ pub fn ensure(opts: Options) Error!Status {
         return .present;
     }
 
-    // Something is missing, so creating it requires verified entropy: fail closed
-    // rather than generating predictable key material at cold boot.
-    const r = entropy.checkReady(128);
-    if (!r.ok) {
-        sys.logMsg("identity", r.reason);
+    // Something is missing, so creating it requires entropy. If init() succeeded,
+    // the primary DRBG is securely seeded with kernel entropy. Fail closed rather
+    // than generating predictable key material.
+    if (!entropy.isReady()) {
+        sys.logMsg("identity", "entropy not initialized");
         return error.NoEntropy;
     }
 
@@ -98,12 +98,9 @@ pub fn ensure(opts: Options) Error!Status {
     defer c.mbedtls_pk_free(&pk);
 
     if (!have_key) {
-        // Key generation draws from its own DRBG instance, so a single long-
-        // lived generator is never reused across identity operations.
-        var seed: [64]u8 = undefined;
-        entropy.fresh(&seed) catch return error.NoEntropy;
-        defer ct.zeroBytes(&seed);
-
+        // Key generation uses the primary DRBG (securely seeded by init()).
+        // The primary DRBG is seeded from kernel entropy, with its own
+        // personalization; its security is bounded by the seed and DRBG design.
         const info = c.mbedtls_pk_info_from_type(c.MBEDTLS_PK_ECKEY);
         if (info == null) return error.KeyGenFailed;
         if (c.mbedtls_pk_setup(&pk, info) != 0) return error.KeyGenFailed;

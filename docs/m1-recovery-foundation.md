@@ -60,11 +60,15 @@
 ### 3. Device identity (`OS/RootFS/usr/bin/device_identity.sh`)
 
 **New first-boot script:**
-- Generates persistent 128-bit device ID from `/dev/urandom`
-- Entropy gate: checks `/dev/urandom` readable, `entropy_avail >= 128`, test read succeeds
+- Generates a persistent 128-bit device ID from kernel-credited `/dev/random` bytes
+  via the static `ghm_entropy_acquire` helper (bounded, nonblocking, partial-read
+  accumulation; no `/dev/urandom` fallback and no shared build-time secret)
+- No input-pool precheck: `entropy_avail` is a diagnostic, not a reservation. The
+  helper acquires the actual 16 bytes within a 60 s budget and fails closed on timeout
 - Fails closed if entropy insufficient — retried on next boot
 - Stored in `/etc/gh/identity/device-id` with `0600` permissions
-- Never regenerated on reboot or app update (marker file + existence check)
+- Never regenerated on reboot or app update (marker file + existence check); a valid
+  existing ID is preserved and the marker backfilled
 - No RTC dependency (board has none)
 - HTTPS key generation deferred to M2 (documented interface in script)
 

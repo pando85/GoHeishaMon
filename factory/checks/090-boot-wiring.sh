@@ -561,12 +561,14 @@ boot_order() {
 	_order=${1##*/S}
 	printf '%s\n' "${_order%"$_name"}"
 }
+_gate=$(boot_order ghm-trial-gate)
 _mgr=$(boot_order goheishamon-manager)
 _btn=$(boot_order goheishamon-buttons)
 _col=$(boot_order goheishamon)
 _done=$(boot_order 'done')
-[ -n "$_mgr" ] && [ -n "$_btn" ] && [ -n "$_col" ] && [ -n "$_done" ] || {
-	echo "a required rc.d link is missing: collector[$_col] manager[$_mgr] buttons[$_btn] done[$_done]"; exit 1; }
+[ -n "$_gate" ] && [ -n "$_mgr" ] && [ -n "$_btn" ] && [ -n "$_col" ] && [ -n "$_done" ] || {
+	echo "a required rc.d link is missing: gate[$_gate] collector[$_col] manager[$_mgr] buttons[$_btn] done[$_done]"; exit 1; }
+[ "$_gate" -lt "$_col" ] || { echo "trial gate S$_gate does not precede collector S$_col"; exit 1; }
 [ "$_col" -lt "$_mgr" ] || { echo "collector S$_col does not precede manager S$_mgr"; exit 1; }
 [ "$_mgr" -lt "$_btn" ] || { echo "manager S$_mgr does not precede buttons S$_btn"; exit 1; }
 [ "$_btn" -lt "$_done" ] || { echo "buttons S$_btn do not precede done S$_done, which is what runs rc.local"; exit 1; }
@@ -704,4 +706,4 @@ for _f in etc/init.d/goheishamon-manager etc/init.d/goheishamon-buttons \
 	done
 done
 
-echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it, and registers helper as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"
+echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it, and registers helper as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_gate < S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"

@@ -20,8 +20,8 @@ if echo "$log" | grep -q "EnableCommand is set"; then
 fi
 
 # --- manager entropy-probe: exit 0 -------------------------------------------
-# The manager's entropy-probe subcommand checks /dev/urandom and the entropy
-# pool; under qemu it succeeds (the host's /dev/urandom is visible).
+# The manager's entropy-probe uses the host kernel's /dev/random under qemu.
+# This is a startup smoke test, not a Linux 3.14 entropy timing test.
 if ! qemu-mips-static -L "$QSCRATCH/rootfs" "$MANAGER_BIN" entropy-probe >/dev/null 2>&1; then
 	echo "manager entropy-probe failed under qemu"
 	exit 1

@@ -14,9 +14,11 @@ for f in \
 	"$MANAGER_BIN" \
 	"$BUTTONS_BIN" \
 	"$MANAGER_START" \
+	usr/bin/ghm_entropy_acquire \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
 	"$BUTTONS_INIT" \
+	etc/fw_env.config \
 	etc/config/goheishamon.toml \
 	etc/config/dropbear \
 	etc/passwd \
@@ -117,6 +119,7 @@ for f in \
 	etc/init.d/goheishamon \
 	etc/init.d/goheishamon-manager \
 	etc/init.d/goheishamon-buttons \
+	etc/fw_env.config \
 	usr/bin/goheishamon-manager-start; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
 	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)
@@ -205,4 +208,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths (including goheishamon-buttons), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths (including goheishamon-buttons, ghm_entropy_acquire, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"

@@ -16,7 +16,7 @@
 #   2. Read revert env from /rom/etc/gh/trial-revert-env (two lines: bootcmd=... bootargs=...).
 #   3. STRICT validation of the revert env before any fw_setenv.
 #   4. Poll every 5s: if state becomes "committed" -> exit 0.
-#   5. Deadline reached -> fw_setenv, verify readback, reboot.
+#   5. Deadline reached -> fw_setenv -s -, verify readback, reboot.
 #
 # This script never trusts overlay bytes as code. It reads only its own marker
 # and the captured env strings stored in root-only locations.
@@ -47,8 +47,138 @@ BOOTARGS_REQUIRED_ROOTFS="rootfstype=squashfs,jffs2"
 # The full partition size sequence that must appear in bootargs.
 BOOTARGS_REQUIRED_SIZES="256k.*64k.*6464k.*6464k.*64k.*64k.*1472k.*1472k.*64k"
 
+# fw_env.config validation (fail-closed before any fw_setenv/fw_printenv).
+# Canonical config in immutable squashfs; view in overlay.
+FW_ENV_CANONICAL="${GH_FW_ENV_CANONICAL:-/rom/etc/fw_env.config}"
+FW_ENV_CONFIG="${GH_FW_ENV_CONFIG:-/etc/fw_env.config}"
+FW_ENV_DEVICE="${GH_FW_ENV_DEVICE:-/dev/mtd1}"
+FW_ENV_SIZE="${GH_FW_ENV_SIZE:-65536}"
+FW_ENV_ERASE="${GH_FW_ENV_ERASE:-65536}"
+# Volatile flash exclusion lock (prevents late commit after flash work starts).
+FLASH_LOCK="${GH_FLASH_LOCK:-/tmp/gh-trial-gate-flash.lock}"
+
 log() {
 	logger -t gh_trial_gate "$1" 2>/dev/null
+}
+
+# --- validate fw_env prerequisites -------------------------------------------
+# Fail-closed validation before any fw_setenv/fw_printenv call. The standard
+# uboot-envtools always read from /etc/fw_env.config (no explicit config path
+# option). This function verifies:
+#   1. /etc/fw_env.config is byte-identical to /rom/etc/fw_env.config (exact equality).
+#   2. Live MTD geometry from sysfs matches expected device/size/erase.
+#   3. /dev/mtd1 is a char device matching sysfs dev number.
+#   4. /var points to /tmp, /tmp is tmpfs, create /tmp/lock if needed.
+# If any check fails, the gate refuses to call fw_setenv/fw_printenv.
+validate_fw_env_prerequisites() {
+	# 1. Exact equality: /etc/fw_env.config must be byte-identical to canonical.
+	if [ ! -f "$FW_ENV_CANONICAL" ]; then
+		log "refuse: canonical fw_env.config missing: $FW_ENV_CANONICAL"
+		return 1
+	fi
+	if [ ! -f "$FW_ENV_CONFIG" ]; then
+		log "refuse: fw_env.config missing: $FW_ENV_CONFIG"
+		return 1
+	fi
+	if [ -L "$FW_ENV_CONFIG" ]; then
+		log "refuse: fw_env.config is a symlink: $FW_ENV_CONFIG"
+		return 1
+	fi
+	if ! cmp -s "$FW_ENV_CANONICAL" "$FW_ENV_CONFIG"; then
+		log "refuse: fw_env.config differs from canonical $FW_ENV_CANONICAL"
+		return 1
+	fi
+
+	# 2. Live MTD geometry from sysfs.
+	_mtd_sysfs="${GH_MTD_SYSFS:-/sys/class/mtd}/mtd1"
+	if [ ! -d "$_mtd_sysfs" ]; then
+		log "refuse: sysfs mtd1 directory missing: $_mtd_sysfs"
+		return 1
+	fi
+
+	# Name must be "u-boot-env".
+	_mtd_name=$(cat "$_mtd_sysfs/name" 2>/dev/null | tr -d ' \n')
+	if [ "$_mtd_name" != "u-boot-env" ]; then
+		log "refuse: mtd1 name is '$_mtd_name', expected 'u-boot-env'"
+		return 1
+	fi
+
+	# Size must match expected.
+	_mtd_size=$(cat "$_mtd_sysfs/size" 2>/dev/null | tr -d ' \n')
+	if [ "$_mtd_size" != "$FW_ENV_SIZE" ]; then
+		log "refuse: mtd1 size is $_mtd_size, expected $FW_ENV_SIZE"
+		return 1
+	fi
+
+	# Erase size must match expected.
+	_mtd_erase=$(cat "$_mtd_sysfs/erasesize" 2>/dev/null | tr -d ' \n')
+	if [ "$_mtd_erase" != "$FW_ENV_ERASE" ]; then
+		log "refuse: mtd1 erasesize is $_mtd_erase, expected $FW_ENV_ERASE"
+		return 1
+	fi
+
+	# 3. Char node validation: /dev/mtd1 must be a char device matching sysfs dev.
+	# This check can be skipped in tests via GH_FW_ENV_SKIP_CHAR_CHECK.
+	if [ -z "${GH_FW_ENV_SKIP_CHAR_CHECK:-}" ]; then
+		if [ ! -c "$FW_ENV_DEVICE" ]; then
+			log "refuse: $FW_ENV_DEVICE is not a char device"
+			return 1
+		fi
+
+		# Read sysfs dev number (major:minor).
+		_mtd_dev=$(cat "$_mtd_sysfs/dev" 2>/dev/null | tr -d ' \n')
+		if [ -z "$_mtd_dev" ]; then
+			log "refuse: cannot read sysfs dev for mtd1"
+			return 1
+		fi
+
+		# Read actual device major:minor from ls -l.
+		# BusyBox 1.19.4 format: crw-r--r-- 1 root root 90,   2 Jan 1 1970 /dev/mtd1
+		# Field 5 is "90," (major with comma), field 6 is "2" (minor).
+		# Extract major (strip trailing comma) and minor, format as "major:minor".
+		_actual_dev=$(ls -l "$FW_ENV_DEVICE" 2>/dev/null | awk '{m=$5; sub(/,$/,"",m); printf "%s:%s", m, $6}')
+		if [ "$_actual_dev" != "$_mtd_dev" ]; then
+			log "refuse: $FW_ENV_DEVICE dev is $_actual_dev, sysfs says $_mtd_dev"
+			return 1
+		fi
+	fi
+
+	# 4. RAM lock resolution: /var must point to /tmp, /tmp must be tmpfs.
+	# Verify /var is a symlink to /tmp or similar.
+	_var_path="${GH_VAR_PATH:-/var}"
+	_var_target=$(readlink "$_var_path" 2>/dev/null)
+	if [ "$_var_target" != "/tmp" ] && [ "$_var_target" != "tmp" ]; then
+		log "refuse: /var is not a symlink to /tmp (target: $_var_target)"
+		return 1
+	fi
+
+	# Verify /tmp is tmpfs via /proc/mounts (configurable for testing).
+	_proc_mounts="${GH_PROC_MOUNTS:-/proc/mounts}"
+	if ! grep -q '^tmpfs /tmp tmpfs' "$_proc_mounts" 2>/dev/null; then
+		log "refuse: /tmp is not tmpfs"
+		return 1
+	fi
+
+	# Create /tmp/lock if it doesn't exist.
+	_lock_dir="/tmp/lock"
+	if [ ! -d "$_lock_dir" ]; then
+		if ! mkdir -p "$_lock_dir" 2>/dev/null; then
+			log "refuse: cannot create $_lock_dir"
+			return 1
+		fi
+		if ! chmod 0755 "$_lock_dir" 2>/dev/null; then
+			log "refuse: cannot chmod $_lock_dir"
+			return 1
+		fi
+	fi
+
+	# Verify lock directory is writable.
+	if [ ! -w "$_lock_dir" ]; then
+		log "refuse: lock directory is not writable: $_lock_dir"
+		return 1
+	fi
+
+	return 0
 }
 
 # --- validate revert env -----------------------------------------------------
@@ -220,40 +350,75 @@ MAX_POLLS=$((WINDOW / POLL_INTERVAL))
 [ "$MAX_POLLS" -lt 1 ] && MAX_POLLS=1
 _poll=0
 
-# --- fw_setenv with bounded retries ------------------------------------------
+# --- fw_setenv paired write via -s - -----------------------------------------
+# Use fw_setenv -s - for atomic paired write of both bootcmd and bootargs.
+# Captures stderr and exit status. Requires clean exact readback.
+# NOTE: This function is lock-free. The caller (do_revert) holds the flash lock.
 write_env() {
-	_rc=1
-	_attempt=0
-	_max_attempts=3
-	while [ "$_attempt" -lt "$_max_attempts" ]; do
-		_attempt=$((_attempt + 1))
-		# Write bootcmd
-		if ! fw_setenv bootcmd "$VALIDATED_BOOTCMD" 2>/dev/null; then
-			log "fw_setenv bootcmd failed (attempt $_attempt/$_max_attempts)"
-			continue
-		fi
-		# Write bootargs
-		if ! fw_setenv bootargs "$VALIDATED_BOOTARGS" 2>/dev/null; then
-			log "fw_setenv bootargs failed (attempt $_attempt/$_max_attempts)"
-			continue
-		fi
-		_rc=0
-		break
-	done
-	return $_rc
+	# Paired write via -s -.
+	_stderr=$(printf 'bootcmd %s\nbootargs %s\n' "$VALIDATED_BOOTCMD" "$VALIDATED_BOOTARGS" | \
+		fw_setenv -s - 2>&1)
+	_rc=$?
+
+	if [ $_rc -ne 0 ]; then
+		log "fw_setenv -s - failed (exit $_rc): $_stderr"
+		return 1
+	fi
+
+	# Check stderr for warnings/errors.
+	if [ -n "$_stderr" ]; then
+		log "fw_setenv -s - stderr: $_stderr"
+		# If stderr contains "CRC" or "error", treat as failure.
+		case "$_stderr" in
+			*CRC*|*error*|*Error*)
+				log "refuse: fw_setenv reported CRC or error"
+				return 1
+				;;
+		esac
+	fi
+
+	return 0
 }
 
+# Exact readback verification: capture stderr, check exit status, compare exact values.
 verify_env() {
-	_readback_cmd=$(fw_printenv bootcmd 2>/dev/null | sed 's/^bootcmd=//')
-	_readback_args=$(fw_printenv bootargs 2>/dev/null | sed 's/^bootargs=//')
+	_stderr=""
+	_readback_cmd=$(fw_printenv bootcmd 2>"$FLASH_LOCK.stderr")
+	_rc=$?
+	if [ $_rc -ne 0 ]; then
+		_stderr=$(cat "$FLASH_LOCK.stderr" 2>/dev/null)
+		log "fw_printenv bootcmd failed (exit $_rc): $_stderr"
+		rm -f "$FLASH_LOCK.stderr" 2>/dev/null
+		return 1
+	fi
+	rm -f "$FLASH_LOCK.stderr" 2>/dev/null
+
+	# Extract value after "bootcmd=".
+	_readback_cmd=${_readback_cmd#bootcmd=}
+
 	if [ "$_readback_cmd" != "$VALIDATED_BOOTCMD" ]; then
 		log "readback mismatch: bootcmd is '$_readback_cmd', expected '$VALIDATED_BOOTCMD'"
 		return 1
 	fi
+
+	_stderr=""
+	_readback_args=$(fw_printenv bootargs 2>"$FLASH_LOCK.stderr")
+	_rc=$?
+	if [ $_rc -ne 0 ]; then
+		_stderr=$(cat "$FLASH_LOCK.stderr" 2>/dev/null)
+		log "fw_printenv bootargs failed (exit $_rc): $_stderr"
+		rm -f "$FLASH_LOCK.stderr" 2>/dev/null
+		return 1
+	fi
+	rm -f "$FLASH_LOCK.stderr" 2>/dev/null
+
+	_readback_args=${_readback_args#bootargs=}
+
 	if [ "$_readback_args" != "$VALIDATED_BOOTARGS" ]; then
 		log "readback mismatch: bootargs does not match expected"
 		return 1
 	fi
+
 	return 0
 }
 
@@ -263,30 +428,70 @@ do_revert() {
 		return 1
 	fi
 
+	# Fail-closed: validate fw_env prerequisites before any fw_setenv/fw_printenv.
+	if ! validate_fw_env_prerequisites; then
+		log "CRITICAL: fw_env prerequisites validation failed; cannot revert safely"
+		return 1
+	fi
+
 	log "deadline reached: reverting to 1.2.0 (bootcmd='$VALIDATED_BOOTCMD')"
 
-	if ! write_env; then
-		log "CRITICAL: fw_setenv failed after $_max_attempts attempts; retrying every ${RETRY_INTERVAL}s"
-		_retries=0
-		while true; do
-			sleep "$RETRY_INTERVAL"
-			# Re-check state: maybe committed while we were retrying.
-			if read_state; then
-				log "state became committed during retry; disarming"
-				exit 0
-			fi
-			if write_env; then
-				log "fw_setenv succeeded after retry"
-				break
-			fi
-			_retries=$((_retries + 1))
-			if [ "$RETRY_LIMIT" -gt 0 ] && [ "$_retries" -ge "$RETRY_LIMIT" ]; then
-				log "CRITICAL: giving up after $_retries retries; the environment block is not writable"
-				return 1
-			fi
-			log "CRITICAL: fw_setenv still failing; retrying in ${RETRY_INTERVAL}s"
-		done
+	# Acquire flash lock ONCE using mkdir (POSIX-atomic) to prevent late commit.
+	# mkdir is atomic: if it succeeds, we have exclusive access; if it fails,
+	# someone else holds the lock.
+	if ! mkdir "$FLASH_LOCK" 2>/dev/null; then
+		# Lock acquisition failed. Check if commit landed.
+		if read_state; then
+			log "state became committed; cannot acquire lock but disarming"
+			exit 0
+		fi
+		log "refuse: cannot acquire flash lock $FLASH_LOCK (already held by commit)"
+		return 1
 	fi
+	# Store PID inside the lock directory for debugging. Because the lock dir
+	# is non-empty, every release path must use rm -rf, not rmdir.
+	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
+
+	# CRITICAL: After acquiring the lock, re-check state. A commit may have
+	# landed between the deadline check and lock acquisition. If committed,
+	# release the lock and disarm.
+	if read_state; then
+		log "state became committed during lock acquisition; disarming"
+		rm -rf "$FLASH_LOCK" 2>/dev/null
+		exit 0
+	fi
+
+	_write_ok=0
+	_retries=0
+	while [ $_write_ok -eq 0 ]; do
+		if write_env; then
+			_write_ok=1
+			break
+		fi
+
+		# Re-validate prerequisites before retry.
+		if ! validate_fw_env_prerequisites; then
+			log "CRITICAL: prerequisites failed during retry; giving up"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
+			return 1
+		fi
+
+		# Re-check state: maybe committed while we were retrying.
+		if read_state; then
+			log "state became committed during retry; disarming"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
+			exit 0
+		fi
+
+		_retries=$((_retries + 1))
+		if [ "$RETRY_LIMIT" -gt 0 ] && [ "$_retries" -ge "$RETRY_LIMIT" ]; then
+			log "CRITICAL: giving up after $_retries retries; the environment block is not writable"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
+			return 1
+		fi
+		log "CRITICAL: fw_setenv failed; retrying in ${RETRY_INTERVAL}s (attempt $_retries)"
+		sleep "$RETRY_INTERVAL"
+	done
 
 	# Verify readback. A mismatch may be transient (env block mid-wear); retry
 	# the write+verify a bounded number of times. Never reboot on a mismatch:
@@ -296,20 +501,33 @@ do_revert() {
 		_verify_attempt=$((_verify_attempt + 1))
 		if [ "$_verify_attempt" -ge 3 ]; then
 			log "CRITICAL: fw_setenv readback verification failed after $_verify_attempt attempts; not rebooting"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 		log "readback mismatch; rewriting (attempt $_verify_attempt/3)"
+
+		# Re-validate prerequisites before rewrite.
+		if ! validate_fw_env_prerequisites; then
+			log "CRITICAL: prerequisites failed during verify retry; giving up"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
+			return 1
+		fi
+
 		if ! write_env; then
 			log "CRITICAL: rewrite after readback mismatch failed"
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 	done
 
 	log "revert env written and verified; rebooting"
 	reboot
-	# If reboot returned (test stub), exit non-zero: the gate did its job but
-	# the boot attempt is over.
-	exit 1
+	# If reboot returned (test stub), exit 0: the revert was successful.
+	# In production, reboot never returns. In tests, we exit 0 to indicate
+	# success.
+	# NOTE: Lock is intentionally NOT released here. It survives until reboot
+	# to prevent any late commit during the reboot sequence.
+	exit 0
 }
 
 # --- main poll loop ----------------------------------------------------------

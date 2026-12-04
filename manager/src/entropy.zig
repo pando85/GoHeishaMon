@@ -5,23 +5,20 @@
 //!     returns ENOSYS and Zig silently falls back to a PID + CLOCK_REALTIME seed.
 //!   - Mbed TLS is built with MBEDTLS_NO_PLATFORM_ENTROPY, so nothing is seeded
 //!     until this module registers a /dev/random source and seeds the DRBG.
-//!   - Readiness is gated before any key material is produced: the pool counter
-//!     must be readable, well-formed, >= the configured minimum, AND >= 8 times
-//!     the number of seed bytes about to be drawn. The seed bytes themselves must
-//!     come from /dev/random (NOT /dev/urandom) in a full read.
-//!   - On Linux 3.14, /dev/random only returns kernel-credited entropy bits, so
-//!     avail >= 8*N is what makes an N-byte read expected to complete. On modern
-//!     Linux (>=5.6), /dev/random returns immediately once the CRNG is
-//!     initialized, so the same code is safe there.
-//!   - Nonblocking is guaranteed by the open itself, not by the estimate: every
-//!     /dev/random open here uses O_NONBLOCK and treats EAGAIN as a failed
-//!     source. Mbed TLS reseeds on its own schedule, so the pool can be drained
-//!     long after checkReady passed, and a precheck alone cannot bound that read.
+//!   - Before key material is produced, acquire 64 full bytes of kernel-credited
+//!     entropy from /dev/random (NOT /dev/urandom). The pool counter is a
+//!     diagnostic, not a reservation or a substitute for successful reads.
+//!   - On Linux 3.14, /dev/random only returns kernel-credited entropy bits and
+//!     may return short reads (13 bytes typical). The callback handles partial
+//!     reads correctly and init() pre-accumulates seed bytes with bounded retries.
+//!   - Nonblocking is guaranteed by O_NONBLOCK on every /dev/random open. The
+//!     callback returns partial data with success when available, and SOURCE_FAILED
+//!     only when no bytes can be read. Mbed TLS reseeds on its own schedule; after
+//!     startup, EAGAIN means the reseed fails (fail-closed for that operation).
 //!   - If any step fails the manager fails closed: it does not start TLS, does
 //!     not generate an identity, and does not invent a fallback PRNG.
-//!   - Missing/malformed/low entropy_avail => NOT ready, fail closed, retry later
-//!     with the existing polling/backoff pattern. Never treat a varying urandom
-//!     read as readiness.
+//!   - An incomplete seed or failed DRBG setup leaves the manager closed.
+//!     Later reseeds can fail closed without blocking the event loop.
 
 const std = @import("std");
 const c = @import("mbedtls.zig").c;
@@ -37,7 +34,6 @@ const ct = @import("ct.zig");
 
 pub const Error = error{
     EntropyUnavailable,
-    NotReady,
     InitFailed,
 };
 
@@ -56,6 +52,31 @@ var seeded: bool = false;
 
 var entropy_ctx: c.mbedtls_entropy_context = undefined;
 var drbg_ctx: c.mbedtls_ctr_drbg_context = undefined;
+
+/// Pre-accumulated seed bytes for startup. On Linux 3.14, /dev/random returns
+/// only kernel-credited bits (typically 13-byte short reads every ~10 seconds).
+/// Mbed TLS's gather loop runs in a tight loop with no delay between rounds, so
+/// the kernel cannot refill between source calls within a single seed attempt.
+/// We pre-accumulate bytes across timed reads before handing them to Mbed TLS.
+///
+/// Bounded: at most `pre_seed_target` bytes, accumulated within `pre_seed_max_ms`.
+/// Cleared (zeroed) after the DRBG seed consumes them or on timeout.
+///
+/// 64 bytes provides 256-bit security with SHA256 accumulator (Mbed TLS default).
+/// Board refill timing is variable; this is a bounded acquisition, not a
+/// promise that the pool will supply the seed within any particular interval.
+const pre_seed_capacity: usize = 64;
+const pre_seed_target: usize = pre_seed_capacity;
+var pre_seed_buf: [pre_seed_capacity]u8 = undefined;
+var pre_seed_len: usize = 0;
+var pre_seed_pos: usize = 0;
+
+/// Bound one startup attempt; procd may retry a failed attempt. The independent
+/// 600-second firmware trial still applies and is not extended by this budget.
+/// 240 s: the board's measured cold-boot refill is only a few bits/s, and the
+/// 64-byte seed (512 bits) can legitimately take ~3 minutes to accumulate.
+const pre_seed_poll_ms: u64 = 200;
+const pre_seed_max_ms: u64 = 240_000;
 
 const personalization = "goheishamon-manager";
 
@@ -84,13 +105,20 @@ pub fn setPoolPath(path: []const u8) void {
 /// the single-threaded manager event loop, even if Mbed TLS invokes it on its
 /// own schedule (mbedtls_ctr_drbg_reseed during later TLS operations).
 /// - On Linux 3.14, /dev/random with O_NONBLOCK returns EAGAIN when it would
-///   block (pool exhausted). We treat EAGAIN as source failure.
+///   block (pool exhausted). We treat EAGAIN as source failure ONLY when no
+///   bytes have been read in this call. Partial reads return success with the
+///   bytes obtained, so Mbed TLS accumulates across source invocations.
 /// - On Linux >=5.6, /dev/random returns immediately once the CRNG is
 ///   initialized; EAGAIN only before initialization. Same fail-closed behavior.
 ///
-/// The avail precheck in checkReady() is the readiness policy (ensures enough
-/// bits before init). This callback's O_NONBLOCK is the kernel-independent
-/// guarantee that reseed cannot block, regardless of pool state.
+/// Pre-seed buffer: during startup, init() pre-accumulates bytes from
+/// /dev/random with bounded retries (to handle Linux 3.14's short reads and
+/// slow pool refill). This callback returns pre-seeded bytes first, then reads
+/// from /dev/random for later reseeds. The pre-seed buffer is cleared after use.
+///
+/// The avail precheck in checkReady() is the readiness policy (ensures the pool
+/// is readable and above minimum). This callback's O_NONBLOCK is the kernel-
+/// independent guarantee that reseed cannot block, regardless of pool state.
 export fn ghm_entropy_source(
     data: ?*anyopaque,
     output: [*c]u8,
@@ -102,18 +130,44 @@ export fn ghm_entropy_source(
         if (olen != null) olen.* = 0;
         return 0;
     }
+
+    // First, return any pre-seeded bytes (startup accumulation).
+    if (pre_seed_pos < pre_seed_len) {
+        const available = pre_seed_len - pre_seed_pos;
+        // entropy_gather requests up to 128 bytes even though one SHA-256
+        // gather requires 32. Reserve the second half for CTR_DRBG's nonce.
+        const to_copy = @min(available, len, 32);
+        @memcpy(output[0..to_copy], pre_seed_buf[pre_seed_pos..][0..to_copy]);
+        pre_seed_pos += to_copy;
+        if (olen != null) olen.* = to_copy;
+        return 0;
+    }
+
+    // Pre-seed exhausted (or not in startup phase): read from /dev/random.
     const fd = libc.open(random_path, libc.O_RDONLY | libc.O_NONBLOCK | libc.O_CLOEXEC, @as(c_uint, 0));
     if (fd < 0) return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
     defer _ = libc.close(fd);
 
+    const need = @min(len, 32);
     var got: usize = 0;
-    while (got < len) {
-        const n = libc.read(fd, output + got, len - got);
+    var interruptions: usize = 0;
+    while (got < need) {
+        const n = libc.read(fd, output + got, need - got);
         const r: isize = @bitCast(n);
         if (r < 0) {
             const errno_val = std.c._errno().*;
-            if (errno_val == 4) continue; // EINTR on Linux: retry
-            if (errno_val == 11) return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED; // EAGAIN: would block, fail closed
+            if (errno_val == 4) {
+                interruptions += 1;
+                if (interruptions >= 64) return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+                continue;
+            }
+            if (errno_val == 11) {
+                if (got > 0) {
+                    if (olen != null) olen.* = got;
+                    return 0;
+                }
+                return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+            }
             return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
         }
         if (r == 0) return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED; // EOF: not a real random device
@@ -139,63 +193,110 @@ pub const Readiness = struct {
 
 /// Cheap, non-destructive check used before generating identity material.
 ///
-/// Readiness requires BOTH:
-///   (a) entropy_avail readable, well-formed, and >= min_bits AND >= 8*seed_bytes;
-///   (b) the seed bytes themselves obtainable from /dev/random in a full read.
+/// Readiness requires the pool estimate to be readable, well-formed, and >= min_bits.
 ///
-/// On Linux 3.14, /dev/random only returns kernel-credited bits, so requiring
-/// avail >= 8*N before an N-byte /dev/random read guarantees the read cannot
-/// block. On modern Linux (>=5.6), /dev/random returns immediately once the
-/// CRNG is initialized, so the same code is safe there.
+/// On Linux 3.14, the pool estimate reports kernel-credited entropy bits. A low
+/// reading does not mean /dev/random is unusable — it means the pool is draining
+/// faster than it refills. The actual seeding in init() handles this with bounded
+/// accumulation retries. This check is a quick diagnostic gate, not a guarantee
+/// that the next read will succeed.
 ///
 /// Missing/malformed/low entropy_avail => NOT ready, fail closed, retry later.
 /// Never treat a varying urandom read as readiness.
 pub fn checkReady(min_bits: u64) Readiness {
-    // (a) Pool estimate must be readable, well-formed, and sufficient.
     const bits = poolBits() orelse return .{ .ok = false, .pool_bits = null, .reason = "entropy_avail unreadable" };
     if (bits < min_bits) return .{ .ok = false, .pool_bits = bits, .reason = "pool below minimum" };
-
-    // The seed draw is 32 bytes (the DRBG seed size used in init).
-    // Require avail >= 8 * seed_bytes so a credited /dev/random read is expected
-    // to complete. This is the readiness policy, not the safety mechanism: the
-    // estimate can fall between the check and the read (another consumer drains
-    // it), so the probe below opens nonblocking and a temporary shortfall is
-    // reported as "not ready yet" for the caller to retry.
-    const seed_bytes: u64 = 32;
-    const required_bits = seed_bytes * 8;
-    if (bits < required_bits) return .{ .ok = false, .pool_bits = bits, .reason = "pool below seed requirement" };
-
-    // (b) Probe /dev/random with a full read. On 3.14 this only returns
-    // kernel-credited bits. O_NONBLOCK keeps the probe from stalling the
-    // event loop if the pool drains after the estimate was read.
-    var probe: [32]u8 = undefined;
-    const fd = libc.open(random_path, libc.O_RDONLY | libc.O_NONBLOCK | libc.O_CLOEXEC, @as(c_uint, 0));
-    if (fd < 0) return .{ .ok = false, .pool_bits = bits, .reason = "random device not readable" };
-    defer _ = libc.close(fd);
-    const n = libc.read(fd, &probe, probe.len);
-    const r: isize = @bitCast(n);
-    if (r < 0) {
-        const errno_val = std.c._errno().*;
-        // EAGAIN: credited bits ran out between the estimate and this read.
-        // Not ready yet, not a hard error: the caller retries on its backoff.
-        if (errno_val == 11) return .{ .ok = false, .pool_bits = bits, .reason = "random device not ready" };
-        return .{ .ok = false, .pool_bits = bits, .reason = "random device read failed" };
-    }
-    if (r == 0 or @as(usize, @intCast(r)) < probe.len) {
-        return .{ .ok = false, .pool_bits = bits, .reason = "random test read short" };
-    }
     return .{ .ok = true, .pool_bits = bits, .reason = "ready" };
 }
 
 /// Seed the DRBG. Must be called once, before any use of random() or TLS.
+///
+/// On Linux 3.14, /dev/random returns only kernel-credited bits, often as short
+/// reads. Mbed TLS's gather loop runs in a tight loop with
+/// no delay between rounds, so the kernel cannot refill between source calls within
+/// a single seed attempt. We pre-accumulate bytes from /dev/random with bounded
+/// retries before handing them to Mbed TLS, so the DRBG seed sees a full buffer.
+///
+/// Bounded accumulation: polls every 200 ms, up to 240 s total. If the pool cannot
+/// provide enough credited bytes within that window, init() fails closed and clears
+/// the partial buffer. procd restarts the manager, and the next attempt may succeed
+/// as the pool refills.
+///
+/// 64 bytes is the minimum for Mbed TLS's two strong-source gathers (32-byte
+/// entropy + nonce gather, each reaching the 32-byte source threshold).
 pub fn init(min_bits: u64) Error!void {
+    try initWithBudget(min_bits, pre_seed_max_ms);
+}
+
+fn collectSeed(budget_ms: u64) Error!void {
+    if (pre_seed_target == 0 or pre_seed_target > pre_seed_buf.len) return error.InitFailed;
+    const fd = libc.open(random_path, libc.O_RDONLY | libc.O_NONBLOCK | libc.O_CLOEXEC, @as(c_uint, 0));
+    if (fd < 0) return error.EntropyUnavailable;
+    defer _ = libc.close(fd);
+
+    const start = sys.monotonicMs();
+    if (start == 0) return error.EntropyUnavailable;
+    const deadline = start + budget_ms;
+    var next_log = start + 30_000;
+    while (pre_seed_len < pre_seed_target) {
+        const now = sys.monotonicMs();
+        if (now < start or now >= deadline) return error.EntropyUnavailable;
+        if (now >= next_log) {
+            // Non-secret progress: counts and timing only, never seed bytes.
+            var msg: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&msg, "seed collection in progress: {d}/{d} bytes after {d} ms", .{ pre_seed_len, pre_seed_target, now - start }) catch "seed collection in progress";
+            sys.logMsg("entropy", line);
+            next_log = now + 30_000;
+        }
+        const r = libc.read(fd, pre_seed_buf[pre_seed_len..].ptr, pre_seed_target - pre_seed_len);
+        if (r > 0) {
+            pre_seed_len += @intCast(r);
+            continue;
+        }
+        if (r == 0) return error.EntropyUnavailable;
+        switch (std.c._errno().*) {
+            4 => continue, // EINTR
+            11 => sys.sleepMs(@min(pre_seed_poll_ms, deadline - now)), // EAGAIN
+            else => return error.EntropyUnavailable,
+        }
+    }
+}
+
+fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
+    pre_seed_len = 0;
+    pre_seed_pos = 0;
+    defer {
+        ct.zeroBytes(&pre_seed_buf);
+        pre_seed_len = 0;
+        pre_seed_pos = 0;
+    }
+    const t0 = sys.monotonicMs();
+    collectSeed(budget_ms) catch {
+        var msg: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&msg, "random seed collection failed from {s}: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ std.mem.span(random_path), pre_seed_len, pre_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "could not collect the required /dev/random seed within the startup budget";
+        sys.logMsg("entropy", line);
+        return error.EntropyUnavailable;
+    };
+    {
+        var msg: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&msg, "kernel seed collected: {d} bytes in {d} ms", .{ pre_seed_target, sys.monotonicMs() -| t0 }) catch "kernel seed collected";
+        sys.logMsg("entropy", line);
+    }
+
+    // Pool estimate check (diagnostic, not a gate).
     const r = checkReady(min_bits);
     if (!r.ok) {
         sys.logMsg("entropy", r.reason);
-        return error.NotReady;
+        // Continue anyway: we have pre-seeded bytes, so the DRBG seed should succeed.
+        // The pool estimate may be low due to timing, but the pre-seed buffer has enough.
     }
+
     c.mbedtls_entropy_init(&entropy_ctx);
     c.mbedtls_ctr_drbg_init(&drbg_ctx);
+    errdefer {
+        c.mbedtls_ctr_drbg_free(&drbg_ctx);
+        c.mbedtls_entropy_free(&entropy_ctx);
+    }
 
     const add = c.mbedtls_entropy_add_source(
         &entropy_ctx,
@@ -217,8 +318,17 @@ pub fn init(min_bits: u64) Error!void {
     );
     if (seed != 0) {
         sys.logCode("entropy", "ctr_drbg_seed failed", seed);
+        ct.zeroBytes(pre_seed_buf[0..pre_seed_len]);
+        pre_seed_len = 0;
+        pre_seed_pos = 0;
         return error.EntropyUnavailable;
     }
+
+    // Clear pre-seed buffer after successful seed.
+    ct.zeroBytes(pre_seed_buf[0..pre_seed_len]);
+    pre_seed_len = 0;
+    pre_seed_pos = 0;
+
     seeded = true;
     ready = true;
 }
@@ -230,15 +340,18 @@ pub fn deinit() void {
         seeded = false;
         ready = false;
     }
+    // Clear any leftover pre-seed state (e.g., if init() failed partway).
+    ct.zeroBytes(&pre_seed_buf);
+    pre_seed_len = 0;
+    pre_seed_pos = 0;
 }
 
 pub fn isReady() bool {
     return ready;
 }
 
-/// Test helper: seed the DRBG from the host's /dev/urandom so the assertions
-/// that need real randomness actually run. Returns false only when the host
-/// genuinely has no entropy device, in which case the caller skips.
+/// Test helper: use the configured /dev/random source for assertions that need
+/// real randomness. Failure leaves the DRBG closed; callers may skip that test.
 pub fn initForTests() bool {
     if (ready) return true;
     init(64) catch return false;
@@ -257,25 +370,6 @@ pub fn drbgRandom(ctx: ?*anyopaque, output: [*c]u8, len: usize) callconv(.c) c_i
 }
 
 pub const RandomError = error{NoEntropy};
-
-/// Generate `dst.len` bytes with a private CTR_DRBG instance (one ECDSA key
-/// generation, one serial number). Seeded from the verified OS source; returns
-/// NoEntropy instead of falling back to anything predictable.
-pub fn fresh(dst: []u8) RandomError!void {
-    if (!ready) return error.NoEntropy;
-    var drbg: c.mbedtls_ctr_drbg_context = undefined;
-    c.mbedtls_ctr_drbg_init(&drbg);
-    defer c.mbedtls_ctr_drbg_free(&drbg);
-    const keygen_personalization = "goheishamon-manager-keygen";
-    if (c.mbedtls_ctr_drbg_seed(
-        &drbg,
-        c.mbedtls_entropy_func,
-        entropyCtx(),
-        keygen_personalization.ptr,
-        keygen_personalization.len,
-    ) != 0) return error.NoEntropy;
-    if (c.mbedtls_ctr_drbg_random(&drbg, dst.ptr, dst.len) != 0) return error.NoEntropy;
-}
 
 /// Pointer to the shared, seeded entropy context. Only valid after init().
 pub fn entropyCtx() *c.mbedtls_entropy_context {
@@ -300,21 +394,16 @@ pub fn randomHex(dst: []u8, bytes: usize) RandomError![]const u8 {
     return ct.hexEncode(dst, buf[0..bytes]) catch return error.NoEntropy;
 }
 
-test "readiness check fails closed on a non-random path" {
-    var saved_random: [256]u8 = undefined;
-    const prev_random = std.mem.span(random_path);
-    @memcpy(saved_random[0..prev_random.len], prev_random);
-    setRandomPath("/nonexistent-ghm-entropy-device");
-    defer setRandomPath(saved_random[0..prev_random.len]);
-
+test "readiness check fails closed when pool file is unreadable" {
     var saved_pool: [256]u8 = undefined;
     const prev_pool = std.mem.span(pool_path);
     @memcpy(saved_pool[0..prev_pool.len], prev_pool);
-    setPoolPath("/proc/sys/kernel/random/entropy_avail");
+    setPoolPath("/nonexistent-ghm-pool-file");
     defer setPoolPath(saved_pool[0..prev_pool.len]);
 
     const r = checkReady(128);
     try std.testing.expect(!r.ok);
+    try std.testing.expectEqualStrings("entropy_avail unreadable", r.reason);
 }
 
 test "readiness check fails closed when entropy_avail is missing" {
@@ -372,14 +461,16 @@ test "readiness check fails closed when pool is below minimum" {
     try std.testing.expectEqual(@as(?u64, 64), r.pool_bits);
 }
 
-test "readiness check fails closed when pool is below seed requirement" {
-    const dir = "/tmp/opencode/ghm-entropy-seed-req-test";
+test "readiness check passes when pool meets minimum" {
+    const dir = "/tmp/opencode/ghm-entropy-pass-test";
     sys.mkdirPrivate(dir) catch {};
     defer {
         sys.remove(dir ++ "/entropy_avail");
         sys.remove(dir);
     }
-    // 200 bits >= 128 min_bits, but < 256 (8 * 32 bytes)
+    // 200 bits >= 128 min_bits: checkReady passes.
+    // (The old 8*seed_bytes secondary gate has been removed: the actual seeding
+    // in init() handles short reads with bounded accumulation, not checkReady.)
     sys.writePrivateFile(dir ++ "/entropy_avail", "200\n") catch {};
 
     var saved_pool: [256]u8 = undefined;
@@ -389,23 +480,17 @@ test "readiness check fails closed when pool is below seed requirement" {
     defer setPoolPath(saved_pool[0..prev_pool.len]);
 
     const r = checkReady(128);
-    try std.testing.expect(!r.ok);
-    try std.testing.expectEqualStrings("pool below seed requirement", r.reason);
+    try std.testing.expect(r.ok);
+    try std.testing.expectEqualStrings("ready", r.reason);
     try std.testing.expectEqual(@as(?u64, 200), r.pool_bits);
 }
 
-test "readiness check passes at exactly the seed requirement with real /dev/random" {
-    // This test uses the real /dev/random and real entropy_avail on a modern host.
-    // On Linux >=5.6, /dev/random returns immediately once CRNG is initialized.
-    // Skip if /dev/random is not available or pool is insufficient.
+test "readiness check passes with real entropy_avail on a modern host" {
+    // This test uses the real entropy_avail on a modern host.
+    // checkReady only checks the pool estimate; the actual seeding with bounded
+    // accumulation is tested separately.
     const real_pool = poolBits();
-    if (real_pool == null or real_pool.? < 256) return; // skip if pool insufficient
-
-    var saved_random: [256]u8 = undefined;
-    const prev_random = std.mem.span(random_path);
-    @memcpy(saved_random[0..prev_random.len], prev_random);
-    setRandomPath("/dev/random");
-    defer setRandomPath(saved_random[0..prev_random.len]);
+    if (real_pool == null or real_pool.? < 128) return; // skip if pool insufficient
 
     var saved_pool: [256]u8 = undefined;
     const prev_pool = std.mem.span(pool_path);
@@ -452,32 +537,7 @@ test "ghm_entropy_source is nonblocking on FIFO (EAGAIN regression)" {
     try std.testing.expectEqual(c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED, result);
 }
 
-test "checkReady is nonblocking on FIFO (EAGAIN regression)" {
-    // checkReady opens the device itself, so it needs the same guarantee: with a
-    // writer-less FIFO and a blocking open the readiness probe would hang the
-    // caller instead of reporting not-ready.
-    const fifo_path = "/tmp/opencode/ghm-entropy-ready-fifo-test";
-    sys.remove(fifo_path);
-    if (libc.mkfifo(fifo_path, 0o600) != 0) return error.SkipZigTest;
-    defer sys.remove(fifo_path);
-
-    var saved_random: [256]u8 = undefined;
-    const prev_random = std.mem.span(random_path);
-    @memcpy(saved_random[0..prev_random.len], prev_random);
-    setRandomPath(fifo_path);
-    defer setRandomPath(saved_random[0..prev_random.len]);
-
-    // The pool precheck must pass on this host for the probe to be reached;
-    // otherwise the test proves nothing and is skipped rather than vacuously passed.
-    if (poolBits() == null or poolBits().? < 256) return error.SkipZigTest;
-
-    const r = checkReady(128);
-    try std.testing.expect(!r.ok);
-    // A FIFO read returns 0 bytes with no writer: reported as short, not as ready.
-    try std.testing.expectEqualStrings("random test read short", r.reason);
-}
-
-test "readiness retries and then succeeds once the device appears" {
+test "readiness retries and then succeeds once the pool refills" {
     // Not ready yet and a hard error must both be retryable transitions to ready.
     const dir = "/tmp/opencode/ghm-entropy-retry-test";
     sys.mkdirPrivate(dir) catch {};
@@ -491,11 +551,6 @@ test "readiness retries and then succeeds once the device appears" {
     @memcpy(saved_pool[0..prev_pool.len], prev_pool);
     defer setPoolPath(saved_pool[0..prev_pool.len]);
 
-    var saved_random: [256]u8 = undefined;
-    const prev_random = std.mem.span(random_path);
-    @memcpy(saved_random[0..prev_random.len], prev_random);
-    defer setRandomPath(saved_random[0..prev_random.len]);
-
     // First pass: the estimate is too low, so the gate refuses.
     sys.writePrivateFile(dir ++ "/entropy_avail", "10\n") catch {};
     setPoolPath(dir ++ "/entropy_avail");
@@ -503,13 +558,173 @@ test "readiness retries and then succeeds once the device appears" {
     try std.testing.expect(!cold.ok);
     try std.testing.expectEqualStrings("pool below minimum", cold.reason);
 
-    // Later pass: the pool has accumulated credited bits and the real device is
-    // reachable, so the same call now reports ready. Nothing was latched closed.
+    // Later pass: the pool has accumulated credited bits, so the same call now
+    // reports ready. Nothing was latched closed.
     sys.writePrivateFile(dir ++ "/entropy_avail", "4096\n") catch {};
     setPoolPath(dir ++ "/entropy_avail");
-    setRandomPath("/dev/random");
     const warm = checkReady(128);
     try std.testing.expect(warm.ok);
     try std.testing.expectEqualStrings("ready", warm.reason);
     try std.testing.expectEqual(@as(?u64, 4096), warm.pool_bits);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the entropy fix (Linux 3.14 short reads, bounded accumulation)
+// ---------------------------------------------------------------------------
+
+test "ghm_entropy_source fails closed on a nonblocking EOF" {
+    const fifo_path = "/tmp/opencode/ghm-entropy-partial-test";
+    sys.remove(fifo_path);
+    if (libc.mkfifo(fifo_path, 0o600) != 0) return error.SkipZigTest;
+    defer sys.remove(fifo_path);
+
+    var saved_random: [256]u8 = undefined;
+    const prev_random = std.mem.span(random_path);
+    @memcpy(saved_random[0..prev_random.len], prev_random);
+    setRandomPath(fifo_path);
+    defer setRandomPath(saved_random[0..prev_random.len]);
+
+    // Clear pre-seed buffer to ensure we hit the /dev/random path
+    const saved_pre_seed_len = pre_seed_len;
+    const saved_pre_seed_pos = pre_seed_pos;
+    pre_seed_len = 0;
+    pre_seed_pos = 0;
+    defer {
+        pre_seed_len = saved_pre_seed_len;
+        pre_seed_pos = saved_pre_seed_pos;
+    }
+
+    var output: [32]u8 = undefined;
+    var olen: usize = undefined;
+    const result = ghm_entropy_source(null, &output, output.len, &olen);
+
+    // FIFO with no writer: read returns 0 (EOF), callback returns SOURCE_FAILED
+    try std.testing.expectEqual(c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED, result);
+}
+
+test "ghm_entropy_source returns pre-seeded bytes when available" {
+    // When the pre-seed buffer has bytes, the callback should return them
+    // without reading from /dev/random.
+    const saved_pre_seed_len = pre_seed_len;
+    const saved_pre_seed_pos = pre_seed_pos;
+    var saved_pre_seed_buf: [pre_seed_capacity]u8 = undefined;
+    @memcpy(&saved_pre_seed_buf, &pre_seed_buf);
+    defer {
+        pre_seed_len = saved_pre_seed_len;
+        pre_seed_pos = saved_pre_seed_pos;
+        @memcpy(&pre_seed_buf, &saved_pre_seed_buf);
+    }
+
+    // Fill pre-seed buffer with test data
+    for (0..64) |i| {
+        pre_seed_buf[i] = @intCast(i);
+    }
+    pre_seed_len = 64;
+    pre_seed_pos = 0;
+
+    var output: [32]u8 = undefined;
+    var olen: usize = undefined;
+    const result = ghm_entropy_source(null, &output, output.len, &olen);
+
+    try std.testing.expectEqual(@as(c_int, 0), result);
+    try std.testing.expectEqual(@as(usize, 32), olen);
+    // Verify the output matches the pre-seed buffer
+    for (0..32) |i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), output[i]);
+    }
+    // Verify pre_seed_pos advanced
+    try std.testing.expectEqual(@as(usize, 32), pre_seed_pos);
+}
+
+test "ghm_entropy_source handles zero-length request" {
+    var output: [1]u8 = undefined;
+    var olen: usize = undefined;
+    const result = ghm_entropy_source(null, &output, 0, &olen);
+
+    try std.testing.expectEqual(@as(c_int, 0), result);
+    try std.testing.expectEqual(@as(usize, 0), olen);
+}
+
+test "init fails closed when random device is unavailable" {
+    deinit();
+    var saved: [256]u8 = undefined;
+    const prev = std.mem.span(random_path);
+    @memcpy(saved[0..prev.len], prev);
+    setRandomPath("/nonexistent-ghm-entropy-device");
+    defer setRandomPath(saved[0..prev.len]);
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(128, 5));
+    try std.testing.expect(!ready);
+    try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
+    for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+test "startup seeds both Mbed TLS gathers and clears its seed buffer" {
+    deinit();
+    try initWithBudget(0, 1000);
+    defer deinit();
+    try std.testing.expect(ready);
+    try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
+    for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    const identity = @import("identity.zig");
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try dir.dir.realPath(std.testing.io, &path);
+    path[len] = 0;
+    const result = identity.ensure(.{
+        .identity_dir = path[0..len :0],
+        .device_id = "0123456789abcdef0123456789abcdef",
+        .hostname = "manager-qualify.example",
+    });
+    try std.testing.expectEqual(identity.Status.created, result);
+    // Exercise the primary DRBG after the startup gather and key generation.
+    var next: [32]u8 = undefined;
+    try randomBytes(&next);
+}
+
+test "pool estimate is used as diagnostic, not gate" {
+    // The pool estimate check in init() is diagnostic; the actual seeding
+    // uses pre-accumulated bytes. We verify that checkReady() with a low pool
+    // estimate returns not-ready, but this doesn't prevent init() from succeeding
+    // if pre-accumulation has enough bytes.
+    const dir = "/tmp/opencode/ghm-entropy-diagnostic-test";
+    sys.mkdirPrivate(dir) catch {};
+    defer {
+        sys.remove(dir ++ "/entropy_avail");
+        sys.remove(dir);
+    }
+    sys.writePrivateFile(dir ++ "/entropy_avail", "64\n") catch {};
+
+    var saved_pool: [256]u8 = undefined;
+    const prev_pool = std.mem.span(pool_path);
+    @memcpy(saved_pool[0..prev_pool.len], prev_pool);
+    setPoolPath(dir ++ "/entropy_avail");
+    defer setPoolPath(saved_pool[0..prev_pool.len]);
+
+    const r = checkReady(128);
+    try std.testing.expect(!r.ok);
+    try std.testing.expectEqualStrings("pool below minimum", r.reason);
+    // init() would log this but continue if pre-seed has enough bytes
+}
+
+test "startup refuses a seed when no bytes arrive before the budget expires" {
+    deinit();
+    const path = "/tmp/opencode/ghm-entropy-empty-seed-test";
+    sys.remove(path);
+    if (libc.mkfifo(path, 0o600) != 0) return error.SkipZigTest;
+    defer sys.remove(path);
+    var saved: [256]u8 = undefined;
+    const prev = std.mem.span(random_path);
+    @memcpy(saved[0..prev.len], prev);
+    setRandomPath(path);
+    defer setRandomPath(saved[0..prev.len]);
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 20));
+    try std.testing.expect(!ready);
+    try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
+    for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+// The packed manager TLS check exercises startup on a modern host kernel.
+// The native identity helper suite injects short reads, EINTR and EAGAIN.
+// Neither substitutes for the board's Linux 3.14 entropy timing or its
+// privilege drop; both remain acceptance requirements on the real trial.

@@ -38,6 +38,11 @@
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
 #                      /etc/dropbear/authorized_keys (owner keys only: the
 #                      image ships no shared default credential)
+#   FACTORY_DROPBEAR_HOST_KEY_FILE  optional dropbear-format RSA host PRIVATE
+#                      key to embed as /etc/dropbear/dropbear_rsa_host_key
+#                      (device-bound identity, generated offline; lets the
+#                      operator pin the v2 host key BEFORE first boot instead
+#                      of TOFU. Never committed, never logged.)
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -137,7 +142,11 @@ export_repo() {
 	RUN "export: git archive HEAD -> $SRC"
 	rm -rf "$SRC"
 	mkdir -p "$SRC"
-	git -C "$REPO" archive HEAD | tar -x -C "$SRC"
+	# The private runbook deliberately uses umask 077 for host artifacts.
+	# Do not let that umask remove service-account access in the target OS.
+	# Git's archive defaults to group-writable; pin extraction to 022 so
+	# paths are traversable without granting group write. Scope it to tar.
+	git -C "$REPO" -c tar.umask=0022 archive HEAD | (umask 022; tar -x -C "$SRC")
 	[ -f "$SRC/zig/build.zig" ] || die "HEAD does not contain zig/build.zig"
 	[ -f "$SRC/manager/build.zig" ] || die "HEAD does not contain manager/build.zig"
 	[ -f "$SRC/buttons/src/main.zig" ] || die "HEAD does not contain buttons/src/main.zig"
@@ -242,17 +251,46 @@ build_manager() {
 	cp "$SCRATCH/manager/bin/goheishamon-manager" "$ART/goheishamon-manager.raw"
 }
 
+# The entropy acquisition helper: a small static C binary that reads exactly N
+# bytes from /dev/random with bounded nonblocking retry (short reads, EINTR,
+# EAGAIN). device_identity.sh calls it instead of dd(1), which on Linux 3.14
+# reports a short read when the kernel has fewer credited bits than bs and
+# cannot accumulate across reads. The helper does the accumulation internally.
+# Compiled statically so it has no libc dependency in the target image.
+build_entropy_helper() {
+	RUN "zig cc: entropy acquisition helper ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, static)"
+	mkdir -p "$SCRATCH/zg-cache-ent" "$SCRATCH/zg-local-ent"
+	cd "$SRC/tools"
+	# Zig 0.16 `zig cc` forwards --cache-dir/--global-cache-dir to Clang (unknown
+	# option); the cache locations must be passed as environment variables instead.
+	# -g0 + --strip-all: the static musl/compiler-rt objects carry DWARF that embeds
+	# their absolute cache/source paths, which differ per scratch dir and break
+	# reproducibility (check 070). Stripping yields byte-identical output, matching
+	# the -fstrip used for the other shipped binaries.
+	ZIG_GLOBAL_CACHE_DIR="$SCRATCH/zg-cache-ent" \
+	ZIG_LOCAL_CACHE_DIR="$SCRATCH/zg-local-ent" \
+	zig cc \
+		-target "$FACTORY_MIPS_TARGET" -mcpu="$FACTORY_MIPS_CPU" \
+		-O2 -g0 -static -Wl,--strip-all \
+		-o "$ART/ghm_entropy_acquire" \
+		ghm_entropy_acquire.c
+	[ -f "$ART/ghm_entropy_acquire" ] || die "entropy helper artifact not produced"
+}
+
 # --- 5. staging ----------------------------------------------------------------
 # The exported OS/RootFS is the base; factory/overlay (from the same export)
 # replaces or adds exactly the files it contains; everything else — including
 # the M1–M3 recovery scripts as merged by #28 — ships byte-identical (checks/020
 # proves it per file against HEAD, not against the worktree).
-stage() {
-	RUN "stage: exported OS/RootFS + factory/overlay -> $SCRATCH/rootfs"
-	STAGE=$SCRATCH/rootfs
+STAGE=$SCRATCH/rootfs
+stage() (
+	RUN "stage: exported OS/RootFS + factory/overlay -> $STAGE"
+	# Set target defaults only inside the staged filesystem. OUT and SCRATCH
+	# remain protected by the caller's umask; sensitive target files are explicit.
+	umask 022
 	rm -rf "$STAGE"
 	mkdir -p "$STAGE"
-	cp -a "$SRC/OS/RootFS/." "$STAGE/"
+	cp -a --sparse=never "$SRC/OS/RootFS/." "$STAGE/"
 
 	# -- identities: derived from the base files, so a future added account
 	# carries through instead of being silently dropped by a static copy.
@@ -293,6 +331,13 @@ stage() {
 		printf 'ghmmanager:!:0:0:99999:7:::\n'
 	} >> "$STAGE/etc/shadow.new"
 	mv "$STAGE/etc/shadow.new" "$STAGE/etc/shadow"
+	chmod 0600 "$STAGE/etc/shadow"
+
+	# These base scripts are tracked as data but called directly by the
+	# factory services. Only the identity helper runs as an unprivileged UID.
+	chmod 0755 "$STAGE$IDENTITY_SCRIPT"
+	chmod 0700 "$STAGE/usr/bin/gh_factory_reset.sh" "$STAGE/usr/bin/gh_recovery_ap.sh" \
+		"$STAGE/usr/bin/gh_settings.sh" "$STAGE/usr/bin/usb_recovery.sh"
 
 	# -- overlay files
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
@@ -346,6 +391,15 @@ stage() {
 	# v2 restores settings explicitly; merely booting v2 must not consume it.
 	rm -f "$STAGE/etc/rc.d/S09fw"
 
+	# -- fw_env: immutable U-Boot environment config at the actual default path.
+	# The trial gate (S01) calls fw_setenv/fw_printenv, which always read from
+	# /etc/fw_env.config (no explicit config path option). Ship it in the squashfs
+	# at /etc/fw_env.config so the overlay makes it available at boot. Remove the
+	# vendor's 30_uboot-envtools to prevent it from appending a duplicate.
+	cp "$SRC/factory/overlay/etc/fw_env.config" "$STAGE/etc/fw_env.config"
+	chmod 0644 "$STAGE/etc/fw_env.config"
+	rm -f "$STAGE/etc/uci-defaults/30_uboot-envtools"
+
 	# -- trial gate: boot-path component that reverts to 1.2.0 if the trial is
 	# not committed within the window. Starts at S01, before every service that
 	# could hang (collector S22, manager S23, buttons S24).
@@ -355,7 +409,7 @@ stage() {
 	if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}" ]; then
 		[ -f "$FACTORY_TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$FACTORY_TRIAL_REVERT_ENV_FILE" ] || die "trial revert env must be a regular file"
 		mkdir -p "$STAGE/etc/gh"
-		cp "$FACTORY_TRIAL_REVERT_ENV_FILE" "$STAGE/etc/gh/trial-revert-env"
+		cp --sparse=never "$FACTORY_TRIAL_REVERT_ENV_FILE" "$STAGE/etc/gh/trial-revert-env"
 		chmod 0600 "$STAGE/etc/gh/trial-revert-env"
 		sh "$STAGE/usr/bin/gh_trial_gate.sh" --validate-env "$STAGE/etc/gh/trial-revert-env" || die "invalid immutable trial revert env"
 	fi
@@ -374,10 +428,11 @@ stage() {
 	#   S24goheishamon-buttons (this link)
 	#   S95done -> /etc/rc.local
 	# The trial gate (START=1) runs before every service that could hang the boot.
-	# Manager (START=23) and buttons (START=24) are factory additions and both run
-	# before rc.local, which is why identity setup lives in the manager startup
-	# wrapper instead of in rc.local: rc.local happens too late to seed anything a
-	# service started at S23 needs.
+	# It validates /etc/fw_env.config, /dev/mtd1, and /var/lock before calling
+	# fw_setenv/fw_printenv. Manager (START=23) and buttons (START=24) are factory
+	# additions and both run before rc.local, which is why identity setup lives in
+	# the manager startup wrapper instead of in rc.local: rc.local happens too late
+	# to seed anything a service started at S23 needs.
 	ln -sf ../init.d/ghm-trial-gate "$STAGE/etc/rc.d/S01ghm-trial-gate"
 	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
 	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"
@@ -398,16 +453,52 @@ stage() {
 			die "ssh keys file contains non-public-key lines"
 		fi
 		mkdir -p "$STAGE/etc/dropbear"
-		cp "$FACTORY_SSH_KEYS_FILE" "$STAGE/etc/dropbear/authorized_keys"
+		cp --sparse=never "$FACTORY_SSH_KEYS_FILE" "$STAGE/etc/dropbear/authorized_keys"
 		chmod 0600 "$STAGE/etc/dropbear/authorized_keys"
 		RUN "staged ${lines} owner SSH key line(s)"
 	fi
 
+	# -- optional pre-generated dropbear host key (device identity, not an
+	# owner credential). Embedding it lets the operator pin the v2 host key
+	# at build time; without it dropbear generates one on first start.
+	if [ -n "${FACTORY_DROPBEAR_HOST_KEY_FILE:-}" ]; then
+		[ -f "$FACTORY_DROPBEAR_HOST_KEY_FILE" ] && [ ! -L "$FACTORY_DROPBEAR_HOST_KEY_FILE" ] ||
+			die "dropbear host key must be a regular non-symlink file"
+		hk_size=$(wc -c < "$FACTORY_DROPBEAR_HOST_KEY_FILE")
+		[ "$hk_size" -ge 512 ] && [ "$hk_size" -le 4096 ] ||
+			die "dropbear host key size $hk_size outside 512..4096 (not a dropbear RSA key?)"
+		# dropbear RSA key files start with a length-prefixed "ssh-rsa"
+		# (00 00 00 07 73 73 68 2d 72 73 61). Compare as hex: command
+		# substitution cannot carry NUL bytes.
+		hk_magic=$(head -c 11 "$FACTORY_DROPBEAR_HOST_KEY_FILE" | od -An -tx1 | tr -d ' \n')
+		[ "$hk_magic" = "000000077373682d727361" ] ||
+			die "dropbear host key does not start with a length-prefixed ssh-rsa"
+		mkdir -p "$STAGE/etc/dropbear"
+		cp --sparse=never "$FACTORY_DROPBEAR_HOST_KEY_FILE" "$STAGE/etc/dropbear/dropbear_rsa_host_key"
+		chmod 0600 "$STAGE/etc/dropbear/dropbear_rsa_host_key"
+		RUN "staged pre-generated dropbear RSA host key"
+	fi
+
 	# XZ already compresses the immutable image; ship plain ELFs without a loader.
-	cp "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
-	cp "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
-	cp "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
+	# --sparse=never is a reproducibility requirement, not an optimization:
+	# these binaries round-trip through $ART (which may live on a compressed
+	# filesystem, e.g. ZFS lz4). There, st_blocks reflects COMPRESSED allocation,
+	# so cp's default --sparse=auto mistakes the ELF zero padding for holes and
+	# punches real holes in the staged copy. mksquashfs packs holes differently
+	# from compressed zero blocks, so the image bytes would depend on the
+	# output filesystem's compression — caught by checks/070 as a 36-byte
+	# packing difference with identical logical content. Never infer sparseness
+	# from allocation when staging.
+	cp --sparse=never "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
+	cp --sparse=never "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
+	cp --sparse=never "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
 	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN" "$STAGE/$BUTTONS_BIN"
+	# Entropy acquisition helper: used by device_identity.sh to read exactly
+	# N bytes from /dev/random with bounded nonblocking retry. Runs as the
+	# manager uid (ghmmanager, 423), so 0755 is correct — it is not a secret,
+	# but it must be executable by the service account.
+	cp --sparse=never "$ART/ghm_entropy_acquire" "$STAGE/usr/bin/ghm_entropy_acquire"
+	chmod 0755 "$STAGE/usr/bin/ghm_entropy_acquire"
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
 
 	# -- remove legacy check_buttons.sh from the v2 staged image. The source file
@@ -415,7 +506,7 @@ stage() {
 	# only the v2 factory image drops it. The v2 binary goheishamon-buttons replaces
 	# it at the same S24 procd service slot (checks/020 and /030 assert the removal).
 	rm -f "$STAGE/usr/bin/check_buttons.sh"
-}
+)
 
 # --- 6. pack ---------------------------------------------------------------------
 # Same compressor and flags as the legacy `make compilesquash` (xz, -noappend,
@@ -498,10 +589,18 @@ manifest() {
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
 		echo "buttons_raw_sha256=$btn_sha"
 		echo "buttons_raw_bytes=$(wc -c < "$ART/goheishamon-buttons.raw")"
+		ent_sha=$(sha256sum "$ART/ghm_entropy_acquire" | cut -d' ' -f1)
+		echo "entropy_helper_raw_sha256=$ent_sha"
+		echo "entropy_helper_raw_bytes=$(wc -c < "$ART/ghm_entropy_acquire")"
 		if [ -f "$STAGE/etc/gh/trial-revert-env" ]; then
 			echo "trial_revert_env_sha256=$(sha256sum "$STAGE/etc/gh/trial-revert-env" | cut -d' ' -f1)"
 		else
 			echo "trial_revert_env_sha256=absent-offline-only"
+		fi
+		if [ -f "$STAGE/etc/dropbear/dropbear_rsa_host_key" ]; then
+			echo "dropbear_hostkey_sha256=$(sha256sum "$STAGE/etc/dropbear/dropbear_rsa_host_key" | cut -d' ' -f1)"
+		else
+			echo "dropbear_hostkey_sha256=absent-firstboot-generates"
 		fi
 		echo "rootfs_image_sha256=$img"
 		echo "rootfs_image_bytes=$rootfs_size"
@@ -523,7 +622,7 @@ manifest() {
 		cd "$OUT" &&
 			sha256sum rootfs-squashfs.bin kernel.bin \
 				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw \
-				artifacts/goheishamon-buttons.raw
+				artifacts/goheishamon-buttons.raw artifacts/ghm_entropy_acquire
 	) > "$OUT/sha256sums.txt"
 	cp "$STAGE/etc/passwd" "$ART/staged-passwd"
 	cp "$STAGE/etc/group" "$ART/staged-group"
@@ -556,6 +655,7 @@ fi
 build_daemon
 build_manager
 build_buttons
+build_entropy_helper
 stage
 pack
 budgets
