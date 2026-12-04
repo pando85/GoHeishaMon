@@ -230,7 +230,7 @@ build_buttons() {
 # both from the same verified extraction with the shared config-digest and
 # symbol checks. Only the target manager ends up in the image.
 build_manager() {
-	RUN "zig build: manager ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSafe)"
+	RUN "zig build: manager + independent updater ($FACTORY_MIPS_TARGET -Dcpu=$FACTORY_MIPS_CPU, ReleaseSafe)"
 	mkdir -p "$SCRATCH/tools"
 	# Do not let the shared builder fetch sources if the extraction step was skipped.
 	[ -d "$DEPS/mbedtls-$MBEDTLS_VERSION/include/mbedtls" ] || die "verified Mbed TLS extraction is missing"
@@ -241,7 +241,7 @@ build_manager() {
 		sh "$SRC/manager/scripts/build_mbedtls.sh" all
 
 	cd "$SRC/manager"
-	zig build \
+	zig build install updater \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSafe \
 		-Dmbedtls-dir="$DEPS/mbedtls-$MBEDTLS_VERSION" \
@@ -249,6 +249,7 @@ build_manager() {
 		-p "$SCRATCH/manager"
 	[ -f "$SCRATCH/manager/bin/goheishamon-manager" ] || die "zig build produced no manager"
 	cp "$SCRATCH/manager/bin/goheishamon-manager" "$ART/goheishamon-manager.raw"
+	cp "$SCRATCH/manager/bin/goheishamon-updater" "$ART/goheishamon-updater.raw"
 }
 
 # The entropy acquisition helper: a small static C binary that reads exactly N
@@ -491,6 +492,8 @@ stage() (
 	# from allocation when staging.
 	cp --sparse=never "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
 	cp --sparse=never "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
+	cp --sparse=never "$ART/goheishamon-updater.raw" "$STAGE/$UPDATER_BIN"
+	chmod 0755 "$STAGE/$UPDATER_BIN"
 	cp --sparse=never "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
 	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN" "$STAGE/$BUTTONS_BIN"
 	# Entropy acquisition helper: used by device_identity.sh to read exactly
@@ -593,6 +596,8 @@ manifest() {
 		echo "daemon_raw_bytes=$(wc -c < "$ART/goheishamon.raw")"
 		echo "manager_raw_sha256=$mbt_sha"
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
+		echo "updater_raw_sha256=$(sha256sum "$ART/goheishamon-updater.raw" | cut -d' ' -f1)"
+		echo "updater_raw_bytes=$(wc -c < "$ART/goheishamon-updater.raw")"
 		echo "buttons_raw_sha256=$btn_sha"
 		echo "buttons_raw_bytes=$(wc -c < "$ART/goheishamon-buttons.raw")"
 		ent_sha=$(sha256sum "$ART/ghm_entropy_acquire" | cut -d' ' -f1)
@@ -627,7 +632,7 @@ manifest() {
 	(
 		cd "$OUT" &&
 			sha256sum rootfs-squashfs.bin kernel.bin \
-				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw \
+				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw artifacts/goheishamon-updater.raw \
 				artifacts/goheishamon-buttons.raw artifacts/ghm_entropy_acquire
 	) > "$OUT/sha256sums.txt"
 	cp "$STAGE/etc/passwd" "$ART/staged-passwd"
