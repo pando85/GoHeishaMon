@@ -9,6 +9,9 @@ installation** — stock updater acceptance and independent recovery are unverif
 (see [cz-taw1b-stock-install.md](../docs/cz-taw1b-stock-install.md)). USB
 enrollment is implemented with privilege separation; the physical gesture is
 still unverified on the board, while SSH console enrollment is production-proven.
+By owner decision (2026-12-04) the generic vendor-named pair is published with
+v2.0.0 as **experimental, unsigned install assets** for the untested direct
+stock USB attempt; see [cz-taw1b-stock-install.md](../docs/cz-taw1b-stock-install.md).
 
 The boot path is the P4b work in this branch: an unprivileged manager, an identity
 created by the process that reads it, a supervised button service, and a qualification

@@ -22,7 +22,7 @@ Updates replace only the collector. Settings, credentials, device identity and t
 
 The supported delivery is the **signed app-bundle upload** in the v2 HTTPS manager (Updates page): the operator uploads the manifest, its detached signature and the artifact from the GitHub release; the manager verifies the pinned signature, signed size and digest, model, component, and a strictly increasing release counter before staging. Activation is one root-owned transaction with a health observation window; failure restores the immutable factory collector, which is always retained. This path is implemented and passes the host and QEMU qualification suites; on-device JFFS2 power-cut durability and real overlay headroom remain open gates, so perform the first activation supervised.
 
-**Direct GitHub fetching stays disabled** (R07): normal boot does not yet supply the trusted-time and CA prerequisites on the device. Publishing a CI-signed release proves publication and artifact integrity, not device installation. Release counters are unique and strictly increasing per version (ledger allocation, R06). Keep 1.2.0 as `Latest` until the [release gates](cz-taw1b-v2-release.md#4-simulation-first-preview-and-production-gates) pass.
+**Direct GitHub fetching stays disabled** (R07): normal boot does not yet supply the trusted-time and CA prerequisites on the device. Publishing a CI-signed release proves publication and artifact integrity, not device installation. Release counters are unique and strictly increasing per version (ledger allocation, R06). v2.0.0 is the stable/Latest release (owner decision 2026-12-04); 1.2.0 remains available as the legacy rollback side and for alternative hardware.
 
 ## Offline candidate evidence
 

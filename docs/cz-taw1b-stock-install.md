@@ -1,6 +1,6 @@
 # CZ-TAW1B: direct stock USB installation
 
-Status: offline qualification only. No device write, release publication or production cutover is authorized by this plan.
+Status: **experimental, untested on hardware.** Owner decision 2026-12-04: v2.0.0 publishes the staged vendor-named factory pair as experimental, unsigned release assets so operators can attempt the direct stock USB install. Stock updater acceptance, slot preservation and independent recovery remain unverified; the release notes and README carry the warning and a request to report results (success or failure) in a GitHub issue. The qualification gates below still block calling this path *supported*. No device write or production cutover is authorized by this plan.
 
 ## Design
 
@@ -26,6 +26,6 @@ After board qualification, the operator procedure should use a clean FAT32 stick
 
 ## Scope of this change
 
-Host-side packaging and explicit build profile metadata only. The factory trial gate, firmware writer, stock boot environment and release workflow are deliberately unchanged pending hardware evidence. No generic package is an installable release yet. Existing 1.x migration stays separate.
+Host-side packaging and explicit build profile metadata only. The factory trial gate, firmware writer, stock boot environment and release workflow are deliberately unchanged pending hardware evidence. Existing 1.x migration stays separate.
 
-The staging consistency checks are regression-tested by `scripts/test-stage-stock-usb.sh` (synthetic fixtures, no device material), and the qualification gate runs that suite plus an offline staging of the exact qualified generic build after every factory qualify. Neither step makes the package installable or proves stock updater acceptance.
+The staging consistency checks are regression-tested by `scripts/test-stage-stock-usb.sh` (synthetic fixtures, no device material), and the qualification gate runs that suite plus an offline staging of the exact qualified generic build after every factory qualify. The stager itself never uploads anything; its output directory keeps the NOT-FOR-FLASH marker. Publication of the staged pair as **experimental** release assets happens only in the release pipeline under the explicit owner decision recorded above (`factory_assets=true`), with the untested-path warning and report request in the release notes.

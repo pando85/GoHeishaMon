@@ -15,6 +15,11 @@ name: Auto Release (signed)
 # devices on the stable channel. Promoting a release to stable/Latest requires an
 # explicit workflow_dispatch with allow_stable=true, which is a separate, gated
 # decision (enrollment/recovery/install qualification). See docs/cz-taw1b-v2-release.md.
+#
+# Owner decision 2026-12-04 (v2.0.0): stable/Latest publication plus the generic
+# factory kernel/rootfs as EXPERIMENTAL, unsigned install assets for the UNTESTED
+# direct stock USB fresh-install attempt (factory_assets=true). The release notes
+# must carry the untested-path warning and the request to report results.
 
 on:
   push:
@@ -62,6 +67,11 @@ on:
         default: true
       qualify_only:
         description: 'Run qualification only; stop before build/sign/publish (for gate testing)'
+        required: false
+        type: boolean
+        default: false
+      factory_assets:
+        description: 'Include the experimental factory install pair (owner-gated; untested stock USB path)'
         required: false
         type: boolean
         default: false
@@ -121,6 +131,7 @@ jobs:
           IN_NOTES: ${{ inputs.notes }}
           IN_NOTES_FILE: ${{ inputs.notes_file }}
           IN_PACK: ${{ inputs.pack }}
+          IN_FACTORY_ASSETS: ${{ inputs.factory_assets }}
         run: |
           set -eu
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -139,11 +150,12 @@ jobs:
           print('::error::version ' + sys.argv[1] + ' not found in counter ledger', file=sys.stderr)
           sys.exit(1)
           " "$version")
-            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"
+            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"; factory_assets="false"
           else
             version="$IN_VERSION"; counter="$IN_COUNTER"
             channel="${IN_CHANNEL:-stable}"; prerelease="${IN_PRERELEASE:-true}"
             allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; notes_file="$IN_NOTES_FILE"; pack="${IN_PACK:-true}"
+            factory_assets="${IN_FACTORY_ASSETS:-false}"
             # For dispatch path: verify the counter matches the ledger.
             sh scripts/allocate-counter.sh validate
             ledger_counter=$(python3 -c "
@@ -181,8 +193,9 @@ jobs:
             echo "REL_NOTES=$notes"
             echo "REL_NOTES_FILE=$notes_file"
             echo "REL_PACK=$pack"
+            echo "REL_FACTORY_ASSETS=$factory_assets"
           } >> "$GITHUB_ENV"
-          echo "version=$version counter=$counter channel=$channel prerelease=$prerelease"
+          echo "version=$version counter=$counter channel=$channel prerelease=$prerelease factory_assets=$factory_assets"
 
       - name: Install Zig 0.16.0
         run: |
@@ -199,7 +212,8 @@ jobs:
           sudo apt-get install -y -qq software-properties-common
           sudo add-apt-repository -y universe
           sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck upx qemu-user-static python3-cryptography
+          sudo apt-get install -y -qq shellcheck upx qemu-user-static python3-cryptography \
+            squashfs-tools mtd-utils binutils cmake make
           qemu-mips-static --version
           python3 -c "import cryptography; print('cryptography', cryptography.__version__)"
 
@@ -291,6 +305,33 @@ jobs:
           print("published-signature anchor verification: OK")
           PYEOF
 
+      # Experimental install assets (owner-gated via factory_assets): the generic
+      # factory kernel + rootfs under the historical vendor filenames, for the
+      # UNTESTED direct stock USB fresh-install attempt. Unsigned; SHA256SUMS
+      # covers transfer integrity; the release notes carry the warning and the
+      # request to report results. The qualification gate already proved this
+      # exact commit's factory build reproducible (two byte-identical builds).
+      - name: Build factory images (experimental install assets)
+        if: ${{ inputs.factory_assets }}
+        env:
+          FACTORY_OUT: /tmp/factory-out
+          FACTORY_SCRATCH: /tmp/factory-scratch
+          FACTORY_WORK: /tmp/factory-work
+        run: |
+          set -eu
+          mkdir -p "$FACTORY_OUT" "$FACTORY_SCRATCH" "$FACTORY_WORK"
+          cp "$MBEDTLS_WORK/mbedtls-$MBEDTLS_VER.tar.bz2" "$FACTORY_WORK/"
+          cp /tmp/coremqtt.tar.gz "$FACTORY_WORK/coreMQTT-$COREMQTT_VER.tar.gz"
+          factory/build.sh
+
+      - name: Stage vendor-named install pair
+        if: ${{ inputs.factory_assets }}
+        run: |
+          set -eu
+          python3 factory/stage-stock-usb.py /tmp/factory-out /tmp/stock-usb
+          cp /tmp/stock-usb/usb-root/openwrt-ar71xx-generic-cus531-16M-kernel.bin /tmp/bundle-a/
+          cp /tmp/stock-usb/usb-root/openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin /tmp/bundle-a/
+
       # Publish the signed release using the immutable publisher.
       # Never uses --clobber: identical bytes are idempotent, differing bytes fail.
       - name: Publish GitHub Release
@@ -303,14 +344,19 @@ jobs:
           get() { sed -n "s/^$1=//p" publish-map.txt; }
           manifest=$(get manifest)
           rm -f "$manifest.sig.REQUIRED"
-          # Regenerate checksums to cover exactly the published, signed assets.
+          # Regenerate checksums to cover exactly the published, signed assets
+          # (plus the experimental factory pair when enabled).
           artifact=$(get artifact); signature=$(get signature)
           latest_manifest=$(get latest_manifest); latest_signature=$(get latest_signature)
           extra=""
           if [ "$latest_manifest" != "$manifest" ]; then cp "$manifest" "$latest_manifest"; extra="$extra $latest_manifest"; fi
           if [ "$latest_signature" != "$signature" ]; then cp "$signature" "$latest_signature"; extra="$extra $latest_signature"; fi
+          kimg=openwrt-ar71xx-generic-cus531-16M-kernel.bin
+          rimg=openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin
           # shellcheck disable=SC2086
-          sha256sum "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt > SHA256SUMS
+          set -- "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt
+          if [ "$REL_FACTORY_ASSETS" = true ]; then set -- "$@" "$kimg" "$rimg"; fi
+          sha256sum "$@" > SHA256SUMS
           # Keep each note or path as one argument all the way to gh.
           set --
           if [ -n "${REL_NOTES_FILE:-}" ]; then
@@ -318,11 +364,18 @@ jobs:
           else
             set -- "$@" --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
           fi
-          [ "$REL_PRERELEASE" != true ] || set -- "$@" --prerelease
+          if [ "$REL_PRERELEASE" = true ]; then
+            set -- "$@" --prerelease
+          else
+            set -- "$@" --stable
+          fi
+          if [ "$REL_FACTORY_ASSETS" = true ]; then
+            set -- "$@" --extra-assets "$kimg $rimg"
+          fi
           "$GITHUB_WORKSPACE/scripts/publish-release.sh" \
             --tag "v$REL_VERSION" \
             --artifacts /tmp/bundle-a \
             --repo "$GITHUB_REPOSITORY" \
             --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
             "$@"
-          echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE)"
+          echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE, factory_assets=$REL_FACTORY_ASSETS)"

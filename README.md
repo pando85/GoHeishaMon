@@ -5,26 +5,33 @@ Cloud connection with MQTT telemetry and a local HTTPS management console.
 All MQTT topics stay compatible with the [HeishaMon project](https://github.com/Egyras/HeishaMon/blob/master/MQTT-Topics.md).
 
 - **v2 (Zig)** — firmware for the **CZ-TAW1B** only: collector, HTTPS manager,
-  supervised button/USB recovery, signed app updates.
+  supervised button/USB recovery, signed app updates. **v2.0.0 is the stable
+  release (GitHub Latest).**
 - **1.2.0 (Go)** — legacy firmware for CZ-TAW1/CZ-TAW1B, and the collector for
-  alternative hardware (Raspberry Pi &c.). Remains GitHub **Latest**.
+  alternative hardware (Raspberry Pi &c.).
 
 ## Start here: choose your path
 
 | You have | Do this |
 | --- | --- |
-| **Stock Panasonic firmware** on a CZ-TAW1B | [Fresh install](#fresh-install-stock-panasonic--v2): install 1.2.0 over USB first, then migrate to v2. A direct stock→v2 USB installer is [planned, not qualified](docs/cz-taw1b-stock-install.md). |
+| **Stock Panasonic firmware** on a CZ-TAW1B | [Fresh install](#fresh-install-stock-panasonic--v2): the qualified route is 1.2.0 over USB, then the gated SSH migration. A direct stock→v2 USB install is published as an **experimental, untested** option — [report your results](https://github.com/pando85/GoHeishaMon/issues) if you try it. |
 | **GoHeishaMon 1.2.0** on a CZ-TAW1B | [One-time migration to v2](#migration-goheishamon-120--v2-one-time-flash) over SSH, with an automatic-revert trial boot. |
 | **GoHeishaMon v2** (any rc or earlier build) | [Signed app update](#update-v2--v200-signed-app-bundle) through the HTTPS manager. No reflash, settings preserved. |
 | **Other hardware** (Raspberry Pi, router, …) | Use the [1.2.0 Go collector](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0) with a serial interface — see [alternative hardware](#alternative-hardware). |
 
 **Release status.** [v2.0.0](https://github.com/pando85/GoHeishaMon/releases/tag/v2.0.0)
-is a **signed app-only release** (collector + signed manifest) for devices already
-running v2. It is published as a prerelease while the stock-installation and
-recovery rehearsal gates stay open; it is **not** a flashable USB image and **not**
-an updater for 1.2.0. The migration below builds the firmware from the tagged
-source. 1.2.0 remains the Latest stable release. See the
-[release plan and gates](docs/cz-taw1b-v2-release.md).
+is the **stable release** for the CZ-TAW1B (owner decision 2026-12-04). Its firmware
+source is identical to the build qualified by the production cutover (gated trial
+boot, acceptance checks, commit, proof reboot). It ships:
+
+- the **signed app bundle** (collector + signed manifest) — the update path for
+  devices already running v2;
+- **experimental, unsigned factory images** (vendor-named kernel + rootfs) for a
+  direct stock USB fresh-install attempt. **That path is untested** — see the
+  warning and report request in [fresh install](#fresh-install-stock-panasonic--v2).
+
+The 1.2.0 → v2 migration remains a one-time, device-bound flash built from the
+tagged source. See the [release plan and gates](docs/cz-taw1b-v2-release.md).
 
 ## Update: v2 → v2.0.0 (signed app bundle)
 
@@ -88,10 +95,11 @@ Full guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
 
    Keeps supported options, forces read-only operation, refuses insecure broker
    TLS. Certificates/keys are migrated separately, never embedded in an image.
-3. **Build the v2.0.0 firmware from the tag** (no prebuilt installable assets are
-   published while the gates are open): reproducible factory build
-   ([factory guide](factory/README.md)), then the device-bound preseed and
-   full-slot assembly with the committed tools —
+3. **Build the v2.0.0 firmware from the tag.** The published generic image pair
+   is for the experimental stock USB attempt only; the migration image is
+   device-bound (owner keys, hostname, captured trial-revert environment) and
+   must be built: reproducible factory build ([factory guide](factory/README.md)),
+   then the device-bound preseed and full-slot assembly with the committed tools —
    `scripts/build-preseed-overlay.sh`, `scripts/seed-hostname.sh`,
    `scripts/build-full-slot-image.sh`. Never put credentials or owner keys in a
    reusable image.
@@ -116,20 +124,42 @@ operation — not a supported everyday workflow.
 
 ## Fresh install: stock Panasonic → v2
 
-**Direct stock→v2 USB installation is not qualified yet.** Do not copy v2 files
-to a USB stick and use the stock update gesture: stock updater acceptance, slot
-preservation and independent recovery are unverified, and the generic image has
-no trial-gate rollback. The offline staging tooling and the blocking qualification
-gates are documented in [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
-
-The supported route today is two-stage:
+### Option A — qualified two-stage route (recommended)
 
 1. **Install GoHeishaMon 1.2.0** with the legacy USB procedure (FAT32 stick, the
    two vendor-named image files plus `GoHeishaMonConfig.new`, all three buttons
    held > 10 s, ~3 minutes). Full instructions:
    [1.2.0 README](https://github.com/pando85/GoHeishaMon/blob/1.2.0/README.md#install-instructions).
    Configure Wi-Fi on the stock firmware first (see [below](#wifi-configuration-stock-firmware)).
-2. **Migrate 1.2.0 → v2** with the gated procedure above.
+2. **Migrate 1.2.0 → v2** with the gated procedure above: every trial boot
+   auto-reverts to 1.2.0 unless explicitly committed.
+
+### Option B — direct stock USB install (EXPERIMENTAL, UNTESTED)
+
+v2.0.0 publishes the factory image pair under the historical vendor filenames:
+`openwrt-ar71xx-generic-cus531-16M-kernel.bin` and
+`openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin`.
+
+**We could not test this path on hardware.** Stock updater acceptance, slot
+preservation, calibration safety and independent recovery are unverified, and
+the generic image has **no trial-gate auto-revert**. Attempt it only if you
+accept that risk and have a recovery plan: keep the vendor firmware files for
+a stock USB restore, and know that UART is the last resort. The blocking
+qualification gates are documented in
+[cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
+
+If you attempt it:
+
+1. Verify the release checksums: `sha256sum --strict --check SHA256SUMS`.
+2. Copy **only the two image files** to the root of a clean FAT32 stick.
+3. Insert into the stock CZ-TAW1B and hold **all three buttons (Reset + WPS +
+   Check) > 10 s** until the middle LED starts cycling; the update takes about
+   3 minutes and reboots the device.
+4. **Report your results — success or failure — in a
+   [GitHub issue](https://github.com/pando85/GoHeishaMon/issues)**: hardware
+   revision, stock firmware version, LED behavior, outcome. Your report is how
+   this path gets qualified for everyone.
+5. After v2 boots: enroll (below), then verify HTTPS, MQTT and telemetry.
 
 ## First boot, enrollment and access
 
