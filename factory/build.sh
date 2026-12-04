@@ -142,7 +142,11 @@ export_repo() {
 	RUN "export: git archive HEAD -> $SRC"
 	rm -rf "$SRC"
 	mkdir -p "$SRC"
-	git -C "$REPO" archive HEAD | tar -x -C "$SRC"
+	# The private runbook deliberately uses umask 077 for host artifacts.
+	# Do not let that umask remove service-account access in the target OS.
+	# Git's archive defaults to group-writable; pin extraction to 022 so
+	# paths are traversable without granting group write. Scope it to tar.
+	git -C "$REPO" -c tar.umask=0022 archive HEAD | (umask 022; tar -x -C "$SRC")
 	[ -f "$SRC/zig/build.zig" ] || die "HEAD does not contain zig/build.zig"
 	[ -f "$SRC/manager/build.zig" ] || die "HEAD does not contain manager/build.zig"
 	[ -f "$SRC/buttons/src/main.zig" ] || die "HEAD does not contain buttons/src/main.zig"
@@ -252,9 +256,12 @@ build_manager() {
 # replaces or adds exactly the files it contains; everything else — including
 # the M1–M3 recovery scripts as merged by #28 — ships byte-identical (checks/020
 # proves it per file against HEAD, not against the worktree).
-stage() {
-	RUN "stage: exported OS/RootFS + factory/overlay -> $SCRATCH/rootfs"
-	STAGE=$SCRATCH/rootfs
+STAGE=$SCRATCH/rootfs
+stage() (
+	RUN "stage: exported OS/RootFS + factory/overlay -> $STAGE"
+	# Set target defaults only inside the staged filesystem. OUT and SCRATCH
+	# remain protected by the caller's umask; sensitive target files are explicit.
+	umask 022
 	rm -rf "$STAGE"
 	mkdir -p "$STAGE"
 	cp -a --sparse=never "$SRC/OS/RootFS/." "$STAGE/"
@@ -298,6 +305,13 @@ stage() {
 		printf 'ghmmanager:!:0:0:99999:7:::\n'
 	} >> "$STAGE/etc/shadow.new"
 	mv "$STAGE/etc/shadow.new" "$STAGE/etc/shadow"
+	chmod 0600 "$STAGE/etc/shadow"
+
+	# These base scripts are tracked as data but called directly by the
+	# factory services. Only the identity helper runs as an unprivileged UID.
+	chmod 0755 "$STAGE$IDENTITY_SCRIPT"
+	chmod 0700 "$STAGE/usr/bin/gh_factory_reset.sh" "$STAGE/usr/bin/gh_recovery_ap.sh" \
+		"$STAGE/usr/bin/gh_settings.sh" "$STAGE/usr/bin/usb_recovery.sh"
 
 	# -- overlay files
 	cp "$SRC/factory/overlay/etc/init.d/goheishamon" "$STAGE/etc/init.d/goheishamon"
@@ -460,7 +474,7 @@ stage() {
 	# only the v2 factory image drops it. The v2 binary goheishamon-buttons replaces
 	# it at the same S24 procd service slot (checks/020 and /030 assert the removal).
 	rm -f "$STAGE/usr/bin/check_buttons.sh"
-}
+)
 
 # --- 6. pack ---------------------------------------------------------------------
 # Same compressor and flags as the legacy `make compilesquash` (xz, -noappend,

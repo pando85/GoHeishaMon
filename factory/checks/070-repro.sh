@@ -10,7 +10,8 @@ OUT2=${FACTORY_OUT2:-/tmp/opencode/factory-out2}
 SCRATCH2=${FACTORY_SCRATCH2:-/tmp/opencode/factory-scratch2}
 
 # --- second build ------------------------------------------------------------
-FACTORY_OUT="$OUT2" FACTORY_SCRATCH="$SCRATCH2" sh "$REPO/factory/build.sh" >/dev/null 2>&1 || {
+# Use the private operator's umask even in the generic qualification run.
+(umask 077; FACTORY_OUT="$OUT2" FACTORY_SCRATCH="$SCRATCH2" sh "$REPO/factory/build.sh") >/dev/null 2>&1 || {
 	echo "second build failed"
 	exit 1
 }
