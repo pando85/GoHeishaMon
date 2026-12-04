@@ -311,21 +311,18 @@ jobs:
           if [ "$latest_signature" != "$signature" ]; then cp "$signature" "$latest_signature"; extra="$extra $latest_signature"; fi
           # shellcheck disable=SC2086
           sha256sum "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt > SHA256SUMS
-          # Build notes args.
-          notes_args=""
-          if [ -n "${REL_NOTES_FILE:-}" ] && [ -f "$GITHUB_WORKSPACE/$REL_NOTES_FILE" ]; then
-            notes_args="--notes-file $GITHUB_WORKSPACE/$REL_NOTES_FILE"
+          # Keep each note or path as one argument all the way to gh.
+          set --
+          if [ -n "${REL_NOTES_FILE:-}" ]; then
+            set -- "$@" --notes-file "$GITHUB_WORKSPACE/$REL_NOTES_FILE"
           else
-            notes_args="--notes Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
+            set -- "$@" --notes "Signed in CI. Channel: $REL_CHANNEL. Counter: $REL_COUNTER. $REL_NOTES"
           fi
-          prerelease_flag=""
-          [ "$REL_PRERELEASE" = "true" ] && prerelease_flag="--prerelease"
-          # shellcheck disable=SC2086
+          [ "$REL_PRERELEASE" != true ] || set -- "$@" --prerelease
           "$GITHUB_WORKSPACE/scripts/publish-release.sh" \
             --tag "v$REL_VERSION" \
             --artifacts /tmp/bundle-a \
             --repo "$GITHUB_REPOSITORY" \
-            $prerelease_flag \
             --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
-            $notes_args
+            "$@"
           echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE)"

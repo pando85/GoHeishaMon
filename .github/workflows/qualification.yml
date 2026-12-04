@@ -290,8 +290,10 @@ jobs:
       # Each suite runs to completion before the next starts. The isolation guard
       # in run_update.sh requires no goheishamon process to be visible.
 
-      - name: Counter ledger tests
-        run: sh scripts/test-counter-ledger.sh
+      - name: Counter ledger and immutable publisher tests
+        run: |
+          sh scripts/test-counter-ledger.sh
+          sh scripts/test-publish-immutability.sh
 
       - name: Release tooling suite
         run: sh manager/tests/run_release_tooling.sh
@@ -371,7 +373,13 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static squashfs-tools shellcheck python3-cryptography cmake make binutils
+          sudo apt-get install -y -qq qemu-user-static squashfs-tools mtd-utils shellcheck python3-cryptography cmake make binutils
+
+      - name: Preseed image and immutable rollback pairing
+        run: |
+          mkdir -p /tmp/opencode
+          MKFS_JFFS2=$(command -v mkfs.jffs2) JFFS2DUMP=$(command -v jffs2dump) \
+            sh scripts/test-preseed-overlay.sh
 
       - name: Resolve pinned dependency versions
         run: |

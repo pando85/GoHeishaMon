@@ -34,6 +34,7 @@
 #                      a partial run produces no image.
 #   SOURCE_DATE_EPOCH  override the squashfs timestamp pin (default: HEAD
 #                      commit time)
+#   FACTORY_TRIAL_REVERT_ENV_FILE  captured legacy boot environment (device-specific migration image only)
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
 #                      /etc/dropbear/authorized_keys (owner keys only: the
 #                      image ships no shared default credential)
@@ -350,6 +351,14 @@ stage() {
 	# could hang (collector S22, manager S23, buttons S24).
 	cp "$SRC/factory/overlay/usr/bin/gh_trial_gate.sh" "$STAGE/usr/bin/gh_trial_gate.sh"
 	chmod 0755 "$STAGE/usr/bin/gh_trial_gate.sh"
+	# Recovery metadata must survive loss of the writable overlay.
+	if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}" ]; then
+		[ -f "$FACTORY_TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$FACTORY_TRIAL_REVERT_ENV_FILE" ] || die "trial revert env must be a regular file"
+		mkdir -p "$STAGE/etc/gh"
+		cp "$FACTORY_TRIAL_REVERT_ENV_FILE" "$STAGE/etc/gh/trial-revert-env"
+		chmod 0600 "$STAGE/etc/gh/trial-revert-env"
+		sh "$STAGE/usr/bin/gh_trial_gate.sh" --validate-env "$STAGE/etc/gh/trial-revert-env" || die "invalid immutable trial revert env"
+	fi
 	cp "$SRC/factory/overlay/usr/bin/gh_trial_commit.sh" "$STAGE/usr/bin/gh_trial_commit.sh"
 	chmod 0755 "$STAGE/usr/bin/gh_trial_commit.sh"
 	cp "$SRC/factory/overlay/etc/init.d/ghm-trial-gate" "$STAGE/etc/init.d/ghm-trial-gate"
@@ -489,6 +498,11 @@ manifest() {
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
 		echo "buttons_raw_sha256=$btn_sha"
 		echo "buttons_raw_bytes=$(wc -c < "$ART/goheishamon-buttons.raw")"
+		if [ -f "$STAGE/etc/gh/trial-revert-env" ]; then
+			echo "trial_revert_env_sha256=$(sha256sum "$STAGE/etc/gh/trial-revert-env" | cut -d' ' -f1)"
+		else
+			echo "trial_revert_env_sha256=absent-offline-only"
+		fi
 		echo "rootfs_image_sha256=$img"
 		echo "rootfs_image_bytes=$rootfs_size"
 		echo "kernel_sha256=$kern"

@@ -1,6 +1,6 @@
 # CZ-TAW1B firmware boot-trial gate
 
-**Status:** implemented for rc4, not yet exercised on hardware.
+**Status:** the immutable recovery target supersedes the rc4 overlay-backed design. Offline tests do not establish recovery on the production board.
 
 ## Overview
 
@@ -34,8 +34,10 @@ ssh root@<device> gh_trial_commit.sh
 This atomically writes "committed" to `/etc/gh/trial-state` (temp file + mv +
 sync). On the next boot, the gate reads "committed" and exits 0 immediately.
 
-The commit persists across reboots and power loss. A factory reset preserves
-the trial state (it is an owner reset, not a firmware revert).
+The commit marker is designed to persist across reboots and is preserved by an
+owner factory reset. If the writable overlay is lost, the marker is lost with it:
+the gate re-arms, and the immutable recovery target remains available if `/rom`
+is mounted. This is the intended fail-safe direction, not hardware evidence.
 
 ## Revert rehearsal procedure
 
@@ -59,11 +61,7 @@ procd/rc.d failure, kernel panic, or flash corruption that prevents userspace
 from starting still strands the device. The only exit in that case is the
 emergency contingency (open the case, connect serial).
 
-The kernel identity (verified byte-identical to 1.2.0) and full SHA-256
-readback of all written regions exclude the bootm and write-corruption cases.
-The probe program (docs/v2-rc4-combined-plan.md §6) exists to shrink the
-probability of a userspace boot failure as far as physically possible without
-a spare board.
+Kernel identity and SHA-256 readback reduce write and boot risk; they do not prove that the image boots. Specifically, if the overlay fails, verify that the board still reaches S01 with the immutable SquashFS available at `/rom`. Also verify the actual boot-environment update and readback behavior on the board. The software tests cannot prove either condition.
 
 ## Files
 
@@ -95,7 +93,11 @@ trial-gate state files.
 scripts/extract-trial-revert-env.sh /path/to/dump/fw_printenv.txt \
   /path/to/staging/etc/gh/trial-revert-env
 
-# 2. Build the overlay (staging also holds trial-state = "trial", the uci
+# 2. Build the device-specific SquashFS with the same captured bytes.
+FACTORY_TRIAL_REVERT_ENV_FILE=/path/to/staging/etc/gh/trial-revert-env \
+  FACTORY_OUT=/path/to/private/factory-out factory/build.sh
+
+# 3. Build the overlay (staging also holds trial-state = "trial", the UCI
 #    configs, collector TOML, TLS material and owner keys).
 scripts/build-preseed-overlay.sh \
   --staging /path/to/staging \
@@ -135,8 +137,7 @@ The preseed image and its inputs are **device-bound secrets**:
 
 ## Environment validation rules
 
-The revert env file (`/etc/gh/trial-revert-env`) is validated strictly before
-any `fw_setenv` write:
+The runtime revert environment is read from `/rom/etc/gh/trial-revert-env`, never from the writable overlay. The staging copy is used to check the immutable image matches the Phase A capture. Before any `fw_setenv` write the gate validates:
 
 1. **bootcmd** must be exactly `bootm 0x9fD10000` (kernel1) or
    `bootm 0x9fE80000` (kernel2). No other values are accepted.
@@ -250,3 +251,7 @@ capture path is committed (`tier0_inventory.sh` → `extract-trial-revert-env.sh
 `build-preseed-overlay.sh --validate-env`). What is left to the operator is
 running that capture against the live 1.2.0 device, and the hardware rehearsal
 above.
+
+## P0: independent immutable recovery target
+
+The migration-specific factory build must set `FACTORY_TRIAL_REVERT_ENV_FILE` to the exact validated Phase A capture. The gate reads `/rom/etc/gh/trial-revert-env`; it does not fall back to `/etc/gh/trial-revert-env`. The preseed builder refuses a generic SquashFS or a mismatched capture. The mutable commit marker remains separate. A missing overlay therefore leaves an armed gate with a usable rollback target, provided the kernel mounts the immutable root and starts the gate. This does not establish real bootloader/environment write durability; verify the exact image and live revert rehearsal before approval. Generic factory artifacts are offline-only.

@@ -112,12 +112,13 @@ Design:
    erase-block-aligned squashfs end (kernel `mtdsplit`/`mount_root` behavior, same
    mechanism OpenWrt sysupgrade uses). Full-range SHA-256 readback of all three;
    verify env/config/apl/art/active side unchanged against the dump.
-4. **Failure behavior:** if the kernel rejects the preseeded jffs2, `mount_root`
+4. **Immutable rollback target (P0):** build the device-specific migration SquashFS with `FACTORY_TRIAL_REVERT_ENV_FILE` set to the exact captured legacy boot environment. The gate reads `/rom/etc/gh/trial-revert-env`, never an overlay copy. The preseed builder requires byte-for-byte agreement with that image. Generic offline images lack this input and must not be used for cutover.
+5. **Failure behavior:** if the kernel rejects the preseeded jffs2, `mount_root`
    formats a fresh overlay → no Wi-Fi → no network → the trial gate reverts to
    1.2.0 (§5). A bad preseed is therefore recoverable without physical access.
    Host-side validation (`jffs2dump`, structure/ownership checks) plus a read-only
    mount feasibility probe (§6) reduce this probability further.
-5. **Privacy:** the preseed image and its inputs are device-bound secrets: encrypted
+6. **Privacy:** the preseed image and its inputs are device-bound secrets: encrypted
    off-device storage, never committed, never published, never in logs. The reusable
    factory image stays clean; owner keys enter only via the existing build input.
 
@@ -139,7 +140,7 @@ concern): a small root procd-supervised script started early in rc.d order.
   leaves the gate armed (fail-safe direction is always "return to 1.2.0").
 - The gate never trusts overlay bytes as code (R03 reconciliation rule); it reads
   only its own marker and the captured env strings stored in the immutable image or
-  a root-only location validated at write time.
+  a root-only location validated at write time. For this migration the captured environment MUST be in immutable SquashFS; a writable root-only file alone is insufficient.
 - **Live revert rehearsal:** after the write window, flip boot with the gate armed
   and do nothing. The device must return to 1.2.0 by itself within the window,
   observable over SSH. This is a non-destructive, real-hardware proof of the

@@ -352,6 +352,11 @@ settings_common() {
     COLLECTOR_GID=$(id -g)
     MQTT_TLS_UID=$(id -u)
     MQTT_TLS_DIR=$W/mqtt-tls
+    # The unprivileged shell contract harness uses a scratch tree, not the
+    # device-only root bridge. The actual descriptor bridge has native tests.
+    copy_candidate_material() {
+        head -c "$((STATE_MAX_BYTES + 1))" <"$1"
+    }
     copy_mqtt_pem() {
         case "$1" in
             ca) [ -f "$STATE_DIR/upload-ca.pem" ] && cat "$STATE_DIR/upload-ca.pem" ;;

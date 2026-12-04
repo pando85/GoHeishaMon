@@ -67,11 +67,15 @@ write_valid_staging() {
 	printf 'ssh-ed25519 AAAA... test@test\n' > "$_dir/etc/dropbear/authorized_keys"
 }
 
-# Create a synthetic rootfs image of a given size.
-make_rootfs() {
+# Real minimal SquashFS with the capture, padded to the target size.
+make_rootfs() (
 	_path=$1; _size=$2
-	dd if=/dev/zero of="$_path" bs=1 count="$_size" 2>/dev/null
-}
+	_fixture=$(mktemp -d "$SCRATCH/rom.XXXXXX")
+	write_valid_revert_env "$_fixture"
+	mksquashfs "$_fixture" "$_path" -noappend -processors 1 -no-progress >/dev/null
+	truncate -s "$_size" "$_path"
+	rm -rf "$_fixture"
+)
 
 # --- check tools exist ------------------------------------------------------
 [ -x "$MKFS_JFFS2" ] || die "mkfs.jffs2 not found at $MKFS_JFFS2"
@@ -542,6 +546,38 @@ if sh "$EXTRACT" "$_t/bad4.txt" "$_t/bad4-env" > "$_t/bad4.log" 2>&1; then
 	record "extract: CR contamination refused" "fail" "accepted"
 else
 	record "extract: CR contamination refused" "ok"
+fi
+
+_t=$SCRATCH/t17
+mkdir -p "$_t/staging"
+write_valid_staging "$_t/staging"
+make_rootfs "$_t/rootfs.bin" 5414912
+sed -i 's/0x9fD10000/0x9fE80000/' "$_t/staging/etc/gh/trial-revert-env"
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out.jffs2" >"$_t/build.log" 2>&1; then
+	record "different immutable capture refused" fail
+else
+	if grep -q 'missing matching immutable trial revert env' "$_t/build.log"; then
+		record "different immutable capture refused" ok
+	else
+		record "different immutable capture refused" fail "unexpected failure"
+	fi
+fi
+
+# A symlink to the correct bytes must still be refused: the gate will
+# not read it, even though unsquashfs -cat follows it.
+_t=$SCRATCH/t18
+mkdir -p "$_t/staging"
+write_valid_staging "$_t/staging"
+write_valid_revert_env "$_t/rom"
+mv "$_t/rom/etc/gh/trial-revert-env" "$_t/rom/etc/gh/actual"
+ln -s actual "$_t/rom/etc/gh/trial-revert-env"
+mksquashfs "$_t/rom" "$_t/rootfs.bin" -noappend -processors 1 -no-progress >/dev/null
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out.jffs2" >"$_t/build.log" 2>&1; then
+	record "symlinked immutable capture refused" fail
+elif grep -q 'immutable trial revert env as a regular file' "$_t/build.log" && [ ! -e "$_t/out.jffs2" ]; then
+	record "symlinked immutable capture refused" ok
+else
+	record "symlinked immutable capture refused" fail "unexpected failure"
 fi
 
 # --- summary ----------------------------------------------------------------

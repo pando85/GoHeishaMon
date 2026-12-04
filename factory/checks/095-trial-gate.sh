@@ -44,7 +44,7 @@ fi
 [ -x "$BB" ] || { echo "image busybox is missing"; exit 1; }
 
 rm -rf "$WB"
-mkdir -p "$WB/bin" "$WB/trace" "$WB/root/etc/gh"
+mkdir -p "$WB/bin" "$WB/trace" "$WB/root/etc/gh" "$WB/rom/etc/gh"
 
 # --- stubs -------------------------------------------------------------------
 TRACE=$WB/trace/main
@@ -118,6 +118,7 @@ run_gate() {
 	GHM_FAKE_UID="${GHM_FAKE_UID:-0}" \
 	GHM_FW_SETENV_RESULT="${GHM_FW_SETENV_RESULT:-ok}" \
 	GH_TRIAL_STATE_DIR="$WB/root/etc/gh" \
+	GH_TRIAL_ROM_DIR="$WB/rom/etc/gh" \
 	GH_TRIAL_POLL_INTERVAL="${GH_TRIAL_POLL_INTERVAL:-60}" \
 	GH_TRIAL_RETRY_LIMIT="${GH_TRIAL_RETRY_LIMIT:-2}" \
 	GHM_COMMIT_AFTER="${GHM_COMMIT_AFTER:-}" \
@@ -141,7 +142,7 @@ VALID_BOOTARGS="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro
 
 write_revert_env() {
 	printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" "$VALID_BOOTARGS" \
-		>"$WB/root/etc/gh/trial-revert-env"
+		>"$WB/rom/etc/gh/trial-revert-env"
 }
 
 armed() {
@@ -248,6 +249,23 @@ _r=$(grep -n '^reboot$' "$TRACE" | head -1 | cut -d: -f1)
 [ "$_c" -lt "$_a" ] && [ "$_a" -lt "$_r" ] || {
 	echo "gate wrote bootcmd/bootargs/reboot out of order"; exit 1; }
 
+# A completely missing overlay must not remove the rollback target.
+armed
+rm -rf "$WB/root/etc/gh"
+GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
+grep -q "^fw_setenv:bootcmd:$VALID_BOOTCMD$" "$TRACE" || {
+	echo "missing overlay prevented rollback"; exit 1; }
+grep -q '^reboot$' "$TRACE" || { echo "missing overlay prevented reboot"; exit 1; }
+mkdir -p "$WB/root/etc/gh"
+
+# An overlay file cannot override the immutable recovery target.
+armed
+printf 'bootcmd=bootm 0x9fE80000\nbootargs=%s\n' "$VALID_BOOTARGS" >"$WB/root/etc/gh/trial-revert-env"
+GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
+grep -q "^fw_setenv:bootcmd:$VALID_BOOTCMD$" "$TRACE" || {
+	echo "overlay overrode immutable recovery target"; exit 1; }
+rm -f "$WB/root/etc/gh/trial-revert-env"
+
 # --- 5b: commit lands mid-window, gate stops without writing ----------------
 # Three polls of 20s against the 60s window; the stub commits after the second.
 armed
@@ -270,7 +288,7 @@ grep -q '^reboot$' "$TRACE" && { echo "gate rebooted on a readback mismatch"; ex
 
 # bootcmd is not one of the two kernel entry points.
 armed
-printf 'bootcmd=bootm 0xdeadbeef\nbootargs=%s\n' "$VALID_BOOTARGS" >"$WB/root/etc/gh/trial-revert-env"
+printf 'bootcmd=bootm 0xdeadbeef\nbootargs=%s\n' "$VALID_BOOTARGS" >"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote a bootcmd that is not a valid kernel entry point"
 grep -q "refuse: bootcmd 'bootm 0xdeadbeef' is not a valid kernel entry point" "$TRACE" || {
@@ -281,7 +299,7 @@ grep -q "refuse: bootcmd 'bootm 0xdeadbeef' is not a valid kernel entry point" "
 armed
 printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" \
 	"$(printf '%s' "$VALID_BOOTARGS" | sed 's/board=CUS531/board=OTHERBOARD/')" \
-	>"$WB/root/etc/gh/trial-revert-env"
+	>"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote bootargs without the required prefix"
 
@@ -289,7 +307,7 @@ never_wrote "gate wrote bootargs without the required prefix"
 armed
 printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" \
 	"$(printf '%s' "$VALID_BOOTARGS" | sed 's/rootfstype=squashfs,jffs2/rootfstype=squashfs/')" \
-	>"$WB/root/etc/gh/trial-revert-env"
+	>"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote bootargs without rootfstype=squashfs,jffs2"
 
@@ -297,26 +315,26 @@ never_wrote "gate wrote bootargs without rootfstype=squashfs,jffs2"
 armed
 printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" \
 	"$(printf '%s' "$VALID_BOOTARGS" | sed 's/1472k(kernel2),//')" \
-	>"$WB/root/etc/gh/trial-revert-env"
+	>"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote bootargs with a partition table that lost a kernel"
 
 # A line that is neither bootcmd nor bootargs.
 armed
 write_revert_env
-printf 'bootdelay=0\n' >>"$WB/root/etc/gh/trial-revert-env"
+printf 'bootdelay=0\n' >>"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote an env file that contained an unexpected line"
 
 # Only one of the two variables.
 armed
-printf 'bootcmd=%s\n' "$VALID_BOOTCMD" >"$WB/root/etc/gh/trial-revert-env"
+printf 'bootcmd=%s\n' "$VALID_BOOTCMD" >"$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote an env file that was missing bootargs"
 
 # No env file at all.
 armed
-rm -f "$WB/root/etc/gh/trial-revert-env"
+rm -f "$WB/rom/etc/gh/trial-revert-env"
 GHM_FAKE_UID=0 run_gate >/dev/null 2>&1 || true
 never_wrote "gate wrote fw_setenv with no revert env captured"
 

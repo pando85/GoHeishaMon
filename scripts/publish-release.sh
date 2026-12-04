@@ -84,17 +84,10 @@ if [ -n "$latest_signature" ] && [ "$latest_signature" != "$signature" ]; then
     cp "$artifacts/$signature" "$artifacts/$latest_signature"
 fi
 
-# Build flags for gh release create/edit.
-create_flags=""
-[ "$prerelease" = "true" ] && create_flags="--prerelease"
-if [ -n "$title" ]; then
-    create_flags="$create_flags --title $title"
-fi
-if [ -n "$notes_file" ] && [ -f "$notes_file" ]; then
-    create_flags="$create_flags --notes-file $notes_file"
-elif [ -n "$notes" ]; then
-    create_flags="$create_flags --notes $notes"
-fi
+# Build the metadata arguments without splitting titles, notes, or paths.
+set --
+[ -z "$title" ] || set -- "$@" --title "$title"
+[ "$prerelease" != true ] || set -- "$@" --prerelease
 
 # Check if the release already exists.
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
@@ -125,23 +118,23 @@ Allocate a new version/counter. Never use --clobber to replace signed assets."
     # All identical — idempotent skip. Metadata edit is allowed.
     echo "idempotent-skip: all assets byte-identical to existing release $tag"
     # Edit metadata (title/prerelease) if requested.
-    edit_flags=""
-    [ -n "$title" ] && edit_flags="--title $title"
-    [ "$prerelease" = "true" ] && edit_flags="$edit_flags --prerelease"
-    [ "$prerelease" = "false" ] && edit_flags="$edit_flags --latest"
-    if [ -n "$edit_flags" ]; then
-        # shellcheck disable=SC2086
-        gh release edit "$tag" --repo "$repo" $edit_flags || true
+    [ "$prerelease" != false ] || set -- "$@" --latest
+    if [ "$#" -gt 0 ]; then
+        gh release edit "$tag" --repo "$repo" "$@"
     fi
     exit 0
 fi
 
-# Release does not exist — create it.
+# Release does not exist — create it against the already-pushed tag.
+if [ -n "$notes_file" ]; then
+    [ -f "$notes_file" ] || die "notes file missing: $notes_file"
+    set -- "$@" --notes-file "$notes_file"
+elif [ -n "$notes" ]; then
+    set -- "$@" --notes "$notes"
+fi
 cd "$artifacts"
+# Asset names in the build-generated map are space-free.
 # shellcheck disable=SC2086
-gh release create "$tag" \
-    $files $extra \
-    --repo "$repo" \
-    $create_flags
+gh release create "$tag" $files $extra --repo "$repo" --verify-tag "$@"
 
 echo "Published $tag (prerelease=${prerelease:-false})"

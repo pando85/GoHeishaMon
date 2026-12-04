@@ -51,6 +51,7 @@ test {
     _ = update_verify;
     _ = update_trial;
     _ = @import("update_progress.zig");
+    _ = @import("mqtt_material.zig");
     _ = @import("update_supervisor.zig");
     _ = https;
     _ = settings;

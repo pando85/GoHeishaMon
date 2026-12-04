@@ -4,7 +4,7 @@
 # This tool creates a device-specific jffs2 overlay image for writing to the
 # inactive side's rootfs tail. The overlay carries the settings needed for
 # first boot: Wi-Fi/network uci, collector TOML, MQTT TLS material, SSH keys,
-# and the trial-gate state files.
+# and the writable trial-gate state files. The recovery target itself is pinned in SquashFS.
 #
 # Usage:
 #   scripts/build-preseed-overlay.sh --staging DIR --rootfs IMAGE --out FILE \
@@ -210,6 +210,30 @@ fi
 if ! validate_revert_env "$_env_file"; then
 	die "revert env validation failed"
 fi
+
+# Verify the actual immutable image, not just an overlay copy. unsquashfs
+# -cat follows symlinks, but the gate refuses a symlink at the capture path.
+command -v unsquashfs >/dev/null || die "unsquashfs required to verify immutable recovery target"
+_immutable_path=etc/gh/trial-revert-env
+_immutable_listing=$(unsquashfs -lln "$ROOTFS" "$_immutable_path" 2>/dev/null) ||
+	die "cannot inspect immutable trial revert env in rootfs"
+if ! printf '%s\n' "$_immutable_listing" | awk '
+	$1 ~ /^d/ && $NF == "squashfs-root/etc" { etc = 1 }
+	$1 ~ /^d/ && $NF == "squashfs-root/etc/gh" { gh = 1 }
+	$1 ~ /^-/ && $NF == "squashfs-root/etc/gh/trial-revert-env" { file = 1 }
+	END { exit !(etc && gh && file) }'; then
+	die "rootfs missing matching immutable trial revert env as a regular file; rebuild with FACTORY_TRIAL_REVERT_ENV_FILE"
+fi
+_immutable_tmp=$(mktemp "${TMPDIR:-/tmp}/ghm-preseed-env.XXXXXXXX") || die "cannot create verification scratch"
+if ! unsquashfs -cat "$ROOTFS" "$_immutable_path" >"$_immutable_tmp" 2>/dev/null; then
+	rm -f "$_immutable_tmp"
+	die "cannot read immutable trial revert env from rootfs"
+fi
+if ! cmp -s "$_immutable_tmp" "$_env_file"; then
+	rm -f "$_immutable_tmp"
+	die "rootfs missing matching immutable trial revert env; rebuild with FACTORY_TRIAL_REVERT_ENV_FILE"
+fi
+rm -f "$_immutable_tmp"
 
 # --- write trial-window if specified ----------------------------------------
 if [ "$WINDOW" != "1800" ] || [ ! -f "$STAGING/etc/gh/trial-window" ]; then

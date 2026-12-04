@@ -11,7 +11,6 @@
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 PUBLISH="$SCRIPT_DIR/publish-release.sh"
 
 pass=0
@@ -77,6 +76,8 @@ case "\$1" in
                 exit 0
                 ;;
             create)
+                shift 2
+                printf '%s\n' "\$@" > "$GH_LOG.argv"
                 echo "CREATED" >> "$GH_LOG.create"
                 exit 0
                 ;;
@@ -100,7 +101,9 @@ printf '\n--- missing release creates new\n'
 # ---------------------------------------------------------------------------
 rm -rf "$EXISTING_DIR"
 rm -f "$GH_LOG" "$GH_LOG.create"
-out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --prerelease --title "Test") || { bad "create failed: $out"; out=""; }
+notes_file="$WORK/release notes.md"
+printf 'Release notes\n' > "$notes_file"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --prerelease --title 'GoHeishaMon 9.9.9 (stable)' --notes-file "$notes_file") || { bad "create failed: $out"; out=""; }
 if echo "$out" | grep -q "Published"; then
     ok "missing release: created"
 else
@@ -111,6 +114,13 @@ if [ -f "$GH_LOG.create" ]; then
 else
     bad "missing release: gh release create was NOT called"
 fi
+for arg in --verify-tag --prerelease 'GoHeishaMon 9.9.9 (stable)' "$notes_file"; do
+    if grep -Fxq -- "$arg" "$GH_LOG.argv"; then
+        ok "create passes one argument: $arg"
+    else
+        bad "create loses or splits argument: $arg"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 printf '\n--- identical republish is idempotent\n'
