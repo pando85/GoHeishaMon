@@ -174,11 +174,11 @@ pub fn build(b: *std.Build) void {
     manager.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     b.installArtifact(manager);
 
-    // Explicit qualification target; not shipped until independent recovery is proven.
+    // Separate root executable for the factory image.
     const updater = buildExe(b, "goheishamon-updater", "src/updater_main.zig", target, optimize, mb, options, "trust/pin.zig");
     updater.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     const updater_install = b.addInstallArtifact(updater, .{});
-    b.step("updater", "Build the independent root OTA engine (qualification only)").dependOn(&updater_install.step);
+    b.step("updater", "Build the independent root OTA engine").dependOn(&updater_install.step);
 
     // Real TLS client used by the integration tests (no curl/openssl dependency).
     const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options, "trust/pin.zig");
@@ -189,6 +189,12 @@ pub fn build(b: *std.Build) void {
     txn_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     const txn_install = b.addInstallArtifact(txn_probe, .{});
     b.step("transaction-fixture", "Build the offline update transaction fixture (not installed by default)").dependOn(&txn_install.step);
+
+    // Test-only pin is deliberately distinct from the shipped release pin.
+    const component_fixture = buildExe(b, "update-component-fixture", "src/update_transaction_fixture.zig", target, optimize, mb, options, "tests/fixtures/ota-test-pin.zig");
+    component_fixture.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
+    const component_install = b.addInstallArtifact(component_fixture, .{});
+    b.step("component-fixture", "Build offline component isolation fixture").dependOn(&component_install.step);
 
     const update_probe = buildExe(b, "update-probe", "src/update_probe.zig", target, optimize, mb, options, "trust/pin.zig");
     update_probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
