@@ -1,3 +1,8 @@
+# INACTIVE FALLBACK ONLY (owner decision 2026-12-04): the firewall service
+# ships disabled; the board boots with empty ACCEPT chains like legacy 1.2.0.
+# This hardened policy applies only if an operator manually enables the
+# service. On this kernel the active ruleset broke outbound-initiated MQTT
+# (conntrack state matching never engaged; SYN-ACKs were rejected).
 # CZ-TAW1B is an appliance, not a router. The only management ingress is
 # the wired LAN and the configured Wi-Fi station. Keep both on trusted
 # networks; a routed admin VPN must arrive through one of those networks.

@@ -4,7 +4,14 @@
 set -eu
 ROOT=$QSCRATCH/rootfs
 fail() { echo "$*"; exit 1; }
-[ "$(readlink "$ROOT/etc/rc.d/S19firewall")" = ../init.d/firewall ] || fail 'firewall is not enabled before manager startup'
+# Owner decision 2026-12-04: ship no active firewall, matching the proven legacy
+# runtime (empty ACCEPT chains). The hardened policy remains shipped as an
+# inactive fallback; the service must stay disabled so outbound-initiated
+# connections (MQTT) are never state-filtered on this kernel.
+for entry in "$ROOT"/etc/rc.d/*firewall*; do
+    [ ! -e "$entry" ] && [ ! -L "$entry" ] || fail "firewall service is enabled: $entry"
+done
+grep -q '/etc/init.d/firewall enabled || exit 0' "$ROOT/etc/hotplug.d/iface/20-firewall" || fail 'hotplug firewall reload is not gated on service enablement'
 for path in etc/rc.d/S95miniupnpd etc/init.d/miniupnpd etc/hotplug.d/iface/50-miniupnpd etc/uci-defaults/99-miniupnpd usr/sbin/miniupnpd; do
     [ ! -e "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "automatic port forwarding remains: $path"
 done
@@ -79,4 +86,4 @@ printf '%s\n' "$policy" | awk '
         exit bad
     }
 ' || fail 'factory management ingress policy failed'
-echo 'S19 firewall policy: only lan/wlan management, DHCP and IPv6 control exceptions; no forwarding or UPnP entry points'
+echo 'Firewall service disabled (legacy-equivalent empty ACCEPT chains); inactive fallback policy parses: only lan/wlan management, DHCP and IPv6 control exceptions; no forwarding or UPnP entry points'
