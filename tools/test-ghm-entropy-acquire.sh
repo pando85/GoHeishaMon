@@ -15,15 +15,18 @@ set -e
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 SRC="$SCRIPT_DIR/ghm_entropy_acquire.c"
 SHIM_SRC="$SCRIPT_DIR/read_shim.c"
-BIN="/tmp/opencode/ghm-entropy-acquire-test"
-SHIM="/tmp/opencode/ghm-entropy-read-shim.so"
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp/opencode}/ghm-entropy-test.XXXXXX")
+BIN="$work/ghm-entropy-acquire-test"
+SHIM="$work/ghm-entropy-read-shim.so"
+TRACE="$work/read-trace"
 
 pass=0
 fail=0
 total=0
 
 cleanup() {
-	rm -f "$BIN" "$SHIM"
+	rm -rf "$work"
 }
 trap cleanup EXIT
 
@@ -131,9 +134,6 @@ fi
 # --- Phase 2: syscall injection tests ---------------------------------------
 printf '\n%s\n' '--- Phase 2: syscall injection (LD_PRELOAD shim) ---'
 printf '\n'
-
-TRACE=/tmp/opencode/ghm-shim-trace.$$
-rm -f "$TRACE"
 
 # Helper: run with a scenario, capture output and exit code
 run_scenario() {
