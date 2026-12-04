@@ -259,6 +259,16 @@ register_instances() {
 	procd_close_instance
 }
 
+# At boot only: never run a foreign or pending manager, including its root
+# helper. Runtime restarts belong to the independent transaction.
+boot() {
+	/rom/usr/bin/goheishamon-updater recover-manager-at-boot || {
+		log "manager boot withheld: update recovery failed"
+		return 1
+	}
+	start "$@"
+}
+
 start_service() {
 	[ -x "$BIN" ] || { log "refuse: $BIN missing"; return 1; }
 	[ -x "$WRAPPER" ] || { log "refuse: $WRAPPER missing"; return 1; }
