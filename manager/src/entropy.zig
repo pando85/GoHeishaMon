@@ -66,7 +66,7 @@ var drbg_ctx: c.mbedtls_ctr_drbg_context = undefined;
 /// Board refill timing is variable; this is a bounded acquisition, not a
 /// promise that the pool will supply the seed within any particular interval.
 const pre_seed_capacity: usize = 64;
-var pre_seed_target: usize = pre_seed_capacity;
+const pre_seed_target: usize = pre_seed_capacity;
 var pre_seed_buf: [pre_seed_capacity]u8 = undefined;
 var pre_seed_len: usize = 0;
 var pre_seed_pos: usize = 0;
