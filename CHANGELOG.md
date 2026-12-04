@@ -1,5 +1,70 @@
 # Changelog
 
+## 2.0.0-rc5
+
+- Record v2 production review and actionable remediation gates
+- Combined RC4 remediation and smooth-cutover plan
+- R01: fix CI-failing progress test without weakening filesystem policy
+- Add on-device board-probe tiers 0-1 for pre-cutover qualification
+- R05: update Mbed TLS to 3.6.8 and coreMQTT to 2.3.1, centralize pins
+- R10: make entropy readiness fail closed on the legacy kernel
+- R06: unique monotonic release counters via ledger allocation
+- R13: exact-commit qualification gates before signing
+- R14: immutable signed release artifacts
+- Release-integrity review fixes: fail-closed qualification, robust tag retry
+- Run the gate on release-critical PR paths
+- -Dmbedtls-dir is the source dir, not the work dir
+- Fix three CI-only failures found by the gate's first run
+- Fix release-tooling suite and factory qualify on CI
+- R10 follow-up: the CLI default still seeded from /dev/urandom
+- Progress suite: mount a private tmpfs scratch inside the namespace
+- Exclude __pycache__ from the input tree digest
+- Run_update.sh: cert-window check works on ubuntu-24.04's cryptography 41.x
+- R15: ship ReleaseSafe stripped; measured flash budget and profile rule
+- R15: CI daemon builds use the ReleaseSafe shipping profile
+- R05 follow-up: remove stale 3.6.2 pins from bundle tool and build graph
+- R05 follow-up: SBOM carries the real pinned dependency versions
+- Zig.yml: remove mosquitto AppArmor profile without apparmor-utils
+- R15: every shipping daemon build uses ReleaseSafe; evidence counts updated
+- Pin integration to 24.04; find the mosquitto profile by content
+- R04: remove the web-to-root SSH authority chain from the manager
+- R04: separate root SSH from manager authority on the root side
+- Trial gate: revert to 1.2.0 when a v2 boot is not committed
+- Factory reset carries the trial-gate files across its wipe
+- Preseed overlay builder for a device-bound first boot
+- Check 095: run the trial gate, and mutate it to prove the check bites
+- How the trial gate works and how to prove it works
+- Trial gate: bounded exact-marker read; retry write+verify on readback mismatch
+- Preseed/gate review fixes: one validator, strict staging, honored overrides
+- Mqtt-tls dirs match the factory layout (root:422 0750)
+- Phase A: extract the trial revert env from the live fw_printenv capture
+- Wire the Phase A extractor into the trial-gate operator path
+- R03/R12: one root-owned transaction, sole health criterion
+- R03: migrate integration test suites to trial semantics
+- R03: fix integration test fixtures for trial dispatch
+- R03: wire configurable status/counter paths for host testing
+- Correct what reconcileTrial does with a candidate nobody installed
+- The host OTA suite drives one root-owned transaction (R03, R12)
+- Drop the probe pid bound the CPU gate needed (R12)
+- Probation judges a packed collector (R12)
+- R03: preserve recovery state until fallback restart succeeds
+- R03: use one clock when waiting for counter evidence
+- Release notes: list the open device gates and the R07 delivery limitation
+- R16: restrict factory management ingress to wired LAN and Wi-Fi station
+- R16: prove a slow unauthenticated client cannot delay rollback indefinitely
+- R02/R08/R09/R11: privilege-correct enrollment, live baseline, journaled recovery
+- R02/R09: packaged privilege-separated USB enrollment and baseline capture
+- Assert privilege-separated USB enrollment, never weaken the gate
+- R02/R08/R09/R11 coverage — privilege, baseline, journal, capacity
+- R02/R08/R09/R11 evidence in settings-rollback and m3-config-recovery
+- W4: wire live provisioning and physical repair to packaged settings helper
+- R11: fail-closed durable enrollment transaction and physical authorization
+- W4: prepare anchor rotation tooling — dynamic key ID, generation counter, CI manifest cross-check
+- Changelog, release notes and counter ledger for v2.0.0-rc4
+- Keep counter qualification independent of live allocations
+- Avoid a TLS close race in the MIPS header limit test
+- Fix immutable firmware recovery and privileged settings snapshots (#59)
+
 ## 2.0.0-rc4
 
 - Record v2 production review and actionable remediation gates
