@@ -563,6 +563,23 @@ else
 	fi
 fi
 
+# A symlink to the correct bytes must still be refused: the gate will
+# not read it, even though unsquashfs -cat follows it.
+_t=$SCRATCH/t18
+mkdir -p "$_t/staging"
+write_valid_staging "$_t/staging"
+write_valid_revert_env "$_t/rom"
+mv "$_t/rom/etc/gh/trial-revert-env" "$_t/rom/etc/gh/actual"
+ln -s actual "$_t/rom/etc/gh/trial-revert-env"
+mksquashfs "$_t/rom" "$_t/rootfs.bin" -noappend -processors 1 -no-progress >/dev/null
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out.jffs2" >"$_t/build.log" 2>&1; then
+	record "symlinked immutable capture refused" fail
+elif grep -q 'immutable trial revert env as a regular file' "$_t/build.log" && [ ! -e "$_t/out.jffs2" ]; then
+	record "symlinked immutable capture refused" ok
+else
+	record "symlinked immutable capture refused" fail "unexpected failure"
+fi
+
 # --- summary ----------------------------------------------------------------
 printf '\npreseed overlay tests: %d/%d passed, %d failed\n' "$pass" "$total" "$fail"
 [ "$fail" -eq 0 ] || exit 1

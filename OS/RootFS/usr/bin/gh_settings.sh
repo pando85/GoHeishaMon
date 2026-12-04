@@ -48,7 +48,8 @@ STATE_DIR="/etc/gh/manager"
 # either corruption or something that was not written by the manager. The bound has to be
 # applied before the read, because the alternative is reading an endless file on tmpfs
 # inside a root process.
-STATE_MAX_BYTES=65536
+# Must match app.max_settings_file_bytes in the settings-material bridge.
+STATE_MAX_BYTES=8192
 # The file the collector actually reads: src/taw2mqtt.go sets configfile to
 # /etc/config/goheishamon.toml on every non-Windows build. Writing anywhere else would
 # produce a configuration that is applied, restarted and reported as applied while the

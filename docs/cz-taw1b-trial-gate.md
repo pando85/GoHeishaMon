@@ -34,8 +34,10 @@ ssh root@<device> gh_trial_commit.sh
 This atomically writes "committed" to `/etc/gh/trial-state` (temp file + mv +
 sync). On the next boot, the gate reads "committed" and exits 0 immediately.
 
-The commit persists across reboots and power loss. A factory reset preserves
-the trial state (it is an owner reset, not a firmware revert).
+The commit marker is designed to persist across reboots and is preserved by an
+owner factory reset. If the writable overlay is lost, the marker is lost with it:
+the gate re-arms, and the immutable recovery target remains available if `/rom`
+is mounted. This is the intended fail-safe direction, not hardware evidence.
 
 ## Revert rehearsal procedure
 

@@ -88,6 +88,13 @@ test "settings snapshot refuses symlink wrong owner and oversized record" {
     const n = readSettingsSnapshot(dir, "candidate-network", sys.uidSelf(), &buf) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ghm-net v=1\nprotocol=dhcp\n", buf[0..n]);
     try std.testing.expect(readSettingsSnapshot(dir, "candidate-network", sys.uidSelf() +% 1, &buf) == null);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(path, 0o644));
+    try std.testing.expect(readSettingsSnapshot(dir, "candidate-network", sys.uidSelf(), &buf) == null);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(path, 0o600));
+    sys.remove(target);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.link(path, target));
+    try std.testing.expect(readSettingsSnapshot(dir, "candidate-network", sys.uidSelf(), &buf) == null);
+    sys.remove(target);
     const huge = [_]u8{'x'} ** (app.max_settings_file_bytes + 1);
     try sys.writePrivateFile(path, &huge);
     try std.testing.expect(readSettingsSnapshot(dir, "candidate-network", sys.uidSelf(), &buf) == null);
