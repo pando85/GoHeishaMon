@@ -71,7 +71,7 @@ Kernel identity and SHA-256 readback reduce write and boot risk; they do not pro
 | `factory/overlay/usr/bin/gh_trial_commit.sh` | Atomic commit script. |
 | `factory/overlay/etc/init.d/ghm-trial-gate` | procd init script (START=1). |
 | `OS/RootFS/usr/bin/gh_factory_reset.sh` | Carries the three trial files across an owner reset. |
-| `scripts/build-preseed-overlay.sh` | Host tool to build the jffs2 preseed overlay. |
+| `scripts/build-preseed-overlay.sh` | Host tool to build the uncompressed big-endian JFFS2 preseed overlay (requires Python 3 for the node check). The target kernel has JFFS2 LZMA/RTIME support but no JFFS2 zlib; the host `mkfs.jffs2` default is incompatible. |
 | `scripts/extract-trial-revert-env.sh` | Derive `trial-revert-env` from the Phase A `fw_printenv` capture. |
 | `scripts/preseed-device-table.example` | Device table for mkfs.jffs2 ownership/mode. |
 | `scripts/test-preseed-overlay.sh` | Synthetic tests for the preseed builder. |

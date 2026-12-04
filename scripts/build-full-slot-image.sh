@@ -15,6 +15,8 @@ die() { printf 'build-full-slot-image: %s\n' "$1" >&2; exit 1; }
 sq=$1; pre=$2; out=$3
 [ -f "$sq" ] || die "squashfs not found: $sq"
 [ -f "$pre" ] || die "preseed not found: $pre"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+python3 "$SCRIPT_DIR/check-preseed-jffs2.py" "$pre" || die "incompatible preseed"
 
 sq_size=$(wc -c < "$sq")
 pre_size=$(wc -c < "$pre")

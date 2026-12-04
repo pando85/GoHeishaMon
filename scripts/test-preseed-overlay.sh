@@ -87,6 +87,9 @@ printf 'preseed overlay builder tests\n\n'
 _t=$SCRATCH/t1
 mkdir -p "$_t/staging" "$_t/out"
 write_valid_staging "$_t/staging"
+# The old default mkfs mode must compress this fixture, so the regression
+# check cannot pass by accident with files too short to compress.
+awk 'BEGIN { for (i=0; i<128; i++) print "# wireless preseed fixture" }' > "$_t/staging/etc/config/wireless"
 make_rootfs "$_t/rootfs.bin" 5001216  # ReleaseSmall size
 
 if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
@@ -98,6 +101,21 @@ if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/ou
 	fi
 else
 	record "happy path: builds successfully" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# Reproduce the old mkfs default and ensure both checks reject the output.
+"$MKFS_JFFS2" -b -m priority -e 65536 -s 256 -q -r "$_t/staging" -o "$_t/compressed.jffs2" || die "could not build compressed fixture"
+if python3 "$SCRIPT_DIR/check-preseed-jffs2.py" "$_t/compressed.jffs2" > "$_t/compressed.log" 2>&1 ||
+   ! grep -q 'compressed inode (type 0x06)' "$_t/compressed.log"; then
+	record "default zlib output rejected" "fail" "expected rejection of type 0x06"
+else
+	record "default zlib output rejected" "ok"
+fi
+if sh "$SCRIPT_DIR/build-full-slot-image.sh" "$_t/rootfs.bin" "$_t/compressed.jffs2" "$_t/full.bin" > "$_t/full.log" 2>&1 ||
+   [ -e "$_t/full.bin" ] || ! grep -q 'incompatible preseed' "$_t/full.log"; then
+	record "full-slot builder refuses compressed preseed" "fail"
+else
+	record "full-slot builder refuses compressed preseed" "ok"
 fi
 
 # --- Test 2: jffs2dump shows correct structure ------------------------------
