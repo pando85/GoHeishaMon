@@ -261,11 +261,14 @@ build_entropy_helper() {
 	RUN "zig cc: entropy acquisition helper ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, static)"
 	mkdir -p "$SCRATCH/zg-cache-ent" "$SCRATCH/zg-local-ent"
 	cd "$SRC/tools"
+	# Zig 0.16 `zig cc` forwards --cache-dir/--global-cache-dir to Clang (unknown
+	# option); the cache locations must be passed as environment variables instead.
+	ZIG_GLOBAL_CACHE_DIR="$SCRATCH/zg-cache-ent" \
+	ZIG_LOCAL_CACHE_DIR="$SCRATCH/zg-local-ent" \
 	zig cc \
 		-target "$FACTORY_MIPS_TARGET" -mcpu="$FACTORY_MIPS_CPU" \
 		-O2 -static \
 		-o "$ART/ghm_entropy_acquire" \
-		--global-cache-dir "$SCRATCH/zg-cache-ent" \
 		ghm_entropy_acquire.c
 	[ -f "$ART/ghm_entropy_acquire" ] || die "entropy helper artifact not produced"
 }
