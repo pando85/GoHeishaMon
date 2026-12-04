@@ -77,7 +77,10 @@ on:
         default: false
 
 env:
-  MBEDTLS_WORK: ${{ github.workspace }}/mbedtls-work
+  # Outside the repo workspace: factory/build.sh's preflight refuses a dirty
+  # working tree, and an untracked mbedtls-work/ inside the checkout would
+  # fail the experimental factory-asset build in the release job.
+  MBEDTLS_WORK: /tmp/ghm-mbedtls-work
 
 # Default: read-only. The signing/publishing job overrides to contents: write.
 permissions:
