@@ -3,7 +3,7 @@
 set -eu
 cd "$QSCRATCH/rootfs"
 
-for f in "$DAEMON_BIN" "$MANAGER_BIN" "$BUTTONS_BIN"; do
+for f in "$DAEMON_BIN" "$MANAGER_BIN" "$UPDATER_BIN" "$BUTTONS_BIN"; do
 	[ -f "$f" ] && [ -x "$f" ] || { echo "missing executable $f"; exit 1; }
 	cmp -s "$f" "$OUT/artifacts/$(basename "$f").raw" || {
 		echo "$f: shipped bytes differ from raw build"; exit 1; }
@@ -21,4 +21,4 @@ for f in "$DAEMON_BIN" "$MANAGER_BIN" "$BUTTONS_BIN"; do
 	fi
 done
 
-echo 'all three shipped binaries match the raw static big-endian MIPS32r2/O32 soft-float ELFs; no Go markers'
+echo 'all four shipped binaries match the raw static big-endian MIPS32r2/O32 soft-float ELFs; no Go markers'
