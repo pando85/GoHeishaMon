@@ -187,11 +187,11 @@ case_run "init: START=90" "does not declare START=1" "$INIT" 'START=1' 'START=90
 
 # --- the root guards ----------------------------------------------------------
 case_run "gate: root guard removed" \
-	"non-root uid" "$GATE" \
+	"non-root" "$GATE" \
 	'if [ "$(id -u)" != "0" ]; then' 'if [ "x" = "y" ]; then'
 
 case_run "commit: root guard removed" \
-	"non-root uid\|succeeded as non-root" "$COMMIT" \
+	"non-root" "$COMMIT" \
 	'if [ "$(id -u)" != "0" ]; then' 'if [ "x" = "y" ]; then'
 
 # --- env validation, one rule at a time ---------------------------------------
@@ -217,14 +217,14 @@ case_run "gate: partition-size rule removed" \
 fresh
 if mutate_pair "$GATE" 'refuse: revert env has unexpected line' &&
 	mutate_drop "$GATE" '^[[:space:]]*\[ "\$_linecount" -eq 2 \] || return 1$'; then
-	report "gate: extra assignments allowed" "wrote an env file that contained an unexpected line"
+	report "gate: extra assignments allowed" "unexpected line"
 else
 	verdict FAIL "gate: extra assignments allowed" "could not apply both mutations"
 	fails=$((fails + 1))
 fi
 
 case_run "gate: reads rollback env from writable overlay" \
-	"gate did not write the validated bootcmd\|missing overlay prevented rollback" "$GATE" \
+	"gate did not write the validated bootcmd\|missing overlay prevented rollback\|refused a valid armed state" "$GATE" \
 	'${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env' \
 	'${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-revert-env'
 
@@ -238,11 +238,11 @@ pair_run "gate: no disarm check inside the poll loop" \
 	"mid-window" "$GATE" 'disarmed at poll'
 
 case_run "gate: reboots without verifying the readback" \
-	"did not verify the environment it wrote\|rebooted on a readback mismatch" "$GATE" \
+	"did not verify the environment it wrote\|rebooted on a readback mismatch\|did not rewrite after readback mismatch\|rebooted despite readback always lying" "$GATE" \
 	'while ! verify_env; do' 'while ! :; do'
 
 drop_run "gate: reboot removed after a successful write" \
-	"did not reboot after writing" "$GATE" '^[[:space:]]*reboot$'
+	"reboot not called\|did not reboot" "$GATE" '^[[:space:]]*reboot$'
 
 case_run "gate: never enters the poll loop" \
 	"without waiting for the window\|mid-window" "$GATE" \

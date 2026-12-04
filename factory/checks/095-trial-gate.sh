@@ -341,6 +341,68 @@ fi
 never_wrote "invalid revert env was written"
 write_revert_env
 
+# --- 6b: revert-env content rules, one at a time ------------------------------
+# Each case keeps everything else valid, so removing any single rule is caught.
+# 6b-1. Invalid bootcmd, valid bootargs.
+armed
+printf 'bootcmd=bootm 0xdeadbeef\nbootargs=%s\n' "$VALID_BOOTARGS" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate accepted a bootcmd that is not a valid kernel entry point"; exit 1
+fi
+grep -q 'not a valid kernel entry point' "$TRACE" || {
+	echo "invalid bootcmd not refused by the bootcmd rule"; exit 1; }
+never_wrote "invalid bootcmd wrote fw_setenv"
+
+# 6b-2. Valid bootcmd, bootargs wrong ONLY in the prefix (rootfstype and
+# partition sizes stay valid, so removing the prefix rule alone is caught).
+armed
+_args6b=$(printf '%s' "$VALID_BOOTARGS" | sed 's/^board=CUS531/board=OTHER/')
+printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" "$_args6b" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate accepted bootargs without the required prefix"; exit 1
+fi
+grep -q 'does not start with expected prefix' "$TRACE" || {
+	echo "bad bootargs prefix not refused by the prefix rule"; exit 1; }
+never_wrote "bad bootargs prefix wrote fw_setenv"
+
+# 6b-3. Valid bootcmd and prefix, rootfstype missing.
+armed
+_args6b=$(printf '%s' "$VALID_BOOTARGS" | sed 's/ rootfstype=squashfs,jffs2//')
+printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" "$_args6b" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate accepted bootargs without rootfstype=squashfs,jffs2"; exit 1
+fi
+grep -q 'missing rootfstype' "$TRACE" || {
+	echo "missing rootfstype not refused by the rootfstype rule"; exit 1; }
+never_wrote "missing rootfstype wrote fw_setenv"
+
+# 6b-4. Valid bootcmd and prefix, a kernel partition size changed.
+armed
+_args6b=$(printf '%s' "$VALID_BOOTARGS" | sed 's/1472k(kernel1)/999k(kernel1)/')
+printf 'bootcmd=%s\nbootargs=%s\n' "$VALID_BOOTCMD" "$_args6b" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate accepted a partition table that lost a kernel"; exit 1
+fi
+grep -q 'missing expected partition size sequence' "$TRACE" || {
+	echo "wrong partition sizes not refused by the size rule"; exit 1; }
+never_wrote "wrong partition sizes wrote fw_setenv"
+
+# 6b-5. Two valid assignments plus an unexpected third line.
+armed
+printf 'bootcmd=%s\nbootargs=%s\nextra=1\n' "$VALID_BOOTCMD" "$VALID_BOOTARGS" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate accepted an env file with an unexpected line"; exit 1
+fi
+grep -q 'unexpected line' "$TRACE" || {
+	echo "unexpected line not refused by the line rule"; exit 1; }
+never_wrote "unexpected line wrote fw_setenv"
+write_revert_env
+
 # --- 7: commit refuses non-root and during flash write -----------------------
 : >"$TRACE"
 if GHM_FAKE_UID=1000 run_commit >/dev/null 2>&1; then
@@ -364,6 +426,8 @@ if ! run_commit >/dev/null 2>&1; then
 	echo "commit refused in normal state"; exit 1
 fi
 [ -f "$STATE" ] && [ "$(cat "$STATE")" = "committed" ] || { echo "commit did not write state"; exit 1; }
+_mode=$(ls -l "$STATE" | awk '{print $1}')
+[ "$_mode" = "-rw-------" ] || { echo "commit state file mode is not 600: $_mode"; exit 1; }
 
 # --- 8: factory reset carries trial files across its wipe ---------------------
 # The factory reset wipes MQTT TLS credentials but must preserve the three trial
@@ -373,12 +437,42 @@ RESET=$QSCRATCH/rootfs/usr/bin/gh_factory_reset.sh
 [ -f "$RESET" ] || { echo "missing $QSCRATCH/rootfs/usr/bin/gh_factory_reset.sh"; exit 1; }
 
 # Extract do_reset body and verify ordering of trial_files_preserve, wipe, trial_files_restore.
+# Match the CALL lines only (comments also mention the function names).
 _body=$(sed -n '/^do_reset()/,/^}/p' "$RESET")
-_pre=$(printf '%s\n' "$_body" | grep -n 'trial_files_preserve' | head -1 | cut -d: -f1)
-_wipe=$(printf '%s\n' "$_body" | grep -n 'MQTT_TLS_DIR' | head -1 | cut -d: -f1)
-_post=$(printf '%s\n' "$_body" | grep -n 'trial_files_restore' | head -1 | cut -d: -f1)
+_pre=$(printf '%s\n' "$_body" | grep -n '^[[:space:]]*trial_files_preserve ' | head -1 | cut -d: -f1)
+_wipe=$(printf '%s\n' "$_body" | grep -n 'rm -rf -- "\$MQTT_TLS_DIR"' | head -1 | cut -d: -f1)
+_post=$(printf '%s\n' "$_body" | grep -n '^[[:space:]]*trial_files_restore ' | head -1 | cut -d: -f1)
+[ -n "$_pre" ] || { echo "do_reset never calls trial_files_preserve"; exit 1; }
+[ -n "$_wipe" ] || { echo "do_reset has no TLS wipe"; exit 1; }
+[ -n "$_post" ] || { echo "do_reset never calls trial_files_restore"; exit 1; }
 [ "$_pre" -lt "$_wipe" ] || { echo "do_reset preserves the trial files after the wipe"; exit 1; }
 [ "$_wipe" -lt "$_post" ] || { echo "do_reset restores the trial files before the wipe"; exit 1; }
+
+# Functional round-trip: preserve, destroy the originals, restore — the three
+# trial files must survive with their contents. Catches a restore that is a
+# no-op even though the call ordering still looks right.
+_fn=$(sed -n '/^trial_files_preserve()/,/^}/p; /^trial_files_restore()/,/^}/p' "$RESET")
+mkdir -p "$WB/reset/etc/gh"
+printf 'armed' >"$WB/reset/etc/gh/trial-state"
+printf 'bootcmd=bootm 0x9fD10000\n' >"$WB/reset/etc/gh/trial-revert-env"
+printf '60' >"$WB/reset/etc/gh/trial-window"
+{
+	printf 'TRIAL_STATE_DIR="%s"\n' "$WB/reset/etc/gh"
+	printf 'TRIAL_PRESERVE_DIR="%s"\n' "$WB/reset/tmp/preserve"
+	printf 'TRIAL_FILES="trial-state trial-revert-env trial-window"\n'
+	printf 'log() { :; }\n'
+	printf '%s\n' "$_fn"
+	printf 'trial_files_preserve || exit 1\n'
+	printf 'rm -f "%s/trial-state" "%s/trial-revert-env" "%s/trial-window"\n' \
+		"$WB/reset/etc/gh" "$WB/reset/etc/gh" "$WB/reset/etc/gh"
+	printf 'trial_files_restore || exit 1\n'
+	printf '[ "$(cat "%s/trial-state")" = "armed" ] || exit 1\n' "$WB/reset/etc/gh"
+	printf '[ "$(cat "%s/trial-window")" = "60" ] || exit 1\n' "$WB/reset/etc/gh"
+	printf 'grep -q "bootcmd=bootm" "%s/trial-revert-env" || exit 1\n' "$WB/reset/etc/gh"
+} >"$WB/reset/run.sh"
+if ! "$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$WB/reset/run.sh" >/dev/null 2>&1; then
+	echo "factory reset lost the trial files across preserve/wipe/restore"; exit 1
+fi
 
 # --- 9: fw_env prerequisites validation --------------------------------------
 # 9a. missing canonical config → refusal.
