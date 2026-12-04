@@ -6,7 +6,7 @@ const app = @import("app.zig");
 const sys = @import("sys.zig");
 const root = @import("update_root.zig");
 
-const usage = "usage: goheishamon-updater update-trial|update-restore|update-status|recover-collector-at-boot\n";
+const usage = "usage: goheishamon-updater update-trial|update-restore|update-status|recover-collector-at-boot|recover-manager-at-boot\n";
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
     var it = init.args.iterate();
@@ -28,6 +28,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (std.mem.eql(u8, verb, "update-restore")) return root.restoreTrial();
     if (std.mem.eql(u8, verb, "recover-collector-at-boot"))
         return if (root.recoverBoot()) app.Exit.ok else app.Exit.update;
+    if (std.mem.eql(u8, verb, "recover-manager-at-boot"))
+        return if (@import("manager_update_root.zig").recoverBoot()) app.Exit.ok else app.Exit.update;
     if (std.mem.eql(u8, verb, "update-status")) {
         if (!root.statusTrial()) return app.Exit.update;
         var buf: [1024]u8 = undefined;
