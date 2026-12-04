@@ -259,9 +259,9 @@ jobs:
           # build steps, never installed by default. Build them for both
           # architectures in the shipping profile; a missing artifact is a
           # hard failure, never a silent suite skip.
-          zig build transaction-fixture update-probe updater \
+          zig build transaction-fixture component-fixture update-probe updater \
             -Doptimize=ReleaseSafe -Dmbedtls-dir="$MBEDTLS_SRC"
-          zig build transaction-fixture update-probe updater -p zig-out-mips \
+          zig build transaction-fixture component-fixture update-probe updater -p zig-out-mips \
             -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
             -Dmbedtls-dir="$MBEDTLS_SRC"
           for f in \
@@ -338,6 +338,11 @@ jobs:
           sh manager/tests/run_root_transaction.sh /tmp/ghm-rc2-assets \
             manager/zig-out-mips/bin/update-transaction-fixture \
             /usr/bin/qemu-mips-static
+
+      - name: Manager transaction isolation suite (native + MIPS)
+        run: |
+          python3 manager/tests/test-manager-transaction.py manager/zig-out/bin/update-component-fixture
+          python3 manager/tests/test-manager-transaction.py manager/zig-out-mips/bin/update-component-fixture /usr/bin/qemu-mips-static
 
       - name: Update progress suite
         run: |
