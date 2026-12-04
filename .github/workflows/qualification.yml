@@ -290,8 +290,10 @@ jobs:
       # Each suite runs to completion before the next starts. The isolation guard
       # in run_update.sh requires no goheishamon process to be visible.
 
-      - name: Counter ledger tests
-        run: sh scripts/test-counter-ledger.sh
+      - name: Counter ledger and immutable publisher tests
+        run: |
+          sh scripts/test-counter-ledger.sh
+          sh scripts/test-publish-immutability.sh
 
       - name: Release tooling suite
         run: sh manager/tests/run_release_tooling.sh
