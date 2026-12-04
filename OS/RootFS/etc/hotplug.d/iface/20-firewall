@@ -1,11 +1,11 @@
 #!/bin/sh
-
-[ "$ACTION" = ifup -o "$ACTION" = ifupdate ] || exit 0
-[ "$ACTION" = ifupdate -a -z "$IFUPDATE_ADDRESSES" -a -z "$IFUPDATE_DATA" ] && exit 0
-
-/etc/init.d/firewall enabled || exit 0
-
-fw3 -q network "$INTERFACE" >/dev/null || exit 0
-
-logger -t firewall "Reloading firewall due to $ACTION of $INTERFACE ($DEVICE)"
-fw3 -q reload
+# Intentionally inert (owner decision 2026-12-04): the firewall service ships
+# disabled and nothing may load rules automatically. The vendor rc.common
+# enabled() is unreliable (a debug echo overrides the test result), and
+# `fw3 -q network wlan` succeeds whenever the shipped fallback config covers
+# the interface — so the old hook silently reloaded the hardened ruleset on
+# every ifup even with S19firewall removed, rejecting outbound-initiated
+# MQTT SYN-ACKs (Attempt 7 diagnosis). Legacy 1.2.0 keeps empty ACCEPT chains
+# because its config has no wlan zone; we keep the same runtime posture
+# explicitly. An operator may still run `fw3 reload` manually.
+exit 0

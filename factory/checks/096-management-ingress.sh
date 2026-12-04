@@ -11,7 +11,10 @@ fail() { echo "$*"; exit 1; }
 for entry in "$ROOT"/etc/rc.d/*firewall*; do
     [ ! -e "$entry" ] && [ ! -L "$entry" ] || fail "firewall service is enabled: $entry"
 done
-grep -q '/etc/init.d/firewall enabled || exit 0' "$ROOT/etc/hotplug.d/iface/20-firewall" || fail 'hotplug firewall reload is not gated on service enablement'
+# The hotplug hook must be inert: the vendor enabled() is unreliable and
+# `fw3 -q network` succeeds on the fallback config, which silently reloaded
+# rules on ifup in Attempt 7 even with the rc.d link removed.
+grep -q 'fw3' "$ROOT/etc/hotplug.d/iface/20-firewall" && fail 'hotplug firewall hook still invokes fw3'
 for path in etc/rc.d/S95miniupnpd etc/init.d/miniupnpd etc/hotplug.d/iface/50-miniupnpd etc/uci-defaults/99-miniupnpd usr/sbin/miniupnpd; do
     [ ! -e "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "automatic port forwarding remains: $path"
 done
