@@ -132,8 +132,11 @@ validate_fw_env_prerequisites() {
 			return 1
 		fi
 
-		# Read actual device major:minor from stat.
-		_actual_dev=$(ls -l "$FW_ENV_DEVICE" 2>/dev/null | awk '{print $5}' | tr -d ' ')
+		# Read actual device major:minor from ls -l.
+		# BusyBox 1.19.4 format: crw-r--r-- 1 root root 90,   2 Jan 1 1970 /dev/mtd1
+		# Field 5 is "90," (major with comma), field 6 is "2" (minor).
+		# Extract major (strip trailing comma) and minor, format as "major:minor".
+		_actual_dev=$(ls -l "$FW_ENV_DEVICE" 2>/dev/null | awk '{m=$5; sub(/,$/,"",m); printf "%s:%s", m, $6}')
 		if [ "$_actual_dev" != "$_mtd_dev" ]; then
 			log "refuse: $FW_ENV_DEVICE dev is $_actual_dev, sysfs says $_mtd_dev"
 			return 1
@@ -351,10 +354,23 @@ _poll=0
 # Use fw_setenv -s - for atomic paired write of both bootcmd and bootargs.
 # Captures stderr and exit status. Requires clean exact readback.
 write_env() {
-	# Create flash lock before any write to prevent late commit.
-	if ! printf '%s\n' "$$" > "$FLASH_LOCK" 2>/dev/null; then
-		log "refuse: cannot create flash lock $FLASH_LOCK"
+	# Acquire flash lock using mkdir (POSIX-atomic) to prevent late commit.
+	# mkdir is atomic: if it succeeds, we have exclusive access; if it fails,
+	# someone else holds the lock.
+	if ! mkdir "$FLASH_LOCK" 2>/dev/null; then
+		log "refuse: cannot acquire flash lock $FLASH_LOCK (already held)"
 		return 1
+	fi
+	# Store PID inside the lock directory for debugging.
+	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
+
+	# CRITICAL: After acquiring the lock, re-check state. A commit may have
+	# landed between the deadline check and lock acquisition. If committed,
+	# release the lock and disarm.
+	if read_state; then
+		log "state became committed during lock acquisition; disarming"
+		rmdir "$FLASH_LOCK" 2>/dev/null
+		exit 0
 	fi
 
 	# Paired write via -s -.
@@ -364,7 +380,7 @@ write_env() {
 
 	if [ $_rc -ne 0 ]; then
 		log "fw_setenv -s - failed (exit $_rc): $_stderr"
-		rm -f "$FLASH_LOCK" 2>/dev/null
+		rmdir "$FLASH_LOCK" 2>/dev/null
 		return 1
 	fi
 
@@ -375,7 +391,7 @@ write_env() {
 		case "$_stderr" in
 			*CRC*|*error*|*Error*)
 				log "refuse: fw_setenv reported CRC or error"
-				rm -f "$FLASH_LOCK" 2>/dev/null
+				rmdir "$FLASH_LOCK" 2>/dev/null
 				return 1
 				;;
 		esac
@@ -451,21 +467,21 @@ do_revert() {
 		# Re-validate prerequisites before retry.
 		if ! validate_fw_env_prerequisites; then
 			log "CRITICAL: prerequisites failed during retry; giving up"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 
 		# Re-check state: maybe committed while we were retrying.
 		if read_state; then
 			log "state became committed during retry; disarming"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			exit 0
 		fi
 
 		_retries=$((_retries + 1))
 		if [ "$RETRY_LIMIT" -gt 0 ] && [ "$_retries" -ge "$RETRY_LIMIT" ]; then
 			log "CRITICAL: giving up after $_retries retries; the environment block is not writable"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 		log "CRITICAL: fw_setenv failed; retrying in ${RETRY_INTERVAL}s (attempt $_retries)"
@@ -480,7 +496,7 @@ do_revert() {
 		_verify_attempt=$((_verify_attempt + 1))
 		if [ "$_verify_attempt" -ge 3 ]; then
 			log "CRITICAL: fw_setenv readback verification failed after $_verify_attempt attempts; not rebooting"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 		log "readback mismatch; rewriting (attempt $_verify_attempt/3)"
@@ -488,13 +504,13 @@ do_revert() {
 		# Re-validate prerequisites before rewrite.
 		if ! validate_fw_env_prerequisites; then
 			log "CRITICAL: prerequisites failed during verify retry; giving up"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 
 		if ! write_env; then
 			log "CRITICAL: rewrite after readback mismatch failed"
-			rm -f "$FLASH_LOCK" 2>/dev/null
+			rmdir "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 	done
@@ -503,7 +519,8 @@ do_revert() {
 	reboot
 	# If reboot returned (test stub), exit non-zero: the gate did its job but
 	# the boot attempt is over.
-	rm -f "$FLASH_LOCK" 2>/dev/null
+	# NOTE: Lock is intentionally NOT released here. It survives until reboot
+	# to prevent any late commit during the reboot sequence.
 	exit 1
 }
 
