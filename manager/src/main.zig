@@ -374,6 +374,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return if (@import("mqtt_material.zig").copyToStdout(kind)) app.Exit.ok else app.Exit.usage;
     }
 
+    // Root-only bounded snapshot of a fixed settings record. No arbitrary path.
+    if (eq(command, "settings-material")) {
+        const kind = it.next() orelse return app.Exit.usage;
+        if (it.next() != null) return app.Exit.usage;
+        return if (@import("mqtt_material.zig").copySettingsToStdout(kind)) app.Exit.ok else app.Exit.usage;
+    }
+
     // R03: the root-only updater commands, dispatched to `update_root.zig` over fixed paths. Four of
     // them, and the middle one is not reachable from any request: `update-trial-run` is the role the
     // dispatcher's detached runner re-execs itself into, which is how a transaction keeps running

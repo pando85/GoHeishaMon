@@ -206,21 +206,10 @@ report() {
 #
 # Values are read with the whole line after the first '=', never with cut -d: a
 # passphrase may contain any printable character including spaces.
-# R04: the candidate and the rollback record are read from $STATE_DIR, which is 0700 and
-# owned by uid 423 -- the manager. Every name in that directory, and therefore every path a
-# name in it can point at, is the manager's choice, and this script runs as root. The old
-# check was `[ -f ]` plus `< "$_file"`, and -f is true for a symlink to anything regular:
-# that included /proc/kcore, a regular file of unbounded length, and the read had no byte
-# bound at all. A compromised manager needed one symlink left in its own state directory to
-# make root stream an arbitrary root-readable file into tmpfs until the device ran out of
-# memory.
-#
-# The guard is what a candidate has to be before it is parsed: not a link, a regular file,
-# and read with `head -c` so that "too long" is bounded rather than discovered. It is
-# defence in depth, not a wall: the manager owns the directory, so it can still race the -L
-# test. The durable fix is that root stops reading candidates out of a tree it does not own;
-# that changes the manager's state layout and the enrolment path, so it is recorded as the
-# follow-up in docs/r04-root-side-audit.md rather than attempted here.
+# Root never opens a manager-controlled candidate by name. The fixed-name
+# settings-material bridge pins a regular private inode with openat(O_NOFOLLOW
+# | O_NONBLOCK), validates ownership/mode/link count and takes a bounded snapshot.
+# This closes the check-then-open race even if the manager renames its inputs.
 # Throws away the root-owned copy of a manager-written file. Every early return in the
 # parser below goes through it, so a refused candidate leaves nothing behind in /tmp.
 candidate_abort() {
@@ -230,6 +219,13 @@ candidate_abort() {
     fi
 }
 
+copy_candidate_material() {
+    case "$1" in
+        "$STATE_DIR/"*) "$MQTT_MANAGER" settings-material "${1##*/}" ;;
+        *) return 1 ;;
+    esac
+}
+
 guard_candidate_file() {
     _gc_path="$1"
     GUARDED=""
@@ -237,7 +233,7 @@ guard_candidate_file() {
         return 1
     fi
     _gc_tmp=$(mktemp "/tmp/gh-settings.XXXXXX" 2>/dev/null) || return 1
-    if ! head -c "$((STATE_MAX_BYTES + 1))" <"$_gc_path" >"$_gc_tmp" 2>/dev/null; then
+    if ! copy_candidate_material "$_gc_path" >"$_gc_tmp" 2>/dev/null; then
         rm -f "$_gc_tmp"
         return 1
     fi
