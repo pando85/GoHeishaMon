@@ -569,6 +569,12 @@ manifest() {
 	{
 		echo "# factory image manifest — P4a (offline, unsigned, not for deployment)"
 		echo "commit=$COMMIT"
+		echo "target_model=CZ-TAW1B"
+		if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}${FACTORY_SSH_KEYS_FILE:-}" ]; then
+			echo "factory_profile=device-specific"
+		else
+			echo "factory_profile=generic-offline"
+		fi
 		echo "repository_inputs=git-archive-HEAD"
 		echo "toolchain_zig=$(zig version)"
 		echo "factory_executable_format=raw-elf"

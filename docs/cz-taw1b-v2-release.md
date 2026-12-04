@@ -35,7 +35,7 @@ Confirm stock Panasonic on CZ-TAW1B → verify model-scoped release files
   → Verify network and MQTT/Home Assistant → keep the recovery instructions
 ```
 
-The stock entry point is not yet qualified. Before publishing installable assets, document exact files, media layout, any stock install gesture, LED indications, expected waits, and when to stop or roll back. The stock install gesture, if supported, is separate from the v2 USB recovery gesture. Do not assume stock Wi-Fi carries over. Establish browser trust from locally verified material; DHCP leases help find the device but do not prove its identity.
+The [direct stock USB installation plan](cz-taw1b-stock-install.md) records the historical entry point, offline packaging command and distinct stock rollback gates. The stock entry point is not yet qualified. Before publishing installable assets, document exact files, media layout, any stock install gesture, LED indications, expected waits, and when to stop or roll back. The stock install gesture, if supported, is separate from the v2 USB recovery gesture. Do not assume stock Wi-Fi carries over. Establish browser trust from locally verified material; DHCP leases help find the device but do not prove its identity.
 
 **Already running GoHeishaMon 1.2.0?** See the [separate legacy migration guide](cz-taw1b-legacy-migration.md). Back up compatible Wi-Fi, MQTT/TLS, and Home Assistant settings off-device before the one-time flash recreates the overlay. Restore compatible settings, not legacy root passwords or `OSCommand`. Later signed v2 collector updates are designed to fetch from GitHub without reflashing or replacing settings; the device-side path is not yet qualified.
 

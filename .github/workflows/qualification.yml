@@ -435,3 +435,19 @@ jobs:
           # in FACTORY_WORK, which the checks and the repro build must inherit.
           mkdir -p /tmp/opencode
           factory/qualify.sh "$FACTORY_OUT"
+
+      - name: Stock USB staging fixture tests
+        run: sh scripts/test-stage-stock-usb.sh
+
+      # Offline qualification only: stage the exact qualified generic build
+      # under the historical vendor filenames and prove the stager accepts it.
+      # This is not an installable asset and is never uploaded.
+      - name: Stage generic build for offline stock-USB qualification
+        env:
+          FACTORY_OUT: /tmp/ghm-factory-out
+        run: |
+          set -eu
+          python3 factory/stage-stock-usb.py "$FACTORY_OUT" /tmp/ghm-stock-usb-candidate
+          test -f /tmp/ghm-stock-usb-candidate/NOT-FOR-FLASH.txt
+          test -f /tmp/ghm-stock-usb-candidate/usb-root/openwrt-ar71xx-generic-cus531-16M-kernel.bin
+          test -f /tmp/ghm-stock-usb-candidate/usb-root/openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin
