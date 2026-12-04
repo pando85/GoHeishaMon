@@ -631,6 +631,25 @@ _col_command=$(active_text etc/init.d/goheishamon | tr '\n' ' ' | tr '\\' ' ')
 printf '%s\n' "$_col_command" | grep -q 'procd_open_instance collector' || { echo 'collector has no fixed supervised instance'; exit 1; }
 printf '%s\n' "$_col_command" | grep -q -- '--progress-socket "$OTA_DIR/progress.sock" --progress-interval 500 "$CONF"' || { echo 'collector does not emit authenticated progress'; exit 1; }
 
+# S23 must reconcile the manager's own transaction before either instance
+# starts. Exercise refusal and success against the packaged init script.
+[ ! -e etc/gh/root-manager-txn ] || { echo "preexisting manager transaction directory"; exit 1; }
+_mgr_boot="$WB/manager-boot"
+sed 's@/rom/usr/bin/goheishamon-updater recover-manager-at-boot@recover_at_boot recover-manager-at-boot@' \
+	etc/init.d/goheishamon-manager > "$_mgr_boot"
+(
+	start() { printf 'start\n'; }
+	logger() { :; }
+	recover_at_boot() { printf '%s\n' "$1"; return "$_recovery_rc"; }
+	. "$_mgr_boot"
+	_recovery_rc=1
+	if _trace=$(boot); then echo 'manager boot succeeded after recovery failed'; exit 1; fi
+	[ "$_trace" = 'recover-manager-at-boot' ] || exit 1
+	_recovery_rc=0
+	_trace=$(boot) || exit 1
+	[ "$_trace" = "$(printf '%s\n' recover-manager-at-boot start)" ] || exit 1
+) || exit 1
+
 # The button service needs only goheishamon-buttons: no collector, no manager, no
 # identity. That is the point of a physical recovery path.
 active_text etc/init.d/goheishamon-buttons | grep -q 'procd_set_param command "\$BUTTONS"' || {
