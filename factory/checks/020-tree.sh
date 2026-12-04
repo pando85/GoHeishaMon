@@ -14,6 +14,7 @@ for f in \
 	"$MANAGER_BIN" \
 	"$BUTTONS_BIN" \
 	"$MANAGER_START" \
+	usr/bin/ghm_entropy_acquire \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
 	"$BUTTONS_INIT" \
@@ -207,4 +208,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths (including goheishamon-buttons, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths (including goheishamon-buttons, ghm_entropy_acquire, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"

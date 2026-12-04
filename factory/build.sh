@@ -251,6 +251,25 @@ build_manager() {
 	cp "$SCRATCH/manager/bin/goheishamon-manager" "$ART/goheishamon-manager.raw"
 }
 
+# The entropy acquisition helper: a small static C binary that reads exactly N
+# bytes from /dev/random with bounded nonblocking retry (short reads, EINTR,
+# EAGAIN). device_identity.sh calls it instead of dd(1), which on Linux 3.14
+# reports a short read when the kernel has fewer credited bits than bs and
+# cannot accumulate across reads. The helper does the accumulation internally.
+# Compiled statically so it has no libc dependency in the target image.
+build_entropy_helper() {
+	RUN "zig cc: entropy acquisition helper ($FACTORY_MIPS_TARGET -mcpu=$FACTORY_MIPS_CPU, static)"
+	mkdir -p "$SCRATCH/zg-cache-ent" "$SCRATCH/zg-local-ent"
+	cd "$SRC/tools"
+	zig cc \
+		-target "$FACTORY_MIPS_TARGET" -mcpu="$FACTORY_MIPS_CPU" \
+		-O2 -static \
+		-o "$ART/ghm_entropy_acquire" \
+		--global-cache-dir "$SCRATCH/zg-cache-ent" \
+		ghm_entropy_acquire.c
+	[ -f "$ART/ghm_entropy_acquire" ] || die "entropy helper artifact not produced"
+}
+
 # --- 5. staging ----------------------------------------------------------------
 # The exported OS/RootFS is the base; factory/overlay (from the same export)
 # replaces or adds exactly the files it contains; everything else — including
@@ -467,6 +486,12 @@ stage() (
 	cp --sparse=never "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
 	cp --sparse=never "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
 	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN" "$STAGE/$BUTTONS_BIN"
+	# Entropy acquisition helper: used by device_identity.sh to read exactly
+	# N bytes from /dev/random with bounded nonblocking retry. Runs as the
+	# manager uid (ghmmanager, 423), so 0755 is correct — it is not a secret,
+	# but it must be executable by the service account.
+	cp --sparse=never "$ART/ghm_entropy_acquire" "$STAGE/usr/bin/ghm_entropy_acquire"
+	chmod 0755 "$STAGE/usr/bin/ghm_entropy_acquire"
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
 
 	# -- remove legacy check_buttons.sh from the v2 staged image. The source file
@@ -557,6 +582,9 @@ manifest() {
 		echo "manager_raw_bytes=$(wc -c < "$ART/goheishamon-manager.raw")"
 		echo "buttons_raw_sha256=$btn_sha"
 		echo "buttons_raw_bytes=$(wc -c < "$ART/goheishamon-buttons.raw")"
+		ent_sha=$(sha256sum "$ART/ghm_entropy_acquire" | cut -d' ' -f1)
+		echo "entropy_helper_raw_sha256=$ent_sha"
+		echo "entropy_helper_raw_bytes=$(wc -c < "$ART/ghm_entropy_acquire")"
 		if [ -f "$STAGE/etc/gh/trial-revert-env" ]; then
 			echo "trial_revert_env_sha256=$(sha256sum "$STAGE/etc/gh/trial-revert-env" | cut -d' ' -f1)"
 		else
@@ -587,7 +615,7 @@ manifest() {
 		cd "$OUT" &&
 			sha256sum rootfs-squashfs.bin kernel.bin \
 				artifacts/goheishamon.raw artifacts/goheishamon-manager.raw \
-				artifacts/goheishamon-buttons.raw
+				artifacts/goheishamon-buttons.raw artifacts/ghm_entropy_acquire
 	) > "$OUT/sha256sums.txt"
 	cp "$STAGE/etc/passwd" "$ART/staged-passwd"
 	cp "$STAGE/etc/group" "$ART/staged-group"
@@ -620,6 +648,7 @@ fi
 build_daemon
 build_manager
 build_buttons
+build_entropy_helper
 stage
 pack
 budgets

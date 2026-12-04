@@ -6,21 +6,36 @@
 #
 # Design constraints (from docs/device-management.md):
 #   - Generate ONLY when entropy is ready
-#   - Gate: /dev/urandom readable AND readiness check passes
+#   - Acquire exactly DEVICE_ID_BYTES from /dev/random via ghm_entropy_acquire
+#     (bounded nonblocking, handles short reads / EINTR / EAGAIN)
 #   - Fail closed and retry next boot if entropy insufficient
 #   - Stored with 0600 perms in persistent path
 #   - NEVER regenerated on reboot or app update
 #   - No RTC on this board — do not rely on time
-#   - Simple POSIX sh + existing tools
 #
 # Identity files (in persistent overlay /etc/gh/identity/):
-#   device-id    — unique device identifier (hex string from urandom)
+#   device-id    — unique device identifier (hex string from /dev/random)
 #   .generated   — marker file indicating identity was generated
 #
-# HTTPS key generation is deferred to M2 with a documented interface.
-# dropbearkey is available but generates SSH host keys, not HTTPS keys.
-# M2 will evaluate: Ed25519/RSA via dropbearkey for SSH, and a proper
-# TLS key generation path for HTTPS (openssl or equivalent).
+# Entropy acquisition:
+#   The helper ghm_entropy_acquire opens /dev/random O_NONBLOCK and reads
+#   exactly the requested number of kernel-credited bytes with a bounded
+#   retry loop (short reads, EINTR, EAGAIN). No /dev/urandom fallback.
+#   On Linux 3.14, /dev/random returns only credited bits, so a short read
+#   is the normal path when the pool is partially filled; the helper
+#   accumulates across reads until it has exactly what was asked for or
+#   its timeout expires.
+#
+#   The helper's bounded wait is the actual acquisition guarantee. There is
+#   no separate entropy_avail precheck: the kernel's estimate was often low
+#   on the board and incorrectly gated collection from a blocking pool. The
+#   helper's own timeout is the only gate.
+#
+# Identity preservation:
+#   A valid existing device-id (32 hex chars) is never regenerated. If the
+#   device-id exists but the .generated marker is missing (interrupted publish),
+#   the marker is backfilled without regenerating the id. This prevents id
+#   overwrite across interrupted publishes.
 
 # --- Configuration ----------------------------------------------------------
 
@@ -32,9 +47,8 @@ GENERATED_MARKER="${IDENTITY_DIR}/.generated"
 # Device ID length: 32 hex chars = 128 bits of randomness
 DEVICE_ID_BYTES=16
 
-# Entropy readiness: minimum urandom read test size and entropy pool check
-ENTROPY_TEST_BYTES=32
-MIN_ENTROPY_AVAIL=128  # bits — conservative for this platform
+# Entropy acquisition helper. Staged at /usr/bin by factory/build.sh.
+ENTROPY_ACQUIRE="/usr/bin/ghm_entropy_acquire"
 
 # --- Helpers ----------------------------------------------------------------
 
@@ -42,94 +56,25 @@ log_msg() {
     logger -t device_identity "$1"
 }
 
-# Check if identity already exists (never regenerate)
-identity_exists() {
-    [ -f "$DEVICE_ID_FILE" ] && [ -f "$GENERATED_MARKER" ]
-}
-
-# Check entropy readiness
-# On this kernel (3.14), getrandom is not available. We check:
-# 1. /proc/sys/kernel/random/entropy_avail is readable and >= threshold
-# 2. /proc/sys/kernel/random/entropy_avail >= 8 * DEVICE_ID_BYTES (nonblocking assurance)
-# 3. /dev/random is readable and produces a full test read
-#
-# On Linux 3.14, /dev/random only returns kernel-credited entropy bits, so
-# requiring avail >= 8*N before an N-byte /dev/random read guarantees the
-# read cannot block. On modern Linux (>=5.6), /dev/random returns immediately
-# once the CRNG is initialized.
-#
-# Missing/malformed/low entropy_avail => NOT ready, fail closed, retry next boot.
-# Never treat a varying urandom read as readiness.
-check_entropy_ready() {
-    # Check entropy pool level — must be readable and well-formed
-    if [ ! -f /proc/sys/kernel/random/entropy_avail ]; then
-        log_msg "Entropy check FAILED: entropy_avail not readable"
-        return 1
-    fi
-
-    _avail=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null)
-    if [ -z "$_avail" ]; then
-        log_msg "Entropy check FAILED: entropy_avail empty or malformed"
-        return 1
-    fi
-
-    # Check it's a valid number
-    case "$_avail" in
-        ''|*[!0-9]*)
-            log_msg "Entropy check FAILED: entropy_avail not a number: $_avail"
-            return 1
-            ;;
-    esac
-
-    if [ "$_avail" -lt "$MIN_ENTROPY_AVAIL" ]; then
-        log_msg "Entropy check FAILED: entropy_avail=${_avail} < ${MIN_ENTROPY_AVAIL}"
-        return 1
-    fi
-
-    # Nonblocking assurance: avail >= 8 * DEVICE_ID_BYTES
-    _required_bits=$((DEVICE_ID_BYTES * 8))
-    if [ "$_avail" -lt "$_required_bits" ]; then
-        log_msg "Entropy check FAILED: entropy_avail=${_avail} < ${_required_bits} (seed requirement)"
-        return 1
-    fi
-
-    # Check /dev/random is readable
-    if [ ! -r /dev/random ]; then
-        log_msg "Entropy check FAILED: /dev/random not readable"
-        return 1
-    fi
-
-    # Test read: verify /dev/random actually produces data
-    # On 3.14, this only returns kernel-credited bits; the avail check above
-    # ensures it cannot block.
-    _test=$(dd if=/dev/random bs="$ENTROPY_TEST_BYTES" count=1 2>/dev/null | wc -c)
-    if [ "$_test" -ne "$ENTROPY_TEST_BYTES" ]; then
-        log_msg "Entropy check FAILED: random test read returned $_test bytes (expected $ENTROPY_TEST_BYTES)"
-        return 1
-    fi
-
+# Check if device-id exists and is valid (32 hex chars)
+device_id_valid() {
+    [ -f "$DEVICE_ID_FILE" ] || return 1
+    _id=$(cat "$DEVICE_ID_FILE" 2>/dev/null) || return 1
+    [ ${#_id} -eq 32 ] || return 1
+    printf '%s' "$_id" | grep -qE '^[0-9a-f]{32}$' || return 1
     return 0
 }
 
-# Generate device ID from /dev/random
-# On Linux 3.14, /dev/random only returns kernel-credited entropy bits.
-# The check_entropy_ready() function ensures avail >= 8 * DEVICE_ID_BYTES
-# before this is called, so the read cannot block.
+# Generate device ID via the bounded nonblocking entropy acquisition helper.
+# The helper reads exactly DEVICE_ID_BYTES from /dev/random, handling short
+# reads, EINTR and EAGAIN across a bounded wait. Output is lowercase hex.
+# No /dev/urandom fallback: if the helper fails, the identity is not generated.
 generate_device_id() {
-    # Read raw bytes and convert to hex
-    # Use hexdump (available on this platform) or od as fallback
-    _hex=""
-    if command -v hexdump >/dev/null 2>&1; then
-        _hex=$(dd if=/dev/random bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | hexdump -v -e '/1 "%02x"')
-    elif command -v od >/dev/null 2>&1; then
-        _hex=$(dd if=/dev/random bs="$DEVICE_ID_BYTES" count=1 2>/dev/null | od -A n -t x1 | tr -d ' \n')
-    else
-        log_msg "ERROR: neither hexdump nor od available for hex conversion"
-        return 1
-    fi
+    _hex=$("$ENTROPY_ACQUIRE" --hex --bytes "$DEVICE_ID_BYTES" 2>/dev/null) || return 1
 
-    if [ -z "$_hex" ] || [ ${#_hex} -lt $((DEVICE_ID_BYTES * 2)) ]; then
-        log_msg "ERROR: device ID generation produced insufficient data"
+    if [ "${#_hex}" -ne "$((DEVICE_ID_BYTES * 2))" ] ||
+        ! printf '%s' "$_hex" | grep -qE '^[0-9a-f]{32}$'; then
+        log_msg "ERROR: device ID generation produced invalid data"
         return 1
     fi
 
@@ -138,19 +83,7 @@ generate_device_id() {
 
 # --- Main -------------------------------------------------------------------
 
-# Never regenerate if identity already exists
-if identity_exists; then
-    log_msg "Device identity already exists, not regenerating"
-    exit 0
-fi
-
-# Check entropy readiness — fail closed, retry next boot
-if ! check_entropy_ready; then
-    log_msg "Entropy not ready, will retry next boot"
-    exit 1
-fi
-
-# Create identity directory with restricted permissions
+# Create identity directory with restricted permissions if needed
 if [ ! -d "$IDENTITY_DIR" ]; then
     if ! mkdir -p "$IDENTITY_DIR"; then
         log_msg "ERROR: failed to create $IDENTITY_DIR"
@@ -159,19 +92,43 @@ if [ ! -d "$IDENTITY_DIR" ]; then
     chmod 0700 "$IDENTITY_DIR"
 fi
 
-# Generate device ID
+# Check if we have a valid device-id
+if device_id_valid; then
+    # Valid device-id exists. Check if marker is present.
+    if [ ! -f "$GENERATED_MARKER" ]; then
+        # Marker missing (interrupted publish). Backfill it without regenerating.
+        log_msg "Device identity exists but marker missing; backfilling marker"
+        printf 'generated\n' > "$GENERATED_MARKER"
+        chmod 0600 "$GENERATED_MARKER"
+    else
+        # Both present, identity is complete.
+        log_msg "Device identity already exists, not regenerating"
+    fi
+    exit 0
+fi
+
+# No valid device-id. Generate one.
 log_msg "Generating device identity"
 if ! _device_id=$(generate_device_id) || [ -z "$_device_id" ]; then
     log_msg "ERROR: device ID generation failed"
     exit 1
 fi
 
-# Write device ID with restricted permissions
-if ! printf '%s\n' "$_device_id" > "$DEVICE_ID_FILE"; then
+# Write device ID with restricted permissions.
+# Write to a temp file first, then rename: avoids a partial device-id if the
+# write is interrupted. The rename is atomic on the same filesystem.
+_tmp_file="${DEVICE_ID_FILE}.tmp.$$"
+if ! printf '%s\n' "$_device_id" > "$_tmp_file"; then
     log_msg "ERROR: failed to write device ID"
+    rm -f "$_tmp_file"
     exit 1
 fi
-chmod 0600 "$DEVICE_ID_FILE"
+chmod 0600 "$_tmp_file"
+if ! mv "$_tmp_file" "$DEVICE_ID_FILE"; then
+    log_msg "ERROR: failed to install device ID"
+    rm -f "$_tmp_file"
+    exit 1
+fi
 
 # Write generation marker
 printf 'generated\n' > "$GENERATED_MARKER"
@@ -180,7 +137,7 @@ chmod 0600 "$GENERATED_MARKER"
 # Set directory permissions
 chmod 0700 "$IDENTITY_DIR"
 
-log_msg "Device identity generated successfully: ${_device_id}"
+log_msg "Device identity generated successfully"
 
 # --- HTTPS key generation (deferred to M2) ---------------------------------
 #
