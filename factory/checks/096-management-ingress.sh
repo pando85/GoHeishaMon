@@ -14,7 +14,9 @@ done
 # The hotplug hook must be inert: the vendor enabled() is unreliable and
 # `fw3 -q network` succeeds on the fallback config, which silently reloaded
 # rules on ifup in Attempt 7 even with the rc.d link removed.
-grep -q 'fw3' "$ROOT/etc/hotplug.d/iface/20-firewall" && fail 'hotplug firewall hook still invokes fw3'
+if grep -v '^[[:space:]]*#' "$ROOT/etc/hotplug.d/iface/20-firewall" | grep -q 'fw3'; then
+    fail 'hotplug firewall hook still invokes fw3'
+fi
 for path in etc/rc.d/S95miniupnpd etc/init.d/miniupnpd etc/hotplug.d/iface/50-miniupnpd etc/uci-defaults/99-miniupnpd usr/sbin/miniupnpd; do
     [ ! -e "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "automatic port forwarding remains: $path"
 done
