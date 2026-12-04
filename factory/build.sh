@@ -263,11 +263,15 @@ build_entropy_helper() {
 	cd "$SRC/tools"
 	# Zig 0.16 `zig cc` forwards --cache-dir/--global-cache-dir to Clang (unknown
 	# option); the cache locations must be passed as environment variables instead.
+	# -g0 + --strip-all: the static musl/compiler-rt objects carry DWARF that embeds
+	# their absolute cache/source paths, which differ per scratch dir and break
+	# reproducibility (check 070). Stripping yields byte-identical output, matching
+	# the -fstrip used for the other shipped binaries.
 	ZIG_GLOBAL_CACHE_DIR="$SCRATCH/zg-cache-ent" \
 	ZIG_LOCAL_CACHE_DIR="$SCRATCH/zg-local-ent" \
 	zig cc \
 		-target "$FACTORY_MIPS_TARGET" -mcpu="$FACTORY_MIPS_CPU" \
-		-O2 -static \
+		-O2 -g0 -static -Wl,--strip-all \
 		-o "$ART/ghm_entropy_acquire" \
 		ghm_entropy_acquire.c
 	[ -f "$ART/ghm_entropy_acquire" ] || die "entropy helper artifact not produced"
