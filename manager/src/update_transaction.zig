@@ -15,16 +15,55 @@ extern "c" fn ghm_open_update_directory(dir: [*:0]const u8, owner: u32, private:
 extern "c" fn ghm_open_update_record(dir: c_int, name: [*:0]const u8, owner: u32) c_int;
 extern "c" fn ghm_open_update_live(dir: c_int, name: [*:0]const u8, owner: u32) c_int;
 
-const live_name = "goheishamon";
+// Closed component set: no request-controlled path or file name.
+pub const Component = enum {
+    app,
+    manager,
+
+    fn liveName(self: Component) [:0]const u8 {
+        return switch (self) {
+            .app => "goheishamon",
+            .manager => "goheishamon-manager",
+        };
+    }
+
+    fn stageName(self: Component) [:0]const u8 {
+        return switch (self) {
+            .app => app.stage_app_file_name,
+            .manager => "stage-manager",
+        };
+    }
+
+    fn evidenceName(self: Component) [:0]const u8 {
+        return switch (self) {
+            .app => app.stage_evidence_file_name,
+            .manager => "stage-manager-evidence",
+        };
+    }
+
+    fn restoreName(self: Component) [:0]const u8 {
+        return switch (self) {
+            .app => "factory.new",
+            .manager => "manager-factory.new",
+        };
+    }
+
+    fn manifestComponent(self: Component) manifest.Component {
+        return switch (self) {
+            .app => .app,
+            .manager => .manager,
+        };
+    }
+};
 const snapshot_name = "candidate.new";
 const pending_name = "pending";
 const counter_name = "committed";
 const record_temp = "record.new";
-const restore_temp = "factory.new";
 
 pub const Error = error{ UnsafeDirectory, Busy, Input, SignatureOrPolicy, Space, Digest, Pending, NoPending, LiveMismatch, NotHealthy, RestartFailed, RestoreFailed, Corrupt, Io };
 
 pub const Paths = struct {
+    component: Component = .app,
     root_dir: [:0]const u8,
     live_dir: [:0]const u8,
     stage_dir: [:0]const u8,
@@ -40,6 +79,7 @@ pub const Paths = struct {
 };
 
 const Txn = struct {
+    component: Component,
     root: sys.Fd,
     live: sys.Fd,
     owner: u32,
@@ -54,7 +94,7 @@ const Txn = struct {
         if (std.os.linux.flock(root, 2 | 4) != 0) return error.Busy;
         const live = ghm_open_update_directory(paths.live_dir, owner, 0);
         if (live < 0) return error.UnsafeDirectory;
-        return .{ .root = root, .live = live, .owner = owner, .counter_path = paths.counter_path };
+        return .{ .component = paths.component, .root = root, .live = live, .owner = owner, .counter_path = paths.counter_path };
     }
 
     fn close(self: Txn) void {
@@ -107,7 +147,7 @@ fn publishCounter(counter_path: []const u8, record: *const verify.Record) void {
 }
 
 fn openLive(tx: Txn) ?sys.Fd {
-    const fd = ghm_open_update_live(tx.live, live_name, tx.owner);
+    const fd = ghm_open_update_live(tx.live, tx.component.liveName(), tx.owner);
     return if (fd < 0) null else fd;
 }
 
@@ -137,11 +177,12 @@ pub fn activate(paths: Paths, policy: manifest.Policy) Error!void {
 fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     if (try tx.read(pending_name) != null) return error.Pending;
     const committed = try tx.read(counter_name);
+    if (policy.component != paths.component.manifestComponent()) return error.SignatureOrPolicy;
     var p = policy;
     p.known_counter = if (committed) |r| r.counter else policy.known_counter;
     p.allow_older = false;
 
-    const evidence = ghm_open_private_input(paths.stage_dir, app.stage_evidence_file_name, paths.stage_uid);
+    const evidence = ghm_open_private_input(paths.stage_dir, paths.component.evidenceName(), paths.stage_uid);
     if (evidence < 0) return error.Input;
     defer sys.closeFd(evidence);
     var bytes: [trust.sig_bytes + app.max_manifest_bytes + 1]u8 = undefined;
@@ -161,7 +202,7 @@ fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     const need = m.size + factory_size + reserve;
     if (root_space.free < need or live_space.free < need) return error.Space;
 
-    const in = ghm_open_private_input(paths.stage_dir, app.stage_app_file_name, paths.stage_uid);
+    const in = ghm_open_private_input(paths.stage_dir, paths.component.stageName(), paths.stage_uid);
     if (in < 0) return error.Input;
     defer sys.closeFd(in);
     const out = try create(tx.root, snapshot_name);
@@ -177,7 +218,7 @@ fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     try tx.write(pending_name, &record);
     // Atomic same-filesystem rename or failure (including EXDEV). Never copy
     // to the live path. Once pending is durable, keep it on uncertain results.
-    if (std.c.renameat(tx.root, snapshot_name, tx.live, live_name) != 0) return error.Io;
+    if (std.c.renameat(tx.root, snapshot_name, tx.live, tx.component.liveName()) != 0) return error.Io;
     if (!sys.syncFd(tx.live) or !sys.syncFd(tx.root)) return error.Io;
 }
 
@@ -316,7 +357,7 @@ pub fn inspect(paths: Paths) Evidence {
     const live_dir = ghm_open_update_directory(paths.live_dir, owner, 0);
     if (live_dir < 0) return .{ .state = .unknown };
     defer sys.closeFd(live_dir);
-    const tx = Txn{ .root = root, .live = live_dir, .owner = owner, .counter_path = paths.counter_path };
+    const tx = Txn{ .component = paths.component, .root = root, .live = live_dir, .owner = owner, .counter_path = paths.counter_path };
     const committed = tx.read(counter_name) catch return .{ .state = .unknown };
     const pending = tx.read(pending_name) catch return .{ .state = .unknown };
     const fd = openLive(tx) orelse return .{ .state = .unknown };
@@ -399,17 +440,30 @@ fn restoreLocked(tx: Txn, factory: []const u8) Error!void {
 fn copyFactoryLocked(tx: Txn, factory: []const u8) Error!void {
     const in = sys.openRead(factory) catch return error.Input;
     defer sys.closeFd(in);
-    const out = try create(tx.live, restore_temp);
+    const out = try create(tx.live, tx.component.restoreName());
     defer sys.closeFd(out);
-    defer remove(tx.live, restore_temp) catch {};
+    defer remove(tx.live, tx.component.restoreName()) catch {};
     const copied = verify.streamHashBounded(in, out, app.max_artifact_bytes) orelse return error.Input;
     if (copied.size == 0) return error.Input;
     if (std.c.fchmod(out, 0o755) != 0 or !sys.syncFd(out)) return error.Io;
-    if (std.c.renameat(tx.live, restore_temp, tx.live, live_name) != 0 or !sys.syncFd(tx.live)) return error.Io;
+    if (std.c.renameat(tx.live, tx.component.restoreName(), tx.live, tx.component.liveName()) != 0 or !sys.syncFd(tx.live)) return error.Io;
 }
 
 fn finishRestoreLocked(tx: Txn) Error!void {
     try remove(tx.root, pending_name);
     try remove(tx.root, snapshot_name);
     if (!sys.syncFd(tx.root)) return error.Io;
+}
+
+
+test "component destinations and staging evidence never alias" {
+    const a: Component = .app;
+    const m: Component = .manager;
+    try std.testing.expectEqualStrings("goheishamon", a.liveName());
+    try std.testing.expectEqualStrings("goheishamon-manager", m.liveName());
+    try std.testing.expect(!std.mem.eql(u8, a.stageName(), m.stageName()));
+    try std.testing.expect(!std.mem.eql(u8, a.evidenceName(), m.evidenceName()));
+    try std.testing.expect(!std.mem.eql(u8, a.restoreName(), m.restoreName()));
+    try std.testing.expectEqual(manifest.Component.app, a.manifestComponent());
+    try std.testing.expectEqual(manifest.Component.manager, m.manifestComponent());
 }
