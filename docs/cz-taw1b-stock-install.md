@@ -27,3 +27,5 @@ After board qualification, the operator procedure should use a clean FAT32 stick
 ## Scope of this change
 
 Host-side packaging and explicit build profile metadata only. The factory trial gate, firmware writer, stock boot environment and release workflow are deliberately unchanged pending hardware evidence. No generic package is an installable release yet. Existing 1.x migration stays separate.
+
+The staging consistency checks are regression-tested by `scripts/test-stage-stock-usb.sh` (synthetic fixtures, no device material), and the qualification gate runs that suite plus an offline staging of the exact qualified generic build after every factory qualify. Neither step makes the package installable or proves stock updater acceptance.
