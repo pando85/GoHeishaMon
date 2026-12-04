@@ -233,6 +233,9 @@ pub const Policy = struct {
     target: []const u8 = "",
     model: []const u8 = "",
     channel: Channel = .stable,
+    // Fixed by a trusted caller, never selected by a manifest or HTTP request.
+    // Default keeps every existing collector path app-only.
+    component: Component = .app,
     base_version: []const u8 = "none",
     manager_version: []const u8 = "",
     /// Counter of the version currently committed as known-good; 0 in factory state,
@@ -730,12 +733,10 @@ fn versionParts(s: []const u8) [3]u32 {
 
 pub fn check(m: *const Manifest, policy: *const Policy) Result {
     if (m.channel != policy.channel) return .{ .bad = .channel_mismatch };
-    // The heat-pump app is the only component whose recovery is proven: the factory
-    // binary is in the read-only squashfs and the candidate is one file on the overlay.
-    // For the manager and the base there is no equivalent yet, so they are verified,
-    // then refused here rather than advertised and half-supported: an update mechanism
-    // that cannot recover its own host is the one way to brick a device.
-    if (m.component != .app) return .{ .bad = .component_unproven };
+    // Only the component for which the caller owns a recovery transaction
+    // can be accepted. Base firmware remains outside the binary OTA protocol.
+    if (policy.component == .base or m.component != policy.component)
+        return .{ .bad = .component_unproven };
     if (!std.mem.eql(u8, m.target.text(), policy.target)) return .{ .bad = .target_mismatch };
     if (policy.model.len == 0 or std.mem.eql(u8, policy.model, "unknown")) return .{ .bad = .model_unknown };
     if (!m.hasModel(policy.model)) return .{ .bad = .model_mismatch };
@@ -1303,4 +1304,25 @@ test "manifest bounds match the transfer bounds" {
         }
         try std.testing.expect(found);
     }
+}
+
+
+test "explicit manager policy cannot authorize app or base artifacts" {
+    const collector = try parseOk(sample);
+    var mgr = collector;
+    mgr.component = .manager;
+    try std.testing.expect(mgr.artifact.set(app.release_asset_manager));
+    var policy = testPolicy();
+    try checkIs(&mgr, &policy, .component_unproven);
+    policy.component = .manager;
+    try std.testing.expectEqual(Reason.ok, check(&mgr, &policy).reason());
+    try checkIs(&collector, &policy, .component_unproven);
+    var wrong = mgr;
+    try std.testing.expect(wrong.artifact.set(app.release_asset_app));
+    try checkIs(&wrong, &policy, .artifact_mismatch);
+    wrong = mgr;
+    wrong.component = .base;
+    try checkIs(&wrong, &policy, .component_unproven);
+    policy.component = .base;
+    try checkIs(&wrong, &policy, .component_unproven);
 }
