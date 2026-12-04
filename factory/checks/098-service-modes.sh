@@ -19,7 +19,7 @@ expect() {
 for dir in '' /bin /sbin /lib /usr /usr/bin /usr/lib /usr/sbin /etc /etc/config /etc/gh; do
 	expect "$dir" drwxr-xr-x
 done
-for app in /bin/busybox "$DAEMON_BIN" "$MANAGER_BIN" "$MANAGER_START" "$IDENTITY_SCRIPT"; do
+for app in /bin/busybox "/$DAEMON_BIN" "/$MANAGER_BIN" "/$MANAGER_START" "$IDENTITY_SCRIPT"; do
 	expect "$app" -rwxr-xr-x
 done
 for file in /etc/passwd /etc/group /etc/config/goheishamon.toml; do
