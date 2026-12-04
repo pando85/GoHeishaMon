@@ -1,6 +1,6 @@
 # CZ-TAW1B: migrate 1.2.0 once, then update only the app
 
-**Status: offline preparation only. Do not flash the current RC.** This is a separate path from [a fresh installation from stock Panasonic firmware](cz-taw1b-v2-release.md#2-factory-install-and-wi-fi-recovery-operator-flows). The signed RC2 assets are collector-only, not the initial firmware image.
+**Status: procedure qualified end-to-end on a production CZ-TAW1B on 2026-12-04** (gated trial boot, acceptance checks, commit, proof reboot; see the [cutover checklist](cz-taw1b-cutover.md) and [trial gate](cz-taw1b-trial-gate.md)). This is a separate path from [a fresh installation from stock Panasonic firmware](cz-taw1b-v2-release.md#2-factory-install-and-wi-fi-recovery-operator-flows). The signed v2.0.0 release assets are collector-only, not the initial firmware image: build the migration image from the tagged source with the committed tools below.
 
 ## The one-time migration
 
@@ -16,11 +16,13 @@ This is a forward-only upgrade. After acceptance, 2.0.0 is the normal boot side;
    This creates a new, owner-only file and leaves the input in place. It keeps supported collector options, including MQTT topics and Home Assistant discovery. It forces `Readonly=true` and `EnableCommand=false`, and refuses insecure broker TLS rather than silently changing the connection. Paths in the output do not copy any certificates or keys: migrate those separately where needed, with permissions that let the non-root collector read its files without exposing them. This is a preparation tool, not a backup, board validator, or restore utility.
 3. **On an authorized spare, qualify a one-time flash and restore.** Use the [cutover checklist](cz-taw1b-cutover.md) to prove which side is written, preservation of a bootable Panasonic side and calibration, and independent recovery with the modified side unusable. After boot, enroll v2 and restore the compatible settings through validated v2 paths. Re-enter Wi-Fi/access settings and restore only approved keys; do not copy all of `/etc`, password hashes, legacy startup scripts, or `OSCommand`. Verify LAN/HTTPS access, MQTT/TLS and Home Assistant identifiers and telemetry. A prepared TOML does not replace these steps.
 
-## Later updates: GitHub → collector only
+## Later updates: signed collector-only bundles
 
-The intended operator action is to select an update in the v2 HTTPS manager. The device fetches the signed manifest, detached signature and matching binary from GitHub Releases. It must verify the pinned signature, signed size and digest, model, component, and increasing counter before activation. It then stages the binary in the writable overlay and restarts the collector, keeping settings and the immutable fallback collector intact. A failed trial must roll back without needing GitHub. Do not download straight over the live binary or bypass the verifier.
+Updates replace only the collector. Settings, credentials, device identity and the immutable fallback collector stay in place; a failed trial rolls back without needing the network. Never download straight over the live binary or bypass the verifier.
 
-This path is **not ready on the current factory candidate**: normal boot does not supply the trusted-time and CA prerequisites for GitHub fetching, and privileged activation, exact-candidate health and offline rollback still need integration and spare-board validation. Publishing a CI-signed RC proves publication and artifact integrity, not device installation. The updater uses the stable `Latest` endpoint; GitHub excludes prereleases from it, and RCs sharing the same numeric version can share a security counter. Keep 1.2.0 as `Latest` until the [release gates](cz-taw1b-v2-release.md#4-simulation-first-preview-and-production-gates) pass.
+The supported delivery is the **signed app-bundle upload** in the v2 HTTPS manager (Updates page): the operator uploads the manifest, its detached signature and the artifact from the GitHub release; the manager verifies the pinned signature, signed size and digest, model, component, and a strictly increasing release counter before staging. Activation is one root-owned transaction with a health observation window; failure restores the immutable factory collector, which is always retained. This path is implemented and passes the host and QEMU qualification suites; on-device JFFS2 power-cut durability and real overlay headroom remain open gates, so perform the first activation supervised.
+
+**Direct GitHub fetching stays disabled** (R07): normal boot does not yet supply the trusted-time and CA prerequisites on the device. Publishing a CI-signed release proves publication and artifact integrity, not device installation. Release counters are unique and strictly increasing per version (ledger allocation, R06). Keep 1.2.0 as `Latest` until the [release gates](cz-taw1b-v2-release.md#4-simulation-first-preview-and-production-gates) pass.
 
 ## Offline candidate evidence
 

@@ -1,279 +1,269 @@
-# CZ-TAW1/CZ-TAW1B
+# GoHeishaMon — CZ-TAW1 / CZ-TAW1B
 
-This project is to modify Panasonic CZ-TAW1 Firmware to send data from heat pump to MQTT instead to
-Aquarea Cloud.
+Local control and monitoring for Panasonic Aquarea heat pumps: replaces the Aquarea
+Cloud connection with MQTT telemetry and a local HTTPS management console.
+All MQTT topics stay compatible with the [HeishaMon project](https://github.com/Egyras/HeishaMon/blob/master/MQTT-Topics.md).
 
-## Start here: choose your version
+- **v2 (Zig)** — firmware for the **CZ-TAW1B** only: collector, HTTPS manager,
+  supervised button/USB recovery, signed app updates.
+- **1.2.0 (Go)** — legacy firmware for CZ-TAW1/CZ-TAW1B, and the collector for
+  alternative hardware (Raspberry Pi &c.). Remains GitHub **Latest**.
 
-| Version | Installation and updates |
+## Start here: choose your path
+
+| You have | Do this |
 | --- | --- |
-| **[1.2.0 (Go)](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0)** | Latest stable firmware. Use the README from that tag for legacy instructions. |
-| **[2.0.0-preview1 (Zig)](docs/releases/2.0.0-preview1.md)** | CZ-TAW1B source preview only. No signed app bundle or supported installer. |
-| **[v2.0.0-rc2 (Zig)](https://github.com/pando85/GoHeishaMon/releases/tag/v2.0.0-rc2)** | Signed CZ-TAW1B collector prerelease only. **Not a firmware image or an upgrade from 1.2.0.** |
+| **Stock Panasonic firmware** on a CZ-TAW1B | [Fresh install](#fresh-install-stock-panasonic--v2): install 1.2.0 over USB first, then migrate to v2. A direct stock→v2 USB installer is [planned, not qualified](docs/cz-taw1b-stock-install.md). |
+| **GoHeishaMon 1.2.0** on a CZ-TAW1B | [One-time migration to v2](#migration-goheishamon-120--v2-one-time-flash) over SSH, with an automatic-revert trial boot. |
+| **GoHeishaMon v2** (any rc or earlier build) | [Signed app update](#update-v2--v200-signed-app-bundle) through the HTTPS manager. No reflash, settings preserved. |
+| **Other hardware** (Raspberry Pi, router, …) | Use the [1.2.0 Go collector](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0) with a serial interface — see [alternative hardware](#alternative-hardware). |
 
-### v2: factory installation and routine updates
+**Release status.** [v2.0.0](https://github.com/pando85/GoHeishaMon/releases/tag/v2.0.0)
+is a **signed app-only release** (collector + signed manifest) for devices already
+running v2. It is published as a prerelease while the stock-installation and
+recovery rehearsal gates stay open; it is **not** a flashable USB image and **not**
+an updater for 1.2.0. The migration below builds the firmware from the tagged
+source. 1.2.0 remains the Latest stable release. See the
+[release plan and gates](docs/cz-taw1b-v2-release.md).
 
-**Start with a stock Panasonic CZ-TAW1B. You do not need to install GoHeishaMon 1.x first.** These are the planned workflows, not install commands for the preview:
+## Update: v2 → v2.0.0 (signed app bundle)
 
-| Task | Operator flow |
+Only the collector binary changes. Wi-Fi, MQTT/TLS settings, Home Assistant
+discovery identifiers, web credentials, SSH keys and the device identity (TLS
+certificate) all stay in place. The immutable factory collector is kept as a
+fallback: an update that fails its health window rolls back to the factory
+collector automatically, with no network needed.
+
+1. **Download** from the [v2.0.0 release](https://github.com/pando85/GoHeishaMon/releases/tag/v2.0.0):
+   `manifest-stable.json`, `manifest-stable.json.sig`, the artifact named in the
+   manifest (`goheishamon-mips-linux-softfloat`), and `SHA256SUMS`.
+2. **Verify on your computer** (transfer integrity):
+
+   ```sh
+   sha256sum --strict --check SHA256SUMS
+   ```
+
+   The device independently verifies the Ed25519 signature against the release
+   key compiled into the manager, the model, the component and a strictly
+   increasing release counter before it writes anything. A release whose
+   signature or counter does not check out is refused.
+3. **Upload** in the manager: open `https://<device-address>:8443/`, log in, go to
+   **Updates**, and upload the three files (manifest, signature, artifact).
+4. **Approve and activate.** The manager stages the verified bytes, swaps the
+   collector atomically and observes a health window. Success commits the new
+   collector as known-good; failure restores the immutable factory collector.
+   **Restore factory application** on the same page does the same on demand.
+
+Notes:
+
+- The device does **not** fetch from GitHub itself: direct download stays
+  disabled until trusted time and a CA bundle are qualified on the board. The
+  signed upload above works with no clock and no route to GitHub.
+- There is no OTA for the manager or the base image; those change only through
+  the one-time flash procedure below.
+- The upload/activation path passes the full host and QEMU qualification suites.
+  Perform the first activation on a unit supervised, with SSH console access
+  available; on-device JFFS2 power-cut durability is still an open gate.
+
+## Migration: GoHeishaMon 1.2.0 → v2 (one-time flash)
+
+A forward-only, gated procedure over owner SSH. It was qualified end-to-end on a
+production CZ-TAW1B on 2026-12-04 (trial boot, acceptance checks, commit, proof
+reboot). The 1.2.0 side is never overwritten: it stays bootable as the rollback
+side, and every trial boot **automatically reverts to 1.2.0 after 600 s** unless
+explicitly committed.
+
+Full guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
+[cutover checklist](docs/cz-taw1b-cutover.md) · [trial gate](docs/cz-taw1b-trial-gate.md).
+
+1. **Back up off-device.** Private encrypted copy of the collector TOML, plus an
+   inventory of Wi-Fi, MQTT/TLS (certificates, client/topic IDs), Home Assistant
+   discovery settings and approved SSH public keys. The flash recreates the
+   writable overlay; nothing carries over automatically.
+2. **Prepare the compatible config** (host, Python ≥ 3.11):
+
+   ```sh
+   python3 scripts/prepare-legacy-config.py backup/goheishamon.toml backup/goheishamon-v2.toml
+   ```
+
+   Keeps supported options, forces read-only operation, refuses insecure broker
+   TLS. Certificates/keys are migrated separately, never embedded in an image.
+3. **Build the v2.0.0 firmware from the tag** (no prebuilt installable assets are
+   published while the gates are open): reproducible factory build
+   ([factory guide](factory/README.md)), then the device-bound preseed and
+   full-slot assembly with the committed tools —
+   `scripts/build-preseed-overlay.sh`, `scripts/seed-hostname.sh`,
+   `scripts/build-full-slot-image.sh`. Never put credentials or owner keys in a
+   reusable image.
+4. **Flash the inactive slot** with `scripts/cutover-flash.sh` (refuses unless
+   the boot environment matches the expected 1.2.0 side; full readback
+   verification). U-Boot, kernels and the active rootfs are never written.
+5. **Select the trial boot** with `scripts/cutover-boot-select.sh` — it writes
+   both selectors (`bootcmd` and the `bootargs` partition-name swap, exactly like
+   the vendor updater) and verifies exact readback.
+6. **Reboot and accept.** Telemetry flows within ~1 min; the HTTPS manager binds
+   after its entropy seed (~2–3 min on a cold boot — normal, not a fault). Verify
+   MQTT telemetry, HTTPS login and device identity. If anything is wrong, do
+   nothing: the gate reverts to 1.2.0 by itself.
+7. **Commit** with the on-device `gh_trial_commit.sh` only after all acceptance
+   checks pass, then proof-reboot and re-verify.
+8. **Enroll and restore**: set the owner credential (below) and restore the
+   compatible settings through the manager. Do not copy legacy password hashes,
+   startup scripts or `OSCommand`.
+
+After commitment, returning to 1.2.0 is a manual, operator-gated boot-selector
+operation — not a supported everyday workflow.
+
+## Fresh install: stock Panasonic → v2
+
+**Direct stock→v2 USB installation is not qualified yet.** Do not copy v2 files
+to a USB stick and use the stock update gesture: stock updater acceptance, slot
+preservation and independent recovery are unverified, and the generic image has
+no trial-gate rollback. The offline staging tooling and the blocking qualification
+gates are documented in [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
+
+The supported route today is two-stage:
+
+1. **Install GoHeishaMon 1.2.0** with the legacy USB procedure (FAT32 stick, the
+   two vendor-named image files plus `GoHeishaMonConfig.new`, all three buttons
+   held > 10 s, ~3 minutes). Full instructions:
+   [1.2.0 README](https://github.com/pando85/GoHeishaMon/blob/1.2.0/README.md#install-instructions).
+   Configure Wi-Fi on the stock firmware first (see [below](#wifi-configuration-stock-firmware)).
+2. **Migrate 1.2.0 → v2** with the gated procedure above.
+
+## First boot, enrollment and access
+
+- **Web UI:** `https://<device-address>:8443/`. The certificate is a per-device
+  self-signed identity (SANs `goheishamon.local` / `goheishamon`). Verify its
+  SHA-256 fingerprint against `goheishamon-manager identity` over SSH before
+  trusting it; export it with `goheishamon-manager cert-export --to DIR`.
+- **Enrollment** creates the web password and owner material. The physical path:
+  FAT32 stick with `goheishamon-bundle.txt` (schema v3: `ghm-bundle v=3`,
+  `intent=enrol`, `admin_password=…`, optional `device=<id>` binding and `ssh_key=`),
+  then hold **WPS + Reset ≥ 10 s**. Keep the recovery handout the device writes
+  back to the stick — it is the credential-lost escape hatch. Operators with SSH
+  access can import the same bundle through the manager console (`enroll` verb,
+  run as the `ghmmanager` service account); see
+  [management access](docs/cz-taw1b-management-access.md).
+- **SSH:** key-only, no shared default password. The legacy `goheishamon`
+  password does not exist in v2.
+- **Cold boot:** MQTT telemetry within ~1 min; HTTPS after the kernel-entropy
+  seed (~2–3 min). Identity and certificate persist across reboots.
+- **Firewall:** v2 ships with the OpenWrt firewall service disabled (empty
+  ACCEPT chains, matching the proven legacy runtime). Your network boundary is
+  the protection: keep the device on a trusted LAN/IoT VLAN and never
+  port-forward SSH or the manager from the internet.
+
+## Recovery
+
+| Situation | Path |
 | --- | --- |
-| **Fresh install from Panasonic firmware** | Verify the CZ-TAW1B model and release files → use the documented stock-firmware procedure to install v2 into the identified target slot, leaving a bootable Panasonic slot and calibration intact → use the physical setup bundle to enroll and connect → open trusted HTTPS and verify MQTT/Home Assistant. Stock Wi-Fi is not assumed to transfer. **The stock-to-v2 procedure is not yet qualified.** See the [direct stock USB installation plan](docs/cz-taw1b-stock-install.md). |
-| **Migrating an existing 1.2.0 device** | [Separate migration path](docs/cz-taw1b-legacy-migration.md): back up settings off-device, flash v2 once after the procedure is qualified, then restore compatible settings. The flash recreates the writable overlay; it does not preserve it in place. |
-| **Later collector update** | Planned: in the HTTPS manager, open **Updates**, fetch the signed collector release directly from GitHub and approve activation. Only the collector changes; Wi-Fi, MQTT settings, credentials and device identity stay in place. Signed local uploads are a separate option. Neither activation path is qualified on the current image. |
-| **Wi-Fi changed** | If HTTPS still works, use **Network → Apply**, reconnect at the new address and confirm. Without confirmation the manager attempts to restore prior verified settings. If you're already offline, check DHCP leases or temporarily restore the old Wi-Fi if practical. **USB network-only repair is planned, not implemented.** A Wi-Fi change should not require wiping credentials or reflashing. |
+| Trial boot not committed | Automatic revert to the 1.2.0 side after 600 s. |
+| Lost web password | Physical re-enrollment: `intent=re-enrol`, `confirm_wipe=yes`, `device=<id>` bundle via WPS + Reset. Destructive to owner material, not to firmware. |
+| Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
+| Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |
+| v2 side does not boot at all | The USB watcher cannot help (it must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |
 
-Do **not** substitute the legacy `make install`, `fwupdate`, or all-three-button instructions below for a v2 installer. The [release plan](docs/cz-taw1b-v2-release.md) covers backup, first setup, recovery and release status. The [factory build guide](factory/README.md) is for offline development, not deployment.
+### v2 buttons and LEDs
 
-### v2: buttons and LEDs
+A standalone GPIO watcher runs under procd, independent of HTTPS and the
+collector. A brief **blue flash** on a recognized hold means *release now*.
 
-The factory image runs a standalone Zig GPIO watcher under OpenWrt `procd`, independently of HTTPS and the collector. It samples roughly once a second and acts only when all buttons are released. A brief **blue flash** on a recognized long hold means **release now**, not success. An unreadable GPIO sample cancels the gesture. This describes the v2 development build, not stock firmware or the published `preview1`.
-
-| Button gesture | Action on release |
+| Gesture | Action |
 | --- | --- |
-| **Reset only**, 2–4 sampled ticks | Requests a collector restart, not a module reboot. Two green blinks acknowledge the restart command, not collector readiness. |
-| **WPS + Reset**, at least 10 ticks | Checks the USB stick. Import and network-only repair are not available in this build. |
-| **WPS only**, at least 5 ticks | Recovery AP unavailable: long red pulse, no Wi-Fi change. |
-| **All three**, at least 10 ticks | Side switching unavailable: long red pulse, no flash or reboot. |
-| **Check only** | No standalone action. |
+| Reset only (2–4 ticks) | Collector restart request (two green blinks acknowledge the command). |
+| WPS + Reset ≥ 10 ticks | USB bundle validation/import (enrollment, re-enrollment). |
+| WPS only ≥ 5 ticks | Recovery AP: unavailable in this build (long red pulse). |
+| All three ≥ 10 ticks | Firmware side switch: disabled (long red pulse). |
 
-**Middle LED:** steady **amber** while working → **2 short green blinks** for success, **3 short amber blinks** if USB validation applied nothing, or **1 long red pulse** for refusal/failure. USB green is reserved for an actual import. Short blinks are 300 ms; the red pulse is 2 s. Physical colors and timing have not been verified on the board.
-
-Outside gestures, the watcher lights the middle LED white only when the collector PID file identifies a process running the installed collector executable; the manager alone does not count. White is **not** proof of telemetry, MQTT, or readiness. The bottom indicator follows the CN-CNT GPIO, not the MQTT connection. If the modified side does not boot, the watcher cannot provide USB recovery. See [GPIO details](docs/GPIO.md) for the pin mapping.
+Middle LED: steady amber while working → 2 green blinks success, 3 amber blinks
+nothing applied, 1 long red pulse refusal/failure. Outside gestures, white means
+the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
 
 ## Legacy Go firmware reference (1.x only)
 
-The remaining instructions below describe the legacy Go firmware. They are **not** instructions for v2.
+The instructions in this section are for the **legacy Go firmware**, not v2.
+Do not use legacy `make install`, `fwupdate` or the all-three-button side switch
+as a v2 installer or updater.
 
-### This Project Contains
+### WiFi configuration (stock firmware)
 
-- Main software (called GoHeishaMon) responsible for parsing data from Heat Pump - it's golang
-  implementation of project https://github.com/Egyras/HeishaMon All MQTT topics are compatible with
-  HeishaMon project: https://github.com/Egyras/HeishaMon/blob/master/MQTT-Topics.md and there are
-  two aditional topics to run command's in system runing the software but it need's another manual.
+WiFi is configured on the original firmware, without WPS if needed:
 
-GoHeishaMon can be used without the CZ-TAW1 module on every platform supported by golang
-(RaspberyPi, Windows, Linux, OpenWrt routers for example) after connecting it to Heat Pump over
-rs232-ttl interface. If you need help with this project you can try Slack of Heishamon project there
-is some people who manage this one :)
-
-- OpenWRT Image with preinstalled GoHeishaMon (and removed A2Wmain due to copyright issues)
-
-CZ-TAW1 flash memory is divided for two parts called "sides". During Smart Cloud update A2Wmain
-software programing other side then actually it boots ,and change the side just before reboot. In
-this way, normally in CZ-TAW1 there are two versions of firmware: actual and previous. Updating
-firmware with GoHeishaMon we use one side , and we can very easly change the side to Smart Cloud
-(A2Wmain software) by pressing all three buttons on CZ-TAW1 when GoHeishaMon works ( middle LED will
-change the color to RED and shortly after this it reboots to orginal SmartCloud). Unfortunatly from
-Smart Cloud software changing the side without having acces to ssh console is possible only when
-updating other side was take place succesfully.
-
-Summary:
-
-It is possible to go back to orginal software (A2Wmain with SmartCloud) very quick , without
-preparing pendrive ,becouse this solution don't remove firmware with A2Wmain (is still on other
-"side" in the flash).
-
-Even the GoHeishaMon is on other side you can't just change the site in original software to
-GoHeishaMon without access to console. You have to install GoHeishaMon again.
-
-## WiFi configuration
-
-WiFi should be configured in original firmware.
-
-### Setting up WiFi Without WPS on CZ-TAW1
-
-In the paper instructions that come with the CZ-TAW1, there's no mention of setting up WiFi without
-WPS. However, in the PDF instructions found on the CD-ROM included with the device and various
-online manuals, you'll find a procedure for configuring WiFi settings without using WPS.
-
-1. **Using the HTML Utility**: The CD-ROM contains a small HTML utility that simplifies the process
-   of configuring WiFi settings. This utility allows you to enter your WiFi SSID and password, which
-   it then saves in a `settings.txt` file for you.
-
-2. **USB Drive Preparation**: To proceed, insert a USB drive into your computer. We recommend using
-   an 8GB FAT32-formatted USB drive (although your mileage may vary with other configurations).
-
-3. **Create `settings.txt`**: In the utility, you'll specify your WiFi settings. The `settings.txt`
-   file should have the following content (without the quotes, and there should be a newline after
-   each key):
+1. Create `settings.txt` on a FAT32 USB stick (the CD-ROM HTML utility can write it):
 
    ```plaintext
    SSID=YourSSIDHere
    KEY=APasswordBetterThanThis
    ```
 
-4. **Transfer `settings.txt`**: Save the `settings.txt` file to the root directory of your USB
-   drive.
+2. Insert the stick, hold **WPS for 10 s**; the device reads the file and joins
+   the network. Remove the stick afterwards.
 
-5. **WiFi Configuration**: With the `settings.txt` file on the USB drive, insert it into the
-   CZ-TAW1.
+### Legacy install and remote update
 
-6. **Configure WiFi**: To configure the WiFi settings, press and hold the WPS button on the CZ-TAW1
-   for 10 seconds. The device will read the `settings.txt` file and set up the WiFi accordingly.
+See the [1.2.0 README](https://github.com/pando85/GoHeishaMon/blob/1.2.0/README.md)
+for the full USB installation, `make install` remote update and original-firmware
+restore instructions. Summary of the dual-slot design: the flash holds two
+firmware "sides"; the legacy installer writes the inactive side and switches to
+it, keeping the other side bootable. From the legacy firmware, all three buttons
+held together switch back to the original Smart Cloud side.
 
-7. **Final Steps**: Once the WiFi configuration is complete, you can remove the USB drive and
-   install the transmitter wherever you prefer.
+**Warning:** legacy `make install` removes the original firmware on the written
+side. Restoring it requires the vendor images and `fwupdate` as described in the
+1.2.0 README.
 
-These steps allow you to set up your WiFi on the CZ-TAW1 without the need for WPS.
+### Legacy buttons and LEDs
 
-## Install instructions
-
-New hardware should use 1.0.191 to avoid problems with PL23a3 drivers.
-[Original link](https://github.com/lsochanowski/GoHeishaMon/issues/26#issuecomment-1374770882)
-
-To install the software, follow these steps:
-
-1. Format a USB drive to FAT32 and copy the following files to it:
-
-   - `openwrt-ar71xx-generic-cus531-16M-kernel.bin`
-   - `openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin`
-
-2. Additionally, configure and copy the file named `GoHeishaMonConfig.new`.
-
-3. Insert the USB drive with these files into your CZ-TAW1 device.
-
-4. Press all three buttons simultaneously and hold them for more than 10 seconds. Wait until the
-   middle LED on the CZ-TAW1 begins changing colors, cycling through green, blue, and red. You may
-   also notice the LED on the USB drive blinking if it has one.
-
-5. The update process will start, and it will take approximately 3 minutes. During this time, the
-   CZ-TAW1 will reboot. After a while, you will see the middle LED light up in white.
-
-6. Do not remove the drive from the module until the white LED turns off again. This indicates that
-   the GoHeishaMon has copied the config file from the drive and rebooted the CZ-TAW1. Remove the
-   drive before the white LED turns on again, as leaving the drive with the config file present will
-   result in it being copied again and triggering another reboot.
-
-7. After the update, you can access the CZ-TAW1 via SSH using the following password `goheishamon`.
-   We recommend to change the password in the first login.
-
-## Board Functionality
-
-### Buttons
-
-- **WPS Button**: Pressing the WPS button, middle LED will flash blue and will mount the USB and if
-  `settings.txt` file is present, it will change the WiFi settings. Use same format as in the
-  original firmware.
-- **Reset Button**: Pressing the reset button will restart the GoHeishaMon application.
-- **Check Button**: The check button does not trigger any specific action.
-- **Simultaneous WPS and Reset Button Press**: When both the WPS and Reset buttons are pressed
-  together, middle LED will flash green, and the root password will be reset to `goheishamon`.
-- **Simultaneous all Button Press**: When all buttons are pressed together, the board will switch
-  back to its original firmware.
-
-### LEDs
-
-- **Top LED**: This LED, illuminated in green, indicates whether the operating system (OS) is
-  currently running.
-
-- **Mid LED**: The white light emitted from this LED signifies that the GoHeishaMon application is
-  in running.
-
-- **Bottom LED**: When this LED is lit in green, it indicates the data pin's status, which is either
-  low or high, for communication with the main board.
-
-## Remote install
-
-After first installation you can use the following command to install newer versions of GoHeishaMon
-through SSH:
-
-```bash
-make build-mips upx
-TARGET_HOST=xxx.xxx.xxx.xxx make install
-```
-
-**Warning**: This command will remove the original firmware. You can restore it following the steps
-on this guide.
-
-### Restore original firmware
-
-To restore the original firmware, you need to follow these steps:
-
-```bash
-# Upload the original firmware to the CZ-TAW1
-scp -O OS/original_firmware.tgz ${TARGET_HOST}:/tmp
-# SSH into the CZ-TAW1
-ssh root@${TARGET_HOST}
-# Unpack the original firmware
-cd /tmp
-tar -xvzf original_firmware.tgz
-# Load the original firmware to the other partition side
-fwupdate fw-write /tmp/openwrt-ar71xx-generic-cus531-16M-kernel.bin /tmp/openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin
-# Reboot the CZ-TAW1
-reboot
-```
+- **WPS**: mounts USB, applies `settings.txt` (blue flash).
+- **Reset**: restarts the GoHeishaMon application.
+- **WPS + Reset**: resets the root password to `goheishamon` (green flash).
+- **All three**: switches back to the original firmware.
+- **Top LED** green: OS running. **Middle LED** white: GoHeishaMon running.
+  **Bottom LED**: CN-CNT data pin activity.
 
 ## Alternative hardware
 
-If you want to use GoHeishaMon without the CZ-TAW1 module, you can use a Raspberry Pi or any other
-device.
+GoHeishaMon (Go, 1.x) runs on any platform Go supports (Raspberry Pi, Windows,
+Linux, OpenWrt routers) after connecting it to the heat pump over an RS232-TTL
+interface. The v2 collector is a static MIPS binary for the CZ-TAW1B only.
 
 ### Serial connection
 
-There are two ways to connect to the heat pump: using the CN-CNT socket or the CN-NMODE socket. The
-following images show both of them: ![Serial Sockets](assets/serial_sockets.png)
+Connect via the CN-CNT socket (top to bottom) or the CN-NMODE socket (left to
+right): ![Serial Sockets](assets/serial_sockets.png)
 
-#### CN-CNT Socket
+| CN-CNT pin | Function | Description |
+| --- | --- | --- |
+| 1 | +5V | Power supply (250 mA max) |
+| 2 | TX | Data FROM heat pump (0–5 V) |
+| 3 | RX | Data TO heat pump (0–5 V) |
+| 4 | +12V | Power supply (250 mA max) |
+| 5 | GND | Ground |
 
-The original serial connection cable connects to the CN-CNT socket with the following pinout
-(ordered from top to bottom):
-
-| Pin | Function | Description                                   |
-| --- | -------- | --------------------------------------------- |
-| 1   | +5V      | Power supply (250mA max)                      |
-| 2   | TX       | Data transmission FROM heat pump (0-5V level) |
-| 3   | RX       | Data transmission TO heat pump (0-5V level)   |
-| 4   | +12V     | Power supply (250mA max)                      |
-| 5   | GND      | Ground connection                             |
-
-#### CN-NMODE Socket
-
-Alternatively, you can use the CN-NMODE socket with this pinout (ordered from left to right):
-
-| Pin | Function | Description                                   |
-| --- | -------- | --------------------------------------------- |
-| 4   | +5V      | Power supply (250mA max)                      |
-| 3   | TX       | Data transmission FROM heat pump (0-5V level) |
-| 2   | RX       | Data transmission TO heat pump (0-5V level)   |
-| 1   | GND      | Ground connection                             |
+| CN-NMODE pin | Function | Description |
+| --- | --- | --- |
+| 4 | +5V | Power supply (250 mA max) |
+| 3 | TX | Data FROM heat pump (0–5 V) |
+| 2 | RX | Data TO heat pump (0–5 V) |
+| 1 | GND | Ground |
 
 ## Troubleshooting
 
-### Read logs
-
-Historical logs can be read using the following command:
-
-```bash
-logread | grep goheishamon
+```sh
+logread | grep goheishamon     # historical logs
+logread -f | grep goheishamon  # live logs
 ```
 
-Current logs can be monitored in real-time with:
+- **v2: HTTPS not up yet after a reboot** — wait ~2–3 min from cold boot for the
+  entropy seed; telemetry arrives sooner. Manager CLI commands also collect a
+  fresh seed first and can take ~2 min each; slow is not hung.
+- **v2: no telemetry** — check the broker reachability and credentials in the
+  manager; `Status` reflects serial availability, not the MQTT connection.
+- **Legacy Go random crashes** — on the CZ-TAW1 kernel (Linux 3.14, MIPS 24Kc)
+  Go's asynchronous preemption corrupts the heap
+  ([golang/go#58212](https://github.com/golang/go/issues/58212)); the init script
+  sets `GODEBUG=asyncpreemptoff=1`. Set it yourself if you start the binary
+  another way. Restart with `/etc/init.d/goheishamon restart` or `reboot`.
 
-```bash
-logread -f | grep goheishamon
-```
-
-### Random crashes
-
-On the CZ-TAW1's kernel (Linux 3.14, MIPS 24Kc) Go's asynchronous preemption corrupts the
-heap now and then, so GoHeishaMon panics after hours or days, each time somewhere else in the
-Go runtime (for example `slice bounds out of range` in `runtime.wbBufFlush1`), see
-[golang/go#58212](https://github.com/golang/go/issues/58212). The init script and
-`check_buttons.sh` start it with `GODEBUG=asyncpreemptoff=1`, which turns that off. If you start
-the binary another way, set it yourself:
-
-```bash
-GODEBUG=asyncpreemptoff=1 /usr/bin/goheishamon
-```
-
-### Restart GoHeishaMon
-
-```bash
-/etc/init.d/goheishamon restart
-```
-
-Sometimes is better to reboot the whole device:
-
-```bash
-reboot
-```
+Community help: the [HeishaMon Slack](https://github.com/Egyras/HeishaMon).
