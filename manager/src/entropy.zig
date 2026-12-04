@@ -73,8 +73,10 @@ var pre_seed_pos: usize = 0;
 
 /// Bound one startup attempt; procd may retry a failed attempt. The independent
 /// 600-second firmware trial still applies and is not extended by this budget.
+/// 240 s: the board's measured cold-boot refill is only a few bits/s, and the
+/// 64-byte seed (512 bits) can legitimately take ~3 minutes to accumulate.
 const pre_seed_poll_ms: u64 = 200;
-const pre_seed_max_ms: u64 = 60_000;
+const pre_seed_max_ms: u64 = 240_000;
 
 const personalization = "goheishamon-manager";
 
@@ -209,18 +211,19 @@ pub fn checkReady(min_bits: u64) Readiness {
 
 /// Seed the DRBG. Must be called once, before any use of random() or TLS.
 ///
-/// On Linux 3.14, /dev/random returns only kernel-credited bits (typically 13-byte
-/// short reads every ~10 seconds). Mbed TLS's gather loop runs in a tight loop with
+/// On Linux 3.14, /dev/random returns only kernel-credited bits, often as short
+/// reads. Mbed TLS's gather loop runs in a tight loop with
 /// no delay between rounds, so the kernel cannot refill between source calls within
 /// a single seed attempt. We pre-accumulate bytes from /dev/random with bounded
 /// retries before handing them to Mbed TLS, so the DRBG seed sees a full buffer.
 ///
-/// Bounded accumulation: polls every 200 ms, up to 60 s total. If the pool cannot
+/// Bounded accumulation: polls every 200 ms, up to 240 s total. If the pool cannot
 /// provide enough credited bytes within that window, init() fails closed and clears
 /// the partial buffer. procd restarts the manager, and the next attempt may succeed
 /// as the pool refills.
 ///
-/// 64 bytes provides 256-bit security with SHA256 accumulator (Mbed TLS default).
+/// 64 bytes is the minimum for Mbed TLS's two strong-source gathers (32-byte
+/// entropy + nonce gather, each reaching the 32-byte source threshold).
 pub fn init(min_bits: u64) Error!void {
     try initWithBudget(min_bits, pre_seed_max_ms);
 }
@@ -234,9 +237,17 @@ fn collectSeed(budget_ms: u64) Error!void {
     const start = sys.monotonicMs();
     if (start == 0) return error.EntropyUnavailable;
     const deadline = start + budget_ms;
+    var next_log = start + 30_000;
     while (pre_seed_len < pre_seed_target) {
         const now = sys.monotonicMs();
         if (now < start or now >= deadline) return error.EntropyUnavailable;
+        if (now >= next_log) {
+            // Non-secret progress: counts and timing only, never seed bytes.
+            var msg: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&msg, "seed collection in progress: {d}/{d} bytes after {d} ms", .{ pre_seed_len, pre_seed_target, now - start }) catch "seed collection in progress";
+            sys.logMsg("entropy", line);
+            next_log = now + 30_000;
+        }
         const r = libc.read(fd, pre_seed_buf[pre_seed_len..].ptr, pre_seed_target - pre_seed_len);
         if (r > 0) {
             pre_seed_len += @intCast(r);
@@ -259,10 +270,18 @@ fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
         pre_seed_len = 0;
         pre_seed_pos = 0;
     }
+    const t0 = sys.monotonicMs();
     collectSeed(budget_ms) catch {
-        sys.logMsg("entropy", "could not collect the required /dev/random seed within the startup budget");
+        var msg: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&msg, "seed collection failed: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ pre_seed_len, pre_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "could not collect the required /dev/random seed within the startup budget";
+        sys.logMsg("entropy", line);
         return error.EntropyUnavailable;
     };
+    {
+        var msg: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&msg, "kernel seed collected: {d} bytes in {d} ms", .{ pre_seed_target, sys.monotonicMs() -| t0 }) catch "kernel seed collected";
+        sys.logMsg("entropy", line);
+    }
 
     // Pool estimate check (diagnostic, not a gate).
     const r = checkReady(min_bits);

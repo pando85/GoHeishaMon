@@ -63,7 +63,8 @@ static int64_t monotonic_ms(void)
 
 /* Acquire exactly `need` bytes from fd into buf, bounded by timeout_ms.
  *
- * Returns 0 on success (got == need), -1 on any failure.
+ * Returns 0 on success (got == need), -1 on any failure. *got_out always
+ * reflects the number of bytes accumulated (for non-secret progress logging).
  *
  * The loop handles the three Linux 3.14 /dev/random read outcomes:
  *   n > 0:   short read, kernel returned fewer bytes than requested because
@@ -80,12 +81,14 @@ static int64_t monotonic_ms(void)
  * Deadline is checked on every iteration (including after EINTR) to prevent
  * unbounded spinning under signal storms or pool starvation by another reader.
  */
-static int acquire(int fd, uint8_t *buf, size_t need, int64_t timeout_ms)
+static int acquire(int fd, uint8_t *buf, size_t need, int64_t timeout_ms,
+	size_t *got_out)
 {
 	int64_t start, deadline;
 	size_t got = 0;
 	int poll_ms = 50; /* initial poll interval, doubles up to 200ms */
 
+	*got_out = 0;
 	if (timeout_ms <= 0)
 		timeout_ms = 2000;
 
@@ -105,6 +108,7 @@ static int acquire(int fd, uint8_t *buf, size_t need, int64_t timeout_ms)
 		ssize_t n = read(fd, buf + got, need - got);
 		if (n > 0) {
 			got += (size_t)n;
+			*got_out = got;
 			/* Reset backoff on successful read */
 			poll_ms = 50;
 			continue;
@@ -227,12 +231,21 @@ int main(int argc, char **argv)
 	}
 
 	uint8_t buf[256];
-	if (acquire(fd, buf, need, timeout_ms) != 0) {
+	size_t got = 0;
+	int64_t t0 = monotonic_ms();
+	int rc = acquire(fd, buf, need, timeout_ms, &got);
+	int64_t elapsed = (t0 < 0) ? -1 : monotonic_ms() - t0;
+	if (rc != 0) {
 		close(fd);
-		fprintf(stderr, "ghm_entropy_acquire: acquisition failed\n");
+		/* Non-secret progress: counts and timing only, never the bytes.
+		 * Lets the caller log the cold-boot acquisition rate. */
+		fprintf(stderr, "ghm_entropy_acquire: acquisition failed: %zu/%zu bytes in %lld ms\n",
+			got, need, (long long)elapsed);
 		return 1;
 	}
 	close(fd);
+	fprintf(stderr, "ghm_entropy_acquire: acquired %zu bytes in %lld ms\n",
+		need, (long long)elapsed);
 
 	if (raw) {
 		if (fwrite(buf, 1, need, stdout) != need)

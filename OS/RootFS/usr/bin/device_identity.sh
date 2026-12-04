@@ -48,7 +48,10 @@ GENERATED_MARKER="${IDENTITY_DIR}/.generated"
 DEVICE_ID_BYTES=16
 # Allow a short read to be followed by a refill on the legacy kernel. This
 # is per invocation; the launcher separately bounds the number of retries.
-DEVICE_ID_WAIT_MS=30000
+# 60 s: the board's measured cold-boot refill is only a few bits/s, so the
+# 128-bit ID can legitimately take ~40-60 s to accumulate (Attempt 4 failed
+# every 30 s attempt just short of 16 bytes).
+DEVICE_ID_WAIT_MS=60000
 
 # Entropy acquisition helper. Staged at /usr/bin by factory/build.sh.
 ENTROPY_ACQUIRE="/usr/bin/ghm_entropy_acquire"
@@ -73,8 +76,17 @@ device_id_valid() {
 # reads, EINTR and EAGAIN across a bounded wait. Output is lowercase hex.
 # No /dev/urandom fallback: if the helper fails, the identity is not generated.
 generate_device_id() {
+    # Forward the helper's non-secret progress (bytes acquired / elapsed) to
+    # the log so cold-boot entropy rate is measurable; never log the ID itself.
+    _errf="${IDENTITY_DIR}/.acquire-err.$$"
     _hex=$("$ENTROPY_ACQUIRE" --hex --bytes "$DEVICE_ID_BYTES" \
-        --timeout-ms "$DEVICE_ID_WAIT_MS" 2>/dev/null) || return 1
+        --timeout-ms "$DEVICE_ID_WAIT_MS" 2>"$_errf")
+    _rc=$?
+    if [ -s "$_errf" ]; then
+        log_msg "entropy helper: $(cat "$_errf")"
+    fi
+    rm -f "$_errf"
+    [ "$_rc" -eq 0 ] || return 1
 
     if [ "${#_hex}" -ne "$((DEVICE_ID_BYTES * 2))" ] ||
         ! printf '%s' "$_hex" | grep -qE '^[0-9a-f]{32}$'; then
