@@ -212,8 +212,21 @@ case_run "gate: partition-size rule removed" \
 	"partition table that lost a kernel" "$GATE" \
 	'grep -qE "$BOOTARGS_REQUIRED_SIZES"' 'grep -qE "."'
 
-pair_run "gate: unexpected-line rule removed" \
-	"unexpected line" "$GATE" 'refuse: revert env has unexpected line'
+# An unexpected third assignment is rejected by either the case arm or
+# the exact assignment count. Remove both to exercise the safety property.
+fresh
+if mutate_pair "$GATE" 'refuse: revert env has unexpected line' &&
+	mutate_drop "$GATE" '^[[:space:]]*\[ "\$_linecount" -eq 2 \] || return 1$'; then
+	report "gate: extra assignments allowed" "wrote an env file that contained an unexpected line"
+else
+	verdict FAIL "gate: extra assignments allowed" "could not apply both mutations"
+	fails=$((fails + 1))
+fi
+
+case_run "gate: reads rollback env from writable overlay" \
+	"gate did not write the validated bootcmd\|missing overlay prevented rollback" "$GATE" \
+	'${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env' \
+	'${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-revert-env'
 
 # --- the poll loop and the write path -----------------------------------------
 # Never waits for the window: it reverts on the first boot after the update,
