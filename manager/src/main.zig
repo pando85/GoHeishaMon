@@ -67,7 +67,8 @@ const usage =
     \\  --urandom PATH       entropy device (default /dev/random; flag name kept
     \\                       for operator compatibility — R10 requires the
     \\                       kernel-credited source on Linux 3.14)
-    \\  --min-entropy BITS   required pool bits (default 256)
+    \\  --min-entropy BITS   diagnostic pool threshold (default 256; full
+    \\                       /dev/random seed collection is required)
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
     \\serve:        --bind ADDR --port N --log-path FILE [--max-connections N]
@@ -476,7 +477,7 @@ fn cmdEntropyProbe(a: Args) u8 {
         return app.Exit.entropy;
     };
     defer entropy.deinit();
-    
+
     var x: [32]u8 = undefined;
     var y: [32]u8 = undefined;
     entropy.randomBytes(&x) catch {
@@ -948,7 +949,7 @@ fn cmdImportBundle(a: Args) u8 {
                 \\
             , .{
                 r.intent.name(), r.ssh_key_count, r.hostname, r.generation,
-                r.handout,       r.network,           r.mqtt,      r.recovered,
+                r.handout,       r.network,       r.mqtt,     r.recovered,
             }) catch return app.Exit.bundle;
             printLine(line);
             if (r.fp_len > 0) {
@@ -1088,7 +1089,6 @@ fn cmdReEnroll(a: Args) u8 {
         },
     }
 }
-
 
 /// Directory of a path, without a stat call: the bundle lives on the mount the
 /// operator just plugged in, and the handout belongs next to it.

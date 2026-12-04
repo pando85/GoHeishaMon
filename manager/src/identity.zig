@@ -99,8 +99,8 @@ pub fn ensure(opts: Options) Error!Status {
 
     if (!have_key) {
         // Key generation uses the primary DRBG (securely seeded by init()).
-        // The primary DRBG provides domain separation through its personalization
-        // string and has 256-bit security with SHA256 accumulator.
+        // The primary DRBG is seeded from kernel entropy, with its own
+        // personalization; its security is bounded by the seed and DRBG design.
         const info = c.mbedtls_pk_info_from_type(c.MBEDTLS_PK_ECKEY);
         if (info == null) return error.KeyGenFailed;
         if (c.mbedtls_pk_setup(&pk, info) != 0) return error.KeyGenFailed;
