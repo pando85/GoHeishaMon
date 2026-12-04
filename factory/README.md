@@ -272,6 +272,7 @@ negative suite (`FACTORY_NEG=0` skips the latter):
 | 070-repro | Reproducibility: all artifacts byte-identical across two independent builds |
 | 080-inputs | Input model: missing/misdigested archives refused, adjacent trees ignored, manifest digests = archive digests, staging reads HEAD only |
 | 090-boot-wiring | Executes the staged launcher under the image's own BusyBox ash: leaf checks refuse, identity precedes serve, retry is bounded, gate closes USB, rc.d order and ids hold, every tool the path invokes exists |
+| 099-identity-entropy | Runs the packed identity script and MIPS entropy helper under QEMU; checks first creation, ID preservation, marker recovery, and failure without an ID. The native `tools/test-ghm-entropy-acquire.sh` suite injects short reads, interrupted reads, and starvation. |
 | 100-manager-tls | Runs the actual packed manager under QEMU: generate a first-start certificate, then verify the certificate, hostname, and HTTP response over TLS 1.2 on loopback |
 
 Checks 010 and 060–070 need the compiled artifacts, so they run only against a full
