@@ -469,18 +469,24 @@ fn watchSignals() void {
 }
 
 fn cmdEntropyProbe(a: Args) u8 {
-    const r = entropy.checkReady(a.min_entropy);
-    if (!r.ok) {
-        const line = std.fmt.bufPrint(&out_buf, "entropy-probe: FAIL {s}\n", .{r.reason}) catch return app.Exit.entropy;
-        printLine(line);
+    // Let init() handle the actual entropy collection with bounded retries.
+    // Don't pre-gate on pool estimate - init() will wait for entropy to accumulate.
+    entropy.init(a.min_entropy) catch {
+        printLine("entropy-probe: FAIL init failed\n");
         return app.Exit.entropy;
-    }
-    entropy.init(a.min_entropy) catch return app.Exit.entropy;
+    };
     defer entropy.deinit();
+    
     var x: [32]u8 = undefined;
     var y: [32]u8 = undefined;
-    entropy.randomBytes(&x) catch return app.Exit.entropy;
-    entropy.randomBytes(&y) catch return app.Exit.entropy;
+    entropy.randomBytes(&x) catch {
+        printLine("entropy-probe: FAIL randomBytes failed\n");
+        return app.Exit.entropy;
+    };
+    entropy.randomBytes(&y) catch {
+        printLine("entropy-probe: FAIL randomBytes failed\n");
+        return app.Exit.entropy;
+    };
     if (std.mem.eql(u8, &x, &y)) {
         printLine("entropy-probe: FAIL identical output\n");
         return app.Exit.entropy;
