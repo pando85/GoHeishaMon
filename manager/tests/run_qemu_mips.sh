@@ -305,9 +305,23 @@ rc=$(p "$WORK/s4" --method POST --path /api/login --header "Cookie: ghm_session=
     --body "$WORK/login.body")
 check "auth: signing in on a signed-in session is 409" 409 "$(status_of "$WORK/s4")"
 
-# Request-size limits, on the shipping binary.
-rc=$(p "$WORK/big1" --path /api/session --fill-head 20000 --timeout-ms 20000)
-check "http: an oversized head is 431" 431 "$(status_of "$WORK/big1")"
+# Request-size limits, on the shipping binary. Fill the 16 KiB head buffer
+# without terminating the head: any completion would exceed the limit. Send
+# exactly one TLS record so an early 431/close cannot race a second client
+# write or reset the connection with an unread second record.
+"$PY" - >"$WORK/raw_bighead" <<'PYEOF' || die "cannot generate the header limit fixture"
+import sys
+
+prefix = b"GET /api/session HTTP/1.1\r\nHost: goheishamon.local\r\nX-Pad: "
+sys.stdout.buffer.write(prefix.ljust(16 * 1024, b"x"))
+PYEOF
+rc=$(p "$WORK/big1" --raw "$WORK/raw_bighead" --timeout-ms 20000)
+head_status=$(status_of "$WORK/big1")
+check "http: an unterminated head at the size limit is 431" 431 "$head_status"
+if [ "$head_status" != 431 ]; then
+    printf '      header limit probe exit: %s\n' "$rc"
+    tail -n 5 "$WORK/big1"
+fi
 # The body never has to exist: Content-Length alone is over the limit, and the
 # server must refuse before reading it.
 printf 'POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 70000\r\n\r\npassword=x\r\n' \
