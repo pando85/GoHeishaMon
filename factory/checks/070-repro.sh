@@ -18,7 +18,8 @@ SCRATCH2=${FACTORY_SCRATCH2:-/tmp/opencode/factory-scratch2}
 
 # --- compare artifacts -------------------------------------------------------
 for f in rootfs-squashfs.bin kernel.bin \
-	artifacts/goheishamon.raw artifacts/goheishamon-manager.raw artifacts/goheishamon-buttons.raw; do
+	artifacts/goheishamon.raw artifacts/goheishamon-manager.raw artifacts/goheishamon-buttons.raw \
+	artifacts/ghm_entropy_acquire; do
 	a=$(sha256sum "$OUT/$f" | cut -d' ' -f1)
 	b=$(sha256sum "$OUT2/$f" | cut -d' ' -f1)
 	if [ "$a" != "$b" ]; then
