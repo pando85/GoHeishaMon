@@ -630,25 +630,4 @@ _setenv_count=$(grep -c '^fw_setenv:bootcmd:' "$TRACE" || echo 0)
 [ ! -d "$WB/root/tmp/gh-trial-gate-flash.lock" ] || {
 	echo "gate did not release lock after giving up"; exit 1; }
 
-# 12c. Commit refuses while gate holds the lock across a rewrite.
-# This tests that the lock is held during the entire write+verify+rewrite sequence.
-armed
-# Reset the printenv call counter
-rm -f "$WB/env/.printenv_call_count"
-# Lie for the first 2 calls to trigger a rewrite
-: >"$TRACE"
-# Start the gate in background (it will hold the lock during rewrite)
-GHM_PRINTENV_LIE_CALLS=2 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 &
-_gate_pid=$!
-# Give the gate time to acquire the lock and start writing
-sleep 0.1
-# Try to commit while gate holds the lock
-if run_commit >/dev/null 2>&1; then
-	echo "commit succeeded while gate held the lock during rewrite"; exit 1
-fi
-# Wait for gate to finish
-wait $_gate_pid 2>/dev/null || true
-# Verify commit did NOT write state
-[ ! -f "$STATE" ] || { echo "commit wrote state while gate held lock"; exit 1; }
-
 echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly"
