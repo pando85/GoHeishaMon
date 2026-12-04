@@ -259,19 +259,24 @@ jobs:
           # build steps, never installed by default. Build them for both
           # architectures in the shipping profile; a missing artifact is a
           # hard failure, never a silent suite skip.
-          zig build transaction-fixture update-probe \
+          zig build transaction-fixture update-probe updater \
             -Doptimize=ReleaseSafe -Dmbedtls-dir="$MBEDTLS_SRC"
-          zig build transaction-fixture update-probe -p zig-out-mips \
+          zig build transaction-fixture update-probe updater -p zig-out-mips \
             -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
             -Dmbedtls-dir="$MBEDTLS_SRC"
           for f in \
             zig-out/bin/goheishamon-manager zig-out/bin/tls-probe \
-            zig-out/bin/update-transaction-fixture zig-out/bin/update-probe \
+            zig-out/bin/update-transaction-fixture zig-out/bin/update-probe zig-out/bin/goheishamon-updater \
             zig-out-mips/bin/goheishamon-manager zig-out-mips/bin/tls-probe \
-            zig-out-mips/bin/update-transaction-fixture zig-out-mips/bin/update-probe
+            zig-out-mips/bin/update-transaction-fixture zig-out-mips/bin/update-probe zig-out-mips/bin/goheishamon-updater
           do
             [ -x "$f" ] || { echo "::error::missing build artifact $f"; exit 1; }
           done
+
+      - name: Independent updater CLI boundary (native + MIPS)
+        run: |
+          sh manager/tests/test-updater-cli.sh manager/zig-out/bin/goheishamon-updater
+          sh manager/tests/test-updater-cli.sh manager/zig-out-mips/bin/goheishamon-updater /usr/bin/qemu-mips-static
 
       - name: Fetch coreMQTT and Mbed TLS sources (for bundle builds)
         run: |
