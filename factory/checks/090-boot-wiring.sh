@@ -592,7 +592,7 @@ active_text etc/rc.local | grep -q 'device_identity.sh' && { echo "rc.local stil
 # Exercise the packaged S22 boot function without touching the actual /usr/bin.
 # Runtime restart is deliberately not this path: the root trial owns it.
 _col_boot="$WB/collector-boot"
-sed 's@/usr/bin/goheishamon-manager recover-collector-at-boot@recover_at_boot recover-collector-at-boot@' \
+sed 's@/rom/usr/bin/goheishamon-updater recover-collector-at-boot@recover_at_boot recover-collector-at-boot@' \
 	etc/init.d/goheishamon > "$_col_boot"
 (
 	start() { printf 'start\n'; }
