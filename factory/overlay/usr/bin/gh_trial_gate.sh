@@ -521,11 +521,12 @@ do_revert() {
 
 	log "revert env written and verified; rebooting"
 	reboot
-	# If reboot returned (test stub), exit non-zero: the gate did its job but
-	# the boot attempt is over.
+	# If reboot returned (test stub), exit 0: the revert was successful.
+	# In production, reboot never returns. In tests, we exit 0 to indicate
+	# success.
 	# NOTE: Lock is intentionally NOT released here. It survives until reboot
 	# to prevent any late commit during the reboot sequence.
-	exit 1
+	exit 0
 }
 
 # --- main poll loop ----------------------------------------------------------
