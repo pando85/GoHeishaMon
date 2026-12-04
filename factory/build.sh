@@ -257,7 +257,7 @@ stage() {
 	STAGE=$SCRATCH/rootfs
 	rm -rf "$STAGE"
 	mkdir -p "$STAGE"
-	cp -a "$SRC/OS/RootFS/." "$STAGE/"
+	cp -a --sparse=never "$SRC/OS/RootFS/." "$STAGE/"
 
 	# -- identities: derived from the base files, so a future added account
 	# carries through instead of being silently dropped by a static copy.
@@ -369,7 +369,7 @@ stage() {
 	if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}" ]; then
 		[ -f "$FACTORY_TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$FACTORY_TRIAL_REVERT_ENV_FILE" ] || die "trial revert env must be a regular file"
 		mkdir -p "$STAGE/etc/gh"
-		cp "$FACTORY_TRIAL_REVERT_ENV_FILE" "$STAGE/etc/gh/trial-revert-env"
+		cp --sparse=never "$FACTORY_TRIAL_REVERT_ENV_FILE" "$STAGE/etc/gh/trial-revert-env"
 		chmod 0600 "$STAGE/etc/gh/trial-revert-env"
 		sh "$STAGE/usr/bin/gh_trial_gate.sh" --validate-env "$STAGE/etc/gh/trial-revert-env" || die "invalid immutable trial revert env"
 	fi
@@ -413,7 +413,7 @@ stage() {
 			die "ssh keys file contains non-public-key lines"
 		fi
 		mkdir -p "$STAGE/etc/dropbear"
-		cp "$FACTORY_SSH_KEYS_FILE" "$STAGE/etc/dropbear/authorized_keys"
+		cp --sparse=never "$FACTORY_SSH_KEYS_FILE" "$STAGE/etc/dropbear/authorized_keys"
 		chmod 0600 "$STAGE/etc/dropbear/authorized_keys"
 		RUN "staged ${lines} owner SSH key line(s)"
 	fi
@@ -434,15 +434,24 @@ stage() {
 		[ "$hk_magic" = "000000077373682d727361" ] ||
 			die "dropbear host key does not start with a length-prefixed ssh-rsa"
 		mkdir -p "$STAGE/etc/dropbear"
-		cp "$FACTORY_DROPBEAR_HOST_KEY_FILE" "$STAGE/etc/dropbear/dropbear_rsa_host_key"
+		cp --sparse=never "$FACTORY_DROPBEAR_HOST_KEY_FILE" "$STAGE/etc/dropbear/dropbear_rsa_host_key"
 		chmod 0600 "$STAGE/etc/dropbear/dropbear_rsa_host_key"
 		RUN "staged pre-generated dropbear RSA host key"
 	fi
 
 	# XZ already compresses the immutable image; ship plain ELFs without a loader.
-	cp "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
-	cp "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
-	cp "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
+	# --sparse=never is a reproducibility requirement, not an optimization:
+	# these binaries round-trip through $ART (which may live on a compressed
+	# filesystem, e.g. ZFS lz4). There, st_blocks reflects COMPRESSED allocation,
+	# so cp's default --sparse=auto mistakes the ELF zero padding for holes and
+	# punches real holes in the staged copy. mksquashfs packs holes differently
+	# from compressed zero blocks, so the image bytes would depend on the
+	# output filesystem's compression — caught by checks/070 as a 36-byte
+	# packing difference with identical logical content. Never infer sparseness
+	# from allocation when staging.
+	cp --sparse=never "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
+	cp --sparse=never "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
+	cp --sparse=never "$ART/goheishamon-buttons.raw" "$STAGE/$BUTTONS_BIN"
 	chmod 0755 "$STAGE/$DAEMON_BIN" "$STAGE/$MANAGER_BIN" "$STAGE/$BUTTONS_BIN"
 	mkdir -p "$STAGE/etc/dropbear" # dropbear generates host keys on first start
 
