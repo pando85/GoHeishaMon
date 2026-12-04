@@ -141,6 +141,19 @@ case_run "init: START no longer 23" \
 	"the manager is not START=23" etc/init.d/goheishamon-manager \
 	'START=23' 'START=25'
 
+# The fw-env installer must precede the trial gate: a link moved after S01 would
+# let the gate run without /etc/fw_env.config, which is the exact failure this
+# dependency exists to prevent.
+fresh
+mv "$N/rootfs/etc/rc.d/S00ghm-fw-env" "$N/rootfs/etc/rc.d/S02ghm-fw-env"
+_out=$(run_check)
+if printf '%s' "$_out" | grep -qE "does not precede|S02"; then
+	verdict ok "rc.d: fw-env link moved after trial gate" "caught"
+else
+	verdict FAIL "rc.d: fw-env link moved after trial gate" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+	fails=$((fails + 1))
+fi
+
 # The other half of the same property: START kept, link renamed. The walk follows the
 # link name, so this is the one a reviewer would miss.
 fresh

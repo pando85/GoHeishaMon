@@ -346,6 +346,16 @@ stage() {
 	# v2 restores settings explicitly; merely booting v2 must not consume it.
 	rm -f "$STAGE/etc/rc.d/S09fw"
 
+	# -- fw_env: immutable U-Boot environment config. The trial gate (S01) calls
+	# fw_setenv/fw_printenv, which fail immediately without /etc/fw_env.config.
+	# The vendor's 30_uboot-envtools generates it later, but S01 cannot wait.
+	# This ships the config in the squashfs and installs it at S00, before S01.
+	mkdir -p "$STAGE/etc/gh"
+	cp "$SRC/factory/overlay/etc/gh/fw_env.config" "$STAGE/etc/gh/fw_env.config"
+	chmod 0644 "$STAGE/etc/gh/fw_env.config"
+	cp "$SRC/factory/overlay/etc/init.d/ghm-fw-env" "$STAGE/etc/init.d/ghm-fw-env"
+	chmod 0755 "$STAGE/etc/init.d/ghm-fw-env"
+
 	# -- trial gate: boot-path component that reverts to 1.2.0 if the trial is
 	# not committed within the window. Starts at S01, before every service that
 	# could hang (collector S22, manager S23, buttons S24).
@@ -368,16 +378,20 @@ stage() {
 	# Order, taken from the packaged image rather than assumed: /etc/init.d/rcS
 	# runs etc/rc.d/S* in name order, and /etc/init.d/done (S95done) is the thing
 	# that executes /etc/rc.local. So the real sequence is
+	#   S00ghm-fw-env (fw_env config installer, this link)
 	#   S01ghm-trial-gate (trial gate, this link)
 	#   S22goheishamon (collector, already enabled in the base image)
 	#   S23goheishamon-manager (this link)
 	#   S24goheishamon-buttons (this link)
 	#   S95done -> /etc/rc.local
+	# The fw_env installer (START=0) runs before the trial gate, which needs
+	# /etc/fw_env.config to exist before it calls fw_setenv/fw_printenv.
 	# The trial gate (START=1) runs before every service that could hang the boot.
 	# Manager (START=23) and buttons (START=24) are factory additions and both run
 	# before rc.local, which is why identity setup lives in the manager startup
 	# wrapper instead of in rc.local: rc.local happens too late to seed anything a
 	# service started at S23 needs.
+	ln -sf ../init.d/ghm-fw-env "$STAGE/etc/rc.d/S00ghm-fw-env"
 	ln -sf ../init.d/ghm-trial-gate "$STAGE/etc/rc.d/S01ghm-trial-gate"
 	ln -sf ../init.d/goheishamon-manager "$STAGE/etc/rc.d/S23goheishamon-manager"
 	ln -sf ../init.d/goheishamon-buttons "$STAGE/etc/rc.d/S24goheishamon-buttons"

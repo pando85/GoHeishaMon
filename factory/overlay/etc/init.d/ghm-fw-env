@@ -1,0 +1,197 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/ghm-fw-env — immutable U-Boot environment config installer.
+#
+# ENABLED via the rc.d link S00ghm-fw-env (before S01ghm-trial-gate).
+#
+# Purpose: install /rom/etc/gh/fw_env.config to /etc/fw_env.config before
+# any service that reads or writes the U-Boot environment. The trial gate
+# (S01) calls fw_setenv/fw_printenv, which fail immediately if /etc/fw_env.config
+# is absent. The vendor's 30_uboot-envtools (uci-defaults) generates this config
+# later, but S01 cannot wait for it.
+#
+# This script:
+#   1. Validates the immutable config against the expected MTD map.
+#   2. Installs it to /etc/fw_env.config if absent or different.
+#   3. Creates /var/lock for fw_setenv's lock file (fw_setenv.lock).
+#   4. Fails closed: if validation fails, logs and refuses to install.
+#
+# The immutable config ships in the squashfs at /rom/etc/gh/fw_env.config.
+# It is validated against the live MTD map by factory/checks/100-fw-env.sh.
+
+# Read by the packaged /etc/rc.common.
+# shellcheck disable=SC2034
+USE_PROCD=1
+# shellcheck disable=SC2034
+START=0
+
+# Paths.
+IMMUTABLE_CONFIG="${GH_FW_ENV_IMMUTABLE:-/rom/etc/gh/fw_env.config}"
+INSTALLED_CONFIG="${GH_FW_ENV_INSTALLED:-/etc/fw_env.config}"
+LOCK_DIR="${GH_FW_ENV_LOCK_DIR:-/var/lock}"
+
+# Expected values (from factory/factory.env and validated by checks/100).
+EXPECTED_DEVICE="/dev/mtd1"
+EXPECTED_OFFSET="0x0"
+EXPECTED_ENVSIZE="0x10000"
+EXPECTED_SECSIZE="0x10000"
+
+log() {
+	logger -t ghm-fw-env "$1" 2>/dev/null
+}
+
+# Validate the immutable config against the expected MTD map.
+# Returns 0 if valid, 1 if invalid.
+# Sets VALIDATED_CONFIG to the validated content on success.
+validate_config() {
+	_file="$1"
+	if [ ! -f "$_file" ]; then
+		log "refuse: immutable config missing: $_file"
+		return 1
+	fi
+	if [ ! -r "$_file" ]; then
+		log "refuse: immutable config unreadable: $_file"
+		return 1
+	fi
+	if [ -L "$_file" ]; then
+		log "refuse: immutable config is a symlink: $_file"
+		return 1
+	fi
+
+	# Read the first non-comment, non-empty line.
+	_line=""
+	while IFS= read -r _l || [ -n "$_l" ]; do
+		case "$_l" in
+			'#'*|'') continue ;;
+		esac
+		_line="$_l"
+		break
+	done < "$_file"
+
+	if [ -z "$_line" ]; then
+		log "refuse: immutable config is empty"
+		return 1
+	fi
+
+	# Parse the four fields: device offset envsize secsize [numsec]
+	_dev=""
+	_off=""
+	_env=""
+	_sec=""
+	set -- $_line
+	_dev="$1"
+	_off="$2"
+	_env="$3"
+	_sec="$4"
+
+	if [ -z "$_dev" ] || [ -z "$_off" ] || [ -z "$_env" ] || [ -z "$_sec" ]; then
+		log "refuse: immutable config has fewer than 4 fields"
+		return 1
+	fi
+
+	# Validate against expected values.
+	if [ "$_dev" != "$EXPECTED_DEVICE" ]; then
+		log "refuse: immutable config device is $_dev, expected $EXPECTED_DEVICE"
+		return 1
+	fi
+	if [ "$_off" != "$EXPECTED_OFFSET" ]; then
+		log "refuse: immutable config offset is $_off, expected $EXPECTED_OFFSET"
+		return 1
+	fi
+	if [ "$_env" != "$EXPECTED_ENVSIZE" ]; then
+		log "refuse: immutable config envsize is $_env, expected $EXPECTED_ENVSIZE"
+		return 1
+	fi
+	if [ "$_sec" != "$EXPECTED_SECSIZE" ]; then
+		log "refuse: immutable config secsize is $_sec, expected $EXPECTED_SECSIZE"
+		return 1
+	fi
+
+	VALIDATED_CONFIG="$_line"
+	return 0
+}
+
+# Install the validated config to /etc/fw_env.config.
+# Returns 0 on success, 1 on failure.
+install_config() {
+	_content="$1"
+	# Write atomically: write to a temp file, then rename.
+	_tmp="${INSTALLED_CONFIG}.tmp.$$"
+	if ! printf '%s\n' "$_content" > "$_tmp" 2>/dev/null; then
+		log "refuse: could not write temp config"
+		rm -f "$_tmp" 2>/dev/null
+		return 1
+	fi
+	if ! chmod 0644 "$_tmp" 2>/dev/null; then
+		log "refuse: could not chmod temp config"
+		rm -f "$_tmp" 2>/dev/null
+		return 1
+	fi
+	if ! mv -f "$_tmp" "$INSTALLED_CONFIG" 2>/dev/null; then
+		log "refuse: could not install config"
+		rm -f "$_tmp" 2>/dev/null
+		return 1
+	fi
+	return 0
+}
+
+# Create /var/lock for fw_setenv's lock file.
+# Returns 0 on success, 1 on failure.
+ensure_lock_dir() {
+	if [ ! -d "$LOCK_DIR" ]; then
+		if ! mkdir -p "$LOCK_DIR" 2>/dev/null; then
+			log "refuse: could not create lock directory $LOCK_DIR"
+			return 1
+		fi
+		if ! chmod 0755 "$LOCK_DIR" 2>/dev/null; then
+			log "refuse: could not chmod lock directory $LOCK_DIR"
+			return 1
+		fi
+	fi
+	return 0
+}
+
+start_service() {
+	# Validate the immutable config.
+	if ! validate_config "$IMMUTABLE_CONFIG"; then
+		log "CRITICAL: immutable config validation failed; fw_printenv/fw_setenv will not work"
+		return 1
+	fi
+
+	# Check if the installed config already matches.
+	_installed=""
+	if [ -f "$INSTALLED_CONFIG" ] && [ -r "$INSTALLED_CONFIG" ]; then
+		# Read the first non-comment, non-empty line from the installed config.
+		while IFS= read -r _l || [ -n "$_l" ]; do
+			case "$_l" in
+				'#'*|'') continue ;;
+			esac
+			_installed="$_l"
+			break
+		done < "$INSTALLED_CONFIG"
+	fi
+
+	if [ "$_installed" = "$VALIDATED_CONFIG" ]; then
+		# Already installed and matches; just ensure the lock dir.
+		ensure_lock_dir || return 1
+		return 0
+	fi
+
+	# Install the config.
+	if ! install_config "$VALIDATED_CONFIG"; then
+		log "CRITICAL: could not install fw_env.config"
+		return 1
+	fi
+
+	# Ensure the lock dir.
+	if ! ensure_lock_dir; then
+		return 1
+	fi
+
+	log "installed fw_env.config: $VALIDATED_CONFIG"
+	return 0
+}
+
+stop_service() {
+	# Nothing to stop: the config is installed and stays installed.
+	:
+}
