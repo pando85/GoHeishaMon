@@ -17,8 +17,7 @@ for f in \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
 	"$BUTTONS_INIT" \
-	"$FW_ENV_IMMUTABLE" \
-	"$FW_ENV_INIT" \
+	etc/fw_env.config \
 	etc/config/goheishamon.toml \
 	etc/config/dropbear \
 	etc/passwd \
@@ -26,7 +25,6 @@ for f in \
 	etc/shadow \
 	etc/gh/nextboot.sh \
 	etc/rc.local \
-	etc/rc.d/S00ghm-fw-env \
 	etc/rc.d/S23goheishamon-manager \
 	etc/rc.d/S24goheishamon-buttons; do
 	[ -f "$f" ] || [ -L "$f" ] || { echo "missing $f"; exit 1; }
@@ -44,12 +42,7 @@ head -1 "$MANAGER_START" | grep -q '^#!/bin/ash' || { echo "$MANAGER_START: unex
 [ ! -e etc/gh/manager ] || { echo "etc/gh/manager must not ship: the boot path creates it as ghmmanager's"; exit 1; }
 
 # --- rc.d links resolve to their init scripts --------------------------------
-# The factory adds S00, S23 and S24 links; verify they point to the right targets.
-target=$(readlink etc/rc.d/S00ghm-fw-env 2>/dev/null)
-[ "$target" = "../init.d/ghm-fw-env" ] || {
-	echo "S00ghm-fw-env link target is $target (expected ../init.d/ghm-fw-env)"
-	exit 1
-}
+# The factory adds S23 and S24 links; verify they point to the right targets.
 target=$(readlink etc/rc.d/S23goheishamon-manager 2>/dev/null)
 [ "$target" = "../init.d/goheishamon-manager" ] || {
 	echo "S23goheishamon-manager link target is $target (expected ../init.d/goheishamon-manager)"
@@ -125,8 +118,7 @@ for f in \
 	etc/init.d/goheishamon \
 	etc/init.d/goheishamon-manager \
 	etc/init.d/goheishamon-buttons \
-	etc/init.d/ghm-fw-env \
-	etc/gh/fw_env.config \
+	etc/fw_env.config \
 	usr/bin/goheishamon-manager-start; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
 	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)
@@ -215,4 +207,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths (including goheishamon-buttons, ghm-fw-env, fw_env.config), boot links (S00 fw-env, S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including ghm-fw-env and fw_env.config), init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths (including goheishamon-buttons, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"

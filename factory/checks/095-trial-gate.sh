@@ -44,11 +44,18 @@ fi
 [ -x "$BB" ] || { echo "image busybox is missing"; exit 1; }
 
 rm -rf "$WB"
-mkdir -p "$WB/bin" "$WB/trace" "$WB/root/etc/gh" "$WB/rom/etc/gh"
+mkdir -p "$WB/bin" "$WB/trace" "$WB/root/etc/gh" "$WB/rom/etc/gh" "$WB/root/etc" "$WB/root/dev" "$WB/root/sys/class/mtd/mtd1" "$WB/root/var/lock"
 
 # --- stubs -------------------------------------------------------------------
 TRACE=$WB/trace/main
 STATE=$WB/root/etc/gh/trial-state
+
+# Create the fw_env.config file at the actual default path.
+printf '/dev/mtd1 0x0 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+
+# Create the mtd1 device and sysfs name file.
+: > "$WB/root/dev/mtd1"
+printf 'u-boot-env\n' > "$WB/root/sys/class/mtd/mtd1/name"
 
 # logger stub: records every call.
 printf '#!/bin/sh\nprintf "logger:%%s\\n" "$*" >>"$GHM_TRACE"\n' >"$WB/bin/logger"
@@ -123,6 +130,9 @@ run_gate() {
 	GH_TRIAL_RETRY_LIMIT="${GH_TRIAL_RETRY_LIMIT:-2}" \
 	GHM_COMMIT_AFTER="${GHM_COMMIT_AFTER:-}" \
 	GHM_PRINTENV_BROKEN="${GHM_PRINTENV_BROKEN:-}" \
+	GH_FW_ENV_CONFIG="${GH_FW_ENV_CONFIG:-$WB/root/etc/fw_env.config}" \
+	GH_FW_ENV_DEVICE="${GH_FW_ENV_DEVICE:-$WB/root/dev/mtd1}" \
+	GH_FW_ENV_LOCK_DIR="${GH_FW_ENV_LOCK_DIR:-$WB/root/var/lock}" \
 	PATH="$WB/bin:/usr/bin:/bin" \
 	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE"
 }
@@ -442,4 +452,115 @@ _post=$(printf '%s\n' "$_body" | grep -n 'trial_files_restore' | head -1 | cut -
 [ "$_pre" -lt "$_wipe" ] || { echo "do_reset preserves the trial files after the wipe"; exit 1; }
 [ "$_wipe" -lt "$_post" ] || { echo "do_reset restores the trial files before the wipe"; exit 1; }
 
-echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, atomic and disarms the next run; factory reset carries the three trial files across its wipe"
+# --- 9: fw_env prerequisites validation (fail-closed) ------------------------
+# The gate validates /etc/fw_env.config, /dev/mtd1, and /var/lock before calling
+# fw_setenv/fw_printenv. These tests verify the gate refuses when prerequisites fail.
+
+# 9a. missing fw_env.config → refusal.
+armed
+rm -f "$WB/root/etc/fw_env.config"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with missing fw_env.config"; exit 1
+fi
+grep -q 'fw_env.config missing' "$TRACE" || {
+	echo "missing fw_env.config not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite missing config"; exit 1; }
+
+# 9b. wrong device → refusal.
+armed
+printf '/dev/mtd99 0x0 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with wrong device"; exit 1
+fi
+grep -q 'device is /dev/mtd99' "$TRACE" || {
+	echo "wrong device not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite wrong device"; exit 1; }
+
+# 9c. wrong offset → refusal.
+armed
+printf '/dev/mtd1 0x999 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with wrong offset"; exit 1
+fi
+grep -q 'offset is 0x999' "$TRACE" || {
+	echo "wrong offset not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite wrong offset"; exit 1; }
+
+# 9d. multiple lines → refusal.
+armed
+printf '/dev/mtd1 0x0 0x10000 0x10000\n/dev/mtd2 0x0 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with multiple lines"; exit 1
+fi
+grep -q 'has 2 lines' "$TRACE" || {
+	echo "multiple lines not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite multiple lines"; exit 1; }
+
+# 9e. missing /dev/mtd1 → refusal.
+armed
+printf '/dev/mtd1 0x0 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+rm -f "$WB/root/dev/mtd1"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with missing device"; exit 1
+fi
+grep -q 'device does not exist' "$TRACE" || {
+	echo "missing device not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite missing device"; exit 1; }
+: > "$WB/root/dev/mtd1"
+
+# 9f. wrong mtd1 name → refusal.
+armed
+printf 'wrong-name\n' > "$WB/root/sys/class/mtd/mtd1/name"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with wrong mtd name"; exit 1
+fi
+grep -q "name is 'wrong-name'" "$TRACE" || {
+	echo "wrong mtd name not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite wrong mtd name"; exit 1; }
+printf 'u-boot-env\n' > "$WB/root/sys/class/mtd/mtd1/name"
+
+# 9g. missing /var/lock → refusal.
+armed
+rm -rf "$WB/root/var/lock"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with missing lock directory"; exit 1
+fi
+grep -q 'lock directory does not exist' "$TRACE" || {
+	echo "missing lock directory not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite missing lock directory"; exit 1; }
+mkdir -p "$WB/root/var/lock"
+
+# 9h. non-writable /var/lock → refusal.
+armed
+chmod 0555 "$WB/root/var/lock"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with non-writable lock directory"; exit 1
+fi
+grep -q 'lock directory is not writable' "$TRACE" || {
+	echo "non-writable lock directory not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite non-writable lock directory"; exit 1; }
+chmod 0755 "$WB/root/var/lock"
+
+# 9i. symlink in fw_env.config → refusal.
+armed
+rm -f "$WB/root/etc/fw_env.config"
+ln -s /etc/passwd "$WB/root/etc/fw_env.config"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with symlinked config"; exit 1
+fi
+grep -q 'is a symlink' "$TRACE" || {
+	echo "symlinked config not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+grep -q '^fw_setenv:' "$TRACE" && { echo "fw_setenv called despite symlinked config"; exit 1; }
+rm -f "$WB/root/etc/fw_env.config"
+printf '/dev/mtd1 0x0 0x10000 0x10000\n' > "$WB/root/etc/fw_env.config"
+
+echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, atomic and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (missing/wrong/multiple/symlink config, missing/wrong device, missing/non-writable lock directory all refused)"

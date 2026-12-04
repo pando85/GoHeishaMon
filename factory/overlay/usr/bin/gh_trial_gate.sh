@@ -47,8 +47,123 @@ BOOTARGS_REQUIRED_ROOTFS="rootfstype=squashfs,jffs2"
 # The full partition size sequence that must appear in bootargs.
 BOOTARGS_REQUIRED_SIZES="256k.*64k.*6464k.*6464k.*64k.*64k.*1472k.*1472k.*64k"
 
+# fw_env.config validation (fail-closed before any fw_setenv/fw_printenv).
+FW_ENV_CONFIG="${GH_FW_ENV_CONFIG:-/etc/fw_env.config}"
+FW_ENV_DEVICE="${GH_FW_ENV_DEVICE:-/dev/mtd1}"
+FW_ENV_OFFSET="${GH_FW_ENV_OFFSET:-0x0}"
+FW_ENV_SIZE="${GH_FW_ENV_SIZE:-0x10000}"
+FW_ENV_SECSIZE="${GH_FW_ENV_SECSIZE:-0x10000}"
+LOCK_DIR="${GH_FW_ENV_LOCK_DIR:-/var/lock}"
+
 log() {
 	logger -t gh_trial_gate "$1" 2>/dev/null
+}
+
+# --- validate fw_env prerequisites -------------------------------------------
+# Fail-closed validation before any fw_setenv/fw_printenv call. The standard
+# uboot-envtools always read from /etc/fw_env.config (no explicit config path
+# option). This function verifies:
+#   1. /etc/fw_env.config exists and contains exactly one valid line.
+#   2. The line matches the expected device, offset, envsize, and secsize.
+#   3. /dev/mtd1 exists and is named "u-boot-env" in /sys/class/mtd/mtd1/name.
+#   4. /var/lock exists and is writable (fw_setenv needs it for fw_setenv.lock).
+# If any check fails, the gate refuses to call fw_setenv/fw_printenv.
+validate_fw_env_prerequisites() {
+	# 1. Verify /etc/fw_env.config exists and is a regular file.
+	if [ ! -f "$FW_ENV_CONFIG" ]; then
+		log "refuse: fw_env.config missing: $FW_ENV_CONFIG"
+		return 1
+	fi
+	if [ -L "$FW_ENV_CONFIG" ]; then
+		log "refuse: fw_env.config is a symlink: $FW_ENV_CONFIG"
+		return 1
+	fi
+	if [ ! -r "$FW_ENV_CONFIG" ]; then
+		log "refuse: fw_env.config unreadable: $FW_ENV_CONFIG"
+		return 1
+	fi
+
+	# 2. Read and validate the config content. Must be exactly one non-comment line.
+	_line=""
+	_linecount=0
+	while IFS= read -r _l || [ -n "$_l" ]; do
+		case "$_l" in
+			'#'*|'') continue ;;
+		esac
+		_linecount=$((_linecount + 1))
+		if [ "$_linecount" -eq 1 ]; then
+			_line="$_l"
+		fi
+	done < "$FW_ENV_CONFIG"
+
+	if [ "$_linecount" -eq 0 ]; then
+		log "refuse: fw_env.config is empty"
+		return 1
+	fi
+	if [ "$_linecount" -gt 1 ]; then
+		log "refuse: fw_env.config has $_linecount lines (expected exactly 1)"
+		return 1
+	fi
+
+	# Parse the four fields: device offset envsize secsize [numsec]
+	set -- $_line
+	_dev="$1"
+	_off="$2"
+	_env="$3"
+	_sec="$4"
+
+	if [ -z "$_dev" ] || [ -z "$_off" ] || [ -z "$_env" ] || [ -z "$_sec" ]; then
+		log "refuse: fw_env.config has fewer than 4 fields"
+		return 1
+	fi
+
+	# Validate against expected values.
+	if [ "$_dev" != "$FW_ENV_DEVICE" ]; then
+		log "refuse: fw_env.config device is $_dev, expected $FW_ENV_DEVICE"
+		return 1
+	fi
+	if [ "$_off" != "$FW_ENV_OFFSET" ]; then
+		log "refuse: fw_env.config offset is $_off, expected $FW_ENV_OFFSET"
+		return 1
+	fi
+	if [ "$_env" != "$FW_ENV_SIZE" ]; then
+		log "refuse: fw_env.config envsize is $_env, expected $FW_ENV_SIZE"
+		return 1
+	fi
+	if [ "$_sec" != "$FW_ENV_SECSIZE" ]; then
+		log "refuse: fw_env.config secsize is $_sec, expected $FW_ENV_SECSIZE"
+		return 1
+	fi
+
+	# 3. Verify /dev/mtd1 exists.
+	if [ ! -e "$FW_ENV_DEVICE" ]; then
+		log "refuse: device does not exist: $FW_ENV_DEVICE"
+		return 1
+	fi
+
+	# 4. Verify /dev/mtd1 is named "u-boot-env" in /sys/class/mtd/mtd1/name.
+	_mtd_name_file="/sys/class/mtd/mtd1/name"
+	if [ -f "$_mtd_name_file" ]; then
+		_mtd_name=$(cat "$_mtd_name_file" 2>/dev/null | tr -d ' \n')
+		if [ "$_mtd_name" != "u-boot-env" ]; then
+			log "refuse: mtd1 name is '$_mtd_name', expected 'u-boot-env'"
+			return 1
+		fi
+	else
+		log "warning: cannot verify mtd1 name (sysfs not available); proceeding with config validation only"
+	fi
+
+	# 5. Verify /var/lock exists and is writable.
+	if [ ! -d "$LOCK_DIR" ]; then
+		log "refuse: lock directory does not exist: $LOCK_DIR"
+		return 1
+	fi
+	if [ ! -w "$LOCK_DIR" ]; then
+		log "refuse: lock directory is not writable: $LOCK_DIR"
+		return 1
+	fi
+
+	return 0
 }
 
 # --- validate revert env -----------------------------------------------------
@@ -260,6 +375,12 @@ verify_env() {
 do_revert() {
 	if [ "$REVERT_VALID" -ne 1 ]; then
 		log "CRITICAL: cannot revert — revert env was never valid"
+		return 1
+	fi
+
+	# Fail-closed: validate fw_env prerequisites before any fw_setenv/fw_printenv.
+	if ! validate_fw_env_prerequisites; then
+		log "CRITICAL: fw_env prerequisites validation failed; cannot revert safely"
 		return 1
 	fi
 
