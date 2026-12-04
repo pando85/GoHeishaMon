@@ -273,7 +273,7 @@ fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
     const t0 = sys.monotonicMs();
     collectSeed(budget_ms) catch {
         var msg: [128]u8 = undefined;
-        const line = std.fmt.bufPrint(&msg, "seed collection failed: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ pre_seed_len, pre_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "could not collect the required /dev/random seed within the startup budget";
+        const line = std.fmt.bufPrint(&msg, "random seed collection failed from {s}: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ std.mem.span(random_path), pre_seed_len, pre_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "could not collect the required /dev/random seed within the startup budget";
         sys.logMsg("entropy", line);
         return error.EntropyUnavailable;
     };
