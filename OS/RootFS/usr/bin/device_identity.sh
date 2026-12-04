@@ -46,6 +46,9 @@ GENERATED_MARKER="${IDENTITY_DIR}/.generated"
 
 # Device ID length: 32 hex chars = 128 bits of randomness
 DEVICE_ID_BYTES=16
+# Allow a short read to be followed by a refill on the legacy kernel. This
+# is per invocation; the launcher separately bounds the number of retries.
+DEVICE_ID_WAIT_MS=30000
 
 # Entropy acquisition helper. Staged at /usr/bin by factory/build.sh.
 ENTROPY_ACQUIRE="/usr/bin/ghm_entropy_acquire"
@@ -70,7 +73,8 @@ device_id_valid() {
 # reads, EINTR and EAGAIN across a bounded wait. Output is lowercase hex.
 # No /dev/urandom fallback: if the helper fails, the identity is not generated.
 generate_device_id() {
-    _hex=$("$ENTROPY_ACQUIRE" --hex --bytes "$DEVICE_ID_BYTES" 2>/dev/null) || return 1
+    _hex=$("$ENTROPY_ACQUIRE" --hex --bytes "$DEVICE_ID_BYTES" \
+        --timeout-ms "$DEVICE_ID_WAIT_MS" 2>/dev/null) || return 1
 
     if [ "${#_hex}" -ne "$((DEVICE_ID_BYTES * 2))" ] ||
         ! printf '%s' "$_hex" | grep -qE '^[0-9a-f]{32}$'; then
