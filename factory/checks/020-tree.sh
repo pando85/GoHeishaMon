@@ -12,6 +12,7 @@ cd "$QSCRATCH/rootfs"
 for f in \
 	"$DAEMON_BIN" \
 	"$MANAGER_BIN" \
+	"$UPDATER_BIN" \
 	"$BUTTONS_BIN" \
 	"$MANAGER_START" \
 	usr/bin/ghm_entropy_acquire \
@@ -139,6 +140,8 @@ done
 # /usr/bin/start-stop-daemon, which the image does not ship: the file lives
 # at /sbin/start-stop-daemon.)
 resolve_in_image() {
+	# /rom is the immutable view of the extracted squashfs itself.
+	case "$1" in /rom/usr/bin/goheishamon-updater) set -- "${1#/rom}" ;; esac
 	# $1 = absolute path inside the image. Emits the resolved image-rooted
 	# path on success; fails on missing, loop, or escape.
 	[ "${1#/}" != "$1" ] || { echo "not an absolute path: $1"; return 1; }
@@ -197,6 +200,9 @@ for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT"; do
 	[ -e etc/rc.common ] || { echo "$init: /etc/rc.common missing"; missing=1; }
 done
 [ "$missing" -eq 0 ] || exit 1
+
+grep -Fxq 'MANAGER="/rom/usr/bin/goheishamon-updater"' usr/bin/gh_update.sh || { echo "OTA dispatch must use immutable updater"; exit 1; }
+grep -Fq '/rom/usr/bin/goheishamon-updater recover-collector-at-boot' "$DAEMON_INIT" || { echo "collector boot must use immutable updater"; exit 1; }
 
 # --- all files uid=0 gid=0 (mksquashfs -force-uid 0 -force-gid 0) ------------
 # unsquashfs -ll lists metadata; the owner field is "uid/gid" (e.g., "root/root").
