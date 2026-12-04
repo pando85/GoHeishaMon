@@ -29,7 +29,7 @@ RUN_AS=goheishamon:goheishamon
 boot() {
 	# Never register an uncommitted executable after a power cut. Runtime
 	# restarts are separate: the root transaction owns trial probation.
-	/usr/bin/goheishamon-manager recover-collector-at-boot || {
+	/rom/usr/bin/goheishamon-updater recover-collector-at-boot || {
 		logger -t goheishamon 'collector boot withheld: update recovery failed'
 		return 1
 	}
