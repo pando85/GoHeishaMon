@@ -110,9 +110,9 @@ validate_config() {
 	return 0
 }
 
-# Install the validated config to /etc/fw_env.config.
+# Write the validated config to /etc/fw_env.config.
 # Returns 0 on success, 1 on failure.
-install_config() {
+write_config() {
 	_content="$1"
 	# Write atomically: write to a temp file, then rename.
 	_tmp="${INSTALLED_CONFIG}.tmp.$$"
@@ -127,7 +127,7 @@ install_config() {
 		return 1
 	fi
 	if ! mv -f "$_tmp" "$INSTALLED_CONFIG" 2>/dev/null; then
-		log "refuse: could not install config"
+		log "refuse: could not write config"
 		rm -f "$_tmp" 2>/dev/null
 		return 1
 	fi
@@ -176,9 +176,9 @@ start_service() {
 		return 0
 	fi
 
-	# Install the config.
-	if ! install_config "$VALIDATED_CONFIG"; then
-		log "CRITICAL: could not install fw_env.config"
+	# Write the config.
+	if ! write_config "$VALIDATED_CONFIG"; then
+		log "CRITICAL: could not write fw_env.config"
 		return 1
 	fi
 
@@ -187,7 +187,7 @@ start_service() {
 		return 1
 	fi
 
-	log "installed fw_env.config: $VALIDATED_CONFIG"
+	log "wrote fw_env.config: $VALIDATED_CONFIG"
 	return 0
 }
 

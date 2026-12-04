@@ -124,8 +124,8 @@ _installed=$(head -1 "$WB/root/etc/fw_env.config")
 	echo "the init script did not create the lock directory"; exit 1; }
 
 # Verify the log message.
-grep -q 'installed fw_env.config' "$TRACE" || {
-	echo "the init script did not log the install"; exit 1; }
+grep -q 'wrote fw_env.config' "$TRACE" || {
+	echo "the init script did not log the write"; exit 1; }
 
 # --- 5: fail-closed behavior -------------------------------------------------
 # 5a. missing immutable config → refusal.
