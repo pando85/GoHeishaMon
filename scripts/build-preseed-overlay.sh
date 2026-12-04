@@ -47,6 +47,7 @@ ALLOWED_PATHS="
 etc/config/network
 etc/config/wireless
 etc/config/dropbear
+etc/config/system
 etc/config/goheishamon.toml
 etc/dropbear/authorized_keys
 etc/gh/trial-state

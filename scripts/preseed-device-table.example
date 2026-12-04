@@ -39,6 +39,7 @@
 /etc/config/network			f	644	0	0	-	-	-	-	-
 /etc/config/wireless			f	644	0	0	-	-	-	-	-
 /etc/config/dropbear			f	644	0	0	-	-	-	-	-
+/etc/config/system			f	644	0	0	-	-	-	-	-
 
 # --- collector TOML ---------------------------------------------------------
 # uid:0 gid:422 (goheishamon group), mode 0640: the collector reads it as uid 422.

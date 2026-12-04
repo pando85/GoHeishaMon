@@ -598,6 +598,71 @@ else
 	record "symlinked immutable capture refused" fail "unexpected failure"
 fi
 
+# --- Test 19: etc/config/system is accepted in staging ----------------------
+_t=$SCRATCH/t19
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+# Seed a hostname into the staging directory.
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" --hostname "test-pump" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	record "etc/config/system accepted in staging" "ok"
+else
+	record "etc/config/system accepted in staging" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 20: hostname preserved through JFFS2 (binary grep) ----------------
+_t=$SCRATCH/t20
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" --hostname "my-goheishamon" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	if grep -qao 'my-goheishamon' "$_t/out/overlay.jffs2"; then
+		record "hostname preserved through JFFS2" "ok"
+	else
+		record "hostname preserved through JFFS2" "fail" "hostname not in binary"
+	fi
+else
+	record "hostname preserved through JFFS2" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
+# --- Test 21: etc/config/system appears in jffs2dump Dirent -----------------
+if [ -x "$JFFS2DUMP" ] && [ -f "$_t/out/overlay.jffs2" ]; then
+	_dump=$("$JFFS2DUMP" -c -b "$_t/out/overlay.jffs2" 2>&1) || true
+	if printf '%s' "$_dump" | grep -q "name system"; then
+		record "jffs2dump: shows etc/config/system" "ok"
+	else
+		record "jffs2dump: shows etc/config/system" "fail" "not found in dump"
+	fi
+else
+	record "jffs2dump: shows etc/config/system" "fail" "jffs2dump not available or no image"
+fi
+
+# --- Test 22: fallback hostname (no --hostname) builds successfully ---------
+_t=$SCRATCH/t22
+mkdir -p "$_t/staging" "$_t/out"
+write_valid_staging "$_t/staging"
+# Seed without hostname → factory default (OpenWrt).
+sh "$SCRIPT_DIR/seed-hostname.sh" --staging "$_t/staging" > /dev/null 2>&1
+make_rootfs "$_t/rootfs.bin" 5414912
+
+if sh "$BUILDER" --staging "$_t/staging" --rootfs "$_t/rootfs.bin" --out "$_t/out/overlay.jffs2" \
+	> "$_t/build.log" 2>&1; then
+	# The factory default hostname "OpenWrt" should be in the image.
+	if grep -qao 'OpenWrt' "$_t/out/overlay.jffs2"; then
+		record "fallback hostname: OpenWrt in JFFS2" "ok"
+	else
+		record "fallback hostname: OpenWrt in JFFS2" "fail" "OpenWrt not in binary"
+	fi
+else
+	record "fallback hostname: OpenWrt in JFFS2" "fail" "$(tail -1 "$_t/build.log")"
+fi
+
 # --- summary ----------------------------------------------------------------
 printf '\npreseed overlay tests: %d/%d passed, %d failed\n' "$pass" "$total" "$fail"
 [ "$fail" -eq 0 ] || exit 1
