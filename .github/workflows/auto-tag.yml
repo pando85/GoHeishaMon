@@ -4,7 +4,10 @@ name: Auto Tag
 # generate the changelog from git history, record it in CHANGELOG.md and
 # docs/releases/v<version>.md, commit that to main, then create and push the
 # v<version> tag. Pushing the tag triggers auto-release.yml (build -> sign in CI
-# -> publish). The release stays a prerelease while the v2 device gates are open.
+# -> publish). Releases default to prerelease while the v2 device gates are open;
+# stable/Latest publication and the experimental factory install assets are
+# explicit, owner-gated dispatch inputs (prerelease=false + allow_stable=true,
+# factory_assets=true), recorded in docs/cz-taw1b-v2-release.md.
 #
 # main only requires linear history (no required reviews/checks), so a
 # fast-forward bot commit is allowed. The tag push itself is not a branch update.
@@ -21,6 +24,21 @@ on:
         required: false
         type: string
         default: ''
+      prerelease:
+        description: 'Publish as a GitHub prerelease (not Latest)'
+        required: false
+        type: boolean
+        default: true
+      allow_stable:
+        description: 'Allow a non-prerelease (Latest) publication — owner-gated decision'
+        required: false
+        type: boolean
+        default: false
+      factory_assets:
+        description: 'Include the experimental factory install pair (untested stock USB path; owner-gated)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,11 +57,24 @@ jobs:
       - name: Validate version and allocate counter
         env:
           VERSION: ${{ inputs.version }}
+          IN_PRERELEASE: ${{ inputs.prerelease }}
+          IN_ALLOW_STABLE: ${{ inputs.allow_stable }}
+          IN_FACTORY_ASSETS: ${{ inputs.factory_assets }}
         run: |
           set -eu
           case "$VERSION" in
             *[!0-9A-Za-z.-]*|'') echo "::error::invalid version '$VERSION'"; exit 1 ;;
           esac
+          prerelease="${IN_PRERELEASE:-true}"
+          allow_stable="${IN_ALLOW_STABLE:-false}"
+          factory_assets="${IN_FACTORY_ASSETS:-false}"
+          if [ "$prerelease" != true ] && [ "$allow_stable" != true ]; then
+            echo "::error::stable/Latest publication is gated. Set allow_stable=true only by owner decision."
+            exit 1
+          fi
+          echo "REL_PRERELEASE=$prerelease" >> "$GITHUB_ENV"
+          echo "REL_ALLOW_STABLE=$allow_stable" >> "$GITHUB_ENV"
+          echo "REL_FACTORY_ASSETS=$factory_assets" >> "$GITHUB_ENV"
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
             echo "::error::tag v$VERSION already exists; choose a new version"
             exit 1
@@ -108,23 +139,46 @@ jobs:
             mkdir -p docs/releases
             {
               printf '# GoHeishaMon %s\n\n' "$REL_VERSION"
-              printf 'Signed in CI (channel: stable). Experimental prerelease while the v2 device\n'
-              printf 'install/enrollment/recovery gates are open; not a production upgrade and not\n'
-              printf 'promoted to Latest (1.2.0 remains the stable release).\n\n'
-              printf 'Delivery: signed app-bundle upload through the management console.\n'
-              printf 'Direct GitHub download stays disabled until trusted time and a CA\n'
+              printf 'Signed in CI (channel: stable).\n\n'
+              if [ "$REL_PRERELEASE" = true ]; then
+                printf 'Experimental prerelease while the v2 device gates are open; not promoted\n'
+                printf 'to Latest (1.2.0 remains the stable release).\n\n'
+              else
+                printf 'Stable release for the CZ-TAW1B (owner decision 2026-12-04). The firmware\n'
+                printf 'source is identical to the build qualified by the production cutover on\n'
+                printf '2026-12-04 (gated trial boot, acceptance checks, commit, proof reboot).\n\n'
+              fi
+              if [ "$REL_FACTORY_ASSETS" = true ]; then
+                printf 'Assets: the signed collector app bundle (update for devices already running\n'
+                printf 'v2) plus EXPERIMENTAL, unsigned factory images under the historical vendor\n'
+                printf 'filenames for a direct stock USB fresh-install attempt:\n'
+                printf '`openwrt-ar71xx-generic-cus531-16M-kernel.bin` and\n'
+                printf '`openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin`.\n\n'
+                printf '**The direct stock USB installation path is UNTESTED.** Stock updater\n'
+                printf 'acceptance, slot preservation and independent recovery have not been\n'
+                printf 'verified on hardware, and the generic image has no trial-gate rollback.\n'
+                printf 'Keep the vendor firmware files for recovery before attempting it. If you\n'
+                printf 'complete a stock USB installation — successfully or not — please report\n'
+                printf 'your results (hardware revision, stock firmware version, outcome) in a\n'
+                printf 'GitHub issue: https://github.com/pando85/GoHeishaMon/issues\n'
+                printf 'The qualified fresh-install route remains stock -> 1.2.0 USB -> gated SSH\n'
+                printf 'migration (docs/cz-taw1b-legacy-migration.md).\n\n'
+              fi
+              printf 'Delivery of app updates: signed app-bundle upload through the management\n'
+              printf 'console. Direct GitHub download stays disabled until trusted time and a CA\n'
               printf 'bundle are qualified on the device (R07).\n\n'
               printf '## Open device gates\n\n'
-              printf 'Offline qualification does not close the hardware gates. Until each is\n'
-              printf 'evidenced on the unit, treat this release as review material, not an\n'
-              printf 'installation authorization (docs/v2-production-review.md,\n'
-              printf 'docs/cz-taw1b-cutover.md):\n\n'
+              printf 'Evidenced by the production cutover: trial-gate hardware revert\n'
+              printf 'rehearsal, procd supervision, cold-boot entropy timing, identity\n'
+              printf 'persistence, live firewall/interface posture, trusted browser access\n'
+              printf 'on the LAN, and SSH console enrollment. Still open\n'
+              printf '(docs/v2-production-review.md, docs/cz-taw1b-cutover.md,\n'
+              printf 'docs/cz-taw1b-stock-install.md):\n\n'
               printf '%s\n' '- JFFS2 power-cut durability of the OTA transaction (no spare board).'
-              printf '%s\n' '- Destructive recovery and stock/vendor fallback rehearsal.'
-              printf '%s\n' '- Pre-cutover soak and the firmware trial-gate hardware revert rehearsal.'
-              printf '%s\n' '- Real procd supervision, GPIO/USB gestures and LEDs on the board.'
-              printf '%s\n' '- Live firewall/interface assignment and trusted browser access on LAN/VPN.'
-              printf '%s\n\n' '- Real writable-overlay capacity for signed app OTA with rollback.'
+              printf '%s\n' '- Physical USB enrollment/re-enrollment gestures and LEDs on the board.'
+              printf '%s\n' '- Stock/vendor USB installation acceptance and independent recovery (UNTESTED; reports requested).'
+              printf '%s\n' '- 168-hour read-only production soak (running since the cutover).'
+              printf '%s\n\n' '- Real writable-overlay capacity for signed app OTA with rollback on the unit.'
               printf '## Changes since %s\n\n' "$since"
               tail -n +3 /tmp/section.md
             } > "docs/releases/v$REL_VERSION.md"
@@ -167,8 +221,9 @@ jobs:
             -f version="$REL_VERSION" \
             -f counter="$REL_COUNTER" \
             -f channel=stable \
-            -f prerelease=true \
-            -f allow_stable=false \
+            -f prerelease="$REL_PRERELEASE" \
+            -f allow_stable="$REL_ALLOW_STABLE" \
+            -f factory_assets="$REL_FACTORY_ASSETS" \
             -f pack=true \
             -f notes_file="docs/releases/v$REL_VERSION.md"
-          echo "Dispatched auto-release for v$REL_VERSION (prerelease, signed in CI)."
+          echo "Dispatched auto-release for v$REL_VERSION (prerelease=$REL_PRERELEASE, factory_assets=$REL_FACTORY_ASSETS, signed in CI)."

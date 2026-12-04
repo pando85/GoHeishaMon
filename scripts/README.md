@@ -26,11 +26,15 @@ Trade-off accepted by the owner: because CI now holds the key, a compromised run
 mint a signature. The mitigations retained are that the key exists only inside the single
 signing process (never argv/file/log) and that `sign-release-ci.sh` **always** cross-checks
 the pinned device anchor fatally — a wrong-but-valid key can never leave CI. Automatic
-tag releases are published as **prerelease** (not `Latest`) while the v2 device gates are
-open; promoting to stable/Latest is a separate gated dispatch (`allow_stable=true`).
+tag releases are published as **prerelease** (not `Latest`) by default; promoting to
+stable/Latest is a separate gated dispatch (`prerelease=false` + `allow_stable=true`).
+Owner decision 2026-12-04: v2.0.0 was published stable/Latest with `factory_assets=true`,
+which adds the generic factory kernel/rootfs (vendor-named pair) as **experimental,
+unsigned** install assets for the untested direct stock USB attempt; the release notes
+carry the warning and a request to report results.
 
 ```
-build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Release -> device fetches
+build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Release -> operator uploads via the manager
 ```
 
 ### Automatic tagging and changelog
@@ -45,11 +49,15 @@ automates release preparation:
 3. An annotated `v<ver>` tag is created and pushed.
 4. Because a tag pushed with `GITHUB_TOKEN` does **not** fire `auto-release.yml`'s `on:push:tags`
    (GitHub blocks recursive workflow triggers), auto-tag **explicitly dispatches** auto-release
-   with the derived counter (`maj*1e6 + min*1e4 + pat*100`), `channel=stable`, `prerelease=true`,
-   `allow_stable=false`, and `notes_file=docs/releases/v<ver>.md`.
+   with the counter allocated from `release-counters.json` (unique, strictly increasing),
+   `channel=stable`, the `prerelease`/`allow_stable`/`factory_assets` inputs (defaults
+   `true`/`false`/`false`), and `notes_file=docs/releases/v<ver>.md`.
 
 ```sh
 gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-rc2
+# stable/Latest with the experimental factory install pair (owner-gated):
+gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0 \
+  -f prerelease=false -f allow_stable=true -f factory_assets=true
 ```
 
 ### Provisioning the CI signing secret (owner)

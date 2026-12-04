@@ -189,6 +189,63 @@ out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --prere
 echo "$out" | grep -q "IMMUTABILITY VIOLATION" && ok "missing asset: says IMMUTABILITY VIOLATION" || bad "missing asset: missing violation message"
 
 # ---------------------------------------------------------------------------
+printf '\n--- extra assets and stable metadata\n'
+# ---------------------------------------------------------------------------
+KIMG=openwrt-ar71xx-generic-cus531-16M-kernel.bin
+RIMG=openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin
+printf 'kernel-bytes\n' > "$ARTIFACTS/$KIMG"
+printf 'rootfs-bytes\n' > "$ARTIFACTS/$RIMG"
+EXTRA="$KIMG $RIMG"
+
+# Create a new release with extra assets and --stable.
+rm -rf "$EXISTING_DIR"
+rm -f "$GH_LOG" "$GH_LOG.create" "$GH_LOG.argv"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --stable --extra-assets "$EXTRA" --title "Test") || { bad "stable create failed: $out"; out=""; }
+echo "$out" | grep -q "Published" && ok "extra assets: create succeeds" || bad "extra assets: create failed: $out"
+for f in $EXTRA; do
+    if grep -Fxq -- "$f" "$GH_LOG.argv"; then
+        ok "extra assets: create uploads $f"
+    else
+        bad "extra assets: create missing $f"
+    fi
+done
+grep -Fxq -- "--latest" "$GH_LOG.argv" && ok "stable: create passes --latest" || bad "stable: create missing --latest"
+if grep -Fxq -- "--prerelease" "$GH_LOG.argv"; then
+    bad "stable: create must not pass --prerelease"
+else
+    ok "stable: create omits --prerelease"
+fi
+
+# Identical republish with extras stays idempotent and edits metadata to stable.
+mkdir -p "$EXISTING_DIR"
+cp "$ARTIFACTS"/* "$EXISTING_DIR/"
+rm -f "$GH_LOG" "$GH_LOG.create" "$GH_LOG.edit"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --stable --extra-assets "$EXTRA" --title "Test") || { bad "stable idempotent failed: $out"; out=""; }
+echo "$out" | grep -q "idempotent-skip" && ok "extra assets: identical republish idempotent" || bad "extra assets: expected idempotent-skip, got: $out"
+[ -f "$GH_LOG.create" ] && bad "extra assets: idempotent republish uploaded" || ok "extra assets: idempotent republish did not upload"
+grep -q 'release edit.*--prerelease=false --latest' "$GH_LOG" && ok "stable: edit flips prerelease=false and Latest" || bad "stable: edit metadata wrong: $(cat "$GH_LOG")"
+
+# Differing extra asset bytes are refused.
+printf 'DIFFERENT-kernel-bytes\n' > "$EXISTING_DIR/$KIMG"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --stable --extra-assets "$EXTRA" 2>&1) && { bad "differing extra asset was allowed"; } || ok "differing extra asset: refused"
+echo "$out" | grep -q "IMMUTABILITY VIOLATION" && ok "differing extra asset: says IMMUTABILITY VIOLATION" || bad "differing extra asset: missing violation message"
+echo "$out" | grep -q "$KIMG" && ok "differing extra asset: names the file" || bad "differing extra asset: does not name the file"
+
+# Missing extra asset in the existing release is refused.
+cp "$ARTIFACTS/$KIMG" "$EXISTING_DIR/"
+rm -f "$EXISTING_DIR/$RIMG"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --stable --extra-assets "$EXTRA" 2>&1) && { bad "missing extra asset was allowed"; } || ok "missing extra asset in existing: refused"
+echo "$out" | grep -q "IMMUTABILITY VIOLATION" && ok "missing extra asset: says IMMUTABILITY VIOLATION" || bad "missing extra asset: missing violation message"
+
+# A named extra asset absent from the artifacts dir fails before any gh call.
+rm -f "$GH_LOG.create"
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --extra-assets "no-such-file.bin" 2>&1) && { bad "missing local extra asset was allowed"; } || ok "missing local extra asset: refused"
+echo "$out" | grep -q "extra asset not found" && ok "missing local extra asset: clear message" || bad "missing local extra asset: unclear message: $out"
+
+# Path-like extra asset names are refused.
+out=$(run_publish --tag v9.9.9 --artifacts "$ARTIFACTS" --repo test/repo --extra-assets "../evil.bin" 2>&1) && { bad "path-like extra asset was allowed"; } || ok "path-like extra asset: refused"
+
+# ---------------------------------------------------------------------------
 printf '\nRESULT: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
 printf 'all publish-immutability checks passed\n'

@@ -9,8 +9,8 @@ Run commands from the repository root (`git rev-parse --show-toplevel`). This sk
 
 ## Release boundaries
 
-- The automated v2 release is an **experimental, app-only prerelease**, not a factory image or a supported stock-to-v2 upgrade. The `stable` manifest channel name is not GitHub's `Latest` status. Keep `prerelease=true` and `allow_stable=false` while enrollment/USB import, stock installation, network-only USB repair, and hardware acceptance remain open. See [CZ-TAW1B release gates](../../../docs/cz-taw1b-v2-release.md) for device qualification.
-- Keep production Go 1.2.0 and `cz-taw1b.iot.grigri` untouched. Signing and verifying an artifact do not qualify it for installation. The [legacy migration guide](../../../docs/cz-taw1b-legacy-migration.md) covers the separate one-time flash and config restore; the signed app bundle is for subsequent updates only.
+- By default, automated v2 releases are **experimental, app-only prereleases** (`prerelease=true`, `allow_stable=false`) while device gates remain open. **Owner decision 2026-12-04:** v2.0.0 was published as stable/Latest (`prerelease=false allow_stable=true`) with `factory_assets=true`, adding the generic factory kernel/rootfs (vendor-named pair) as **experimental, unsigned** install assets for the **untested** direct stock USB path; the release notes and README carry the warning and a request to report installation results. Later releases return to the gate-driven default unless the owner decides otherwise. The `stable` manifest channel name is not GitHub's `Latest` status. See [CZ-TAW1B release gates](../../../docs/cz-taw1b-v2-release.md) for device qualification.
+- Release operations never touch the production device (`cz-taw1b.iot.grigri`, running v2 since the 2026-12-04 cutover). Signing and verifying an artifact do not qualify it for installation. The [legacy migration guide](../../../docs/cz-taw1b-legacy-migration.md) covers the separate one-time flash and config restore; the signed app bundle is for subsequent updates only.
 - CI signs with `GHM_RELEASE_SIGNING_KEY` and must fail if the public key or manifest key ID differs from `manager/trust/release-signing.pub`. Never retrieve, print, or reprovision the key during a normal release. If exposure is suspected, stop publication pending owner-controlled key rotation. See [scripts/README.md](../../../scripts/README.md#provisioning-the-ci-signing-secret-owner). Do not use the owner-local signer in CI.
 
 ## Release integrity (R06, R13, R14)
@@ -69,12 +69,12 @@ The signing/publishing job in auto-release.yml uses `environment: release-signin
    gh workflow run auto-tag.yml --repo pando85/GoHeishaMon --ref main -f version="$version"
    ```
 
-   Pass `-f since="$base"` only if a different changelog base is requested. The workflow commits `CHANGELOG.md` and `docs/releases/v<version>.md` to `main`, creates the annotated tag, and dispatches [Auto Release](../../../.github/workflows/auto-release.yml) at that exact tag. Auto Release builds twice, compares the bundles, signs and verifies the manifest, then publishes using the generated notes. Track both runs; a successful Auto Tag run does not mean the release is published.
+   Pass `-f since="$base"` only if a different changelog base is requested. For an owner-authorized stable release with the experimental factory install pair, add `-f prerelease=false -f allow_stable=true -f factory_assets=true` (defaults: prerelease, app-only). The workflow commits `CHANGELOG.md` and `docs/releases/v<version>.md` to `main`, creates the annotated tag, and dispatches [Auto Release](../../../.github/workflows/auto-release.yml) at that exact tag. Auto Release builds twice, compares the bundles, signs and verifies the manifest, then publishes using the generated notes. Track both runs; a successful Auto Tag run does not mean the release is published.
 3. The security counter is allocated from the counter ledger (`release-counters.json`). Each version gets a unique, strictly increasing counter. RCs no longer share counters. The next counter is always max(existing)+1.
 
-## Verify an existing prerelease (read-only)
+## Verify an existing release (read-only)
 
-Set `version` to the version being verified (for example `2.0.0-rc2`). Use a trusted checkout of the repo for the anchor, not a key downloaded from the release. The following verifies the current automatic `stable`-channel app bundle; it does not sign, publish, execute the artifact, or contact the device.
+Set `version` to the version being verified (for example `2.0.0`). Use a trusted checkout of the repo for the anchor, not a key downloaded from the release. The following verifies the automatic `stable`-channel app bundle; it does not sign, publish, execute the artifact, or contact the device. When the experimental factory pair was published, `SHA256SUMS` covers those images too (transfer integrity only — the signature binds the app manifest, not the images).
 
 ```sh
 (
@@ -83,9 +83,9 @@ Set `version` to the version being verified (for example `2.0.0-rc2`). Use a tru
   repo=pando85/GoHeishaMon
   root=$(git rev-parse --show-toplevel)
   tag="v$version"
-  state=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease \
-    --jq '.isPrerelease and (.isDraft | not)')
-  [ "$state" = true ] || { printf '%s\n' 'Expected a published prerelease' >&2; exit 1; }
+  state=$(gh release view "$tag" --repo "$repo" --json isDraft \
+    --jq '.isDraft | not')
+  [ "$state" = true ] || { printf '%s\n' 'Expected a published release' >&2; exit 1; }
   assets=$(mktemp -d)
   trap 'rm -rf -- "$assets"' EXIT
   gh release download "$tag" --repo "$repo" --dir "$assets"
