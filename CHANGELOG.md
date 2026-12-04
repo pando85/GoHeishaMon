@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.0
+
+- Cutover-proven v2 fixes: entropy acquisition/budgets, firewall posture, dual-slot tools, qualification checks (#62)
+- Direct Panasonic stock USB installation plan and staging (#61)
+- Release v2.0.0 as stable with experimental factory install assets; final update/install README (#63)
+
 ## 2.0.0-rc5
 
 - Record v2 production review and actionable remediation gates
