@@ -19,7 +19,7 @@
 
 LIVE_PATH="/usr/bin/goheishamon"
 FACTORY_PATH="/rom/usr/bin/goheishamon"
-MANAGER="/usr/bin/goheishamon-manager"
+MANAGER="/rom/usr/bin/goheishamon-updater"
 # The service definition the transaction restarts the application through. A rollback that replaced
 # the file and left the old process running rolled back nothing, so the restart is part of the
 # operation rather than a follow-up request.
