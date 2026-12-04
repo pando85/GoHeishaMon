@@ -13,7 +13,7 @@
 #
 # Armed behavior:
 #   1. Read window from /etc/gh/trial-window (default 1800, validate 60..86400).
-#   2. Read revert env from /etc/gh/trial-revert-env (two lines: bootcmd=... bootargs=...).
+#   2. Read revert env from /rom/etc/gh/trial-revert-env (two lines: bootcmd=... bootargs=...).
 #   3. STRICT validation of the revert env before any fw_setenv.
 #   4. Poll every 5s: if state becomes "committed" -> exit 0.
 #   5. Deadline reached -> fw_setenv, verify readback, reboot.
@@ -24,7 +24,7 @@
 # --- constants ---------------------------------------------------------------
 TRIAL_STATE_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-state"
 TRIAL_WINDOW_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-window"
-TRIAL_REVERT_ENV_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-revert-env"
+TRIAL_REVERT_ENV_FILE="${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env"
 
 DEFAULT_WINDOW=1800
 MIN_WINDOW=60
@@ -62,11 +62,13 @@ log() {
 # (in either order, one per line).
 validate_revert_env() {
 	_file="$1"
-	if [ ! -f "$_file" ] || [ ! -r "$_file" ]; then
+	if [ ! -f "$_file" ] || [ -L "$_file" ] || [ ! -r "$_file" ]; then
 		log "refuse: revert env file missing or unreadable: $_file"
 		return 1
 	fi
 
+	_size=$(wc -c < "$_file") || return 1
+	[ "$_size" -gt 0 ] && [ "$_size" -le 4096 ] || return 1
 	_bootcmd=""
 	_bootargs=""
 	_linecount=0
@@ -77,9 +79,11 @@ validate_revert_env() {
 		_linecount=$((_linecount + 1))
 		case "$_line" in
 			bootcmd=*)
+				[ -z "$_bootcmd" ] || return 1
 				_bootcmd="${_line#bootcmd=}"
 				;;
 			bootargs=*)
+				[ -z "$_bootargs" ] || return 1
 				_bootargs="${_line#bootargs=}"
 				;;
 			*)
@@ -89,6 +93,7 @@ validate_revert_env() {
 		esac
 	done < "$_file"
 
+	[ "$_linecount" -eq 2 ] || return 1
 	# Both must be present.
 	if [ -z "$_bootcmd" ]; then
 		log "refuse: revert env missing bootcmd"
@@ -318,7 +323,7 @@ while [ "$_poll" -lt "$MAX_POLLS" ]; do
 		exit 0
 	fi
 
-	# Re-validate revert env if it was invalid (it might have been updated).
+	# Recheck immutable path if /rom was not yet visible; never use overlay metadata.
 	if [ "$REVERT_VALID" -ne 1 ]; then
 		if validate_revert_env "$TRIAL_REVERT_ENV_FILE"; then
 			REVERT_VALID=1

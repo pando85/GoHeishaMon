@@ -4,7 +4,7 @@
 # This tool creates a device-specific jffs2 overlay image for writing to the
 # inactive side's rootfs tail. The overlay carries the settings needed for
 # first boot: Wi-Fi/network uci, collector TOML, MQTT TLS material, SSH keys,
-# and the trial-gate state files.
+# and the writable trial-gate state files. The recovery target itself is pinned in SquashFS.
 #
 # Usage:
 #   scripts/build-preseed-overlay.sh --staging DIR --rootfs IMAGE --out FILE \
@@ -209,6 +209,12 @@ if [ ! -f "$_env_file" ]; then
 fi
 if ! validate_revert_env "$_env_file"; then
 	die "revert env validation failed"
+fi
+
+# Verify the actual immutable image, not just an overlay copy.
+command -v unsquashfs >/dev/null || die "unsquashfs required to verify immutable recovery target"
+if ! unsquashfs -cat "$ROOTFS" etc/gh/trial-revert-env 2>/dev/null | cmp -s - "$_env_file"; then
+	die "rootfs missing matching immutable trial revert env; rebuild with FACTORY_TRIAL_REVERT_ENV_FILE"
 fi
 
 # --- write trial-window if specified ----------------------------------------

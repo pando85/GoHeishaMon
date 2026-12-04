@@ -250,3 +250,7 @@ capture path is committed (`tier0_inventory.sh` → `extract-trial-revert-env.sh
 `build-preseed-overlay.sh --validate-env`). What is left to the operator is
 running that capture against the live 1.2.0 device, and the hardware rehearsal
 above.
+
+## P0: independent immutable recovery target
+
+The migration-specific factory build must set `FACTORY_TRIAL_REVERT_ENV_FILE` to the exact validated Phase A capture. The gate reads `/rom/etc/gh/trial-revert-env`; it does not fall back to `/etc/gh/trial-revert-env`. The preseed builder refuses a generic SquashFS or a mismatched capture. The mutable commit marker remains separate. A missing overlay therefore leaves an armed gate with a usable rollback target, provided the kernel mounts the immutable root and starts the gate. This does not establish real bootloader/environment write durability; verify the exact image and live revert rehearsal before approval. Generic factory artifacts are offline-only.
