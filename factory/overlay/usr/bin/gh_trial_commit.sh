@@ -57,7 +57,7 @@ _tmp="${TRIAL_STATE_FILE}.tmp.$$"
 printf 'committed' > "$_tmp" || {
 	log "failed to write temp file $_tmp"
 	rm -f "$_tmp"
-	rmdir "$FLASH_LOCK" 2>/dev/null
+	rm -rf "$FLASH_LOCK" 2>/dev/null
 	exit 1
 }
 
@@ -66,7 +66,7 @@ printf 'committed' > "$_tmp" || {
 chmod 600 "$_tmp" || {
 	log "failed to set mode on $_tmp"
 	rm -f "$_tmp"
-	rmdir "$FLASH_LOCK" 2>/dev/null
+	rm -rf "$FLASH_LOCK" 2>/dev/null
 	exit 1
 }
 
@@ -77,7 +77,7 @@ sync
 if ! mv -f "$_tmp" "$TRIAL_STATE_FILE"; then
 	log "failed to rename $_tmp to $TRIAL_STATE_FILE"
 	rm -f "$_tmp"
-	rmdir "$FLASH_LOCK" 2>/dev/null
+	rm -rf "$FLASH_LOCK" 2>/dev/null
 	exit 1
 fi
 
@@ -85,7 +85,7 @@ fi
 sync
 
 # Release flash lock.
-rmdir "$FLASH_LOCK" 2>/dev/null
+rm -rf "$FLASH_LOCK" 2>/dev/null
 
 log "trial committed: $TRIAL_STATE_FILE now contains 'committed'"
 echo "trial committed"

@@ -448,7 +448,8 @@ do_revert() {
 		log "refuse: cannot acquire flash lock $FLASH_LOCK (already held by commit)"
 		return 1
 	fi
-	# Store PID inside the lock directory for debugging.
+	# Store PID inside the lock directory for debugging. Because the lock dir
+	# is non-empty, every release path must use rm -rf, not rmdir.
 	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
 
 	# CRITICAL: After acquiring the lock, re-check state. A commit may have
@@ -456,7 +457,7 @@ do_revert() {
 	# release the lock and disarm.
 	if read_state; then
 		log "state became committed during lock acquisition; disarming"
-		rmdir "$FLASH_LOCK" 2>/dev/null
+		rm -rf "$FLASH_LOCK" 2>/dev/null
 		exit 0
 	fi
 
@@ -471,21 +472,21 @@ do_revert() {
 		# Re-validate prerequisites before retry.
 		if ! validate_fw_env_prerequisites; then
 			log "CRITICAL: prerequisites failed during retry; giving up"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 
 		# Re-check state: maybe committed while we were retrying.
 		if read_state; then
 			log "state became committed during retry; disarming"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			exit 0
 		fi
 
 		_retries=$((_retries + 1))
 		if [ "$RETRY_LIMIT" -gt 0 ] && [ "$_retries" -ge "$RETRY_LIMIT" ]; then
 			log "CRITICAL: giving up after $_retries retries; the environment block is not writable"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 		log "CRITICAL: fw_setenv failed; retrying in ${RETRY_INTERVAL}s (attempt $_retries)"
@@ -500,7 +501,7 @@ do_revert() {
 		_verify_attempt=$((_verify_attempt + 1))
 		if [ "$_verify_attempt" -ge 3 ]; then
 			log "CRITICAL: fw_setenv readback verification failed after $_verify_attempt attempts; not rebooting"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 		log "readback mismatch; rewriting (attempt $_verify_attempt/3)"
@@ -508,13 +509,13 @@ do_revert() {
 		# Re-validate prerequisites before rewrite.
 		if ! validate_fw_env_prerequisites; then
 			log "CRITICAL: prerequisites failed during verify retry; giving up"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 
 		if ! write_env; then
 			log "CRITICAL: rewrite after readback mismatch failed"
-			rmdir "$FLASH_LOCK" 2>/dev/null
+			rm -rf "$FLASH_LOCK" 2>/dev/null
 			return 1
 		fi
 	done

@@ -125,6 +125,7 @@ if [ "$1" = "-s" ] && [ "$2" = "-" ]; then
 	case "${GHM_FW_SETENV_RESULT:-ok}" in
 		fail) exit 1 ;;
 		crc) printf 'CRC error\n' >&2; exit 1 ;;
+		crcwarn) printf 'CRC error\n' >&2; exit 0 ;;
 		*) exit 0 ;;
 	esac
 fi
@@ -190,14 +191,14 @@ run_gate() {
 	GHM_PRINTENV_LIE_CALLS="${GHM_PRINTENV_LIE_CALLS:-}" \
 	GH_FW_ENV_CANONICAL="$WB/rom/etc/fw_env.config" \
 	GH_FW_ENV_CONFIG="$WB/root/etc/fw_env.config" \
-	GH_FW_ENV_DEVICE="$WB/root/dev/mtd1" \
+	GH_FW_ENV_DEVICE="${GH_FW_ENV_DEVICE:-$WB/root/dev/mtd1}" \
 	GH_FW_ENV_SIZE="65536" \
 	GH_FW_ENV_ERASE="65536" \
 	GH_FLASH_LOCK="$WB/root/tmp/gh-trial-gate-flash.lock" \
 	GH_PROC_MOUNTS="$WB/root/proc/mounts" \
 	GH_MTD_SYSFS="$WB/root/sys/class/mtd" \
 	GH_VAR_PATH="$WB/root/var" \
-	GH_FW_ENV_SKIP_CHAR_CHECK=1 \
+	GH_FW_ENV_SKIP_CHAR_CHECK="${GH_FW_ENV_SKIP_CHAR_CHECK-1}" \
 	PATH="$WB/bin:/usr/bin:/bin" \
 	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE"
 }
@@ -230,7 +231,7 @@ armed() {
 	: >"$WB/trace/main.count"
 	rm -f "$WB/env/bootcmd" "$WB/env/bootargs"
 	# Clean up flash lock (now a directory)
-	rmdir "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null || rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null
+	rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null || true || rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null
 	# Reset sysfs mocks.
 	mkdir -p "$WB/root/sys/class/mtd/mtd1"
 	printf 'u-boot-env\n' > "$WB/root/sys/class/mtd/mtd1/name"
@@ -470,15 +471,31 @@ grep -q '/tmp is not tmpfs' "$TRACE" || {
 never_wrote "/tmp not tmpfs wrote fw_setenv"
 printf 'tmpfs /tmp tmpfs rw 0 0\n' > "$WB/root/proc/mounts"
 
-# 9h. CRC error refused.
+# 9h. CRC error refused. RETRY_LIMIT must be positive here: 0 means "never
+# stop trying" by design, so a persistent failure with 0 would loop forever.
+# The write IS attempted (and fails); what must never happen is a reboot.
 armed
 : >"$TRACE"
-if GHM_FW_SETENV_RESULT=crc GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+if GHM_FW_SETENV_RESULT=crc GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=1 run_gate >/dev/null 2>&1; then
 	echo "the gate succeeded with CRC error"; exit 1
 fi
-grep -q 'CRC or error' "$TRACE" || {
+grep -q 'CRC' "$TRACE" || {
 	echo "CRC error not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
-never_wrote "CRC error wrote fw_setenv"
+if grep -q '^reboot$' "$TRACE"; then
+	echo "CRC error rebooted"; exit 1
+fi
+
+# 9i. fw_setenv exits 0 but reports CRC on stderr → still refused, no reboot.
+armed
+: >"$TRACE"
+if GHM_FW_SETENV_RESULT=crcwarn GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=1 run_gate >/dev/null 2>&1; then
+	echo "the gate succeeded with CRC warning on stderr"; exit 1
+fi
+grep -q 'CRC or error' "$TRACE" || {
+	echo "CRC stderr not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
+if grep -q '^reboot$' "$TRACE"; then
+	echo "CRC stderr rebooted"; exit 1
+fi
 
 # --- 10: char device major:minor extraction (real BusyBox format) ------------
 # Test the actual ls -l format from BusyBox 1.19.4 on CZ-TAW1B:
@@ -496,76 +513,55 @@ _extracted=$(printf '%s\n' "$_ls_line" | awk '{m=$5; sub(/,$/,"",m); printf "%s:
 [ "$_extracted" = "90:2" ] || {
 	echo "char device extraction produced '$_extracted', expected '90:2'"; exit 1; }
 
-# 10b. Mismatched dev number refused (non-skipped path).
+# 10b. Mismatched dev number refused (non-skipped path, real char node).
+# /dev/null is a real char device (1:3); sysfs claims 90:2, so the gate must
+# pass the -c test, reach the ls -l comparison, and refuse on the mismatch.
 armed
-# Set up sysfs with 90:2
 printf '90:2\n' > "$WB/root/sys/class/mtd/mtd1/dev"
-# Create a mock device file (regular file, not char device)
-: > "$WB/root/dev/mtd1"
-chmod 0600 "$WB/root/dev/mtd1"
-# Override ls to return a line with wrong dev number (90:3 instead of 90:2)
-cat >"$WB/bin/ls" <<'EOF'
-#!/bin/sh
-# Mock ls that returns a line with wrong minor number
-printf 'crw-r--r-- 1 root root 90,   3 Jan 1 1970 %s\n' "$1"
-EOF
-chmod 0755 "$WB/bin/ls"
-# Run without skip flag to exercise the real path
 : >"$TRACE"
-if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 GH_FW_ENV_SKIP_CHAR_CHECK= run_gate >/dev/null 2>&1; then
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 GH_FW_ENV_SKIP_CHAR_CHECK= GH_FW_ENV_DEVICE=/dev/null run_gate >/dev/null 2>&1; then
 	echo "the gate succeeded with mismatched dev number"; exit 1
 fi
-grep -q 'dev is 90:3, sysfs says 90:2' "$TRACE" || {
+grep -q 'dev is 1:3, sysfs says 90:2' "$TRACE" || {
 	echo "mismatched dev number not refused: $(tr '\n' '|' <"$TRACE")"; exit 1; }
 never_wrote "mismatched dev number wrote fw_setenv"
-# Restore real ls
-rm -f "$WB/bin/ls"
 
-# 10c. Matching dev number accepted (non-skipped path).
+# 10c. Matching dev number accepted (non-skipped path, real char node).
+# sysfs says 1:3, matching /dev/null: the full char validation passes and the
+# gate proceeds to write and reboot.
 armed
-# Set up sysfs with 90:2
-printf '90:2\n' > "$WB/root/sys/class/mtd/mtd1/dev"
-# Create mock device file
-: > "$WB/root/dev/mtd1"
-chmod 0600 "$WB/root/dev/mtd1"
-# Override ls to return correct dev number
-cat >"$WB/bin/ls" <<'EOF'
-#!/bin/sh
-# Mock ls that returns correct dev number
-if [ "$1" = "-l" ]; then
-	shift
-fi
-printf 'crw-r--r-- 1 root root 90,   2 Jan 1 1970 %s\n' "$1"
-EOF
-chmod 0755 "$WB/bin/ls"
-# Override -c check to accept regular files (since we can't create real char device)
-# We'll do this by making the device path pass the -c test via a wrapper
-# Actually, we can't override -c in ash, so we need to use the skip flag for this test
-# but verify the extraction logic separately (done in 10a)
-# For now, just verify the ls extraction works with the skip flag
+printf '1:3\n' > "$WB/root/sys/class/mtd/mtd1/dev"
 : >"$TRACE"
-if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 GH_FW_ENV_SKIP_CHAR_CHECK=1 run_gate >/dev/null 2>&1; then
-	: # Expected to succeed with skip flag
+if ! GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 GH_FW_ENV_SKIP_CHAR_CHECK= GH_FW_ENV_DEVICE=/dev/null run_gate >/dev/null 2>&1; then
+	echo "the gate refused a matching char device"; exit 1
 fi
-# Restore real ls
-rm -f "$WB/bin/ls"
+grep -q '^reboot$' "$TRACE" || {
+	echo "matching char device did not reach reboot"; exit 1; }
 
 # --- 11: atomic lock behavior ------------------------------------------------
 # Test that the gate re-checks state after acquiring the lock, preventing a race
 # where commit lands between deadline check and lock acquisition.
 
-# 11a. Gate disarms if commit landed before lock acquisition.
+# 11a. Gate disarms if commit lands between deadline and lock acquisition.
+# A mkdir stub lands the commit just before the flash lock is created (the
+# gate's only non -p mkdir), exercising the post-acquisition state re-check.
 armed
-# Pre-create the state file as committed
-printf 'committed' > "$STATE"
+cat >"$WB/bin/mkdir" <<'EOF'
+#!/bin/sh
+if [ "$1" != "-p" ]; then
+	printf 'committed' >"$GHM_STATE_FILE"
+fi
+exec /bin/mkdir "$@"
+EOF
+chmod 0755 "$WB/bin/mkdir"
 : >"$TRACE"
-# Run the gate - it should disarm immediately after acquiring the lock
 if ! GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
 	echo "the gate refused when state was committed before lock acquisition"; exit 1
 fi
 grep -q 'state became committed during lock acquisition' "$TRACE" || {
 	echo "gate did not detect commit during lock acquisition: $(tr '\n' '|' <"$TRACE")"; exit 1; }
 never_wrote "gate wrote despite commit during lock acquisition"
+rm -f "$WB/bin/mkdir"
 
 # 11b. Commit refuses while gate holds the lock.
 armed
@@ -582,7 +578,7 @@ grep -q 'flash lock present' "$TRACE" || {
 # Verify state was NOT written
 [ ! -f "$STATE" ] || { echo "commit wrote state despite holding lock"; exit 1; }
 # Clean up
-rmdir "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null
+rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock" 2>/dev/null || true
 
 # --- 12: readback verification and bounded rewrite ---------------------------
 # These tests exercise the verify_env failure/rewrite path, which was broken
