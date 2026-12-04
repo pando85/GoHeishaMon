@@ -8,10 +8,11 @@
 # Usage: gh_trial_commit.sh
 #
 # The commit writes "committed" to /etc/gh/trial-state atomically:
-#   1. Write to a temp file in the same directory.
-#   2. sync (flush to flash).
-#   3. mv (atomic rename on the same filesystem).
-#   4. sync (ensure the rename is durable).
+#   1. Check flash lock: if gate is actively writing, refuse.
+#   2. Write to a temp file in the same directory.
+#   3. sync (flush to flash).
+#   4. mv (atomic rename on the same filesystem).
+#   5. sync (ensure the rename is durable).
 #
 # After commit, the trial gate (S01ghm-trial-gate) reads "committed" on the
 # next boot and exits 0 immediately — no polling, no revert timer.
@@ -19,6 +20,7 @@
 # This script is root-only. It does not depend on the manager or any service.
 
 TRIAL_STATE_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-state"
+FLASH_LOCK="${GH_FLASH_LOCK:-/tmp/gh-trial-gate-flash.lock}"
 
 log() {
 	logger -t gh_trial_commit "$1" 2>/dev/null
@@ -28,6 +30,16 @@ log() {
 if [ "$(id -u)" != "0" ]; then
 	log "refuse: not root"
 	echo "gh_trial_commit.sh must run as root" >&2
+	exit 1
+fi
+
+# --- flash lock check --------------------------------------------------------
+# If the gate is actively writing to flash, refuse to commit. A late commit
+# during a revert could leave the environment in an inconsistent state.
+if [ -f "$FLASH_LOCK" ]; then
+	_pid=$(cat "$FLASH_LOCK" 2>/dev/null)
+	log "refuse: flash lock present (gate PID $_pid is writing); cannot commit"
+	echo "refuse: gate is actively writing to flash (PID $_pid)" >&2
 	exit 1
 fi
 
