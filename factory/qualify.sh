@@ -57,7 +57,7 @@ $(printf '  %-3s %-40s %s' "$status" "$name" "$note")"
 }
 
 for c in "$SCRIPT_DIR"/checks/*.sh; do
-	[ -x "$c" ] || continue
+	[ -x "$c" ] || { printf 'check is not executable (would be silently skipped): %s\n' "$c" >&2; exit 2; }
 	name=$(basename "$c")
 	if sh "$c" > "$QSCRATCH/$name.out" 2>&1; then
 		record "$name" ok "$(head -1 "$QSCRATCH/$name.out")"
@@ -72,7 +72,7 @@ done
 # skip it (it re-runs check 090 sixteen times); the results are meaningless without it.
 if [ "${FACTORY_NEG:-1}" = 1 ]; then
 	for c in "$SCRIPT_DIR"/checks-negative/*.sh; do
-		[ -x "$c" ] || continue
+		[ -x "$c" ] || { printf 'negative check is not executable (would be silently skipped): %s\n' "$c" >&2; exit 2; }
 		name=$(basename "$c")
 		if FACTORY_NEG_ROOT="$QSCRATCH/rootfs" FACTORY_QUALIFY_SCRATCH="$QSCRATCH" \
 			sh "$c" > "$QSCRATCH/$name.out" 2>&1; then
