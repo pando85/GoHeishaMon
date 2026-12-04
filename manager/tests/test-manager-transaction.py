@@ -6,9 +6,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+import uuid
+from contextlib import contextmanager
+import shutil
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+@contextmanager
+def scratch():
+    path = Path("/tmp/opencode") / ("ghm-txn-" + uuid.uuid4().hex)
+    path.mkdir(mode=0o700)
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path)
 
 def main():
     if os.getuid() == 0:
@@ -17,7 +28,7 @@ def main():
     cmd = [*sys.argv[2:], fixture]
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     Path("/tmp/opencode").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="ghm-txn-", dir="/tmp/opencode") as tmp:
+    with scratch() as tmp:
         d = Path(tmp)
         for name in ("root", "manager-root", "stage", "live"):
             (d / name).mkdir(mode=0o700)
