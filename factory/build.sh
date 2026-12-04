@@ -38,6 +38,11 @@
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
 #                      /etc/dropbear/authorized_keys (owner keys only: the
 #                      image ships no shared default credential)
+#   FACTORY_DROPBEAR_HOST_KEY_FILE  optional dropbear-format RSA host PRIVATE
+#                      key to embed as /etc/dropbear/dropbear_rsa_host_key
+#                      (device-bound identity, generated offline; lets the
+#                      operator pin the v2 host key BEFORE first boot instead
+#                      of TOFU. Never committed, never logged.)
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -413,6 +418,27 @@ stage() {
 		RUN "staged ${lines} owner SSH key line(s)"
 	fi
 
+	# -- optional pre-generated dropbear host key (device identity, not an
+	# owner credential). Embedding it lets the operator pin the v2 host key
+	# at build time; without it dropbear generates one on first start.
+	if [ -n "${FACTORY_DROPBEAR_HOST_KEY_FILE:-}" ]; then
+		[ -f "$FACTORY_DROPBEAR_HOST_KEY_FILE" ] && [ ! -L "$FACTORY_DROPBEAR_HOST_KEY_FILE" ] ||
+			die "dropbear host key must be a regular non-symlink file"
+		hk_size=$(wc -c < "$FACTORY_DROPBEAR_HOST_KEY_FILE")
+		[ "$hk_size" -ge 512 ] && [ "$hk_size" -le 4096 ] ||
+			die "dropbear host key size $hk_size outside 512..4096 (not a dropbear RSA key?)"
+		# dropbear RSA key files start with a length-prefixed "ssh-rsa"
+		# (00 00 00 07 73 73 68 2d 72 73 61). Compare as hex: command
+		# substitution cannot carry NUL bytes.
+		hk_magic=$(head -c 11 "$FACTORY_DROPBEAR_HOST_KEY_FILE" | od -An -tx1 | tr -d ' \n')
+		[ "$hk_magic" = "000000077373682d727361" ] ||
+			die "dropbear host key does not start with a length-prefixed ssh-rsa"
+		mkdir -p "$STAGE/etc/dropbear"
+		cp "$FACTORY_DROPBEAR_HOST_KEY_FILE" "$STAGE/etc/dropbear/dropbear_rsa_host_key"
+		chmod 0600 "$STAGE/etc/dropbear/dropbear_rsa_host_key"
+		RUN "staged pre-generated dropbear RSA host key"
+	fi
+
 	# XZ already compresses the immutable image; ship plain ELFs without a loader.
 	cp "$ART/goheishamon.raw" "$STAGE/$DAEMON_BIN"
 	cp "$ART/goheishamon-manager.raw" "$STAGE/$MANAGER_BIN"
@@ -512,6 +538,11 @@ manifest() {
 			echo "trial_revert_env_sha256=$(sha256sum "$STAGE/etc/gh/trial-revert-env" | cut -d' ' -f1)"
 		else
 			echo "trial_revert_env_sha256=absent-offline-only"
+		fi
+		if [ -f "$STAGE/etc/dropbear/dropbear_rsa_host_key" ]; then
+			echo "dropbear_hostkey_sha256=$(sha256sum "$STAGE/etc/dropbear/dropbear_rsa_host_key" | cut -d' ' -f1)"
+		else
+			echo "dropbear_hostkey_sha256=absent-firstboot-generates"
 		fi
 		echo "rootfs_image_sha256=$img"
 		echo "rootfs_image_bytes=$rootfs_size"
