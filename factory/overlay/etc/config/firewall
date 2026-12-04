@@ -69,6 +69,26 @@ config rule
 	option dest_port '68'
 	option target 'ACCEPT'
 
+# ICMP echo-request so the owner can ping the appliance for reachability
+# diagnosis (output ACCEPT already permits the echo-reply). Rate-limited.
+config rule
+	option name 'Allow Ping on wired LAN'
+	option src 'lan'
+	option family 'ipv4'
+	option proto 'icmp'
+	option icmp_type 'echo-request'
+	option limit '100/sec'
+	option target 'ACCEPT'
+
+config rule
+	option name 'Allow Ping on Wi-Fi station'
+	option src 'wlan'
+	option family 'ipv4'
+	option proto 'icmp'
+	option icmp_type 'echo-request'
+	option limit '100/sec'
+	option target 'ACCEPT'
+
 # Essential IPv6 neighbor/router discovery and error handling; no additional
 # listener is opened by this rule. The manager itself listens on IPv4 only.
 config rule

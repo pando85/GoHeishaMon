@@ -56,8 +56,17 @@ printf '%s\n' "$policy" | awk '
             expect(r ".src_port", "67")
             expect(r ".dest_port", "68")
             expect(r ".target", "ACCEPT")
+            r = "firewall.@rule[" (6+i) "]"
+            expect(r, "rule")
+            expect(r ".name", "Allow Ping on " area)
+            expect(r ".src", name)
+            expect(r ".family", "ipv4")
+            expect(r ".proto", "icmp")
+            expect(r ".icmp_type", "echo-request")
+            expect(r ".limit", "100/sec")
+            expect(r ".target", "ACCEPT")
         }
-        r = "firewall.@rule[6]"
+        r = "firewall.@rule[8]"
         expect(r, "rule")
         expect(r ".name", "IPv6 control traffic")
         expect(r ".src", "*")
