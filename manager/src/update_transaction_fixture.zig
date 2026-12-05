@@ -24,12 +24,15 @@ pub export fn main(argc: c_int, argv: [*][*:0]const u8) c_int {
     const raw_op = std.mem.span(argv[2]);
     const manager = std.mem.startsWith(u8, raw_op, "manager-");
     const op = if (manager) raw_op["manager-".len..] else raw_op;
+    var factory_buf: [512]u8 = undefined;
+    const manager_factory = std.fmt.bufPrintZ(&factory_buf, "{s}/manager-factory", .{dir}) catch return 2;
     const paths = tx.Paths{
         .component = if (manager) .manager else .app,
+        .factory_link = manager,
         .root_dir = if (manager) "manager-root" else "root",
         .live_dir = "live",
         .stage_dir = "stage",
-        .factory = if (manager) "manager-factory" else "factory",
+        .factory = if (manager) manager_factory else "factory",
         .stage_uid = sys.uidSelf(),
         .counter_path = if (manager) "manager-counter" else "counter",
     };
