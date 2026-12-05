@@ -1088,6 +1088,77 @@ pub fn runFixed(argv: [*:null]const ?[*:0]const u8, timeout_ms: u64) ?u32 {
     return null;
 }
 
+/// `runFixed` for a root script whose output is evidence: stdout and stderr go to `out_fd`
+/// (a file root just created in its own directory), stdin is /dev/null, and the environment is
+/// the fixed `envp` the caller passes, never this process's own. Same session, timeout and
+/// group kill as `runFixed`.
+pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, out_fd: Fd, timeout_ms: u64) ?u32 {
+    const path = argv[0] orelse return null;
+    const pid_raw = std.os.linux.fork();
+    const pid: i32 = @bitCast(@as(u32, @truncate(pid_raw)));
+    if (pid < 0) return null;
+    if (pid == 0) {
+        _ = std.os.linux.setsid();
+        const devnull = c.open("/dev/null", c.O_RDONLY);
+        if (devnull < 0) std.os.linux.exit_group(127);
+        if (c.dup2(devnull, 0) < 0 or c.dup2(out_fd, 1) < 0 or c.dup2(out_fd, 2) < 0) std.os.linux.exit_group(127);
+        _ = std.os.linux.execve(path, argv, envp);
+        std.os.linux.exit_group(127);
+    }
+    const deadline = monotonicMs() +% timeout_ms;
+    while (monotonicMs() < deadline) {
+        var status: u32 = 0;
+        const w = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
+        const wr: i32 = @bitCast(@as(u32, @truncate(w)));
+        if (wr == pid) return status;
+        if (wr < 0) return null;
+        sleepMs(50);
+    }
+    _ = std.os.linux.kill(-pid, .KILL);
+    _ = std.os.linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    _ = std.os.linux.waitpid(pid, &status, 0);
+    return null;
+}
+
+/// Opens (creating 0600, never through a link) and takes a non-blocking exclusive flock on
+/// `path`. Null when it cannot be opened or somebody else holds it. Not close-on-exec: the
+/// base installer hands this exact descriptor to its detached runner.
+pub fn lockFileNoWait(path: []const u8) ?Fd {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .NOFOLLOW = true,
+    }, 0o600) catch return null;
+    if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) {
+        _ = std.os.linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+/// A non-blocking exclusive flock on an already open descriptor. Succeeds when this open file
+/// description already holds it, which is how an inherited lock is proved.
+pub fn lockHeld(fd: Fd) bool {
+    return c.flock(fd, c.LOCK_EX | c.LOCK_NB) == 0;
+}
+
+/// Bytes the kernel reports as available to new allocations (/proc/meminfo MemAvailable).
+pub fn memAvailable(meminfo_path: []const u8) ?u64 {
+    var buf: [4096]u8 = undefined;
+    const text = readSmallFile(meminfo_path, &buf) catch return null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t");
+        if (!std.mem.endsWith(u8, rest, " kB")) return null;
+        rest = std.mem.trimEnd(u8, rest[0 .. rest.len - 3], " ");
+        const kb = std.fmt.parseInt(u64, rest, 10) catch return null;
+        return std.math.mul(u64, kb, 1024) catch null;
+    }
+    return null;
+}
+
 /// True when a wait status means "exited normally with code 0".
 pub fn exitOk(status: u32) bool {
     const raw: u16 = @truncate(status);

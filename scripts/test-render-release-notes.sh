@@ -158,6 +158,23 @@ expect_lacks "factory off: no image rows" "$SCRATCH/fac-off.md" "openwrt-ar71xx"
 expect_lacks "factory off: no untested route" "$SCRATCH/fac-off.md" "untested** direct route"
 expect_has "factory off: stock row still points to 1.2.0" "$SCRATCH/fac-off.md" "Install 1.2.0 by USB first, then migrate."
 expect_has "app asset always listed" "$SCRATCH/fac-off.md" '`goheishamon-mips-linux-softfloat` | App update for v2 devices'
+expect_lacks "no base counter: no base image row" "$SCRATCH/fac-off.md" "goheishamon-base-cz-taw1b"
+
+# --- signed base image ---------------------------------------------------------
+
+sh "$RENDER" --version 1.0.3 --since v1.0.2 --summary "$summary" --limitations "$LIMITS" \
+    --key-id k --repo o/r --reflash yes --base-counter 4 > "$SCRATCH/base.md" 2>/dev/null
+expect_has "base: image row" "$SCRATCH/base.md" '`goheishamon-base-cz-taw1b-rootfs.squashfs` | Base image for the console base update'
+expect_has "base: manifest row with base counter" "$SCRATCH/base.md" 'Signed base manifest (key `k`, base counter 4)'
+expect_has "base: v2 installs it from the console" "$SCRATCH/base.md" "upload \`goheishamon-base-cz-taw1b-rootfs.squashfs\` with \`manifest-base-stable.json\`"
+expect_has "base: commit after the reboot" "$SCRATCH/base.md" "press **Commit**"
+expect_has "base: bootstrap reflash link" "$SCRATCH/base.md" "https://github.com/o/r/blob/v1.0.3/docs/cz-taw1b-ab-base-update.md"
+expect_lacks "base: no generic reflash cell" "$SCRATCH/base.md" "an app upload is not enough"
+if sh "$RENDER" --version 1.0.3 --summary "$summary" --limitations "$LIMITS" --key-id k --base-counter 0 >/dev/null 2>&1; then
+    bad "base counter 0 accepted"
+else
+    ok "base counter 0 refused"
+fi
 expect_has "verification files listed" "$SCRATCH/fac-off.md" '`SHA256SUMS`, `sbom.json`, `buildinfo`'
 
 sh "$RENDER" --version 1.0.3 --since v1.0.2 --summary "$summary" --limitations "$LIMITS" \

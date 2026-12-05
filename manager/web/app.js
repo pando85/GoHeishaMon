@@ -929,8 +929,13 @@ async function uploadBundle(ev, form) {
 	bar.hidden = false;
 	bar.value = 0;
 	note('update-note', 'Verifying the manifest…');
+	let base = false;
+	const consent = !$('legacy-row').hidden && $('legacy-ok').checked;
 	try {
-		const r = await post('/api/update/manifest', await manifest.arrayBuffer(), {
+		// The manifest's component picks the route; each route verifies it again.
+		try { base = JSON.parse(await manifest.text()).component === 'base'; } catch (e) { }
+		const p = base ? '/api/base' : '/api/update';
+		const r = await post(p + '/manifest', await manifest.arrayBuffer(), {
 			'Content-Type': 'application/json',
 			'X-GHM-Signature': hexOf(await signature.arrayBuffer()),
 		});
@@ -939,7 +944,7 @@ async function uploadBundle(ev, form) {
 			note('update-note', 'Manifest refused: ' + errCode(r) + (d.manifest_refusal ? ' (' + d.manifest_refusal + ')' : ''), 'bad');
 			return;
 		}
-		const total = d.pending_bytes;
+		const total = base ? d.stage.size : d.pending_bytes;
 		const chunk = d.upload_chunk_bytes || 40960;
 		const buf = await artifact.arrayBuffer();
 		if (buf.byteLength !== total) {
@@ -949,7 +954,7 @@ async function uploadBundle(ev, form) {
 		let off = 0;
 		while (off < buf.byteLength) {
 			const n = Math.min(chunk, buf.byteLength - off);
-			const u = await post('/api/update/upload', buf.slice(off, off + n), {
+			const u = await post(p + '/upload', buf.slice(off, off + n), {
 				'Content-Type': 'application/octet-stream',
 				'X-GHM-Offset': String(off),
 			});
@@ -961,10 +966,11 @@ async function uploadBundle(ev, form) {
 			bar.value = Math.round((off / buf.byteLength) * 100);
 			note('update-note', 'Uploading… ' + bytes(off) + ' of ' + bytes(buf.byteLength));
 		}
-		const f = await post('/api/update/upload/finish');
+		const f = await post(p + '/upload/finish');
 		if (good(f)) {
 			note('update-note', 'Staged and hashed: ' + (f.data.pending_version || 'the candidate') + ' matches the signed manifest.', 'ok');
 			form.reset();
+			if (base) return installBase(f.data, consent);
 		} else {
 			note('update-note', 'Not staged: ' + errCode(f) + '. The bytes do not match the manifest.', 'bad');
 		}
@@ -975,6 +981,58 @@ async function uploadBundle(ev, form) {
 		bar.hidden = true;
 	}
 	await loadUpdate();
+}
+// Base image: root writes the other slot and restarts into it on trial; commit keeps it.
+let baseEnd = 0;
+let baseAsked = 0;
+async function loadBase(d) {
+	d = d || (await api('/api/base')).data || {};
+	// No slot view yet this boot: root publishes one (it hashes the other slot).
+	if (!d.slots && !baseAsked++) d = (await post('/api/base/status')).data || d;
+	const s = d.slots;
+	if (page !== 'update') return;
+	const trial = s && s.trial === 'uncommitted';
+	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
+	show('legacy-row', s && s.other !== 'v2');
+	show('base-commit', trial);
+	kv('base-kv', [
+		['Base slot', s && s.booted + (trial ? ', on trial' : '')],
+		baseEnd && ['Reverts in', el('b')],
+		['Other slot', s && ({ v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other)],
+		['Base counter', s && s.base_counter],
+	]);
+	tickBase();
+}
+function tickBase() {
+	const b = $('base-kv').querySelector('b');
+	if (b) b.textContent = mmss(secondsLeft(baseEnd - Date.now()));
+}
+async function installBase(d, consent) {
+	const go = await ask('Install base ' + d.stage.version + '?', 'The device restarts into it on trial. Commit it there, or it reverts by itself.', 'Install', false);
+	const r = go && await post('/api/base/install', consent ? { replace_legacy_slot: 'true' } : null);
+	if (r && r.data && r.data.ok) return watchBase();
+	note('update-note', go ? 'Install refused: ' + errCode(r) : 'Base image discarded.', go ? 'bad' : '');
+	await post('/api/base/discard');
+	loadBase();
+}
+async function watchBase() {
+	const r = await api('/api/base');
+	const i = (r.data && r.data.install) || {};
+	if (i.state === 'failed') {
+		note('update-note', 'Base install failed: ' + i.reason + (i.detail ? ' (' + i.detail + ')' : ''), 'bad');
+		return loadBase(r.data);
+	}
+	if (r.status === 200 && i.state !== 'rebooting') {
+		note('update-note', 'Writing the other slot: ' + (i.step || 'queued') + '…', 'warn');
+		return setTimeout(watchBase, 3000);
+	}
+	note('update-note', 'Restarting into the new base: sign in again in two minutes and commit it.', 'warn');
+}
+async function commitBase() {
+	if (!(await ask('Keep this base?', 'The trial ends; the device stays on it.', 'Commit', false))) return;
+	const r = await post('/api/base/commit');
+	note('update-note', good(r) ? 'Base committed.' : 'Not committed: ' + errCode(r), good(r) ? 'ok' : 'bad');
+	loadBase(r.data && r.data.stage && r.data);
 }
 const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };
 async function loadConfig() {
@@ -1023,7 +1081,7 @@ function filterCfg() {
 		card.hidden = !any;
 	}
 }
-const LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: () => loadUpdate(), config: loadConfig };
+const LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: () => (loadBase(), loadUpdate()), config: loadConfig };
 function on(id, type, fn) {
 	const e = $(id);
 	e.addEventListener(type, async (ev) => {
@@ -1083,5 +1141,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	on('discard', 'click', discardUpdate);
 	on('check', 'click', checkReleases);
 	on('restore-form', 'submit', restoreFactory);
+	on('base-commit', 'click', commitBase);
+	setInterval(tickBase, 1000);
 	boot();
 });

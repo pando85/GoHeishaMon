@@ -37,6 +37,7 @@ const trust = @import("trust.zig");
 const livenet = @import("livenet.zig");
 const collector = @import("collector.zig");
 const sshkey_api = @import("sshkey_api.zig");
+const base_api = @import("base_api.zig");
 
 pub const Scratch = struct {
     rsp: [app.max_api_response_bytes]u8 = undefined,
@@ -408,6 +409,9 @@ pub fn handle(
         if (p(req.path, "/api/update")) return apiUpdate(scratch, rt, auth_idx, now);
         // v2.1.1: root SSH keys as fingerprints, and the state of the one pending request.
         if (p(req.path, "/api/ssh-keys")) return sshkey_api.get(scratch, rt, auth_idx, now);
+        // The console base update: what is staged, what root's installer did, the slots and the
+        // trial countdown.
+        if (p(req.path, "/api/base")) return base_api.get(scratch, rt, auth_idx, now);
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
 
@@ -464,6 +468,16 @@ pub fn handle(
     // a person must confirm on the device with the WPS button within 120 s (sshkey_api.zig).
     if (p(req.path, "/api/ssh-keys/add")) return sshkey_api.request(scratch, rt, &req, .add, now);
     if (p(req.path, "/api/ssh-keys/remove")) return sshkey_api.request(scratch, rt, &req, .remove, now);
+    // A signed base image (base_api.zig). The manager checks and stages; root re-verifies from
+    // the staged files and writes only the inactive slot. Nothing here takes a path or a value
+    // root acts on, beyond the owner's yes to replacing a slot that is not a v2 base.
+    if (p(req.path, "/api/base/manifest")) return base_api.postManifest(scratch, rt, &req, now);
+    if (p(req.path, "/api/base/upload")) return base_api.postChunk(scratch, rt, &req, now);
+    if (p(req.path, "/api/base/upload/finish")) return base_api.postFinish(scratch, rt, now);
+    if (p(req.path, "/api/base/discard")) return base_api.postDiscard(scratch, rt, now);
+    if (p(req.path, "/api/base/install")) return base_api.postInstall(scratch, rt, &req, now);
+    if (p(req.path, "/api/base/commit")) return base_api.postCommit(scratch, rt, now);
+    if (p(req.path, "/api/base/status")) return base_api.postStatus(scratch, rt, now);
     return err(scratch, 404, "no-such-endpoint");
 }
 

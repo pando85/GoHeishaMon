@@ -138,7 +138,10 @@ fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     if (try tx.read(pending_name) != null) return error.Pending;
     const committed = try tx.read(counter_name);
     var p = policy;
-    p.known_counter = if (committed) |r| r.counter else policy.known_counter;
+    // The caller's floor (the app counter carried across a base switch) and root's own committed
+    // record: the larger is the bar, so a fresh slot whose transaction directory is empty still
+    // refuses every release the device has already moved past.
+    p.known_counter = @max(if (committed) |r| r.counter else 0, policy.known_counter);
     p.allow_older = false;
 
     const evidence = ghm_open_private_input(paths.stage_dir, app.stage_evidence_file_name, paths.stage_uid);

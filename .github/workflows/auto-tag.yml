@@ -11,6 +11,11 @@ name: Auto Tag
 # explicit, owner-gated dispatch inputs (prerelease=false + allow_stable=true,
 # factory_assets=true), recorded in docs/cz-taw1b-v2-release.md.
 #
+# base_image=true makes this a base release: the ledger entry gets the next base counter
+# (scripts/allocate-counter.sh next-base), and auto-release builds the factory rootfs with it
+# and publishes it signed as the `base` component for the console base update
+# (docs/cz-taw1b-ab-base-update.md). App-only releases leave it false and carry no base counter.
+#
 # main only requires linear history (no required reviews/checks), so a
 # fast-forward bot commit is allowed. The tag push itself is not a branch update.
 
@@ -54,6 +59,11 @@ on:
         required: false
         type: boolean
         default: false
+      base_image:
+        description: 'Publish the signed base image for the console base update (allocates a base counter)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -76,6 +86,7 @@ jobs:
           IN_PRERELEASE: ${{ inputs.prerelease }}
           IN_ALLOW_STABLE: ${{ inputs.allow_stable }}
           IN_FACTORY_ASSETS: ${{ inputs.factory_assets }}
+          IN_BASE_IMAGE: ${{ inputs.base_image }}
         run: |
           set -eu
           case "$VERSION" in
@@ -93,6 +104,9 @@ jobs:
           echo "REL_PRERELEASE=$prerelease" >> "$GITHUB_ENV"
           echo "REL_ALLOW_STABLE=$allow_stable" >> "$GITHUB_ENV"
           echo "REL_FACTORY_ASSETS=$factory_assets" >> "$GITHUB_ENV"
+          base_image="${IN_BASE_IMAGE:-false}"
+          case "$base_image" in true|false) ;; *) echo "::error::base_image must be true or false"; exit 1 ;; esac
+          echo "REL_BASE_IMAGE=$base_image" >> "$GITHUB_ENV"
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
             echo "::error::tag v$VERSION already exists; choose a new version"
             exit 1
@@ -142,11 +156,16 @@ jobs:
             fi
             sh scripts/allocate-counter.sh validate
             counter=$(sh scripts/allocate-counter.sh next)
+            # A base release takes the next base counter; an app-only release takes none.
+            base_counter=""
+            if [ "$REL_BASE_IMAGE" = true ]; then
+              base_counter=$(sh scripts/allocate-counter.sh next-base)
+            fi
             # Base ref for the change list and the reflash detection: the
             # dispatch input, else the most recent tag.
             since="$SINCE"
             [ -n "$since" ] || since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)
-            echo "changelog base: ${since:-the beginning} (attempt $attempt, counter $counter)"
+            echo "changelog base: ${since:-the beginning} (attempt $attempt, counter $counter${base_counter:+, base counter $base_counter})"
             # CHANGELOG.md section: heading, summary, What's new/Fixes/Other lists.
             sh scripts/generate-changelog.sh --version "$REL_VERSION" --summary "$SUMMARY" \
               ${since:+--since "$since"} > /tmp/section.md
@@ -168,10 +187,12 @@ jobs:
               --factory-assets "$REL_FACTORY_ASSETS" \
               --reflash "$REFLASH" \
               --counter "$counter" \
+              ${base_counter:+--base-counter "$base_counter"} \
               --repo "$GITHUB_REPOSITORY" \
               > "docs/releases/v$REL_VERSION.md"
             # The ledger entry is committed atomically with the changelog.
-            sh scripts/allocate-counter.sh add "$REL_VERSION" "$counter"
+            # shellcheck disable=SC2086  # an app-only release passes no base counter at all
+            sh scripts/allocate-counter.sh add "$REL_VERSION" "$counter" $base_counter
             # Run the same ledger suite as the release gate against the
             # post-allocation tree, before publishing an immutable tag.
             sh scripts/test-counter-ledger.sh

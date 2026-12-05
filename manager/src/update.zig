@@ -1010,6 +1010,9 @@ pub const Engine = struct {
     /// Root's authoritative committed-counter record. A commit is accepted only when this names
     /// the same release the transaction state says it committed.
     counter_path: []const u8 = verify.counter_path,
+    /// The app counter floor carried across a base switch (src/counter_floor.zig), read at
+    /// startup. Policy refuses anything at or below the larger of this and the known counter.
+    app_floor: u64 = 0,
     /// /proc/sys/kernel/random/boot_id, as in src/txn.zig: monotonic time alone restarts at
     /// zero, boot id alone says nothing about elapsed time.
     boot: []const u8 = "",
@@ -1895,7 +1898,7 @@ pub fn policyOf(e: *const Engine) manifest.Policy {
         .channel = e.channel,
         .base_version = e.base_version,
         .manager_version = e.manager_version,
-        .known_counter = e.known.counter,
+        .known_counter = @max(e.known.counter, e.app_floor),
     };
 }
 

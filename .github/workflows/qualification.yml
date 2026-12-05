@@ -197,6 +197,16 @@ jobs:
           mkdir -p /tmp/opencode
           zig build test -Dmbedtls-dir="$MBEDTLS_SRC" --summary all
 
+      - name: Served app.js parses
+        working-directory: manager
+        run: |
+          # web/assets.zig joins app.js's lines at compile time; the browser gets those bytes,
+          # so they are what must parse.
+          set -eu
+          zig build served-assets -Dmbedtls-dir="$MBEDTLS_SRC"
+          node --version
+          node --check zig-out/web/app.js
+
   # --------------------------------------------------------------------------
   # Manager suites: sequential execution of all manager test scripts.
   # These share a single job because run_update.sh has an isolation guard that
@@ -400,6 +410,11 @@ jobs:
           MKFS_JFFS2=$(command -v mkfs.jffs2) JFFS2DUMP=$(command -v jffs2dump) \
             sh scripts/test-preseed-overlay.sh
 
+      - name: Signed base image manifest generator
+        run: |
+          shellcheck -S warning scripts/build-base-manifest.sh scripts/test-base-manifest.sh
+          sh scripts/test-base-manifest.sh
+
       - name: Slot-1 image builder input checks
         run: |
           shellcheck -S warning scripts/build-slot1-image.sh scripts/test-build-slot1-image.sh
@@ -438,11 +453,16 @@ jobs:
             -o "/tmp/ghm-factory-work/coreMQTT-${COREMQTT_VER}.tar.gz"
           echo "${COREMQTT_SHA256}  /tmp/ghm-factory-work/coreMQTT-${COREMQTT_VER}.tar.gz" | sha256sum -c -
 
+      # The gate builds the release shape: a base release carries both counter floors
+      # (auto-release.yml), so check 101 sees them written. 070-repro rebuilds in the qualify
+      # step, which therefore carries the same values.
       - name: Factory build
         env:
           FACTORY_OUT: /tmp/ghm-factory-out
           FACTORY_SCRATCH: /tmp/ghm-factory-scratch
           FACTORY_WORK: /tmp/ghm-factory-work
+          FACTORY_BASE_COUNTER: 1
+          FACTORY_APP_COUNTER: 1
         run: |
           set -eu
           mkdir -p "$FACTORY_OUT" "$FACTORY_SCRATCH"
@@ -452,6 +472,8 @@ jobs:
         env:
           FACTORY_OUT: /tmp/ghm-factory-out
           FACTORY_WORK: /tmp/ghm-factory-work
+          FACTORY_BASE_COUNTER: 1
+          FACTORY_APP_COUNTER: 1
         run: |
           set -eu
           # Qualify scratch defaults (070-repro's second build, QSCRATCH) use

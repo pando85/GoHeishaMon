@@ -64,6 +64,8 @@ const usage =
     \\                helper runs the first two, the button daemon the third)
     \\  base-preseed  root only: build the inactive slot's overlay tail from the live
     \\                state (--squashfs-bytes N --out PATH [--trial-window S])
+    \\  base-install, base-install-legacy, base-status, base-commit
+    \\                root only: the console base update (the helper runs these)
     \\
     \\Common options:
     \\  --identity-dir DIR   (default /etc/gh/identity)
@@ -91,7 +93,7 @@ const usage =
     \\              [--settings-script PATH] [--ap-script PATH]
     \\              [--reset-script PATH] [--update-script PATH]
     \\              [--app-init-script PATH] [--log-path FILE] [--log-tail FILE]
-    \\              [--sshkey-program PATH]
+    \\              [--sshkey-program PATH] [--manager-program PATH]
     \\helper-call:  --op NAME [--socket PATH]
     \\kdf-bench:    --target-ms N
     \\release-info: (no options)
@@ -170,6 +172,7 @@ const Args = struct {
     /// v2.1.1: the program the helper runs for `ssh-key-request` / `ssh-key-report`
     /// (packaged: this binary), and where serve reads the root-written report (test only).
     sshkey_program: [:0]const u8 = "",
+    manager_program: [:0]const u8 = "",
     sshkey_report: []const u8 = "",
 };
 
@@ -320,6 +323,9 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
         } else if (eq(arg, "--app-init-script")) {
             a.app_init_script = it.next() orelse return error.Usage;
             if (a.app_init_script.len == 0 or a.app_init_script.len >= 512) return error.Usage;
+        } else if (eq(arg, "--manager-program")) {
+            a.manager_program = it.next() orelse return error.Usage;
+            if (a.manager_program.len == 0 or a.manager_program.len >= 512) return error.Usage;
         } else if (eq(arg, "--sshkey-program")) {
             a.sshkey_program = it.next() orelse return error.Usage;
             if (a.sshkey_program.len == 0 or a.sshkey_program.len >= 512) return error.Usage;
@@ -451,6 +457,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // the device's own live state (base_preseed.zig). Its own options and exit codes, no
     // entropy, no state writes: it reads a fixed table of files and creates one new file.
     if (eq(command, "base-preseed")) return @import("base_preseed.zig").cli(&it);
+    // The console base update's root verbs (base_install.zig): the helper reaches
+    // `base-install[-legacy]`, `base-status` and `base-commit`; the `-run` forms are the
+    // detached runner the dispatcher re-execs into and are reachable from no request.
+    if (@import("base_install.zig").isVerb(command)) return @import("base_install.zig").cli(command, &it);
 
     const a = parseArgs(&it) catch {
         printLine(usage);
@@ -591,7 +601,7 @@ fn releaseInfoText(out: []u8) ?[]const u8 {
         @memcpy(hosts[hosts_len..][0..h.len], h);
         hosts_len += h.len;
     }
-    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n" ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n" ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n" ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n" ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n" ++ "anchor_extra={d}\n";
+    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n" ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n" ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n" ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n" ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n" ++ "anchor_extra={d}\n" ++ "asset_base={s}\n" ++ "base_manifest={s}\n" ++ "base_signature={s}\n" ++ "base_model={s}\n" ++ "base_min_bytes={d}\n" ++ "base_max_bytes={d}\n";
     const text = std.fmt.bufPrint(out, fmt, .{
         app.target_id,
         app.release_path_prefix,
@@ -606,6 +616,12 @@ fn releaseInfoText(out: []u8) ?[]const u8 {
         app.upload_chunk_bytes,
         trust.keys[0].id(),
         trust.extraCount(),
+        app.release_asset_base,
+        app.release_base_manifest,
+        app.release_base_signature,
+        app.device_model,
+        app.min_base_bytes,
+        app.max_base_bytes,
     }) catch return null;
     return text;
 }
@@ -632,6 +648,7 @@ fn cmdHelper(a: Args) u8 {
     policy.log_path = a.log_path;
     policy.log_tail_path = a.log_tail_path;
     if (a.sshkey_program.len > 0) policy.paths.sshkey = a.sshkey_program;
+    if (a.manager_program.len > 0) policy.paths.manager = a.manager_program;
     // The helper is started by the init system with explicit uids. Refusing to
     // start without any is the fail-closed default.
     if (a.allow_count == 0) {
@@ -1374,7 +1391,9 @@ test "release-info states the identity a manifest is measured against" {
         try std.testing.expect(std.mem.indexOfScalar(u8, line, ' ') == null);
         lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 16), lines);
+    try std.testing.expectEqual(@as(usize, 22), lines);
+    try std.testing.expect(std.mem.indexOf(u8, text, "asset_base=" ++ app.release_asset_base ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "base_model=" ++ app.device_model ++ "\n") != null);
 
     // The values are the ones the update policy actually compares against, not copies.
     try std.testing.expect(std.mem.indexOf(u8, text, "target=" ++ app.target_id ++ "\n") != null);

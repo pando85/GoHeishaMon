@@ -5,6 +5,7 @@
 //! without a socket, and no handler performs ad-hoc I/O.
 
 const std = @import("std");
+const counter_floor = @import("counter_floor.zig");
 const app = @import("app.zig");
 const ct = @import("ct.zig");
 const sys = @import("sys.zig");
@@ -71,6 +72,12 @@ pub const Runtime = struct {
         /// constants; these only redirect what the manager reads.
         update_status_path: []const u8 = verify.status_path,
         update_counter_path: []const u8 = verify.counter_path,
+        /// The monotonic floors a base switch carries (src/counter_floor.zig). Paths so the
+        /// tests can own them; a device reads the packaged overlay and /rom copies.
+        app_floor_path: []const u8 = app.app_floor_file,
+        app_floor_rom_path: []const u8 = app.app_floor_rom_file,
+        base_counter_path: []const u8 = app.base_counter_file,
+        base_counter_rom_path: []const u8 = app.base_counter_rom_file,
         stage_limit_bytes: ?u64 = null,
         /// Where the board says what it is, and which base it runs. Both feed manifest
         /// policy; both are files the manager reads rather than values a request can set.
@@ -104,6 +111,15 @@ pub const Runtime = struct {
         sshkey_report: []const u8 = "/var/run/goheishamon-manager/sshkey-report",
         sshkey_report_uid: u32 = 0,
         sshkey_report_gid: u32 = app.manager_gid,
+        /// The console base update (base_api.zig): the manager's own stage directory on tmpfs,
+        /// root's two reports and the owner and group they must carry, and where the kernel says
+        /// how much memory is free. Paths so the tests can own them.
+        base_stage_dir: []const u8 = app.base_stage_dir,
+        base_install_report: []const u8 = app.base_install_report,
+        base_status_report: []const u8 = app.base_status_report,
+        base_report_uid: u32 = 0,
+        base_report_gid: u32 = app.manager_gid,
+        meminfo_path: []const u8 = "/proc/meminfo",
     };
 
     cfg: Config,
@@ -205,6 +221,8 @@ pub const Runtime = struct {
             .report_path = self.cfg.update_report,
             .status_path = self.cfg.update_status_path,
             .counter_path = self.cfg.update_counter_path,
+            // Malformed fails closed: the highest floor refuses every app release.
+            .app_floor = counter_floor.pair(self.cfg.app_floor_path, self.cfg.app_floor_rom_path) catch std.math.maxInt(u64),
             .live_path = self.cfg.app_live_path,
             .factory_path = self.cfg.app_factory_path,
             .target = app.target_id,

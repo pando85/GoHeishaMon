@@ -68,6 +68,8 @@ ln -sf /tmp "$WB/root/var"
 
 # Create /proc/mounts mock showing /tmp as tmpfs.
 printf 'tmpfs /tmp tmpfs rw 0 0\n' > "$WB/root/proc/mounts"
+# Uptime for the countdown the gate publishes.
+printf '100.57 80.00\n' > "$WB/root/proc/uptime"
 
 # logger stub: records every call.
 printf '#!/bin/sh\nprintf "logger:%%s\\n" "$*" >>"$GHM_TRACE"\n' >"$WB/bin/logger"
@@ -206,6 +208,8 @@ run_gate() {
 	GH_PROC_CMDLINE="$WB/root/proc/cmdline" \
 	GH_PROC_MTD="$WB/root/proc/mtd" \
 	GH_MTD_DEV_DIR="$WB/root/dev" \
+	GH_TRIAL_GATE_STATUS="$WB/root/tmp/gh-trial-gate.status" \
+	GH_PROC_UPTIME="$WB/root/proc/uptime" \
 	PATH="$WB/bin:/usr/bin:/bin" \
 	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE"
 }
@@ -329,6 +333,9 @@ fi
 grep -q '^fw_setenv:bootcmd:' "$TRACE" || { echo "bootcmd not written"; exit 1; }
 grep -q '^fw_setenv:bootargs:' "$TRACE" || { echo "bootargs not written"; exit 1; }
 grep -q '^reboot$' "$TRACE" || { echo "reboot not called"; exit 1; }
+# The countdown: uptime 100 + one 60 s poll; window 60; revert env valid.
+[ "$(cat "$WB/root/tmp/gh-trial-gate.status" 2>/dev/null)" = "armed 160 60 1" ] || {
+	echo "armed gate did not publish its countdown: '$(cat "$WB/root/tmp/gh-trial-gate.status" 2>/dev/null)'"; exit 1; }
 
 # --- 5b: committed mid-window stops ------------------------------------------
 armed
@@ -337,6 +344,17 @@ if ! GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 GHM_COMMIT_AFTER=1 run_gat
 fi
 grep -q 'disarmed' "$TRACE" || { echo "mid-window commit did not disarm"; exit 1; }
 never_wrote "mid-window commit wrote fw_setenv"
+[ ! -e "$WB/root/tmp/gh-trial-gate.status" ] || { echo "a disarmed gate left its countdown behind"; exit 1; }
+
+# --- 5c: a link planted at the status path is replaced, never followed --------
+armed
+: >"$WB/victim"
+ln -sf "$WB/victim" "$WB/root/tmp/gh-trial-gate.status"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
+[ ! -s "$WB/victim" ] || { echo "the gate wrote its countdown through a planted link"; exit 1; }
+[ -f "$WB/root/tmp/gh-trial-gate.status" ] && [ ! -L "$WB/root/tmp/gh-trial-gate.status" ] || {
+	echo "the planted link was not replaced by the countdown"; exit 1; }
+rm -f "$WB/victim" "$WB/root/tmp/gh-trial-gate.status"
 
 # --- 6: invalid revert env never written -------------------------------------
 armed
@@ -800,6 +818,7 @@ grep -q 'names the booted slot 2' "$TRACE" || { echo "13b: the booted-slot env w
 armed
 boot_on 2
 rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf 'trial' >"$STATE"
 : >"$TRACE"
 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
 	echo "13c: the gate refused slot 2 without a captured env"; exit 1; }
@@ -810,6 +829,7 @@ grep -q 'reverting to slot 1 ' "$TRACE" || { echo "13c: the log does not name sl
 armed
 boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf 'trial' >"$STATE"
 : >"$TRACE"
 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
 	echo "13d: the gate refused slot 1 without a captured env"; exit 1; }
@@ -819,6 +839,7 @@ wrote_target "$CANON2_CMD" "$CANON2_ARGS" "13d"
 armed
 boot_on 2
 rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf 'trial' >"$STATE"
 printf '\377\377\377\377' >"$WB/root/dev/mtd2"
 : >"$TRACE"
 if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
@@ -831,6 +852,7 @@ never_wrote "13e: an erased other slot was written as the revert target"
 armed
 boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf 'trial' >"$STATE"
 sed -i 's/^mtd4: 00650000/mtd4: 00640000/' "$WB/root/proc/mtd"
 : >"$TRACE"
 if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
@@ -843,6 +865,7 @@ never_wrote "13f: a wrong-geometry slot was written as the revert target"
 armed
 boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf 'trial' >"$STATE"
 sed -i '/"rootfs2"/d' "$WB/root/proc/mtd"
 : >"$TRACE"
 if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
@@ -850,6 +873,42 @@ if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; th
 fi
 grep -q 'no "rootfs2" partition' "$TRACE" || { echo "13g: not refused by the partition rule"; exit 1; }
 never_wrote "13g: a missing slot was written as the revert target"
+
+# 13i. Never armed (a factory install): no trial-state, no captured env, /rom
+# visible. Disarmed at once: nothing written, no countdown.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE" "$WB/root/tmp/gh-trial-gate.status"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
+	echo "13i: the gate failed on a factory install"; exit 1; }
+grep -q 'no trial was ever armed' "$TRACE" || { echo "13i: a factory install was not recognised as never armed"; exit 1; }
+if grep -q '^sleep:' "$TRACE"; then echo "13i: a factory install polled a trial"; exit 1; fi
+never_wrote "13i: a factory install wrote a revert env"
+[ ! -e "$WB/root/tmp/gh-trial-gate.status" ] || { echo "13i: a factory install published a countdown"; exit 1; }
+
+# 13j. The same, but /rom not visible: absence proves nothing, so it stays armed.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE"
+mv "$WB/rom/etc/fw_env.config" "$WB/rom/etc/fw_env.config.away"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
+mv "$WB/rom/etc/fw_env.config.away" "$WB/rom/etc/fw_env.config"
+if grep -q 'no trial was ever armed' "$TRACE"; then echo "13j: never-armed without /rom visible"; exit 1; fi
+grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13j: the gate did not arm"; exit 1; }
+never_wrote "13j: a write without the canonical config"
+
+# 13k. A link where trial-state should be is not "absent": armed.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE"
+ln -s committed "$STATE"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
+rm -f "$STATE"
+if grep -q 'no trial was ever armed' "$TRACE"; then echo "13k: a dangling trial-state link counted as never armed"; exit 1; fi
+grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13k: the gate did not arm"; exit 1; }
 
 # 13h. A captured env that is present but invalid still refuses, slot known.
 armed
@@ -864,4 +923,4 @@ never_wrote "13h: an invalid captured env led to a write"
 rm -f "$WB/root/proc/cmdline" "$WB/root/proc/mtd" "$WB/root/dev/mtd2" "$WB/root/dev/mtd3" "$WB/root/dev/mtd4"
 write_revert_env
 
-echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot"
+echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot; a factory install (no trial-state, no captured env, /rom visible) is never armed; the armed gate publishes its countdown, never through a planted link, and removes it on disarm"

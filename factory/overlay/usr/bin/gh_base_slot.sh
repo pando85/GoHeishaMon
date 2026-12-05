@@ -6,7 +6,7 @@
 #
 # Usage:
 #   gh_base_slot.sh status
-#   gh_base_slot.sh write --squashfs FILE SHA256 [--trial-window S] [--replace-legacy-slot]
+#   gh_base_slot.sh write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot]
 #   gh_base_slot.sh write --image FILE SHA256 [--replace-legacy-slot]
 #   gh_base_slot.sh select-other
 #
@@ -15,7 +15,9 @@
 #   base-preseed` from the live overlay, so config, SSH keys, the SSH host key,
 #   the manager identity (TLS key and certificate) and its enrolment never leave
 #   the device. The new slot boots armed: it reverts to this slot unless
-#   committed (gh_trial_commit.sh) within the trial window.
+#   committed (gh_trial_commit.sh) within the trial window. --base-counter is
+#   the signed release's base counter (the console path); the new slot carries
+#   it as its base floor, and never a lower one than this slot already has.
 # write --image: FILE is a full 6619136-byte slot built on a host
 #   (scripts/build-slot1-image.sh). Nothing is carried; whatever the host staged
 #   is what boots. The trade-off is in the design doc.
@@ -23,7 +25,13 @@
 # Both write forms: the SHA-256 must match before anything is written; the
 # target is the partition the kernel did NOT mount, found by name from the
 # booted slot on the kernel command line, never "rootfs"; the whole partition
-# is read back and hashed before success. The boot environment is not touched.
+# is read back and hashed before success, and the first SIZE bytes of the
+# flash must hash to the SHA-256 the caller gave, so a file changed between
+# the check and the write is caught. The boot environment is not touched.
+#
+# Committed: trial-state is exactly "committed", or no trial was ever armed
+# (trial-state absent, no captured revert env in /rom, /rom visible: a factory
+# install). The same rule as gh_trial_gate.sh.
 #
 # select-other: in the same boot as a verified write, re-hashes the whole target
 #   partition, then writes bootcmd and bootargs for it with one fw_setenv -s -
@@ -49,6 +57,8 @@ PROC_MOUNTS="${GH_PROC_MOUNTS:-/proc/mounts}"
 MTD_DEV_DIR="${GH_MTD_DEV_DIR:-/dev}"
 STATE_DIR="${GH_TRIAL_STATE_DIR:-/etc/gh}"
 TRIAL_STATE_FILE="$STATE_DIR/trial-state"
+ROM_DIR="${GH_TRIAL_ROM_DIR:-/rom/etc/gh}"
+TRIAL_REVERT_ENV_FILE="$ROM_DIR/trial-revert-env"
 RECORD_FILE="$STATE_DIR/base-slots"
 RUN_DIR="${GH_BASE_SLOT_RUN_DIR:-/tmp/gh-base-slot}"
 LOCK_DIR="$RUN_DIR.lock"
@@ -88,7 +98,7 @@ die() {
 }
 
 usage() {
-	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other\n' >&2
+	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other\n' >&2
 	exit 2
 }
 
@@ -105,6 +115,11 @@ sha256_stdin() {
 }
 
 committed() {
+	if [ ! -e "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ]; then
+		# Never armed (factory install), exactly as gh_trial_gate.sh decides it.
+		[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] && [ -f "$FW_ENV_CANONICAL" ]
+		return
+	fi
 	[ -f "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ] || return 1
 	[ "$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null)" = "committed" ]
 }
@@ -227,7 +242,7 @@ cmd_status() {
 }
 
 cmd_write() {
-	_mode=""; _file=""; _want=""; _window=""; _replace=0
+	_mode=""; _file=""; _want=""; _window=""; _counter=""; _replace=0
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
 			--squashfs|--image)
@@ -236,6 +251,9 @@ cmd_write() {
 			--trial-window)
 				[ "$#" -ge 2 ] || usage
 				_window=$2; shift 2 ;;
+			--base-counter)
+				[ "$#" -ge 2 ] && [ -n "$2" ] || usage
+				_counter=$2; shift 2 ;;
 			--replace-legacy-slot) _replace=1; shift ;;
 			*) usage ;;
 		esac
@@ -245,6 +263,11 @@ cmd_write() {
 	if [ -n "$_window" ]; then
 		[ "$_mode" = squashfs ] || usage
 		case "$_window" in ''|*[!0-9]*) usage ;; esac
+	fi
+	if [ -n "$_counter" ]; then
+		[ "$_mode" = squashfs ] || usage
+		case "$_counter" in ''|*[!0-9]*|0?*) usage ;; esac
+		[ "${#_counter}" -le 18 ] || usage
 	fi
 
 	take_lock
@@ -292,6 +315,7 @@ cmd_write() {
 		rm -f "$TAIL_FILE"
 		set -- base-preseed --squashfs-bytes "$_size" --out "$TAIL_FILE"
 		[ -n "$_window" ] && set -- "$@" --trial-window "$_window"
+		[ -n "$_counter" ] && set -- "$@" --base-counter "$_counter"
 		_report=$("$MANAGER" "$@" 2>&1) || die "the preseed could not be built: $(printf '%s' "$_report" | tail -n 3 | tr '\n' ' ')"
 		printf '%s\n' "$_report" | while IFS= read -r _l; do log "preseed: $_l"; done
 		[ -f "$TAIL_FILE" ] || die "the preseed builder left no tail file"
@@ -311,6 +335,10 @@ cmd_write() {
 
 	_read=$(region_hash "$TARGET_DEV" "$PART_BLOCKS")
 	[ "$_read" = "$_expect" ] || die "readback of $TARGET_NAME does not match what was written (got ${_read:-nothing}); do NOT select it"
+	# The bytes on flash are the bytes the caller vouched for, not whatever the
+	# file held by the time it was streamed.
+	_pre=$(head -c "$_size" "$MTD_DEV_DIR/$TARGET_DEV" 2>/dev/null | sha256_stdin)
+	[ "$_pre" = "$_want" ] || die "the first $_size bytes of $TARGET_NAME do not hash to the SHA-256 given (got ${_pre:-nothing}): the file changed during the write; do NOT select it"
 
 	_tb=$(squashfs_blocks "$MTD_DEV_DIR/$TARGET_DEV")
 	[ -n "$_tb" ] || die "the written slot has no usable squashfs superblock"

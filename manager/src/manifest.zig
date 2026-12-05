@@ -194,7 +194,8 @@ pub const Manifest = struct {
     pub fn expectedArtifact(self: *const Manifest) []const u8 {
         return switch (self.component) {
             .app => app.release_asset_app,
-            .manager, .base => app.release_asset_manager,
+            .manager => app.release_asset_manager,
+            .base => app.release_asset_base,
         };
     }
 
@@ -242,6 +243,14 @@ pub const Policy = struct {
     /// at the device may install an older signed release as a fallback. Documented in
     /// docs/m4-ota.md §2 as the one exception to the counter rule.
     allow_older: bool = false,
+    /// Set only by the base-update path (the manager's base engine and root's base installer),
+    /// never by the app path: a base manifest offered to the app updater stays refused as
+    /// unproven, so one surface cannot be used to deliver the other's payload.
+    accept_base: bool = false,
+    /// The highest base counter this device has installed or was built with. A base release must
+    /// exceed it; there is no console exception for base images, because the older image is one
+    /// the trial gate can already return to.
+    base_counter: u64 = 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -453,7 +462,11 @@ pub fn parse(text: []const u8) Result {
     }
     // Bounds that belong to the schema rather than to one device's configuration.
     if (m.counter == 0) return .{ .bad = .counter_invalid };
-    if (m.size < app.min_artifact_bytes or m.size > app.max_artifact_bytes) return .{ .bad = .size_invalid };
+    const lo: u64, const hi: u64 = switch (m.component) {
+        .base => .{ app.min_base_bytes, app.max_base_bytes },
+        else => .{ app.min_artifact_bytes, app.max_artifact_bytes },
+    };
+    if (m.size < lo or m.size > hi) return .{ .bad = .size_invalid };
     return .{ .ok = m };
 }
 
@@ -735,7 +748,11 @@ pub fn check(m: *const Manifest, policy: *const Policy) Result {
     // For the manager and the base there is no equivalent yet, so they are verified,
     // then refused here rather than advertised and half-supported: an update mechanism
     // that cannot recover its own host is the one way to brick a device.
-    if (m.component != .app) return .{ .bad = .component_unproven };
+    switch (m.component) {
+        .app => {},
+        .base => if (!policy.accept_base) return .{ .bad = .component_unproven },
+        .manager => return .{ .bad = .component_unproven },
+    }
     if (!std.mem.eql(u8, m.target.text(), policy.target)) return .{ .bad = .target_mismatch };
     if (policy.model.len == 0 or std.mem.eql(u8, policy.model, "unknown")) return .{ .bad = .model_unknown };
     if (!m.hasModel(policy.model)) return .{ .bad = .model_mismatch };
@@ -749,6 +766,12 @@ pub fn check(m: *const Manifest, policy: *const Policy) Result {
     // this board does not have. `allow_older` is the console recovery exception, set by
     // code that has already proven a physically-present operator; a request can never
     // reach it, and it is the only way back to an older signed release.
+    if (m.component == .base) {
+        if (m.counter <= policy.base_counter) {
+            return .{ .bad = if (m.counter == policy.base_counter) .replay_rejected else .downgrade_rejected };
+        }
+        return .{ .ok = m.* };
+    }
     if (!policy.allow_older and m.counter <= policy.known_counter) {
         return .{ .bad = if (m.counter == policy.known_counter) .replay_rejected else .downgrade_rejected };
     }
@@ -1071,6 +1094,12 @@ test "policy refuses anything that is not for this device, this channel, now" {
     var bb: [1024]u8 = undefined;
     const bcomp = try parseOk(try variant(&bb, "\"component\":\"app\"", "\"component\":\"base\""));
     try checkIs(&bcomp, &base, .component_unproven);
+    // A base manifest still names the app's asset and size here, so even a base-accepting policy
+    // refuses it: the asset name is part of what the signature binds to the component.
+    var pb = base;
+    pb.accept_base = true;
+    try checkIs(&bcomp, &pb, .artifact_mismatch);
+    try checkIs(&mgr, &pb, .component_unproven);
 
     var p3 = base;
     p3.target = "mips-linux-musl-mips32r2-hardfloat";
@@ -1131,6 +1160,62 @@ test "policy refuses anything that is not for this device, this channel, now" {
     var p16 = base;
     p16.known_counter = 999999;
     try checkIs(&m, &p16, .downgrade_rejected);
+}
+
+pub const base_sample =
+    \\{"ghm_release":1,"channel":"stable","component":"base","version":"2.2.0","counter":3,"target":"mips-linux-musl-mips32r2-softfloat","models":"cz-taw1b","min_base":"none","min_manager":"none","artifact":"goheishamon-base-cz-taw1b-rootfs.squashfs","size":5537792,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","notes":"base","issued":"2026-12-05T09:30:00Z","key":"ghm-release-2026-a"}
+;
+
+test "a base image is installable only through a base policy, above the base counter" {
+    const m = try parseOk(base_sample);
+    try std.testing.expectEqual(Component.base, m.component);
+    var p = testPolicy();
+    // The app path never sees a base manifest as installable.
+    try checkIs(&m, &p, .component_unproven);
+    p.accept_base = true;
+    try std.testing.expect(check(&m, &p).reason() == .ok);
+    // The base counter is its own sequence: the app counter does not order base images.
+    p.known_counter = 999999;
+    try std.testing.expect(check(&m, &p).reason() == .ok);
+    p.base_counter = 3;
+    try checkIs(&m, &p, .replay_rejected);
+    p.base_counter = 4;
+    try checkIs(&m, &p, .downgrade_rejected);
+    // No operator exception for base: the older image is the one the trial gate returns to.
+    p.allow_older = true;
+    try checkIs(&m, &p, .downgrade_rejected);
+    p = testPolicy();
+    p.accept_base = true;
+    p.model = "cz-taw1";
+    try checkIs(&m, &p, .model_mismatch);
+    p = testPolicy();
+    p.accept_base = true;
+    p.target = "mips-linux-musl-mips32r2-hardfloat";
+    try checkIs(&m, &p, .target_mismatch);
+    // The base asset name is bound to the component: an app asset name is a substitution.
+    var ab: [1024]u8 = undefined;
+    const wrong = try parseOk(try replace(&ab, base_sample, "\"artifact\":\"goheishamon-base-cz-taw1b-rootfs.squashfs\"", "\"artifact\":\"goheishamon-mips-linux-softfloat\""));
+    p = testPolicy();
+    p.accept_base = true;
+    try checkIs(&wrong, &p, .artifact_mismatch);
+    // An app manifest is unaffected by accept_base.
+    const a = try parseOk(sample);
+    try std.testing.expect(check(&a, &p).reason() == .ok);
+}
+
+test "base and app images have their own size bounds" {
+    var b: [1024]u8 = undefined;
+    // An image larger than a slot minus the overlay tail is refused at parse.
+    const over = try replace(&b, base_sample, "\"size\":5537792", "\"size\":6422529");
+    try std.testing.expectEqual(Reason.size_invalid, parse(over).reason());
+    const max = try replace(&b, base_sample, "\"size\":5537792", "\"size\":6422528");
+    try std.testing.expectEqual(Reason.ok, parse(max).reason());
+    const under = try replace(&b, base_sample, "\"size\":5537792", "\"size\":1048575");
+    try std.testing.expectEqual(Reason.size_invalid, parse(under).reason());
+    // A 5 MiB app is over the app bound, whatever the base bound allows.
+    const big_app = try variant(&b, "\"size\":1687460", "\"size\":5537792");
+    try std.testing.expectEqual(Reason.size_invalid, parse(big_app).reason());
+    try std.testing.expectEqual(@as(u64, 6_422_528), app.max_base_bytes);
 }
 
 test "version ordering is numeric, not lexical" {

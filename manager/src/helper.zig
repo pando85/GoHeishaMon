@@ -76,6 +76,15 @@ pub const Op = enum {
     // nothing on this socket can put a key in place for root.
     ssh_key_request,
     ssh_key_report,
+    // The console base update: the manager binary's own `base-*` verbs (base_install.zig). The
+    // install operation only starts root's detached installer, which reads nothing from the
+    // manager but three files it re-verifies against the release key; the legacy form is the
+    // owner's explicit consent to overwrite a slot that is not a recorded v2 base. Status and
+    // commit are the trial view and the one action the console takes on it.
+    base_install,
+    base_install_legacy,
+    base_status,
+    base_commit,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -97,6 +106,10 @@ pub const Op = enum {
             .log_tail => "log-tail",
             .ssh_key_request => "ssh-key-request",
             .ssh_key_report => "ssh-key-report",
+            .base_install => "base-install",
+            .base_install_legacy => "base-install-legacy",
+            .base_status => "base-status",
+            .base_commit => "base-commit",
         };
     }
 
@@ -111,7 +124,10 @@ pub const Op = enum {
             // A status poll re-derives evidence from files that are already open. Neither one runs
             // the uci/netifd cycle, and both have to answer well inside the manager's tick.
             .update_restore => true,
-            .update_trial, .update_status, .log_tail => false,
+            // The slot script's status hashes the other slot, and a commit takes the flash lock
+            // and then republishes that status. The install dispatch only hands off.
+            .base_status, .base_commit => true,
+            .update_trial, .update_status, .log_tail, .base_install, .base_install_legacy => false,
             else => false,
         };
     }
@@ -150,6 +166,7 @@ pub const Paths = struct {
     reset: [*:0]const u8 = app.default_reset_program,
     update: [*:0]const u8 = app.default_update_program,
     sshkey: [*:0]const u8 = app.default_sshkey_program,
+    manager: [*:0]const u8 = app.default_manager_program,
 };
 
 /// Maximum argv slots: program, two arguments, NUL terminator. M3 needs no more
@@ -262,6 +279,26 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.sshkey, "sshkey-report", null, null },
             .label = "ssh-key-report",
             .op = .ssh_key_report,
+        },
+        .base_install => Exec{
+            .argv = .{ paths.manager, "base-install", null, null },
+            .label = "base-install",
+            .op = .base_install,
+        },
+        .base_install_legacy => Exec{
+            .argv = .{ paths.manager, "base-install-legacy", null, null },
+            .label = "base-install-legacy",
+            .op = .base_install_legacy,
+        },
+        .base_status => Exec{
+            .argv = .{ paths.manager, "base-status", null, null },
+            .label = "base-status",
+            .op = .base_status,
+        },
+        .base_commit => Exec{
+            .argv = .{ paths.manager, "base-commit", null, null },
+            .label = "base-commit",
+            .op = .base_commit,
         },
     };
 }
@@ -669,6 +706,9 @@ test "no operation reaches the SSH server or writes the key file" {
             }
             const sub = if (e.argv[1]) |a| std.mem.sliceTo(a, 0) else "";
             try std.testing.expect(std.mem.indexOf(u8, sub, "confirm") == null);
+            // The base verbs the helper reaches are the dispatch, status and commit forms: the
+            // detached `-run` roles are re-exec targets, never helper operations.
+            try std.testing.expect(!std.mem.endsWith(u8, sub, "-run"));
             if (ssh_request_side) {
                 try std.testing.expectEqualStrings(app.default_sshkey_program, prog);
                 try std.testing.expectEqualStrings(if (op == .ssh_key_request) "sshkey-request" else "sshkey-report", sub);
@@ -683,6 +723,7 @@ test "no operation reaches the SSH server or writes the key file" {
                 app.default_reset_program,
                 app.default_update_program,
                 app.default_sshkey_program,
+                app.default_manager_program,
             };
             var found = false;
             for (known) |k| {

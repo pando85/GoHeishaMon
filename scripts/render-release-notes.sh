@@ -5,7 +5,7 @@
 # Usage:
 #   scripts/render-release-notes.sh --version <ver> --summary <text> \
 #       [--since <ref>] [--prerelease true|false] [--factory-assets true|false] \
-#       [--reflash auto|yes|no] [--counter <n>] [--repo owner/name] \
+#       [--reflash auto|yes|no] [--counter <n>] [--base-counter <n>] [--repo owner/name] \
 #       [--key-id <id>] [--limitations <file>]
 #   scripts/render-release-notes.sh --validate-summary --summary <text>
 #   scripts/render-release-notes.sh --lists-only [--since <ref>]
@@ -20,6 +20,9 @@
 #   --reflash       auto (default) decides from the files changed since --since:
 #                   manager/, buttons/, factory/, OS/, scripts/cutover-* => yes.
 #   --counter       Release counter recorded in the Downloads table.
+#   --base-counter  This release publishes the signed base image with this base counter:
+#                   v2 devices install it from the console (no reflash), and the
+#                   Downloads table lists the image and its manifest.
 #   --repo          owner/name for links (default pando85/GoHeishaMon).
 #   --key-id        Signing key id (default: comment of manager/trust/release-signing.pub).
 #   --limitations   Known-limitations file (default docs/releases/known-limitations.md).
@@ -43,6 +46,7 @@ prerelease=false
 factory=false
 reflash=auto
 counter=""
+base_counter=""
 repo="pando85/GoHeishaMon"
 key_id=""
 limitations="$root_dir/docs/releases/known-limitations.md"
@@ -59,6 +63,7 @@ while [ $# -gt 0 ]; do
         --factory-assets)  [ $# -ge 2 ] || die "--factory-assets needs a value"; factory="$2"; shift 2 ;;
         --reflash)         [ $# -ge 2 ] || die "--reflash needs a value"; reflash="$2"; shift 2 ;;
         --counter)         [ $# -ge 2 ] || die "--counter needs a value"; counter="$2"; shift 2 ;;
+        --base-counter)    [ $# -ge 2 ] || die "--base-counter needs a value"; base_counter="$2"; shift 2 ;;
         --repo)            [ $# -ge 2 ] || die "--repo needs a value"; repo="$2"; shift 2 ;;
         --key-id)          [ $# -ge 2 ] || die "--key-id needs a value"; key_id="$2"; shift 2 ;;
         --limitations)     [ $# -ge 2 ] || die "--limitations needs a value"; limitations="$2"; shift 2 ;;
@@ -89,6 +94,10 @@ check_summary() {
 case "$prerelease" in true|false) ;; *) die "--prerelease must be true or false" ;; esac
 case "$factory" in true|false) ;; *) die "--factory-assets must be true or false" ;; esac
 case "$reflash" in auto|yes|no) ;; *) die "--reflash must be auto, yes or no" ;; esac
+case "$base_counter" in
+    '') ;;
+    0*|*[!0-9]*) die "--base-counter must be a positive integer" ;;
+esac
 
 if [ "$mode" = validate ]; then
     check_summary
@@ -183,7 +192,12 @@ fi
 
 emit_lists
 
-if [ "$decision" = yes ]; then
+if [ -n "$base_counter" ]; then
+    # The base image is published signed: a v2 device with the console base update installs it
+    # into its other slot. Only a device without that update still needs the reflash.
+    # shellcheck disable=SC2016  # literal backticks are Markdown
+    v2_cell='Console → **Update** → upload `goheishamon-base-cz-taw1b-rootfs.squashfs` with `manifest-base-stable.json` and its `.sig`; after the reboot, check the console and press **Commit**. Then upload the app as usual. A v2 device without the console base update needs one reflash first: '"[docs/cz-taw1b-ab-base-update.md]($blob/cz-taw1b-ab-base-update.md)."
+elif [ "$decision" = yes ]; then
     v2_cell="**This release changes the base image (console, buttons, system scripts): it needs a reflash; an app upload is not enough.** See [docs/cz-taw1b-base-update.md]($blob/cz-taw1b-base-update.md)."
 else
     # shellcheck disable=SC2016  # literal backticks are Markdown
@@ -211,6 +225,11 @@ cat <<TABLE
 | \`goheishamon-mips-linux-softfloat\` | App update for v2 devices |
 | \`manifest-stable.json\` + \`.sig\` | Signed update manifest (key \`$key_id\`${counter:+, counter $counter}) |
 TABLE
+if [ -n "$base_counter" ]; then
+    # shellcheck disable=SC2016  # literal backticks are Markdown
+    printf '%s\n' '| `goheishamon-base-cz-taw1b-rootfs.squashfs` | Base image for the console base update (v2 devices) |'
+    printf '| `manifest-base-stable.json` + `.sig` | Signed base manifest (key `%s`, base counter %s) |\n' "$key_id" "$base_counter"
+fi
 if [ "$factory" = true ]; then
     # shellcheck disable=SC2016  # literal backticks are Markdown
     printf '%s\n' '| `openwrt-ar71xx-generic-cus531-16M-kernel.bin`, `openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin` | Experimental direct install (untested) |'

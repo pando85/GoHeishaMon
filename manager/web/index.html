@@ -260,6 +260,8 @@ admin_password=&lt;12+ characters&gt;</pre>Insert it, hold Reset+WPS 10 s until 
 <section class=card>
 <div class=th><h2>What is running</h2><span class=pill id="phase"></span></div>
 <dl class=kv id="run-kv"></dl>
+<dl class=kv id="base-kv"></dl>
+<button type=button class=primary id="base-commit" hidden>Commit this base</button>
 </section>
 <section class=card>
 <h2>Candidate</h2>
@@ -275,9 +277,10 @@ admin_password=&lt;12+ characters&gt;</pre>Insert it, hold Reset+WPS 10 s until 
 <section class=card>
 <h2>Upload a signed bundle</h2>
 <form id="upload-form">
-<label>Manifest <span class=opt>manifest-stable.json</span><input type=file id="manifest-file" accept=".json,application/json" required></label>
+<label>Manifest <span class=opt>manifest-(base-)stable.json</span><input type=file id="manifest-file" accept=".json,application/json" required></label>
 <label>Signature <span class=opt>.sig, 64 bytes</span><input type=file id="signature-file" accept="application/octet-stream,.sig" required></label>
 <label>Artifact <span class=opt>named in the manifest</span><input type=file id="artifact-file" required></label>
+<label class=check id="legacy-row" hidden><input type=checkbox id="legacy-ok"> Base image may replace the old system in the other slot</label>
 <progress id="upload-progress" max=100 value=0 hidden></progress>
 <button type=submit class=primary>Upload to device</button>
 </form>

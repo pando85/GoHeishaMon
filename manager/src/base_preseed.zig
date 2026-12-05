@@ -11,15 +11,22 @@
 //! (scripts/build-preseed-overlay.sh) plus the private material that builder must never see:
 //! the device identity and TLS key (so the certificate, and every browser's pin of it, survive
 //! the update), the manager's owner state and settings records (so the device stays enrolled),
-//! and the SSH host key (so every SSH client's known_hosts entry stays valid). It writes two
+//! and the SSH host key (so every SSH client's known_hosts entry stays valid). It writes four
 //! files of its own: `trial-state` = trial, so the new slot boots armed and the trial gate
-//! reverts it unless the owner commits, and `trial-window`.
+//! reverts it unless the owner commits, `trial-window`, and the two monotonic floors
+//! (src/counter_floor.zig):
+//! * `base-counter`: the larger of `--base-counter` (the release being installed) and the floors
+//!   the running slot has, so the new slot refuses that base release and every older one;
+//! * `app-counter-floor`: the larger of root's committed app counter, its published mirror and
+//!   the running slot's floors, so the new slot refuses every app release this device has
+//!   already moved past, even though its own transaction records start empty.
 //!
 //! What it does not carry, and why:
-//! * the app update records (`update-counter`, `update-status`, `known-app`, `app-previous`,
-//!   staged candidates, `root-txn`): they describe an app installed into the *old* slot's
-//!   overlay; the new base boots its own collector from /rom, and a record naming a binary that
-//!   is not there would make the manager adopt a version the device is not running;
+//! * the app update records themselves (`update-counter`, `update-status`, `known-app`,
+//!   `app-previous`, staged candidates, `root-txn`): they describe an app installed into the
+//!   *old* slot's overlay; the new base boots its own collector from /rom, and a record naming a
+//!   binary that is not there would make the manager adopt a version the device is not running.
+//!   Only their counter crosses, as the floor above;
 //! * transaction scratch (`candidate-*`, `rollback-*`, `provision-*`, `upload-*`, the
 //!   enrolment journal and its pre-images, SSH key requests): a base update is refused while an
 //!   enrolment is unfinished, and the rest is meaningless outside the boot that made it;
@@ -39,6 +46,8 @@ const app = @import("app.zig");
 const ct = @import("ct.zig");
 const sys = @import("sys.zig");
 const jffs2 = @import("jffs2.zig");
+const counter_floor = @import("counter_floor.zig");
+const verify = @import("update_verify.zig");
 
 /// One rootfs slot partition (mtdparts `6464k(rootfs…)`), and the flash erase block.
 pub const partition_bytes: u32 = 6464 * 1024;
@@ -58,7 +67,7 @@ pub const max_trial_window: u32 = 86400; // gh_trial_gate.sh MAX_WINDOW
 const mgr: u16 = @intCast(app.manager_uid);
 const col: u16 = @intCast(app.collector_uid);
 
-const Source = enum { live, trial_state, trial_window };
+const Source = enum { live, trial_state, trial_window, base_counter, app_floor };
 
 pub const Rule = struct {
     path: []const u8,
@@ -103,6 +112,8 @@ pub const rules = [_]Rule{
     file("etc/gh/base-slots", 0o600, 0, 0),
     .{ .path = "etc/gh/trial-state", .kind = .file, .perm = 0o600, .uid = 0, .gid = 0, .source = .trial_state },
     .{ .path = "etc/gh/trial-window", .kind = .file, .perm = 0o600, .uid = 0, .gid = 0, .source = .trial_window },
+    .{ .path = "etc/gh/base-counter", .kind = .file, .perm = 0o644, .uid = 0, .gid = 0, .source = .base_counter },
+    .{ .path = "etc/gh/app-counter-floor", .kind = .file, .perm = 0o644, .uid = 0, .gid = 0, .source = .app_floor },
     file("etc/gh/mqtt-tls/a/ca.pem", 0o640, 0, col),
     file("etc/gh/mqtt-tls/a/client.pem", 0o640, 0, col),
     file("etc/gh/mqtt-tls/a/client.key", 0o640, 0, col),
@@ -151,7 +162,13 @@ pub const Config = struct {
     squashfs_bytes: u32,
     trial_window: u32 = default_trial_window,
     time: u32,
+    /// The base counter of the release being written; 0 when the image was not a signed release
+    /// (the SSH runbook path), which carries the running slot's floor unchanged.
+    base_counter: u64 = 0,
 };
+
+/// The two floors as this run computed them, for `generated`.
+const Floors = struct { base: u64 = 0, app: u64 = 0 };
 
 const Report = struct {
     buf: [4096]u8 = undefined,
@@ -200,13 +217,71 @@ fn openUnder(root_fd: sys.Fd, rel: []const u8) OpenResult {
 
 extern "c" fn ghm_fd_stat(fd: c_int, out: *[4]u32) c_int;
 
-/// The two files this verb writes itself, into `dst`.
-fn generated(cfg: Config, src: Source, dst: []u8) []const u8 {
+/// The files this verb writes itself, into `dst`.
+fn generated(cfg: Config, fl: Floors, src: Source, dst: []u8) []const u8 {
     return switch (src) {
         .live => unreachable,
         .trial_state => std.fmt.bufPrint(dst, "trial\n", .{}) catch unreachable,
         .trial_window => std.fmt.bufPrint(dst, "{d}\n", .{cfg.trial_window}) catch unreachable,
+        .base_counter => counter_floor.format(fl.base, dst),
+        .app_floor => counter_floor.format(fl.app, dst),
     };
+}
+
+/// Reads one root-written source under `root_fd` for a floor: absent is null, anything that is
+/// not a regular single-link file of the expected owner, or does not parse, refuses the run.
+fn readRootSource(cfg: Config, root_fd: sys.Fd, rel: []const u8, dst: []u8, report: *Report) Fail!?[]const u8 {
+    const fd = switch (openUnder(root_fd, rel)) {
+        .absent => return null,
+        .refused => |why| {
+            report.line("refused {s}: {s}", .{ rel, why });
+            return error.refused;
+        },
+        .fd => |fd| fd,
+    };
+    defer sys.closeFd(fd);
+    var m: [4]u32 = undefined;
+    if (ghm_fd_stat(fd, &m) != 0 or m[0] & 0o170000 != 0o100000 or m[1] != 1 or m[2] != (cfg.owner_override orelse 0)) {
+        report.line("refused {s}: not a single-link regular file owned by root", .{rel});
+        return error.refused;
+    }
+    const n = sys.readBounded(fd, dst) catch {
+        report.line("refused {s}: unreadable", .{rel});
+        return error.refused;
+    };
+    return dst[0..n];
+}
+
+fn floorFile(cfg: Config, root_fd: sys.Fd, rel: []const u8, report: *Report) Fail!u64 {
+    var buf: [32]u8 = undefined;
+    const text = try readRootSource(cfg, root_fd, rel, &buf, report) orelse return 0;
+    return counter_floor.parse(text) catch {
+        report.line("refused {s}: not a decimal counter", .{rel});
+        return error.refused;
+    };
+}
+
+fn recordCounter(cfg: Config, root_fd: sys.Fd, rel: []const u8, report: *Report) Fail!u64 {
+    var buf: [512]u8 = undefined;
+    const text = try readRootSource(cfg, root_fd, rel, &buf, report) orelse return 0;
+    const rec = verify.parseRecord(text) catch {
+        report.line("refused {s}: corrupt update record", .{rel});
+        return error.refused;
+    };
+    return rec.counter;
+}
+
+/// The floors the new slot inherits: never lower than anything the running slot knows.
+fn floors(cfg: Config, root_fd: sys.Fd, report: *Report) Fail!Floors {
+    var f = Floors{ .base = cfg.base_counter };
+    f.base = @max(f.base, try floorFile(cfg, root_fd, "etc/gh/base-counter", report));
+    f.base = @max(f.base, try floorFile(cfg, root_fd, "rom/etc/gh/base-counter", report));
+    f.app = try floorFile(cfg, root_fd, "etc/gh/app-counter-floor", report);
+    f.app = @max(f.app, try floorFile(cfg, root_fd, "rom/etc/gh/app-counter-floor", report));
+    f.app = @max(f.app, try recordCounter(cfg, root_fd, "etc/gh/update-counter", report));
+    f.app = @max(f.app, try recordCounter(cfg, root_fd, "etc/gh/root-txn/committed", report));
+    report.line("floor base-counter {d} app-counter {d}", .{ f.base, f.app });
+    return f;
 }
 
 /// Builds the carried tree: reads every live source, checks it, and returns the JFFS2 entries
@@ -226,12 +301,13 @@ fn collect(cfg: Config, root_fd: sys.Fd, entries: *[rules.len]jffs2.Entry, repor
             },
         }
     }
+    const fl = try floors(cfg, root_fd, report);
     var present = [_]bool{false} ** rules.len;
     var lens = [_]usize{0} ** rules.len;
     for (rules, 0..) |r, i| {
         if (r.kind != .file) continue;
         if (r.source != .live) {
-            lens[i] = generated(cfg, r.source, &data_store[i]).len;
+            lens[i] = generated(cfg, fl, r.source, &data_store[i]).len;
             present[i] = true;
             continue;
         }
@@ -373,7 +449,7 @@ fn wallSeconds() u32 {
     return @intCast(@min(ts.sec, std.math.maxInt(u32)));
 }
 
-/// `goheishamon-manager base-preseed --squashfs-bytes N --out PATH [--trial-window S]`
+/// `goheishamon-manager base-preseed --squashfs-bytes N --out PATH [--trial-window S] [--base-counter C]`
 ///
 /// `--root DIR` and `--time T` are for tests: with `--root`, every live source must belong to
 /// the caller instead of to the table's owner, so it can run unprivileged against a scratch
@@ -394,6 +470,8 @@ pub fn cli(it: anytype) u8 {
             const w = ct.parseU64Strict(v, max_trial_window) orelse return @intFromEnum(Outcome.usage);
             if (w < min_trial_window) return @intFromEnum(Outcome.usage);
             cfg.trial_window = @intCast(w);
+        } else if (eq(arg, "--base-counter")) {
+            cfg.base_counter = ct.parseU64Strict(v, std.math.maxInt(u64)) orelse return @intFromEnum(Outcome.usage);
         } else if (eq(arg, "--root")) {
             cfg.root = v;
             test_root = true;
@@ -485,9 +563,12 @@ fn cleanScratch() void {
         scratch ++ "/etc/gh/manager/enroll-journal",  scratch ++ "/etc/gh/manager/known-mqtt",
         scratch ++ "/etc/gh/manager/entropy-seed",    scratch ++ "/etc/config/network",
         scratch ++ "/etc/gh/manager/known-network",   scratch ++ "/link-target",
+        scratch ++ "/etc/gh/base-counter",            scratch ++ "/rom/etc/gh/base-counter",
+        scratch ++ "/rom/etc/gh/app-counter-floor",   scratch ++ "/etc/gh/root-txn/committed",
     };
     for (files) |f| _ = std.c.unlink(f);
     const dirs = [_][*:0]const u8{
+        scratch ++ "/etc/gh/root-txn", scratch ++ "/rom/etc/gh", scratch ++ "/rom/etc", scratch ++ "/rom",
         scratch ++ "/etc/gh/identity", scratch ++ "/etc/gh/manager", scratch ++ "/etc/gh",
         scratch ++ "/etc/dropbear",    scratch ++ "/etc/config",     scratch ++ "/etc",
         scratch,
@@ -522,6 +603,9 @@ test "collects the live tree with the table's owners and refuses what it must no
     try tt.expect(std.mem.indexOf(u8, t, "carry etc/gh/manager/state 5") != null);
     try tt.expect(std.mem.indexOf(u8, t, "carry etc/gh/trial-state 6") != null);
     try tt.expect(std.mem.indexOf(u8, t, "carry etc/gh/trial-window 4") != null);
+    // No floors anywhere: both carried as 0.
+    try tt.expect(std.mem.indexOf(u8, t, "floor base-counter 0 app-counter 0") != null);
+    try tt.expect(std.mem.indexOf(u8, t, "carry etc/gh/base-counter 2") != null);
     try tt.expect(std.mem.indexOf(u8, t, "entropy-seed") == null);
     try tt.expect(std.mem.indexOf(u8, t, "mqtt-tls") == null);
     try tt.expect(b.preseed_len > 0 and b.preseed_len < erase_block);
@@ -567,6 +651,35 @@ test "collects the live tree with the table's owners and refuses what it must no
     var r4 = Report{};
     try tt.expectError(error.refused, build(other, &r4));
     try tt.expect(std.mem.indexOf(u8, r4.text(), "owner") != null);
+
+    // The floors: the release's base counter against the running slot's, and the app counter
+    // from root's committed record, its mirror and the running slot's floors. Never lowered.
+    mkdirs(&.{ scratch ++ "/rom", scratch ++ "/rom/etc", scratch ++ "/rom/etc/gh", scratch ++ "/etc/gh/root-txn" });
+    try writeFixture("etc/gh/base-counter", "4\n");
+    try writeFixture("rom/etc/gh/base-counter", "6\n");
+    try writeFixture("rom/etc/gh/app-counter-floor", "2000003\n");
+    try writeFixture("etc/gh/root-txn/committed", "ghm-root-update v=1\ncounter=2000006\nsize=1000\nsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nversion=2.1.2\n");
+    var with_counter = cfg;
+    with_counter.base_counter = 5;
+    var rf = Report{};
+    _ = try build(with_counter, &rf);
+    try tt.expect(std.mem.indexOf(u8, rf.text(), "floor base-counter 6 app-counter 2000006") != null);
+    with_counter.base_counter = 9;
+    var rg = Report{};
+    _ = try build(with_counter, &rg);
+    try tt.expect(std.mem.indexOf(u8, rg.text(), "floor base-counter 9 app-counter 2000006") != null);
+    try tt.expect(std.mem.indexOf(u8, rg.text(), "carry etc/gh/app-counter-floor 8") != null);
+    // A garbled floor refuses the whole preseed rather than carrying 0.
+    try writeFixture("etc/gh/base-counter", "4x\n");
+    var rh = Report{};
+    try tt.expectError(error.refused, build(with_counter, &rh));
+    try tt.expect(std.mem.indexOf(u8, rh.text(), "etc/gh/base-counter: not a decimal counter") != null);
+    try writeFixture("etc/gh/base-counter", "4\n");
+    try writeFixture("etc/gh/root-txn/committed", "garbage\n");
+    var ri = Report{};
+    try tt.expectError(error.refused, build(with_counter, &ri));
+    try tt.expect(std.mem.indexOf(u8, ri.text(), "corrupt update record") != null);
+    _ = std.c.unlink(scratch ++ "/etc/gh/root-txn/committed");
 
     // An unfinished enrolment blocks the whole update.
     try writeFixture("etc/gh/manager/enroll-journal", "j");
