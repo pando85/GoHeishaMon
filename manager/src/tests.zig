@@ -54,6 +54,7 @@ test {
     _ = @import("update_progress.zig");
     _ = @import("mqtt_material.zig");
     _ = @import("update_supervisor.zig");
+    _ = @import("collector.zig");
     _ = https;
     _ = settings;
     _ = config;

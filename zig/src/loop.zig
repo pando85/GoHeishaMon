@@ -151,6 +151,11 @@ pub const Loop = struct {
     offline_retry_ms: i64 = 0,
     last_now: i64 = 0,
 
+    /// The last whole data frame and the iteration sample it arrived in.
+    last_frame: [frame.DATA_MESSAGE_LENGTH]u8 = [_]u8{0} ** frame.DATA_MESSAGE_LENGTH,
+    last_frame_ms: i64 = 0,
+    has_frame: bool = false,
+
     /// Mirrors Go's `serialAvailability`: the loss generation last reported, and
     /// whether the broker currently holds "online".
     last_losses: u64 = 0,
@@ -275,6 +280,12 @@ pub const Loop = struct {
 
     fn publishFrame(self: *Loop, data: []const u8) void {
         if (data.len != frame.DATA_MESSAGE_LENGTH) return;
+        // Kept whole, whatever the broker makes of it: the readiness record reads its
+        // health readings from here, and the telemetry cache only holds what the
+        // broker accepted.
+        @memcpy(&self.last_frame, data);
+        self.last_frame_ms = self.last_now;
+        self.has_frame = true;
         const sink = telemetry.Sink{ .ptr = @ptrCast(self), .emit = publishMessage };
         const before = self.cache.refused;
         const changed = self.cache.decode(data, self.topics, sink);

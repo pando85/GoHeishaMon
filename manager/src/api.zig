@@ -35,6 +35,7 @@ const update = @import("update.zig");
 const manifest = @import("manifest.zig");
 const trust = @import("trust.zig");
 const livenet = @import("livenet.zig");
+const collector = @import("collector.zig");
 
 pub const Scratch = struct {
     rsp: [app.max_api_response_bytes]u8 = undefined,
@@ -390,10 +391,9 @@ pub fn handle(
         if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
         if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
-        // A dump of the effective configuration is still not what any page asks for: the views
-        // the console needs are /api/status, /api/network, /api/mqtt, /api/txn and /api/update,
-        // each of which states its own source of truth. This stays a refusal, not a fake answer.
-        if (p(req.path, "/api/config")) return err(scratch, 501, "not-implemented");
+        // The collector's settings as the collector itself published them: read only, with
+        // credentials masked by the manager's allowlist. Nothing here writes the TOML.
+        if (p(req.path, "/api/config")) return apiConfig(scratch, rt, auth_idx);
         // M3: settings views. Both are readable once authenticated and neither
         // contains a secret: passphrases and broker passwords come back as the mask,
         // and certificate material only ever as "stored" or "none".
@@ -579,7 +579,25 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
         j.keyStr("cert_sha256", f)
     else
         j.keyStr("cert_sha256", "unavailable");
+    // The collector's own record (src/collector.zig): null when this device has no status
+    // directory, otherwise a state the console can show even when the record is missing.
+    j.key("collector");
+    j.raw(collector.statusJson(collectorSource(rt), sys.monotonicMs()));
     j.raw("}");
+    return json(scratch, 200, &j, .none, "");
+}
+
+fn collectorSource(rt: *const runtime.Runtime) collector.Source {
+    return .{ .dir = rt.cfg.collector_dir, .uid = rt.cfg.collector_uid, .gid = rt.cfg.collector_gid };
+}
+
+/// The collector's settings as it loaded them, read only. Values the manager's allowlist
+/// does not call safe come back as the mask with `secret: true` (src/collector.zig).
+fn apiConfig(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
+    if (auth_idx == null) return err(scratch, 401, "unauthenticated");
+    const text = collector.configJson(collectorSource(rt), app.default_config_path, &scratch.body) orelse
+        return err(scratch, 507, "response-too-large");
+    const j = Json{ .buf = &scratch.body, .n = text.len };
     return json(scratch, 200, &j, .none, "");
 }
 
@@ -1432,6 +1450,7 @@ fn setup(host: []const u8) *runtime.Runtime {
         .state_dir = "/tmp/ghm-api-test-nonexistent",
         .identity_dir = "/tmp/ghm-api-test-nonexistent",
         .hostname = host,
+        .collector_dir = "/tmp/ghm-api-test-nonexistent",
     });
     return &test_rt;
 }
@@ -1514,8 +1533,8 @@ test "unauthenticated status and key access is refused, login is not enrolled" {
     try std.testing.expect(std.mem.indexOf(u8, keys, " 404 ") != null);
     const cert = handle(&test_scratch, rt, "GET /api/cert HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, cert, " 401 ") != null);
-    const future = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
-    try std.testing.expect(std.mem.indexOf(u8, future, " 501 ") != null);
+    const cfg_rsp = handle(&test_scratch, rt, "GET /api/config HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_rsp, " 401 ") != null);
 
     const body = "password=whatever-not-stored";
     const head = "POST /api/login HTTP/1.1\r\nHost: goheishamon.local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 25\r\n\r\n";
@@ -1735,6 +1754,77 @@ test "the settings views are valid JSON and never carry a secret" {
         // None of these views may name a secret, present or otherwise.
         try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
     }
+}
+
+fn authedGet(rt: *runtime.Runtime, tok: []const u8, path: []const u8) ![]const u8 {
+    const req = try std.fmt.bufPrint(
+        &test_head,
+        "GET {s} HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+        .{ path, app.session_cookie_name, tok },
+    );
+    return handle(&test_scratch, rt, req, "", 1_001, null);
+}
+
+test "status carries the collector member: null without a status directory, a record with one" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    const none = rspBody(try authedGet(rt, tok[0..], "/api/status"));
+    try std.testing.expect(isJson(none));
+    try std.testing.expect(std.mem.indexOf(u8, none, "\"collector\":null") != null);
+
+    const m = try collector.me();
+    var td = collector.TestDir{};
+    const src = try td.make("api-status");
+    defer td.clean();
+    rt.cfg.collector_dir = src.dir;
+    rt.cfg.collector_uid = src.uid;
+    rt.cfg.collector_gid = src.gid;
+    // An empty directory is a device whose collector has not written yet: a state, not null.
+    const no_record = rspBody(try authedGet(rt, tok[0..], "/api/status"));
+    try std.testing.expect(isJson(no_record));
+    try std.testing.expect(std.mem.indexOf(u8, no_record, "\"collector\":{\"state\":\"missing\"") != null);
+
+    var rb: [1024]u8 = undefined;
+    try td.file(collector.health_name, try collector.healthRecord(&rb, m, sys.monotonicMs(), true), 0o640);
+    const live = rspBody(try authedGet(rt, tok[0..], "/api/status"));
+    try std.testing.expect(isJson(live));
+    try std.testing.expect(std.mem.indexOf(u8, live, "\"collector\":{\"state\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, live, "\"outdoor_temp\":-7") != null);
+}
+
+test "config is authenticated, read only, and never carries a credential" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    // No view: still an answer the console can render, naming the packaged path.
+    const none = rspBody(try authedGet(rt, tok[0..], "/api/config"));
+    try std.testing.expect(isJson(none));
+    try std.testing.expect(std.mem.indexOf(u8, none, "\"source\":\"missing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none, app.default_config_path) != null);
+
+    const m = try collector.me();
+    var td = collector.TestDir{};
+    const src = try td.make("api-config");
+    defer td.clean();
+    rt.cfg.collector_dir = src.dir;
+    rt.cfg.collector_uid = src.uid;
+    rt.cfg.collector_gid = src.gid;
+    var rb: [4096]u8 = undefined;
+    const leaky = ",{\"k\":\"MqttPass\",\"v\":\"PASS-SENTINEL\"},{\"k\":\"SomeApiKey\",\"v\":\"KEY-SENTINEL\"}";
+    try td.file(collector.settings_name, try collector.settingsRecord(&rb, m, leaky), 0o640);
+    const rsp = try authedGet(rt, tok[0..], "/api/config");
+    try std.testing.expect(std.mem.indexOf(u8, rsp, " 200 ") != null);
+    const body = rspBody(rsp);
+    try std.testing.expect(isJson(body));
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"source\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"key\":\"MqttServer\",\"value\":\"broker.lan\",\"secret\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"key\":\"MqttPass\",\"value\":\"********\",\"secret\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "SENTINEL") == null);
+
+    // GET only: a write to it is not a route.
+    const post = handle(&test_scratch, rt, "POST /api/config HTTP/1.1\r\nHost: goheishamon\r\nContent-Length: 0\r\n\r\n", "", 1_002, null);
+    try std.testing.expect(std.mem.indexOf(u8, post, " 200 ") == null);
 }
 
 // The data contract the console is built against: new members of /api/status and /api/network.

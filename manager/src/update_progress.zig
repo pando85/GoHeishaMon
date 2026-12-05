@@ -313,3 +313,36 @@ test "probation refuses stale, borrowed, future or non-advancing progress" {
         try std.testing.expectEqual(i == 3, t.observe(s, id, 422, boot, 11_000, s.mono_ms + 100));
     }
 }
+
+test "probation accepts the collector's extended health record" {
+    // The record as the collector now renders it: the original fields, then broker
+    // state, frame and publish times and the readings (negative, null) after them.
+    // The trial reads the fields it knows and skips the rest.
+    const boot = "12345678-9abc-4def-8123-456789abcdef";
+    const fmt = "{{\"v\":1,\"seq\":{d},\"nonce\":\"\",\"pid\":47,\"uid\":422,\"boot_id\":\"" ++ boot ++
+        "\",\"start_ticks\":987,\"mono_ms\":{d},\"interval_ms\":500,\"stale_ms\":5000," ++
+        "\"steps\":{d},\"last_step_ms\":{d},\"up_ms\":360000,\"polls\":720,\"sent\":15000,\"frames\":700," ++
+        "\"pump_online\":1,\"entropy_open\":1,\"cfg_hash\":\"0123456789abcdef\",\"cfg_len\":812,\"unknown_keys\":0," ++
+        "\"mqtt_online\":1,\"broker\":\"online\",\"last_frame_ms\":11200,\"last_publish_ms\":11400," ++
+        "\"t_outdoor\":-7,\"t_inlet\":30,\"t_outlet\":35,\"t_outlet_target\":36,\"t_dhw\":48,\"t_dhw_target\":50," ++
+        "\"compressor_hz\":42,\"op_mode\":4,\"hp_on\":1,\"defrost\":null}}\n";
+    const id: Identity = .{ .pid = 47, .start_ticks = 987 };
+    var t: Trial = .{};
+    var seq: u64 = 6;
+    var steps: u64 = 7;
+    var last: u64 = 11_500;
+    // Five records a second apart: the fifth completes the four-second window.
+    for (0..5) |i| {
+        var text: [1024]u8 = undefined;
+        const line = try std.fmt.bufPrint(&text, fmt, .{ seq, last + 100, steps, last });
+        // Within the datagram the trial receives into.
+        try std.testing.expect(line.len <= 1024);
+        var parse_buf: [4096]u8 = undefined;
+        var alloc = std.heap.FixedBufferAllocator.init(&parse_buf);
+        const sample = try std.json.parseFromSliceLeaky(Sample, alloc.allocator(), line, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(i == 4, t.observe(sample, id, 422, boot, 11_000, last + 200));
+        seq += 1;
+        steps += 1;
+        last += 1000;
+    }
+}

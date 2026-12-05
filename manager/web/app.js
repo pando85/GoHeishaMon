@@ -361,7 +361,7 @@ function renderTiles() {
   if (c && c.mqtt_online != null) {
     tile('mqtt', c.mqtt_online ? 'ok' : 'bad', c.mqtt_online ? 'Connected' : 'Disconnected',
       m && m.host ? m.host + ':' + (m.port || 1883) : null,
-      joinp([c.broker_state !== 'connected' && c.broker_state, c.last_publish_age_ms != null && 'published ' + ago(c.last_publish_age_ms),
+      joinp([c.broker_state !== 'online' && c.broker_state, c.last_publish_age_ms != null && 'published ' + ago(c.last_publish_age_ms),
         c.sent != null && c.sent + ' sent']));
   } else if (m) {
     tile('mqtt', m.configured ? 'unk' : 'warn', m.configured ? 'Configured' : 'Not set',

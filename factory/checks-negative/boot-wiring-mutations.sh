@@ -137,6 +137,19 @@ case_run "buttons: watcher points at legacy script" \
 	'BUTTONS=/usr/bin/goheishamon-buttons' \
 	'BUTTONS=/usr/bin/check_buttons.sh'
 
+# --- the collector's health record for the manager -------------------------
+case_run "collector: health record dropped" \
+	"health record for the manager" etc/init.d/goheishamon \
+	'--progress-file "$STATUS_DIR/health.json" --progress-group-read "$CONF"' '"$CONF"'
+
+case_run "collector: status dir world-readable" \
+	"status directory is not 2750" etc/init.d/goheishamon \
+	'chmod 2750 "$STATUS_DIR"' 'chmod 2755 "$STATUS_DIR"'
+
+case_run "collector: status dir follows a symlink" \
+	"symlink was followed" etc/init.d/goheishamon \
+	'rm -f "$STATUS_DIR"' ':'
+
 case_run "init: START no longer 23" \
 	"the manager is not START=23" etc/init.d/goheishamon-manager \
 	'START=23' 'START=25'

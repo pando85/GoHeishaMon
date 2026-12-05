@@ -683,7 +683,32 @@ sed 's@/usr/bin/goheishamon-manager recover-collector-at-boot@recover_at_boot re
 ) || exit 1
 _col_command=$(active_text etc/init.d/goheishamon | tr '\n' ' ' | tr '\\' ' ')
 printf '%s\n' "$_col_command" | grep -q 'procd_open_instance collector' || { echo 'collector has no fixed supervised instance'; exit 1; }
-printf '%s\n' "$_col_command" | grep -q -- '--progress-socket "$OTA_DIR/progress.sock" --progress-interval 500 "$CONF"' || { echo 'collector does not emit authenticated progress'; exit 1; }
+printf '%s\n' "$_col_command" | grep -qE -- '--progress-socket "\$OTA_DIR/progress\.sock"[[:space:]]+--progress-interval 500[[:space:]]' || { echo 'collector does not emit authenticated progress'; exit 1; }
+# The health record for the manager: a file in the status directory, group-read,
+# and the configuration path still last so an older collector reads it as such.
+printf '%s\n' "$_col_command" | grep -qE -- '--progress-file "\$STATUS_DIR/health\.json"[[:space:]]+--progress-group-read[[:space:]]+"\$CONF"' || { echo 'collector does not publish its health record for the manager'; exit 1; }
+grep -q '^STATUS_DIR=/var/run/goheishamon-status$' etc/init.d/goheishamon || { echo 'collector status directory moved'; exit 1; }
+grep -q '^STATUS_OWNER=goheishamon:ghmmanager$' etc/init.d/goheishamon || { echo 'collector status directory is not goheishamon:ghmmanager'; exit 1; }
+# prepare_status_dir makes the directory 2750 and replaces a symlink planted at the
+# name rather than following it. chown is stubbed (no root here); mkdir, chmod and rm
+# are real, against the scratch tree.
+(
+	logger() { :; }
+	chown() { :; }
+	recover_at_boot() { return 0; }
+	. "$_col_boot"
+	STATUS_DIR="$WB/status-fresh"
+	prepare_status_dir
+	[ -d "$STATUS_DIR" ] && [ ! -L "$STATUS_DIR" ] || { echo 'status directory was not created'; exit 1; }
+	[ "$(stat -c '%a' "$STATUS_DIR")" = 2750 ] || { echo 'status directory is not 2750'; exit 1; }
+	command mkdir "$WB/status-target"
+	command chmod 0700 "$WB/status-target"
+	ln -s "$WB/status-target" "$WB/status-link"
+	STATUS_DIR="$WB/status-link"
+	prepare_status_dir
+	[ -d "$STATUS_DIR" ] && [ ! -L "$STATUS_DIR" ] || { echo 'status directory symlink was followed'; exit 1; }
+	[ "$(stat -c '%a' "$WB/status-target")" = 700 ] || { echo 'status directory symlink target was changed'; exit 1; }
+) || exit 1
 
 # The button service needs only goheishamon-buttons: no collector, no manager, no
 # identity. That is the point of a physical recovery path.

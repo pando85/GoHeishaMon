@@ -285,12 +285,13 @@ retransmits added seconds more. On the device that compounded to minutes per pag
 | GET | `/api/session` | no | `enrolled`, `authenticated`, `password_login`, `csrf`, `csrf_header` |
 | POST | `/api/login` | no | 200 rotates the cookie and CSRF token, 401 wrong password, 403 `password-login-disabled`, 409 already signed in, 429 locked |
 | POST | `/api/logout` | session + CSRF | gated like any mutation |
-| GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail |
+| GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail, `collector` (§9) |
+| GET | `/api/config` | session | the collector's settings as it loaded them, read only, credentials masked (§9) |
 | GET | `/api/cert` | session | PEM of the certificate (public only) |
 | GET/POST | ~~`/api/keys`, `/api/keys/add`, `/api/keys/remove`~~ | — | removed by R04; they answer `404 no-such-endpoint`, signed in or not |
 | POST | `/api/password` | session + CSRF | `current_password`, `new_password`, `confirm_password` |
 | POST | `/api/restart-app`, `/api/reboot` | session + CSRF | helper operations (`/api/keys/apply`, `/api/ssh/start`, `/api/ssh/stop` removed by R04) |
-| any | `/api/network`, `/api/mqtt`, `/api/config`, `/api/update` | — | `501` with `not-implemented-in-M2:M3` / `:M4` / `not-implemented-before-M4` |
+| any | `/api/network`, `/api/mqtt`, `/api/update` | — | M2 answered `501`; M3 and M4 replaced them (docs/m3-config-recovery.md, docs/m4-ota.md). `/api/config` was `501` until the collector view below |
 | any | anything else | — | `404 no-such-endpoint` / `no-such-page` |
 
 Every response carries:
@@ -517,6 +518,70 @@ next to it. `apiStatus` now derives the path from the runtime configuration
 two of the configured one. R04 then removed both fields and the read with them,
 which retires the inconsistency by removing the thing it was inconsistent about:
 the status page now observes the daemon and nothing about the keys.
+
+### The collector's health and settings
+
+`collector` is the collector's own record, read from
+`/var/run/goheishamon-status/health.json` (`--collector-status-dir` overrides the
+directory; tests only). How that directory comes to be readable by this uid and
+nobody else is in docs/p4-daemon-progress.md, "Group-read mode". The manager only
+reads it (`src/collector.zig`):
+
+* opened `O_NOFOLLOW | O_NONBLOCK`, then believed only if it is a regular file
+  owned by the collector uid (422) and the manager gid (423), mode exactly 0640,
+  one link, at most 1024 bytes;
+* the writer's `pid` and `start_ticks` are checked against `/proc/<pid>/stat`
+  and `boot_id` against the kernel's;
+* age is `CLOCK_MONOTONIC` now minus the record's `mono_ms`, against its own
+  `stale_ms` (default 5000);
+* the broker stage and the operating mode are mapped to the manager's own
+  strings; nothing from the file is echoed as text.
+
+| `collector` | when |
+| --- | --- |
+| `null` | no status directory: this image has no collector view |
+| `state: "missing"`, every other field `null` | directory unreadable, no record, a record that fails any check above, garbage, another boot |
+| `state: "stale"`, values as last written | older than `stale_ms`, or its writer is no longer that process |
+| `state: "ok"` | otherwise |
+
+```json
+"collector":{"state":"ok","age_ms":10,"up_ms":360000,"polls":720,"frames":700,"sent":15000,
+  "pump_online":true,"mqtt_online":true,"broker_state":"online","last_frame_age_ms":310,
+  "last_publish_age_ms":110,"readings":{"outdoor_temp":-7,"inlet_temp":30,"outlet_temp":35,
+  "outlet_target_temp":36,"dhw_temp":48,"dhw_target_temp":50,"compressor_hz":42,
+  "operating_mode":"Heat+DHW","heatpump_on":true,"defrosting":false}}
+```
+
+`readings` is `null` until the collector has seen a frame; each value inside it is
+`null` when the decoder had none. `sent`, the ages, `mqtt_online` and
+`broker_state` are `null` from a collector too old to write them.
+
+`GET /api/config` is the collector's `settings.json` from the same directory, under
+the same checks, shaped for the console:
+
+```json
+{"source":"ok","path":"/etc/config/goheishamon.toml","items":[
+  {"section":"serial","key":"Device","value":"/dev/ttyS0","secret":false},
+  {"section":"mqtt","key":"MqttServer","value":"broker.lan","secret":false},
+  {"section":"mqtt","key":"MqttLogin","value":"********","secret":true},
+  {"section":"mqtt","key":"MqttPass","value":"********","secret":true},
+  {"section":"tls","key":"MqttUseTLS","value":"false","secret":false}]}
+```
+
+* `source` is `ok`, `missing` (no view, or one left by a collector that is no
+  longer running or from another boot) or `unreadable` (present but failing a
+  check or not parseable); `items` is empty unless `ok`, and `path` then falls
+  back to `/etc/config/goheishamon.toml`.
+* Redaction is an allowlist in the manager: a value is shown only for an option
+  `src/collector.zig` lists as safe (serial, log level, broker host/port/client
+  id/keepalive/topics, TLS switches and certificate *file names*, integration
+  switches). `MqttLogin`, `MqttPass`, and any key the manager does not know (shown
+  under section `other`) come back as `"********"` with `secret: true`, whatever
+  the file says. The collector already writes those two as `null`, so a bug on
+  either side alone does not leak the password; unit and api tests plant
+  sentinel values in the file and assert they never reach the reply.
+* `GET` only; there is no write path. The TOML itself (`root:goheishamon 0640`)
+  is never opened by the manager.
 
 ## 10. Test evidence
 
