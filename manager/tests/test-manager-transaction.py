@@ -56,7 +56,7 @@ def main():
             put("stage/stage-"+suffix, key.sign(raw)+raw)
             put("stage/stage-"+slot, data)
         app_factory, manager_factory = b"factory app", b"factory manager"
-        app_new, manager_new = b"signed app", b"signed manager"
+        app_new, manager_new = b"signed app" * 4096, b"signed manager" * 4096
         put("factory", app_factory)
         put("manager-factory", manager_factory)
         put("live/goheishamon", app_factory, 0o755)
