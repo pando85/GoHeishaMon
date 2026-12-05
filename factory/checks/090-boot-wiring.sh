@@ -302,6 +302,19 @@ grep -q '^chown:\|^chmod:\|^mkdir:' "$_trace" && exit 47
 grep -q 'is a symlink' "$_trace" || exit 48
 rm -f "$SOCK_DIR"
 
+# The OTA upload leaf is volatile, private and separate from persistent state.
+command mkdir "$SOCK_DIR"
+command chmod 750 "$SOCK_DIR"
+: >"$_trace"
+prepare_ota_stage || exit 49
+[ -d "$SOCK_DIR/ota-stage" ] && [ "$(stat -c '%a' "$SOCK_DIR/ota-stage")" = 700 ] || exit 50
+command rmdir "$SOCK_DIR/ota-stage"
+ln -s "$WB/socket-target" "$SOCK_DIR/ota-stage"
+: >"$_trace"
+prepare_ota_stage >/dev/null 2>&1 && exit 51
+grep -q '^chown:\|^chmod:\|^mkdir:' "$_trace" && exit 52
+rm -f "$SOCK_DIR/ota-stage"
+
 # 6e. with all three leaves right, the instances get registered with the privileges
 #     the boot path depends on. The uid strings are matched exactly: an assertion that
 #     accepts `-c` with any argument would also accept a root-owned serve instance.
