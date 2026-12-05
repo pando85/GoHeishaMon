@@ -11,7 +11,7 @@ fwupdate sw
 ## Run code
 
 ```bash
-make build-mips upx && scp -O dist/GoHeishaMon_MIPSUPX cz-taw1b.iot.grigri:/tmp/goheishamon
+make build-mips upx && scp -O dist/GoHeishaMon_MIPSUPX <device>:/tmp/goheishamon
 ```
 
 Then SSH into the device and run:
