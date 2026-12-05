@@ -114,7 +114,8 @@ git checkout -q v1.0.3
 sh "$RENDER" --version 1.0.3 --since v1.0.2 --summary "$summary" --limitations "$LIMITS" \
     --key-id k --repo o/r --reflash auto > "$SCRATCH/auto-yes.md" 2> "$SCRATCH/auto-yes.err"
 expect_has "auto, buttons/ changed: reflash text" "$SCRATCH/auto-yes.md" "it needs a reflash; an app upload is not enough."
-expect_has "reflash text links the cutover doc" "$SCRATCH/auto-yes.md" "https://github.com/o/r/blob/v1.0.3/docs/cz-taw1b-cutover.md"
+expect_has "reflash text links the base-update runbook" "$SCRATCH/auto-yes.md" "https://github.com/o/r/blob/v1.0.3/docs/cz-taw1b-base-update.md"
+expect_lacks "reflash text no longer links the cutover checklist" "$SCRATCH/auto-yes.md" "cz-taw1b-cutover.md"
 expect_lacks "auto, buttons/ changed: no upload text" "$SCRATCH/auto-yes.md" "Console → **Update**"
 expect_has "auto, buttons/ changed: decision logged" "$SCRATCH/auto-yes.err" "reflash=yes"
 expect_has "migration doc link" "$SCRATCH/auto-yes.md" "https://github.com/o/r/blob/v1.0.3/docs/cz-taw1b-legacy-migration.md"

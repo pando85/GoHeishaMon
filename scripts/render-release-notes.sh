@@ -184,7 +184,7 @@ fi
 emit_lists
 
 if [ "$decision" = yes ]; then
-    v2_cell="**This release changes the base image (console, buttons, system scripts): it needs a reflash; an app upload is not enough.** See [docs/cz-taw1b-cutover.md]($blob/cz-taw1b-cutover.md)."
+    v2_cell="**This release changes the base image (console, buttons, system scripts): it needs a reflash; an app upload is not enough.** See [docs/cz-taw1b-base-update.md]($blob/cz-taw1b-base-update.md)."
 else
     # shellcheck disable=SC2016  # literal backticks are Markdown
     v2_cell='Console → **Update** → upload `goheishamon-mips-linux-softfloat` with `manifest-stable.json` and its `.sig`.'
