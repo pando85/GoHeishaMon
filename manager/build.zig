@@ -192,6 +192,20 @@ pub fn build(b: *std.Build) void {
     const update_probe_install = b.addInstallArtifact(update_probe, .{});
     b.step("update-probe", "Build the offline root-reader diagnostic (not installed by default)").dependOn(&update_probe_install.step);
 
+    // The served app.js, written out so CI can parse it (see src/served_assets.zig).
+    const served = b.addExecutable(.{
+        .name = "served-assets",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/served_assets.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+        }),
+    });
+    served.root_module.addImport("web_assets", webModule(b, b.graph.host));
+    const served_js = b.addRunArtifact(served).captureStdOut(.{});
+    const served_install = b.addInstallFile(served_js, "web/app.js");
+    b.step("served-assets", "Write app.js as served (compacted) to zig-out/web/app.js").dependOn(&served_install.step);
+
     // Native unit tests always run on the host with the native Mbed TLS tree.
     const native = mbedtlsFor(base, @as(?[]const u8, null), b, b.graph.host.result.cpu.arch);
     const test_exe = b.addTest(.{

@@ -27,6 +27,9 @@ pub const style_css = compact(.css, @embedFile("style.css"));
 ///   (a newline inside a string), a carriage return, or `//` or `/*` after code on a line
 ///   (a trailing comment would swallow the joined line).
 /// - css: every rule already sits on one line; the newline after `}` or `{` goes.
+///
+/// CI parses the result: `zig build served-assets` writes the served app.js and the
+/// qualification workflow runs `node --check` on it.
 const Lang = enum { js, css };
 
 fn compact(comptime lang: Lang, comptime src: []const u8) *const [shrink(lang, src, null):0]u8 {

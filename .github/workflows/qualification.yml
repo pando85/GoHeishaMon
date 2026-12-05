@@ -197,6 +197,16 @@ jobs:
           mkdir -p /tmp/opencode
           zig build test -Dmbedtls-dir="$MBEDTLS_SRC" --summary all
 
+      - name: Served app.js parses
+        working-directory: manager
+        run: |
+          # web/assets.zig joins app.js's lines at compile time; the browser gets those bytes,
+          # so they are what must parse.
+          set -eu
+          zig build served-assets -Dmbedtls-dir="$MBEDTLS_SRC"
+          node --version
+          node --check zig-out/web/app.js
+
   # --------------------------------------------------------------------------
   # Manager suites: sequential execution of all manager test scripts.
   # These share a single job because run_update.sh has an isolation guard that
