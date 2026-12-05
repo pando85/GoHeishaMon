@@ -244,7 +244,7 @@ static int64_t ghm_mono_ms(void) {
 }
 
 /* Fixed binary and arguments; the caller checks the root-only socket. */
-int ghm_capture_supervisor(char *data, size_t cap) {
+static int capture_supervisor(char *data, size_t cap, int manager) {
     int pipefd[2];
     const int64_t start = ghm_mono_ms();
     if (start < 0 || pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
@@ -254,7 +254,7 @@ int ghm_capture_supervisor(char *data, size_t cap) {
     pid_t pid = fork();
     if (pid != 0) sigprocmask(SIG_SETMASK, &previous, NULL);
     if (pid == 0) {
-        char *const argv[] = {"/bin/ubus", "-s", "/tmp/run/ubus.sock", "-t", "1", "call", "service", "list", "{\"name\":\"goheishamon\"}", NULL};
+        char *const argv[] = {"/bin/ubus", "-s", "/tmp/run/ubus.sock", "-t", "1", "call", "service", "list", manager ? "{\"name\":\"goheishamon-manager\"}" : "{\"name\":\"goheishamon\"}", NULL};
         char *const env[] = {NULL};
         close(pipefd[0]);
         sigprocmask(SIG_SETMASK, &previous, NULL);
@@ -300,6 +300,42 @@ int ghm_capture_supervisor(char *data, size_t cap) {
     }
     close(pipefd[0]);
     return result;
+}
+
+int ghm_capture_supervisor(char *data, size_t cap) {
+    return capture_supervisor(data, cap, 0);
+}
+
+int ghm_capture_manager_supervisor(char *data, size_t cap) {
+    return capture_supervisor(data, cap, 1);
+}
+
+/* Check all four real/effective/saved/fs credentials, not just effective UID.
+ * The /proc PID directory is pinned by the caller. */
+int ghm_process_credentials(int procdir, uint32_t uid, uint32_t gid) {
+    char text[4096];
+    int fd = openat(procdir, "status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    while (n < sizeof(text) - 1) {
+        ssize_t got = read(fd, text + n, sizeof(text) - 1 - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return 0; }
+        if (!got) break;
+        n += (size_t)got;
+    }
+    close(fd);
+    if (!n || n == sizeof(text) - 1) return 0;
+    text[n] = 0;
+    unsigned a,b,c,d;
+    char *u = strstr(text, "\nUid:");
+    char *g = strstr(text, "\nGid:");
+    if (!u || !g) return 0;
+    if (sscanf(u+5, "%u %u %u %u", &a,&b,&c,&d) != 4 ||
+        a != uid || b != uid || c != uid || d != uid) return 0;
+    if (sscanf(g+5, "%u %u %u %u", &a,&b,&c,&d) != 4 ||
+        a != gid || b != gid || c != gid || d != gid) return 0;
+    return 1;
 }
 
 /* The caller uses the returned descriptor for every transaction mutation. */
