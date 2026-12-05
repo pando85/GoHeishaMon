@@ -420,7 +420,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         const health = @import("manager_update_health.zig");
         var pin: health.Pin = .{};
         if (!pin.capture()) return app.Exit.update;
-        const live = sys.openReadNoFollow("/usr/bin/goheishamon-manager") catch return app.Exit.update;
+        const live = sys.openRead("/usr/bin/goheishamon-manager") catch return app.Exit.update;
         defer sys.closeFd(live);
         return if (health.probation(live, &pin)) app.Exit.ok else app.Exit.update;
     }
