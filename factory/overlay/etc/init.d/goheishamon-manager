@@ -190,7 +190,14 @@ ensure_leaf_dir() {
 	return 0
 }
 
-# The root-side half: create the three private directories and verify them, or
+# Manager artifacts are staged in RAM, not in the JFFS2 overlay. The parent
+# was verified as root:ghmsock 0750; the manager cannot replace this leaf.
+prepare_ota_stage() {
+	ensure_leaf_dir "$SOCK_DIR/ota-stage" "$MGR_USER:$MGR_GROUP" "$STATE_MODE" || return 1
+	verify_dir_owner_mode "$SOCK_DIR/ota-stage" "$MGR_UID" "$MGR_GID" "$STATE_MODE" || return 1
+}
+
+# The root-side half: create the private directories and verify them, or
 # refuse. Split out of start_service so checks/090 can execute this same code
 # against a scratch tree by pointing the path variables there; there is no
 # test-only branch in the boot path, the qualification runs the function the
@@ -211,6 +218,7 @@ prepare_dirs() {
 	# progress parent without gaining access to this socket directory.
 	ensure_leaf_dir "$SOCK_DIR" "root:$SOCK_GROUP" "$SOCKDIR_MODE" || return 1
 	verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID" "$SOCKDIR_MODE" || return 1
+	prepare_ota_stage || return 1
 
 	return 0
 }
