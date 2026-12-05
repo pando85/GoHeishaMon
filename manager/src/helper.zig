@@ -332,6 +332,18 @@ fn handle(client: sys.Fd, policy: Policy) void {
         reply(client, .denied, "request-too-large");
         return;
     };
+    // Health is a side-effect-free round trip over the same authenticated
+    // helper boundary; it is not a privileged command and never spawns.
+    if (std.mem.eql(u8, got, "health")) {
+        if (!policy.allowsUid(cred.uid)) {
+            reply(client, .denied, "uid-not-allowed");
+        } else if (std.mem.span(policy.require_exe).len > 0 and !peerExeMatches(cred.pid, policy.require_exe)) {
+            reply(client, .denied, "peer-binary-mismatch");
+        } else {
+            reply(client, .ok, "health");
+        }
+        return;
+    }
     switch (decide(&policy, cred, got)) {
         .deny => |why| {
             sys.logMsg("helper", why.text());
@@ -425,6 +437,31 @@ pub fn framedRequest(dst: []u8, op: Op) ?[]const u8 {
     @memcpy(dst[0..name.len], name);
     dst[name.len] = '\n';
     return dst[0 .. name.len + 1];
+}
+
+/// Bounded, read-only health round trip. A response from a non-root socket
+/// peer is never evidence that the actual privileged helper is working.
+pub fn health(socket_path: []const u8) bool {
+    const cc = @cImport({
+        @cInclude("sys/socket.h");
+        @cInclude("sys/un.h");
+    });
+    if (socket_path.len == 0 or socket_path.len >= 108) return false;
+    const fd = cc.socket(cc.AF_UNIX, cc.SOCK_STREAM | cc.SOCK_NONBLOCK | cc.SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    defer sys.closeFd(fd);
+    var addr: UnixAddr = .{ .family = @intCast(cc.AF_UNIX), .path = [_]u8{0} ** 108 };
+    @memcpy(addr.path[0..socket_path.len], socket_path);
+    // Unix-domain connect may return EAGAIN if the accept backlog is full:
+    // report unhealthy rather than block the HTTPS process.
+    if (cc.connect(fd, @ptrCast(&addr), @sizeOf(UnixAddr)) != 0) return false;
+    const peer = sys.peerCred(fd) orelse return false;
+    if (peer.uid != 0 or peer.gid != 421 or peer.pid <= 1) return false;
+    sys.sendAll(fd, "health\n", sys.monotonicMs() + 1000) catch return false;
+    _ = cc.shutdown(fd, 1);
+    var buf: [64]u8 = undefined;
+    const response = readLine(fd, &buf, 1000) catch return false;
+    return std.mem.eql(u8, response, "ok health");
 }
 
 pub fn call(socket_path: []const u8, op: Op) CallResult {
