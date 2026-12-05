@@ -1,6 +1,6 @@
 # CZ-TAW1B: migrate 1.2.0 once, then update only the app
 
-**Status: procedure qualified end-to-end on a production CZ-TAW1B on 2026-12-04** (gated trial boot, acceptance checks, commit, proof reboot; see the [cutover checklist](cz-taw1b-cutover.md) and [trial gate](cz-taw1b-trial-gate.md)). This is a separate path from [a fresh installation from stock Panasonic firmware](cz-taw1b-v2-release.md#2-factory-install-and-wi-fi-recovery-operator-flows). The signed v2.0.0 release assets are collector-only, not the initial firmware image: build the migration image from the tagged source with the committed tools below.
+**Status: procedure qualified end-to-end on a production CZ-TAW1B on 2026-12-04** (gated trial boot, acceptance checks, commit, proof reboot; see the [cutover checklist](cz-taw1b-cutover.md) and [trial gate](cz-taw1b-trial-gate.md)). This guide is only for a device **already running GoHeishaMon 1.2.0**. A stock Panasonic device installs v2 from the [factory image](../README.md#install-from-the-factory-image-stock--v2) instead ([stock install notes](cz-taw1b-stock-install.md)); do not install 1.2.0 first. The signed v2.0.0 release assets are collector-only, not the initial firmware image: build the migration image from the tagged source with the committed tools below.
 
 ## The one-time migration
 

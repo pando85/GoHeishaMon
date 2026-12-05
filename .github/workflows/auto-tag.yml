@@ -7,9 +7,10 @@ name: Auto Tag
 # the commit history and the reflash decision), commit that to main, then create and push the
 # v<version> tag. Pushing the tag triggers auto-release.yml (build -> sign in CI
 # -> publish). Releases default to prerelease while the v2 device gates are open;
-# stable/Latest publication and the experimental factory install assets are
-# explicit, owner-gated dispatch inputs (prerelease=false + allow_stable=true,
-# factory_assets=true), recorded in docs/cz-taw1b-v2-release.md.
+# stable/Latest publication is an explicit, owner-gated dispatch input
+# (prerelease=false + allow_stable=true), recorded in docs/cz-taw1b-v2-release.md.
+# The factory install pair (stock -> v2 over USB) is published with every release
+# (factory_assets defaults to true; owner decision 2026-12-05).
 #
 # base_image=true makes this a base release: the ledger entry gets the next base counter
 # (scripts/allocate-counter.sh next-base), and auto-release builds the factory rootfs with it
@@ -55,10 +56,10 @@ on:
         type: boolean
         default: false
       factory_assets:
-        description: 'Include the experimental factory install pair (untested stock USB path; owner-gated)'
+        description: 'Include the factory install pair (stock -> v2 over USB; default on, every release)'
         required: false
         type: boolean
-        default: false
+        default: true
       base_image:
         description: 'Publish the signed base image for the console base update (allocates a base counter)'
         required: false
@@ -96,7 +97,7 @@ jobs:
           sh scripts/render-release-notes.sh --validate-summary --summary "$SUMMARY"
           prerelease="${IN_PRERELEASE:-true}"
           allow_stable="${IN_ALLOW_STABLE:-false}"
-          factory_assets="${IN_FACTORY_ASSETS:-false}"
+          factory_assets="${IN_FACTORY_ASSETS:-true}"
           if [ "$prerelease" != true ] && [ "$allow_stable" != true ]; then
             echo "::error::stable/Latest publication is gated. Set allow_stable=true only by owner decision."
             exit 1

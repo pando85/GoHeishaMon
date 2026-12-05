@@ -149,14 +149,19 @@ sh "$RENDER" --version 1.0.3 --since v1.0.2 --summary "$summary" --limitations "
     --key-id k --repo o/r --factory-assets true --counter 7 > "$SCRATCH/fac-on.md" 2>/dev/null
 expect_has "factory on: kernel image row" "$SCRATCH/fac-on.md" "openwrt-ar71xx-generic-cus531-16M-kernel.bin"
 expect_has "factory on: rootfs image row" "$SCRATCH/fac-on.md" "openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin"
-expect_has "factory on: untested wording" "$SCRATCH/fac-on.md" "**untested** direct route"
-expect_has "factory on: stock-install link" "$SCRATCH/fac-on.md" "https://github.com/o/r/blob/v1.0.3/docs/cz-taw1b-stock-install.md"
+expect_has "factory on: stock row installs the factory images" "$SCRATCH/fac-on.md" "Install the factory images"
+expect_has "factory on: README section link" "$SCRATCH/fac-on.md" "https://github.com/o/r/blob/v1.0.3/README.md#install-from-the-factory-image-stock--v2"
+expect_has "factory on: honest unconfirmed line" "$SCRATCH/fac-on.md" "Not yet confirmed on hardware"
+expect_lacks "factory on: no 1.2.0-first route" "$SCRATCH/fac-on.md" "Install 1.2.0 by USB first"
+expect_lacks "factory on: no untested label" "$SCRATCH/fac-on.md" "(untested)"
+expect_lacks "factory on: no experimental label" "$SCRATCH/fac-on.md" "Experimental direct install"
+expect_has "factory on: downloads row wording" "$SCRATCH/fac-on.md" "Stock → v2 install over USB"
 expect_has "counter in downloads" "$SCRATCH/fac-on.md" ", counter 7)"
 sh "$RENDER" --version 1.0.3 --since v1.0.2 --summary "$summary" --limitations "$LIMITS" \
     --key-id k --factory-assets false > "$SCRATCH/fac-off.md" 2>/dev/null
 expect_lacks "factory off: no image rows" "$SCRATCH/fac-off.md" "openwrt-ar71xx"
-expect_lacks "factory off: no untested route" "$SCRATCH/fac-off.md" "untested** direct route"
-expect_has "factory off: stock row still points to 1.2.0" "$SCRATCH/fac-off.md" "Install 1.2.0 by USB first, then migrate."
+expect_lacks "factory off: no factory install instruction" "$SCRATCH/fac-off.md" "Install the factory images"
+expect_lacks "factory off: no 1.2.0-first route" "$SCRATCH/fac-off.md" "Install 1.2.0 by USB first"
 expect_has "app asset always listed" "$SCRATCH/fac-off.md" '`goheishamon-mips-linux-softfloat` | App update for v2 devices'
 expect_lacks "no base counter: no base image row" "$SCRATCH/fac-off.md" "goheishamon-base-cz-taw1b"
 

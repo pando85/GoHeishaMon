@@ -16,7 +16,7 @@
 #                   reflash detection). Missing or unresolvable: the whole
 #                   history is listed and the release is assumed to need a reflash.
 #   --prerelease    true adds the "not promoted to Latest" line (default false).
-#   --factory-assets  true adds the experimental factory image pair (default false).
+#   --factory-assets  true adds the factory image pair, the stock -> v2 install (default false; the release workflows pass true).
 #   --reflash       auto (default) decides from the files changed since --since:
 #                   manager/, buttons/, factory/, OS/, scripts/cutover-* => yes.
 #   --counter       Release counter recorded in the Downloads table.
@@ -204,9 +204,9 @@ else
     v2_cell='Console → **Update** → upload `goheishamon-mips-linux-softfloat` with `manifest-stable.json` and its `.sig`.'
 fi
 if [ "$factory" = true ]; then
-    stock_extra=" The factory images below are an **untested** direct route ([details]($blob/cz-taw1b-stock-install.md)); keep your vendor files and please report results in an issue."
+    stock_cell="Install the factory images (the two \`openwrt-ar71xx-*\` files below) over USB: [README: Install from the factory image](${blob%/docs}/README.md#install-from-the-factory-image-stock--v2). Not yet confirmed on hardware, and the first install has no automatic-revert trial: keep your vendor files and report the result in an issue."
 else
-    stock_extra=""
+    stock_cell="Factory images are not part of this release; use the latest release that has them."
 fi
 
 cat <<TABLE
@@ -215,8 +215,8 @@ cat <<TABLE
 | You are running | What to do |
 |---|---|
 | v2 | $v2_cell |
-| 1.2.0 | Migrate over SSH: [docs/cz-taw1b-legacy-migration.md]($blob/cz-taw1b-legacy-migration.md) |
-| Stock firmware | Install 1.2.0 by USB first, then migrate.$stock_extra |
+| 1.2.0 | Only for a device already on 1.2.0. Migrate over SSH: [docs/cz-taw1b-legacy-migration.md]($blob/cz-taw1b-legacy-migration.md) |
+| Stock firmware | $stock_cell |
 
 ## Downloads
 
@@ -232,7 +232,7 @@ if [ -n "$base_counter" ]; then
 fi
 if [ "$factory" = true ]; then
     # shellcheck disable=SC2016  # literal backticks are Markdown
-    printf '%s\n' '| `openwrt-ar71xx-generic-cus531-16M-kernel.bin`, `openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin` | Experimental direct install (untested) |'
+    printf '%s\n' '| `openwrt-ar71xx-generic-cus531-16M-kernel.bin`, `openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin` | Stock → v2 install over USB (factory image) |'
 fi
 cat <<TABLE
 | \`SHA256SUMS\`, \`sbom.json\`, \`buildinfo\` | Verification and provenance |
