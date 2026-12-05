@@ -624,12 +624,16 @@ release script enforces the same rule from the other side: it asks the binary wh
 component it accepts and refuses to build anything else without
 `--allow-unproven-component`, printing the token devices will answer with.
 
-**The base image now has an A/B path, outside this updater.** `gh_base_slot.sh` (root, 0700)
+**The base image now has an A/B path, beside this updater.** `gh_base_slot.sh` (root, 0700)
 writes the *inactive* rootfs slot and never the running one, carries the live state with the
 root-only `goheishamon-manager base-preseed`, and leaves the trial gate to revert to the
-previous slot ([cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md)). It is driven over
-SSH by the owner. The manager does not reach it: the helper's vocabulary has no base verb, so
-`component=base` stays refused here until a console flow exists.
+previous slot ([cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md)). The owner drives it
+over SSH or from the console. This updater still refuses `component=base` with
+`component-unproven-recovery`: only a policy with `accept_base` (the base engine in
+`base_api.zig` and root's `base_install.zig`) accepts one, with its own asset name
+(`goheishamon-base-cz-taw1b-rootfs.squashfs`), size bounds (1 MiB to 6,422,528 bytes) and
+**base counter**, a sequence of its own that the app counter does not order and that has no
+older-release exception. So one surface cannot deliver the other's payload.
 
 **A compromised manager process (uid 423) against the base path.** What it can do: write any
 file under `/etc/gh/manager` and `/etc/gh/identity`, which it owns. The next owner-run
@@ -640,13 +644,15 @@ to a root file is refused. A planted file lands under the manager's own name, ow
 which it could already write; the new slot gains nothing the old one did not have. What it
 cannot do: run `gh_base_slot.sh`, `mtd` or `fw_setenv` (root only); build a tail as root
 (`base-preseed` refuses unless euid is 0, except with the test-only `--root`, which reads its
-own files and writes nothing to flash); select a slot; skip the trial. A console base update
-would add the manager to that path. It would then be held to the same rule as `app`: the
-manager verifies signature, model, component and a strictly increasing base counter, and
-passes a staged file to one fixed helper verb. The helper re-checks the hash and runs
-`gh_base_slot.sh`, which re-does every partition check itself. A compromised manager could
-then at most ask the helper to write a **signed, newer** base into the inactive slot. It
-still could not select that slot without an owner-confirmed step, or commit the trial.
+own files and writes nothing to flash); select a slot; skip the trial. The console base update
+adds the manager to that path, held to the same rule as `app`: the manager verifies signature,
+model, component and a strictly increasing base counter and stages the files; one fixed helper
+verb (`base-install`, or `base-install-legacy` with the owner's consent) makes root verify them
+again against the compile-time key, re-hash its own copy and run `gh_base_slot.sh`, which
+re-does every partition check, then raise the counter, select and reboot. A compromised manager
+can at most have a **signed, newer** base written, selected and booted on trial, and it can
+**commit** a trial (`base-commit`); it cannot install an unsigned or older image, pass a path or
+an argument, or skip the readback or the gate.
 
 ---
 
@@ -742,6 +748,13 @@ and that the candidate is refused with `insufficient-flash` before anything is w
 | `/api/update/discard` | POST | decline the offer, delete the bytes |
 | `/api/update/restore` | POST | put the factory binary back |
 | `/update` | GET | the page |
+
+The base image has its own routes (`manager/src/base_api.zig`; design in
+[cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md#35-console-a-signed-base-image)):
+`GET /api/base` (stage, root's install report, slot view with the trial countdown),
+`POST /api/base/manifest`, `/upload`, `/upload/finish`, `/discard`, `/install` (`202`;
+`replace_legacy_slot=true` when the other slot is not a recorded v2), `/commit` and `/status`.
+The page picks the route from the manifest's `component`.
 
 There is deliberately no `/api/update/commit`: committing is what probation passing does,
 and an endpoint that lets a console declare an unobserved release good would undo the

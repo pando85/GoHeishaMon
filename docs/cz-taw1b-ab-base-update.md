@@ -4,14 +4,16 @@ A device that runs v2 writes a new base image into its **inactive** rootfs slot,
 own private state into that slot, selects it, and boots it under the trial gate. The previous
 v2 slot stays intact and is the revert target. 1.2.0 is no longer the flashing side.
 
-This document is the design: layout facts, the two flows, space, the threat model, and the
-failure table. The operator runbook is [cz-taw1b-base-update.md](cz-taw1b-base-update.md);
-it keeps the path through 1.2.0 as the bootstrap.
+This document is the design: layout facts, the flows (SSH and console), space, the threat
+model, and the failure table. The operator runbook is
+[cz-taw1b-base-update.md](cz-taw1b-base-update.md); it keeps the path through 1.2.0 as the
+bootstrap.
 
 > **Bootstrap.** The writer (`/usr/bin/gh_base_slot.sh`) and the preseed verb
 > (`goheishamon-manager base-preseed`) live in the base image. A device gets them only through
 > **one more reflash on the 1.2.0 path** (runbook section 6). Every update after that can use
-> the direct path.
+> the direct path; the console path (section 3.5) needs that reflash to be a **base release**
+> (one with a base counter), since the console's routes and root's `base-*` verbs are in it.
 
 ## 1. Layout facts
 
@@ -66,6 +68,10 @@ stay free for JFFS2 garbage collection.
 | `gh_base_slot.sh status` | same | root | Booted slot, target, trial state, whether the other slot is a recorded v2. |
 | `gh_trial_gate.sh` | changed | root, boot | Reverts to the **other slot**, worked out from the booted slot (section 5). |
 | `/etc/gh/base-slots` | overlay, root 0600, carried | | `slotN BLOCKS SHA256` for each slot known to hold a v2 base. |
+| `/etc/gh/base-counter` | overlay, root 0644, carried; `/rom/etc/gh/base-counter` in a base release | | The base anti-rollback floor: the larger of the two is the highest base counter this device accepts no longer. |
+| `/etc/gh/app-counter-floor` | overlay, root 0644, carried; `/rom/...` in a base release | | The app floor a slot starts from: the larger of the two, and of the committed app counter, orders app releases after a base change. |
+| `/api/base/*` | `manager/src/base_api.zig` | manager (uid 423) | Console upload of a signed base image into `/tmp`, verified before root sees it (section 3.5). |
+| `goheishamon-manager base-install[-legacy]`, `base-status`, `base-commit` | `manager/src/base_install.zig`, helper verbs | root | Re-verify the staged manifest against the pinned key, copy and re-hash the image, `write`, raise the base counter, `select-other`, reboot; publish the slot view; commit. |
 
 ## 3. Flows
 
@@ -152,8 +158,10 @@ re-trust and no `ghm-enroll` after an update.
 Not carried:
 
 - app update records (`update-counter`, `update-status`, `known-app`, `app-previous`,
-  `stage-*`, `update-txn`, `root-txn`). The new base boots its own collector from `/rom`. **The
-  app anti-rollback counter restarts at the factory floor**, as after any reflash.
+  `stage-*`, `update-txn`, `root-txn`). The new base boots its own collector from `/rom`.
+  Only the app counter crosses, as `app-counter-floor`: the larger of the committed app counter
+  and the running slot's floors, so the new slot still refuses every app release this device
+  has already passed. `base-counter` is carried the same way (never lower than this slot's).
 - `entropy-seed`: one seed must not start two boot histories.
 - transaction scratch (`candidate-*`, `rollback-*`, `provision-*`, `upload-*`,
   `state-previous`, `keys-previous`, `sshkey-*`).
@@ -161,6 +169,47 @@ Not carried:
   `trial-revert-env` (the gate uses the canonical other-slot env, section 5).
 
 An unfinished enrolment (`enroll-journal` present) blocks the write.
+
+### 3.5 Console: a signed base image
+
+The owner uploads the release's `goheishamon-base-cz-taw1b-rootfs.squashfs` with
+`manifest-base-stable.json` and its `.sig` in **Update → Upload a signed bundle**. The page
+reads the manifest's `component` and sends a `base` manifest to `/api/base/*`, anything else to
+`/api/update/*`; each route verifies the signed component again.
+
+1. **Manager, `POST /api/base/manifest`.** Signature against the release anchors, target,
+   model, `component=base`, the base asset name, size between 1 MiB and the slot minus 3 blocks
+   (6,422,528 bytes), and a counter **strictly above** the base floor (`/etc/gh/base-counter`
+   and `/rom/etc/gh/base-counter`, the larger wins; unreadable fails closed). Refused while an
+   app update is live. Then MemAvailable must cover twice the image plus a margin, and `/tmp`
+   free space the same; only then are the manifest, the signature and an empty image file
+   written into the manager's 0700 directory under `/tmp`.
+2. **`POST /api/base/upload`** chunks at the offset the manager holds, hashed while they arrive;
+   **`/upload/finish`** compares the running SHA-256 with the manifest. Nothing durable is written.
+3. **`POST /api/base/install`** asks root for a fresh slot view first. It refuses while the
+   running slot's trial is uncommitted, and refuses a write over a slot that is not a recorded
+   v2 base unless the form carries `replace_legacy_slot=true` (the console shows that
+   checkbox only then; section 3.3 says what is lost). It then calls one fixed helper verb,
+   `base-install` or `base-install-legacy`, and answers `202`.
+4. **Root (`base_install.zig`)** takes a lock, starts a detached runner and returns. The runner
+   opens the three staged files without following links (regular, one link, 0600, the
+   manager's uid), verifies the manifest again against the **compile-time release key only**
+   and the same floors, copies the image into its own 0700 directory while hashing it, and
+   runs `gh_base_slot.sh write --squashfs <copy> <sha256> --base-counter <counter>
+   [--replace-legacy-slot]`. Only after the write has read back as the signed bytes does it
+   raise `/etc/gh/base-counter`, then run `select-other` and reboot. Each step is published in
+   a root-owned 0640 report the console polls.
+5. **After the reboot** the new slot boots armed (`trial-state` = `trial`, 600 s window). The
+   console shows the booted slot, "on trial" and the gate's countdown (from the gate's own
+   0644 status file), and a **Commit this base** button that runs `base-commit`
+   (`gh_trial_commit.sh`). Without a commit the gate reverts to the previous slot.
+
+No WPS press is part of this flow. The image is signed by the release key, the counter only
+moves forward, the owner session and CSRF token are required, the legacy slot needs an explicit
+consent, and nothing is kept unless the owner commits within the window, while the trial gate
+reverts without the manager's help. A WPS gate would add a physical step to every base update
+without closing a path this list leaves open; the SSH key path needs one because it grants a
+new credential, which a base image does not.
 
 ## 4. Space and streaming
 
@@ -212,7 +261,10 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | **A compromised manager process (uid 423)** | It cannot run `gh_base_slot.sh` (0700 root), `mtd` or `fw_setenv` (root). `base-preseed` refuses unless euid is 0. Through the files it owns (`/etc/gh/identity`, `/etc/gh/manager`), it can make the root builder copy what it plants. The builder opens every path one component at a time with `O_NOFOLLOW`, requires a regular file with one link and the owner from the table, and bounds the size at 16 KiB. So a symlink or hard link to a root file is refused, and anything planted lands in the new slot under the manager's own name, owner and 0600 mode, which it could already write. The manager cannot select a slot or make one boot. |
 | Secrets leave the device | Default mode: the tail is built on the device into a 0700 directory under `/tmp`, written to flash, then deleted. `--image` is the opt-in exception (section 3.2). |
 | Stale or revoked credentials resurrected | The carried state is the live state at write time, not a host capture. |
-| Replay of an older base | The SSH path trusts the owner, as the 1.2.0 path does. The console path (PR-B, [m4](m4-ota.md)) adds a signed manifest and a strictly increasing base counter. |
+| Replay of an older base | The SSH path trusts the owner, as the 1.2.0 path does. The console path (section 3.5) requires a signed manifest whose base counter is strictly above the floor, checked by the manager and again by root. There is no "allow older" exception for base images: the older image is the one the trial gate returns to. |
+| **A compromised manager process, console path** | It can upload, ask for an install, and **commit an uncommitted trial** (`base-commit` is a helper verb it may call). It cannot install an unsigned or older base: root re-reads the staged files itself, verifies against the compile-time key only (adopted extra anchors never authorize root) and the floors, and re-hashes its own copy. It cannot choose a path, an argument or a slot: the verbs take none. It cannot skip the readback, the select or the trial: those are `gh_base_slot.sh` and the gate, root-owned. A planted consent (`replace_legacy_slot`) can cost the 1.2.0 fallback, as section 3.3 describes, but only for a signed newer image. |
+| A reverted base after its counter was spent | The counter is raised after a verified write and **before** `select-other`, so a base that fails its trial and is reverted has used its counter: retrying it is refused as a replay, and the fix ships as a release with a higher base counter. The opposite order would let a reverted image be installed again and again. |
+| Residual: an unmountable preseed | If the new slot's JFFS2 tail fails to mount, the overlay starts empty, there is no `trial-state`, and the gate sees a slot that was **never armed**: no automatic revert, and the device boots the new base as a fresh install (no enrolment, no keys). The write and readback make this unlikely; recovery is a manual `cutover-boot-select.sh` from SSH or the UART. Recorded, not closed. |
 
 ## 7. Failure and recovery
 
@@ -241,6 +293,15 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
   commit check, SHA-256, squashfs end, legacy flag, mounted target, a write to `rootfs`, trial
   window, readback, record, stale marker, re-hash, `fw_env.config`, readback trust, restore).
   Check 103 must catch each one.
+- Console path: `manager/src/base_api.zig` (the API end to end over the real HTTP server: every
+  refusal, consent, memory and space checks, 202 install), `base_install.zig` (root verbs with a
+  fake slot writer: verification, counter order, a failed write spending nothing),
+  `counter_floor.zig`, `manifest.zig` (base policy and size bounds).
+- `factory/checks/104-base-install.sh`: the image's own manager runs the `base-*` verbs under
+  qemu-mips with a test root.
+- Release: `scripts/test-base-manifest.sh` (the manifest generator against the manager's
+  constants), `scripts/test-counter-ledger.sh` (base counters), `factory/checks/101` (the
+  counter floors are in the image exactly when the build was given them).
 
 ## 9. Not done yet
 
@@ -249,21 +310,6 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
   compare its sha256, `write` (expect `OK: slot N written`), `select-other` (expect
   `OK: slot N selected`), reboot, the existing acceptance checks, commit. G7 (enrol) and the
   browser re-trust go away.
-- Console OTA of a signed base image ([m4-ota.md](m4-ota.md) section 7.4). Not implemented.
-  What it needs, from what this path already provides:
-  - **Manifest:** `component=base` with its own asset name (the release's
-    `rootfs-squashfs.bin`), its own size bounds (1 MiB to partition − 3 blocks; today's
-    `max_artifact_bytes` is 4 MiB, too small), and its own counter. The counter must be
-    strictly increasing and **carried** in the preseed table, otherwise a base update
-    would reset its own anti-rollback floor.
-  - **Release workflow:** publish the squashfs as the base asset with a signed
-    `manifest-base-<channel>.json`, and check it the way the app manifest is checked.
-  - **Manager:** an owner-session upload that streams into a 0700 staging file in `/tmp`
-    with a running SHA-256 (6.3 MiB fits; section 4), verifies signature, model, component
-    and counter before handing it over, and records nothing durable until the write is
-    verified.
-  - **Root helper:** one new verb with a fixed argv: `gh_base_slot.sh write --squashfs
-    <fixed staging path> <sha256 from the verified manifest>`. Selecting stays a second,
-    owner-confirmed verb (`select-other`), and the reboot is a third.
-  - **UI:** the web assets are at 74,997 of 75,000 bytes. A base row in Updates does not
-    fit without first moving bytes out elsewhere.
+- The console path (section 3.5) needs a base that has it: a device gets there with one
+  bootstrap reflash to a base release (runbook). It has not run on hardware yet.
+- The unmountable-preseed residual in section 6.

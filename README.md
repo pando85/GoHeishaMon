@@ -71,8 +71,16 @@ writes anything. The new collector is kept only if it proves healthy; otherwise 
 factory collector comes back, with no network needed. **Restore factory application** does the
 same on demand. The device does not fetch from GitHub itself.
 
-**Base-image release** (the notes say a reflash is needed): follow
-[updating the base image](docs/cz-taw1b-base-update.md). The image is built from the tag with your
+**Base-image release with a console upload** (the notes list `goheishamon-base-cz-taw1b-rootfs.squashfs`):
+on a device whose base already came from such a release, download that file,
+`manifest-base-stable.json` and its `.sig`, check `SHA256SUMS`, and upload the three in **Updates**.
+The device verifies them, writes its inactive slot, restarts into it on trial (same certificate,
+same password) and shows a countdown: press **Commit this base** before it ends, or it goes back
+to the previous slot by itself. The first time, tick the box that lets it replace the old 1.2.0
+system in the other slot. Steps: [console base update](docs/cz-taw1b-base-update.md#0a-console-base-update).
+
+**Base-image release** (the notes say a reflash is needed, or the device predates the console
+upload): follow [updating the base image](docs/cz-taw1b-base-update.md). The image is built from the tag with your
 private settings (restored from your preseed, not from a backup), flashed from the 1.2.0 side with
 an automatic-revert trial boot. The device must be **enrolled again**, and its **HTTPS certificate
 changes**, so the browser has to trust the new one.

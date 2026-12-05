@@ -4,9 +4,11 @@ Use this when a release changes the base image and an app upload is not enough. 
 private lives in `$PRIVATE`, a 0700 directory outside any git tree. This repository holds no
 hostnames, addresses, keys or credentials; `<device>` and `<device-ip>` are placeholders.
 
-There are two paths:
+There are three paths:
 
-- **Direct from v2 (the default, once the device has it).** v2 writes the new base into its
+- **Console (once the device runs a base release that has it).** Upload the signed base image
+  in **Update**, then press **Commit this base**. See [section 0a](#0a-console-base-update).
+- **Direct from v2 over SSH.** v2 writes the new base into its
   inactive slot with `gh_base_slot.sh`, carries its own config, keys, certificate and
   enrolment, and boots it under the trial gate. The previous v2 slot is the revert target. No
   1.2.0 detour, no new certificate, no re-enrolment. See [section 0](#0-direct-from-v2) and the
@@ -43,6 +45,35 @@ command is missing, use the 1.2.0 path below once.
 
 `scripts/cutover-run.sh --mode direct` is reserved for this path and not wired yet.
 
+## 0a. Console base update
+
+Needs a device whose base came from a **base release** (the notes list
+`goheishamon-base-cz-taw1b-rootfs.squashfs`), committed, with no app update in progress. A
+device on v2.1.2 or older gets there with one bootstrap reflash of such a release (section 0 if
+it has `gh_base_slot.sh`, otherwise the 1.2.0 path below). Design and threat model:
+[section 3.5](cz-taw1b-ab-base-update.md#35-console-a-signed-base-image).
+
+1. From the **next** base release, download `goheishamon-base-cz-taw1b-rootfs.squashfs`,
+   `manifest-base-stable.json`, `manifest-base-stable.json.sig` and `SHA256SUMS`, then
+   `sha256sum --strict --check --ignore-missing SHA256SUMS`. The base counter in the manifest
+   must be above the one the console shows; the release the device was flashed with is refused
+   as a replay.
+2. **Update → Upload a signed bundle**: the manifest, its `.sig` and the squashfs. The first
+   time after the 1.2.0 path, **Other slot** reads `stock 1.2.0` and the form shows **Base image
+   may replace the old system in the other slot**: read
+   [what is lost](cz-taw1b-ab-base-update.md#33-replacing-120-the-first-direct-update) and tick it.
+3. Answer **Install** in the "Install base <version>?" dialog. The note follows root: verify, copy, write, select, then
+   "Restarting into the new base". Allow about two minutes.
+4. Sign in again (same certificate, same password). **Update** shows the base slot "on trial"
+   and **Reverts in m:ss**. Check what matters (version, MQTT from another host, the
+   collector), then press **Commit this base** before the countdown ends. Without it the gate
+   boots the previous slot on its own.
+5. If the release notes also list an app, upload it afterwards as usual.
+
+A refused upload names the reason (`replay-rejected`, `downgrade-rejected`, `model-mismatch`,
+`not-enough-memory`, `stage-full`, `trial-not-committed`, `legacy-slot-needs-consent`, ...). A
+failed install says which step stopped it; before `select` nothing boots differently.
+
 ## 1. Do you need a reflash?
 
 Read the **How to update** table in the release notes. It says "needs a reflash" when the
@@ -51,10 +82,11 @@ changes since the previous tag touch `manager/`, `buttons/`, `factory/`, `OS/` o
 `yes` or `no`). Everything else, including `zig/` (the collector), is an **app-only release**:
 upload `manifest-stable.json`, its `.sig` and the artifact in **Console → Updates**; no reflash,
 settings kept (see the [README](../README.md#update-a-device-already-on-v2)). A
-reflash is the only way to change the manager, the button watcher, system scripts, the kernel
-or the immutable fallback collector; there is no over-the-air base update. On a device that
-has `gh_base_slot.sh`, the reflash is [section 0](#0-direct-from-v2); the kernel still
-cannot change.
+new base image is the only way to change the manager, the button watcher, system scripts or
+the immutable fallback collector. On a device whose base came from a base release it is a
+console upload ([section 0a](#0a-console-base-update)); on one that has `gh_base_slot.sh`, it
+is [section 0](#0-direct-from-v2); otherwise a reflash through 1.2.0. The kernel never
+changes this way.
 
 ## 2. Prerequisites
 
@@ -98,10 +130,14 @@ openssl pkeyutl -verify -pubin -keyform DER -inkey pub.der -rawin \
     -in manifest-stable.json -sigfile manifest-stable.json.sig     # "Signature Verified Successfully"
 
 grep -o '"counter":[0-9]*' manifest-stable.json    # must be greater than the previous release's
+grep -o '"counter":[0-9]*' manifest-base-stable.json    # base releases only: the base counter
 ```
 
 The counter must be strictly greater than the previous release's (`release-counters.json` lists
-them); the device refuses a lower one. Note the sha256 of the released
+them); the device refuses a lower one. A base release also carries a `base_counter` there: its
+own sequence, starting at 1, strictly increasing over the releases that have one. The factory
+rootfs of such a release contains both floors (`/etc/gh/base-counter`,
+`/etc/gh/app-counter-floor`), so section 5 must be given them to reproduce it. Note the sha256 of the released
 `...-rootfs-squashfs.bin` and `...-kernel.bin` from `SHA256SUMS`: the build in section 5 must
 reproduce the rootfs, and the kernel must equal the one already on the device.
 
@@ -147,6 +183,8 @@ The sums must match pairwise. A difference means a setting changed since you cap
 ```sh
 export FACTORY_WORK=<dir with the two archives>
 export PATH=<official zig dir>:$PATH
+# Base releases only (release-counters.json, or the two manifests' "counter"):
+export FACTORY_BASE_COUNTER=<base_counter> FACTORY_APP_COUNTER=<counter>
 scripts/build-slot1-image.sh --staging "$STAGING" --host-key "$PRIVATE/v2_host_key" \
     --out "$PRIVATE/v<X.Y.Z>" --version <X.Y.Z> \
     --expect-rootfs-sha256 <sha256 of the released rootfs asset> \
@@ -407,9 +445,10 @@ reboot plus the proof reboot, keeps the certificate and enrolment, and needs no 
    untouched while slot 1 was rewritten; now the writer is part of the thing it replaces. The trial
    gate's revert target is the previous v2 slot, and the first direct update replaces 1.2.0 for good
    (`--replace-legacy-slot`). `cutover-run.sh --mode direct` is not wired yet.
-4. **An over-the-air base update** (a signed base image that the manager stages and a gate that
-   boots into it). It depends on item 3 and on trusted time and a CA bundle on the board (R07, open); the
-   [known limitations](releases/known-limitations.md) record that none exists.
+4. **A console base update** (done: [section 0a](#0a-console-base-update)). The owner uploads the
+   signed base image; root verifies it again, writes the inactive slot, selects it and reboots into a
+   trial the owner commits from the console. The device still does not fetch it from GitHub itself
+   (that needs trusted time and a CA bundle on the board, R07, open).
 
 ## 9. Lessons learned
 
