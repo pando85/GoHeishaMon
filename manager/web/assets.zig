@@ -7,22 +7,17 @@
 //! `@embedFile` relative to the importing file and refuses paths that escape
 //! its directory, so the assets and their manifest live together in manager/web.
 //! Import it as `web_assets` (see build.zig).
+//!
+//! One HTML shell serves every page; app.js renders the view named by
+//! location.pathname.
 
-pub const status_html = @embedFile("status.html");
-pub const access_html = @embedFile("access.html");
-pub const network_html = @embedFile("network.html");
-pub const mqtt_html = @embedFile("mqtt.html");
-pub const update_html = @embedFile("update.html");
+pub const index_html = @embedFile("index.html");
 pub const app_js = @embedFile("app.js");
 pub const style_css = @embedFile("style.css");
 
-/// Used by the integration test to prove no page references an external origin.
+/// Every asset the manager serves. tests.zig proves none references an external origin.
 pub const all = [_][]const u8{
-    status_html,
-    access_html,
-    network_html,
-    mqtt_html,
-    update_html,
+    index_html,
     app_js,
     style_css,
 };

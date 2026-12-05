@@ -76,6 +76,32 @@ test {
     _ = web;
 }
 
+test "the embedded console references no external origin and keeps markup out of scripts" {
+    // The CSP allows only 'self'; an absolute URL or a protocol-relative one in any served
+    // asset would either be blocked (a broken page) or be a reason to loosen the policy.
+    for (web.all) |asset| {
+        try std.testing.expect(std.mem.indexOf(u8, asset, "http://") == null);
+        try std.testing.expect(std.mem.indexOf(u8, asset, "https://") == null);
+        try std.testing.expect(std.mem.indexOf(u8, asset, "src=\"//") == null);
+        try std.testing.expect(std.mem.indexOf(u8, asset, "href=\"//") == null);
+        try std.testing.expect(std.mem.indexOf(u8, asset, "url(") == null);
+    }
+    // CSP has no 'unsafe-inline': no inline script/style blocks or attributes in the shell, and
+    // the script never parses API data as markup.
+    try std.testing.expect(std.mem.indexOf(u8, web.index_html, "<style") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web.index_html, " style=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web.index_html, "<script>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web.index_html, " onclick=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web.app_js, "innerHTML") == null);
+    try std.testing.expect(std.mem.indexOf(u8, web.app_js, "insertAdjacentHTML") == null);
+    // Every route the server maps to the shell has a view in it.
+    for ([_][]const u8{ "status", "config", "access", "network", "mqtt", "update" }) |name| {
+        var buf: [64]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&buf, "data-page=\"{s}\"", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, web.index_html, needle) != null);
+    }
+}
+
 test "a response head is read to its last line" {
     // The trap this exists for: a head sliced at "\r\n\r\n" ends without a newline, and the
     // loop that stops at the first missing newline throws away the final header. When that
