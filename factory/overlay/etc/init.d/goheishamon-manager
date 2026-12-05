@@ -60,14 +60,24 @@
 # ---------------------------------------------------------------------------
 # /var is a symlink to /tmp on this image, so /var/run is tmpfs and this whole
 # tree is recreated every boot: nothing can predate it. The directory is created
-# root:ghmsock 0750 before the helper binds, and the helper is launched through
-# start-stop-daemon -c root:ghmsock so its egid at bind() time is ghmsock.
-# manager/src/sys.zig's listenUnix() chmods the bound socket 0660 and never chowns
-# it, so the socket's group is exactly the binding process' egid: this lands
-# root:ghmsock 0660 with no change to the manager's source. Reaching the socket
-# takes membership in ghmsock, which ghmmanager has and the collector (uid 422)
-# does not. SO_PEERCRED stays the real check: the helper accepts only uid 423 and
-# pins the peer to this same binary.
+# root:ghmmanager 0750 before the helper binds. The helper is launched through
+# start-stop-daemon -c root:ghmsock; its egid at bind() time is ghmsock, so the
+# socket inode's group after bind is ghmsock. manager/src/helper.zig's serve()
+# then chowns the socket's group to ghmmanager (app.manager_gid) before it
+# starts accepting connections, and manager/src/sys.zig's listenUnix() chmods
+# 0660. The result is root:ghmmanager 0660 on the socket, reachable by serve
+# via its primary group.
+#
+# Why the directory and the socket are both ghmmanager, not ghmsock: on the
+# target device (MIPS/Linux-3.14, BusyBox 1.19.4), start-stop-daemon does NOT
+# call initgroups(). Verified on the real hardware: /proc/<pid>/status Groups:
+# is empty for both serve (ghmmanager:ghmmanager) and the collector
+# (goheishamon:goheishamon). /etc/group lists ghmmanager in the ghmsock member
+# field, but that membership never reaches the running process. The socket and
+# its directory must therefore be reachable through the manager's PRIMARY group
+# alone. The collector (gid 422) has no access, which is the intent.
+# SO_PEERCRED stays the real check: the helper accepts only uid 423 and pins
+# the peer to this same binary.
 
 # Read by the packaged /etc/rc.common.
 # shellcheck disable=SC2034
@@ -209,8 +219,11 @@ prepare_dirs() {
 
 	# The manager has its own runtime leaf. The collector can traverse its own
 	# progress parent without gaining access to this socket directory.
-	ensure_leaf_dir "$SOCK_DIR" "root:$SOCK_GROUP" "$SOCKDIR_MODE" || return 1
-	verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID" "$SOCKDIR_MODE" || return 1
+	# Group is $MGR_GROUP (not $SOCK_GROUP): on the target, BusyBox 1.19.4
+	# start-stop-daemon does not call initgroups(), so serve has no
+	# supplementary groups and must reach the socket via its primary gid.
+	ensure_leaf_dir "$SOCK_DIR" "root:$MGR_GROUP" "$SOCKDIR_MODE" || return 1
+	verify_dir_owner_mode "$SOCK_DIR" 0 "$MGR_GID" "$SOCKDIR_MODE" || return 1
 
 	return 0
 }

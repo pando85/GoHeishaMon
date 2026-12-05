@@ -19,8 +19,10 @@
 #      is never reached. Serving without a device-id is not an available outcome.
 #   4. All of that holds with no collector on the PATH or in the tree.
 #   5. The init script's root-side preflight refuses a pre-existing leaf it did not
-#      create, and issues no chown; the instances it registers are the helper as
-#      root:ghmsock and serve as ghmmanager through the wrapper.
+#      create, and issues no chown; the socket directory is created with the
+#      manager's primary group (not ghmsock: on the target, initgroups is not
+#      called); the instances it registers are the helper as root:ghmsock and
+#      serve as ghmmanager through the wrapper.
 #   6. apply_bundle in the staged USB script imports through the privilege drop, in the
 #      order export-dir -> witness -> manager, and refuses before any of them when the
 #      stick is not writable, when the drop is missing, when the kill switch is set, or
@@ -301,6 +303,23 @@ prepare_dirs >/dev/null 2>&1 && exit 46
 grep -q '^chown:\|^chmod:\|^mkdir:' "$_trace" && exit 47
 grep -q 'is a symlink' "$_trace" || exit 48
 rm -f "$SOCK_DIR"
+
+# 6e-regression: the socket directory must be created with the manager's group
+# (not ghmsock). On the target, BusyBox 1.19.4 start-stop-daemon does not call
+# initgroups(), so serve has no supplementary groups and must reach the socket
+# via its primary gid. The init script creates the directory with $MGR_GROUP,
+# and helper.zig serve() chowns the socket to $MGR_GID after bind. This assertion
+# catches any regression where the directory group is changed back to ghmsock.
+command mkdir -p "$(dirname "$SOCK_DIR")"
+: >"$_trace"
+prepare_dirs >/dev/null 2>&1 || exit 49
+_shape=$(dir_shape "$SOCK_DIR") || exit 50
+_have_gid=${_shape##* }
+[ "$_have_gid" = "$MGR_GID" ] || {
+	echo "socket directory has gid $_have_gid, expected $MGR_GID (manager primary group, not ghmsock)"
+	exit 51
+}
+rm -rf "$SOCK_DIR"
 
 # 6e. with all three leaves right, the instances get registered with the privileges
 #     the boot path depends on. The uid strings are matched exactly: an assertion that
@@ -673,8 +692,14 @@ done
 	echo "the manager says START=$(sed -n 's/^START=//p' etc/init.d/goheishamon-manager) but its rc.d link is S$_mgr"; exit 1; }
 [ "$(sed -n 's/^START=//p' etc/init.d/goheishamon-buttons)" = "$_btn" ] || {
 	echo "the button handler says START=$(sed -n 's/^START=//p' etc/init.d/goheishamon-buttons) but its rc.d link is S$_btn"; exit 1; }
+# The ghmsock group still lists ghmmanager as a member in /etc/group, but on the
+# target this membership is NOT effective at runtime (BusyBox 1.19.4 start-stop-daemon
+# does not call initgroups(); verified v2.0.0). The socket and directory are owned by
+# ghmmanager so serve reaches them via its primary gid. This assertion verifies the
+# group entry still exists (for documentation and backward compatibility) but the
+# runtime access path does not depend on it.
 grep -q "^$SOCK_GROUP:x:$SOCK_GID:$MGR_USER\$" etc/group || {
-	echo "$MGR_USER is not a member of $SOCK_GROUP; it cannot reach the helper socket"; exit 1; }
+	echo "$MGR_USER is not listed in $SOCK_GROUP in etc/group (documentation entry)"; exit 1; }
 awk -F: -v n="$GHM_USER" '$1==n {print $4}' etc/passwd | grep -qx "$GHM_GID" || {
 	echo "$GHM_USER's primary group is not $GHM_GID"; exit 1; }
 
@@ -706,4 +731,4 @@ for _f in etc/init.d/goheishamon-manager etc/init.d/goheishamon-buttons \
 	done
 done
 
-echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it, and registers helper as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_gate < S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"
+echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it; the socket directory is created with the manager's primary group (not ghmsock); helper is registered as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_gate < S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"

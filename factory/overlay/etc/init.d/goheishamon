@@ -50,14 +50,18 @@ start_service() {
 	# `user` parameter is accepted and silently dropped. Asking procd to drop
 	# privileges here would therefore not drop them.
 	#
-	# The packaged BusyBox (1.19.4) start-stop-daemon does apply `-c USER:GRP`:
-	# `initgroups` is a dynamic reference of /bin/busybox (so the supplementary
-	# group list is rebuilt from the image's /etc/group, not inherited), and
-	# without `-b` the program is exec-replaced, verified under qemu-mips: the
-	# running daemon keeps the start-stop-daemon's pid. That keeps the pid procd
-	# supervises, signals and respawns the daemon itself. The evidence and its
-	# limits (host kernel, not 3.14; same-uid case on the host) are written up
-	# in factory/README.md.
+	# The packaged BusyBox (1.19.4) start-stop-daemon applies `-c USER:GRP` as
+	# a setuid+setgid (primary group only): on the real MIPS/Linux-3.14 target,
+	# /proc/<pid>/status Groups: is empty for the running daemon — initgroups()
+	# is NOT called, despite the dynamic reference in the busybox binary. This
+	# was verified on the live device (v2.0.0 firmware). The process keeps the
+	# start-stop-daemon's pid (exec-replace, no `-b`), which is what makes
+	# procd supervision correct for the -c drop.
+	#
+	# Consequence: the collector (goheishamon:goheishamon, uid/gid 422) has NO
+	# supplementary groups. It cannot reach any resource that requires ghmsock
+	# or any other group membership beyond its primary gid. The helper socket
+	# path is designed around this fact (see goheishamon-manager init script).
 	#
 	# The binary lives at /sbin/start-stop-daemon in this image (a symlink to
 	# ../bin/busybox, dispatched by applet name); there is no /usr/bin copy.

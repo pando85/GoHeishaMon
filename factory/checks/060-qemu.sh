@@ -58,8 +58,11 @@ fi
 # /proc/self/exe match is the emulator (so this proves pid continuity, not
 # dedup semantics), and setuid can only run at the *host* uid — no privilege
 # escalation is performed or possible here; on the device the caller is
-# procd running as root. Supplementary-group behaviour (initgroups) is
-# asserted statically in checks/020, not emulated.
+# procd running as root. Supplementary-group behaviour (initgroups) was
+# verified NOT to work on the real target at v2.0.0 (BusyBox 1.19.4 does not
+# call initgroups(); /proc/<pid>/status Groups: is empty). The helper socket
+# fix (chown after bind + directory owned by manager gid) removes the
+# dependency on supplementary groups.
 command -v qemu-mips-static >/dev/null || { echo "qemu-mips-static is required for the probes"; exit 1; }
 mkdir -p "$QSCRATCH/ssd-root/bin" "$QSCRATCH/ssd-root/sbin" "$QSCRATCH/ssd-root/etc" "$QSCRATCH/ssd-root/lib"
 ln -sf "$QSCRATCH/rootfs/bin/busybox" "$QSCRATCH/ssd-root/bin/ash"
