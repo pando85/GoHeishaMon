@@ -363,6 +363,33 @@ int ghm_open_update_live(int dir, const char *name, uid_t owner) {
     return f;
 }
 
+/* A manager fallback can be an exact link to the immutable factory image.
+ * Pin the symlink inode and read its target through the descriptor. Never
+ * follow an arbitrary target, even inside the root-owned live directory. */
+int ghm_open_update_factory_link(int dir, const char *name, const char *factory, uid_t owner) {
+    char target[512];
+    struct ghm_fd_meta meta;
+    if (factory[0] != '/') return -1;
+    int link = openat(dir, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (link < 0) return -1;
+    ssize_t n = -1;
+    if (!fd_meta(link, &meta) && S_ISLNK(meta.mode) && meta.owner == owner && meta.links == 1)
+        n = readlinkat(link, "", target, sizeof(target));
+    close(link);
+    size_t want = strlen(factory);
+    if (n <= 0 || (size_t)n >= sizeof(target) || (size_t)n != want ||
+        memcmp(target, factory, want) != 0) return -1;
+    return ghm_open_update_live(AT_FDCWD, factory, owner);
+}
+
+int ghm_make_update_factory_link(int dir, const char *name, const char *factory, uid_t owner) {
+    if (factory[0] != '/') return -1;
+    int fd = ghm_open_update_live(AT_FDCWD, factory, owner);
+    if (fd < 0) return -1;
+    close(fd);
+    return symlinkat(factory, dir, name);
+}
+
 /* Used only inside a checked, privileged directory. ENOENT is distinguishable
  * from unsafe type/permissions or an I/O failure: only ENOENT is factory state. */
 int ghm_open_update_record(int dir, const char *name, uid_t owner) {
