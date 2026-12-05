@@ -84,11 +84,16 @@ pub const Runtime = struct {
         resolves: []const https.Mapping = &.{},
         release_port: u16 = app.release_port,
         channel: manifest.Channel = .stable,
-        /// `--release-clock`: the operator asserts this device's wall clock is correct. There
-        /// is no RTC and no time service here, so the manager cannot know that by itself, and
-        /// without a trustworthy clock certificate validation is meaningless: the GitHub path
-        /// stays off and only the manual upload path runs.
+        /// `--release-clock`: the operator asserts this device's wall clock is correct, as an
+        /// override. Without it the answer is the time-sync marker (`clock_marker`): there is
+        /// no RTC, and without a trustworthy clock certificate validation is meaningless, so
+        /// until ntpd has set the clock the GitHub path stays off and only upload runs.
         clock_ok: bool = false,
+        /// Where the ntpd hook leaves its root-owned marker. Tests point it elsewhere.
+        clock_marker: []const u8 = app.clock_marker_path,
+        /// The helper's redacted copy of the log tail (`--log-tail`), read when `log_path`
+        /// is root-only. It must be root's (uid 0) report for the manager's group at 0640.
+        log_tail_path: []const u8 = app.log_tail_path,
         /// The collector's health and settings records (src/collector.zig): where they are,
         /// and the owner and group a record must carry to be believed. Read only.
         collector_dir: []const u8 = app.default_collector_status_dir,
@@ -152,6 +157,8 @@ pub const Runtime = struct {
     /// The hostname as configured at startup, so a transaction that is restored can
     /// put the access policy back exactly as it was.
     base_hostname: []const u8 = app.default_hostname,
+    /// When the helper was last asked for a fresh log tail (monotonic ms; 0 = never).
+    log_tail_at_ms: u64 = 0,
     pending_host_buf: [64]u8 = [_]u8{0} ** 64,
     pending_host_len: usize = 0,
 
@@ -160,7 +167,16 @@ pub const Runtime = struct {
     /// console and the manifest policy can never disagree about what device this is.
     pub fn updater(self: *Runtime) *update.Engine {
         if (!self.upd_ready) self.initUpdate();
+        // Time sync arrives after startup (ntpd needs the network), and can be lost: the
+        // engine asks the same question as /api/status every time, never a startup copy.
+        self.upd.clock_ok = self.clockSynced();
         return &self.upd;
+    }
+
+    /// Is the wall clock trustworthy? The operator's `--release-clock` override, or the
+    /// marker root's ntpd hook leaves once a server has set the time.
+    pub fn clockSynced(self: *const Runtime) bool {
+        return self.cfg.clock_ok or sys.rootMarker(self.cfg.clock_marker);
     }
 
     fn initUpdate(self: *Runtime) void {
@@ -382,6 +398,11 @@ pub const Runtime = struct {
         if (parsed.writes == self.st.writes and parsed.generation == self.st.generation and
             parsed.enrolled == self.st.enrolled) return true;
         const invalidated = parsed.generation != self.st.generation or parsed.enrolled != self.st.enrolled;
+        // The name the certificate carries now, copied out before the reload: cfg.hostname
+        // may be a slice of state_buf, which the reload overwrites.
+        var old_host_buf: [64]u8 = undefined;
+        const old_host_len = @min(self.cfg.hostname.len, old_host_buf.len);
+        @memcpy(old_host_buf[0..old_host_len], self.cfg.hostname[0..old_host_len]);
         // Reload through the persistent backing buffer; no field may retain a slice into refresh_buf.
         self.st = state.load(self.cfg.state_dir, &pbuf, &self.state_buf) catch {
             self.store.dropAll();
@@ -392,7 +413,13 @@ pub const Runtime = struct {
             self.throttle = .{};
             self.throttle.restore(self.st.failed_attempts, self.st.locked, sys.monotonicMs());
             self.releasePendingHostname();
-            self.tls_dirty = true;
+            // Re-issue only when the certificate's names are now wrong. An enrollment
+            // or reset by another process changes who owns the device, not what it is
+            // called: a fresh certificate for the same name would only change the
+            // fingerprint the owner just pinned (the key itself is never replaced).
+            if (old_host_len != self.cfg.hostname.len or self.cfg.hostname.len > old_host_buf.len or
+                !std.mem.eql(u8, old_host_buf[0..old_host_len], self.cfg.hostname))
+                self.tls_dirty = true;
         }
         sys.logMsg("runtime", "state reloaded");
         return true;
@@ -1416,6 +1443,16 @@ pub const Runtime = struct {
         return helper.call(self.cfg.helper_socket, op);
     }
 
+    /// Ask root to refresh its copy of the log tail, at most once per
+    /// `app.log_tail_refresh_ms`: a status page polled by several tabs costs one helper
+    /// round trip per interval, not one per request. The outcome is not needed here: the
+    /// status reader judges the copy itself, and a stale or missing copy reads as before.
+    pub fn refreshLogTail(self: *Runtime, now: u64) void {
+        if (self.log_tail_at_ms != 0 and now -% self.log_tail_at_ms < app.log_tail_refresh_ms) return;
+        self.log_tail_at_ms = if (now == 0) 1 else now;
+        _ = self.callHelper(.log_tail);
+    }
+
     /// The one function the config engine needs to reach the device. Bound to the
     /// runtime instance so handlers cannot pass a different actor.
     fn helperActor(ctx: *anyopaque, op: helper.Op) helper.CallResult {
@@ -1812,4 +1849,43 @@ test "a cz-taw1b manifest passes the manager-side policy on a board that calls i
     var old = policy;
     old.model = "Qualcomm Atheros CUS531 reference board";
     try std.testing.expectEqual(manifest.Reason.model_mismatch, manifest.check(&m, &old).reason());
+}
+
+var refresh_test_rt: Runtime = undefined;
+
+// Field report (v2.1.0): the certificate fingerprint changed right after `enroll`. The CLI
+// verb bumps the generation, serve's refresh saw the change and re-issued the certificate
+// for the very same name: same key, new serial, new fingerprint. Only a name change may
+// do that.
+test "a state change by another process re-issues the certificate only when the name moved" {
+    var db: [96]u8 = undefined;
+    const dir = std.fmt.bufPrint(&db, "/tmp/opencode/ghm-rt-refresh-{d}", .{sys.pidSelf()}) catch return;
+    sys.mkdirPrivate("/tmp/opencode") catch {};
+    sys.mkdirPrivate(dir) catch return error.SkipZigTest;
+    var fb: [128]u8 = undefined;
+    const file = std.fmt.bufPrint(&fb, "{s}/{s}", .{ dir, app.state_file_name }) catch return;
+    defer {
+        sys.remove(file);
+        sys.remove(dir);
+    }
+    var before = state.State{ .hostname = "heatpump", .generation = 1 };
+    state.save(dir, &before) catch return error.SkipZigTest;
+    refresh_test_rt = Runtime.init(.{ .state_dir = dir, .identity_dir = dir, .hostname = "heatpump" });
+    const rt = &refresh_test_rt;
+    rt.loadState();
+    rt.tls_dirty = false;
+
+    // Enrollment by the CLI verb: new generation, same name. No new certificate.
+    var enrolled = state.State{ .enrolled = true, .hostname = "heatpump", .generation = 2 };
+    try state.save(dir, &enrolled);
+    try std.testing.expect(rt.refresh());
+    try std.testing.expect(rt.st.enrolled);
+    try std.testing.expect(!rt.tls_dirty);
+
+    // A new name does need one.
+    var renamed = state.State{ .enrolled = true, .hostname = "boiler-room", .generation = 3 };
+    try state.save(dir, &renamed);
+    try std.testing.expect(rt.refresh());
+    try std.testing.expectEqualStrings("boiler-room", rt.cfg.hostname);
+    try std.testing.expect(rt.tls_dirty);
 }

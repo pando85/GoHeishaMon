@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2011 OpenWrt.org
+#
+# GoHeishaMon factory image: the base image's sysntpd plus one argument,
+# `-S /usr/bin/ghm-ntp-hook`, so the manager can tell a clock a time server set
+# from the build date the board boots with (no RTC). Everything else is the
+# base image's script unchanged.
+
+START=98
+
+USE_PROCD=1
+PROG=/usr/sbin/ntpd
+HOOK=/usr/bin/ghm-ntp-hook
+
+validate_ntp_section() {
+	uci_validate_section system timeserver "${1}" \
+		'server:list(host)' 'enable_server:bool:0'
+}
+
+start_service() {
+	local server enable_server peer
+
+	validate_ntp_section ntp || {
+		echo "validation failed"
+		return 1
+	}
+
+	[ -z "$server" ] && return
+
+	procd_open_instance
+	procd_set_param command "$PROG" -n -S "$HOOK"
+	[ "$enable_server" = "1" ] && procd_append_param command -l
+	for peer in $server; do
+		procd_append_param command -p $peer
+	done
+	procd_set_param respawn
+	procd_close_instance
+}
+
+service_triggers()
+{
+	procd_add_reload_trigger "system"
+	procd_add_validation validate_ntp_section
+}

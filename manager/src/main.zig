@@ -67,11 +67,12 @@ const usage =
     \\  --urandom PATH       entropy device (default /dev/random; flag name kept
     \\                       for operator compatibility — R10 requires the
     \\                       kernel-credited source on Linux 3.14)
-    \\  --min-entropy BITS   diagnostic pool threshold (default 256; full
-    \\                       /dev/random seed collection is required)
+    \\  --min-entropy BITS   accepted for compatibility; gates nothing (the
+    \\                       seed file or 32 /dev/random bytes are required)
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
-    \\serve:        --bind ADDR --port N --log-path FILE [--max-connections N]
+    \\serve:        --bind ADDR --port N --log-path FILE [--log-tail FILE]
+    \\              [--max-connections N]
     \\              [--collector-status-dir DIR] (default /var/run/goheishamon-status)
     \\              [--txn-window MS] (--txn-window is a test override only: no
     \\              request or API parameter can set the confirmation window)
@@ -82,7 +83,7 @@ const usage =
     \\              [--require-exe PATH] [--dry-run] [--max-connections N]
     \\              [--settings-script PATH] [--ap-script PATH]
     \\              [--reset-script PATH] [--update-script PATH]
-    \\              [--app-init-script PATH]
+    \\              [--app-init-script PATH] [--log-path FILE] [--log-tail FILE]
     \\helper-call:  --op NAME [--socket PATH]
     \\kdf-bench:    --target-ms N
     \\release-info: (no options)
@@ -111,6 +112,8 @@ const Args = struct {
     allow_uids: [4]u32 = [_]u32{0} ** 4,
     allow_count: usize = 0,
     log_path: []const u8 = app.default_log_path,
+    /// `--log-tail`: root's redacted copy of the log tail. The helper writes it, serve reads it.
+    log_tail_path: []const u8 = app.log_tail_path,
     /// `enroll --confirm-replace`: an operator who is already on the device
     /// console (SSH with a key, or the recovery shell) may replace the existing
     /// credential and key list. There is no remote equivalent.
@@ -222,6 +225,8 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.target_ms = ct.parseU64Strict(val(it) catch return error.Usage, 10_000) orelse return error.Usage;
         } else if (eq(arg, "--log-path")) {
             a.log_path = val(it) catch return error.Usage;
+        } else if (eq(arg, "--log-tail")) {
+            a.log_tail_path = val(it) catch return error.Usage;
         } else if (eq(arg, "--max-connections")) {
             a.max_connections = ct.parseUsize(val(it) catch return error.Usage, 100_000) orelse return error.Usage;
         } else if (eq(arg, "--allow-uid")) {
@@ -437,7 +442,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (eq(command, "helper-call")) return cmdHelperCall(a);
 
     // Everything below can touch key material, so entropy comes first: fail
-    // closed instead of generating anything from an unseeded source.
+    // closed instead of generating anything from an unseeded source. The seed file
+    // the last start left in the state directory makes this immediate; without one
+    // it waits for 32 kernel-credited bytes (docs/m2-manager.md).
+    entropy.setSeedDir(a.state_dir);
     entropy.init(a.min_entropy) catch {
         sys.logMsg("manager", "entropy unavailable: refusing to start");
         return app.Exit.entropy;
@@ -587,6 +595,8 @@ fn cmdHelper(a: Args) u8 {
     if (a.reset_script.len > 0) policy.paths.reset = a.reset_script;
     if (a.update_script.len > 0) policy.paths.update = a.update_script;
     if (a.app_init_script.len > 0) policy.paths.app_init = a.app_init_script;
+    policy.log_path = a.log_path;
+    policy.log_tail_path = a.log_tail_path;
     // The helper is started by the init system with explicit uids. Refusing to
     // start without any is the fail-closed default.
     if (a.allow_count == 0) {
@@ -633,6 +643,7 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .helper_socket = a.socket,
         .kdf_iters = a.kdf_iters,
         .log_path = a.log_path,
+        .log_tail_path = a.log_tail_path,
         .app_live_path = a.app_live_path,
         .app_factory_path = a.app_factory_path,
         .stage_dir = if (a.stage_dir.len > 0) a.stage_dir else a.state_dir,

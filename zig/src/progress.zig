@@ -376,10 +376,12 @@ pub const setting_specs = [_]SettingSpec{
 };
 
 /// The settings view: the parsed configuration this process runs on, one item per
-/// option, with every value not on the allowlist replaced by `null`. Identity first,
-/// so `belongsTo` finds it within the first `MAX_TEXT` bytes:
+/// option, with every value not on the allowlist replaced by `null`. A withheld text
+/// value says only whether it is set (`"set":true|false`), so the console can show
+/// "a password is configured" without the password. Identity first, so `belongsTo`
+/// finds it within the first `MAX_TEXT` bytes:
 ///
-///   {"v":1,"pid":…,"start_ticks":…,"boot_id":"…","path":"…","items":[{"k":"Device","v":"/dev/ttyUSB0"},…,{"k":"MqttPass","v":null}]}
+///   {"v":1,"pid":…,"start_ticks":…,"boot_id":"…","path":"…","items":[{"k":"Device","v":"/dev/ttyUSB0"},…,{"k":"MqttPass","v":null,"set":true}]}
 ///
 /// Null when it does not fit `buf`.
 pub fn settingsJson(cfg: *const config_mod.Config, id: Identity, config_path: []const u8, buf: []u8) ?[]const u8 {
@@ -393,7 +395,9 @@ pub fn settingsJson(cfg: *const config_mod.Config, id: Identity, config_path: []
         if (i > 0) o.raw(",");
         o.print("{{\"k\":\"{s}\",\"v\":", .{sp.key});
         if (!sp.safe) {
-            o.raw("null");
+            const v = @field(cfg.*, sp.field);
+            if (@TypeOf(v) != config_mod.Str) @compileError("settings view: a withheld option must be text: " ++ sp.field);
+            o.raw(if (v.slice().len > 0) "null,\"set\":true" else "null,\"set\":false");
         } else {
             const v = @field(cfg.*, sp.field);
             switch (@TypeOf(v)) {
@@ -1990,7 +1994,7 @@ test "the settings view withholds credentials and is valid JSON" {
     try std.testing.expect(std.mem.indexOf(u8, text, "alice") == null);
     try std.testing.expect(belongsTo(text, 1753, 999));
 
-    const Item = struct { k: []const u8, v: ?[]const u8 = null };
+    const Item = struct { k: []const u8, v: ?[]const u8 = null, set: ?bool = null };
     const View = struct { v: i64, pid: i64, start_ticks: u64, boot_id: []const u8, path: []const u8, items: []const Item };
     var arena_buf: [32 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
@@ -1999,8 +2003,19 @@ test "the settings view withholds credentials and is valid JSON" {
     try std.testing.expectEqual(setting_specs.len, view.items.len);
     for (view.items, setting_specs) |it, sp| {
         try std.testing.expectEqualStrings(sp.key, it.k);
-        if (!sp.safe) try std.testing.expect(it.v == null);
+        // A withheld value says whether it is set, and nothing else; a shown one never
+        // carries the flag.
+        if (!sp.safe) {
+            try std.testing.expect(it.v == null);
+            try std.testing.expectEqual(@as(?bool, true), it.set);
+        } else try std.testing.expect(it.set == null);
     }
+    // An empty credential is reported as not set.
+    var bare = c;
+    bare.mqtt_pass = .{};
+    const t2 = settingsJson(&bare, id, "/x", &buf) orelse return error.TooLarge;
+    try std.testing.expect(std.mem.indexOf(u8, t2, "{\"k\":\"MqttPass\",\"v\":null,\"set\":false}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "{\"k\":\"MqttLogin\",\"v\":null,\"set\":true}") != null);
     for (view.items) |it| {
         if (std.mem.eql(u8, it.k, "Device")) try std.testing.expectEqualStrings("/dev/ttyUSB0", it.v.?);
         if (std.mem.eql(u8, it.k, "MqttUseTLS")) try std.testing.expectEqualStrings("true", it.v.?);

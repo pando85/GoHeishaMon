@@ -1919,8 +1919,9 @@ pub fn startFetch(e: *Engine, in: *const FetchInput) Reason {
     if (e.last_check_ms != 0 and now_less(in.now, e.last_check_ms +% app.release_check_min_interval_ms)) return .too_soon;
     if (e.rec.phase.live()) return .busy;
     if (e.dl.active) return .busy;
-    // The clock is a device property decided at startup, never something a fetch can grant
-    // itself: the board has no RTC, so on a device the honest answer is the upload path.
+    // The clock is a device fact the runtime sets before every call (the ntpd marker or the
+    // operator's override), never something a fetch can grant itself: the board has no RTC,
+    // so until a time server has set the clock the honest answer is the upload path.
     if (!e.clock_ok) return .clock_unavailable;
     // Without a trust anchor there is nothing to verify a peer against, and an unverified
     // fetch of bytes that are about to become the application binary is not a mode this

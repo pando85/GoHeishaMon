@@ -991,12 +991,13 @@ for removed in install-ssh-keys start-ssh stop-ssh; do
 done
 
 # The surviving set, asked for by a caller the helper trusts completely. This is the audit trail
-# the device produces when the manager is doing its job: fourteen approvals and the exact argv of
-# each. It is also where the claim that R04 did not merely rename the authority gets tested — a
+# the device produces when the manager is doing its job: one approval per operation and the exact
+# argv of each (log-tail has none: it runs no program). It is also where the claim that R04 did not merely rename the authority gets tested — a
 # compromised manager holding this socket still cannot get root to touch the SSH server, because
 # none of these commands ever names it.
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
-restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status'
+restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
+log-tail'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -1027,6 +1028,35 @@ case " $_args " in
         ;;
     *) ok "boundary: and each one takes at most one fixed subcommand, never a path" ;;
 esac
+has "boundary: log-tail is done inside the helper, with no program at all" "$WORK/ops.log" \
+    "helper: native log-tail"
+
+# The one native operation, run for real: root's redacted copy of a log that logd has just
+# rotated. The helper here is this uid, so "root's" is "the helper's own": the copy must be
+# 0640, the log lines from both files must be in it, and no secret may reach it or the
+# helper's own log.
+LT="$WORK/lt"
+mkdir -p "$LT"
+printf 'before rotation\n' >"$LT/messages.old"
+printf 'mqtt password=hunter2secret\nafter rotation\n' >"$LT/messages"
+chmod 600 "$LT/messages" "$LT/messages.old"
+start_to "lt" "$WORK/lt.log" "$MANAGER" helper --socket "$WORK/lt.sock" \
+    --allow-uid "$UID_SELF" --log-path "$LT/messages" --log-tail "$LT/mirror"
+sleep 0.4
+"$MANAGER" helper-call --socket "$WORK/lt.sock" --op log-tail >"$WORK/lt.out" 2>&1
+check "log-tail: the helper refreshes its copy" 0 "$?"
+has "log-tail: the copy starts with its header" "$LT/mirror" "#ghm-log-tail v=1 state=ok"
+has "log-tail: lines from the rotated file are in it" "$LT/mirror" "before rotation"
+has "log-tail: and lines from the live file after them" "$LT/mirror" "after rotation"
+has "log-tail: secrets are redacted by root" "$LT/mirror" "password=[redacted]"
+hasnt "log-tail: no secret in the copy" "$LT/mirror" "hunter2secret"
+hasnt "log-tail: no log line in the helper's own log" "$WORK/lt.log" "hunter2secret"
+check "log-tail: the copy is 0640" 640 "$(stat -c %a "$LT/mirror")"
+rm -f "$LT/messages" && ln -s /etc/passwd "$LT/messages"
+"$MANAGER" helper-call --socket "$WORK/lt.sock" --op log-tail >"$WORK/lt.out" 2>&1
+check "log-tail: a symlinked log is answered, not followed" 0 "$?"
+has "log-tail: and reported as unreadable" "$LT/mirror" "state=unreadable"
+hasnt "log-tail: nothing of the link target was copied" "$LT/mirror" "root:"
 
 # --- the manager survives everything above ---------------------------------
 
@@ -1150,6 +1180,35 @@ if [ $? = 0 ]; then bad "entropy: serve ran without entropy"; else ok "entropy: 
 "$MANAGER" enroll --identity-dir "$ID5" --state-dir "$WORK/st5" --bundle "$WORK/good.bundle" \
     --urandom /dev/null --kdf-iters 2000 >"$WORK/e7.out" 2>&1
 if [ $? = 0 ]; then bad "entropy: enrolment completed without entropy"; else ok "entropy: enrolment refuses without entropy"; fi
+
+# The seed file (docs/m2-manager.md "Startup entropy and the seed file"): a start in a
+# private state directory leaves 64 fresh bytes behind, the next start seeds from them
+# without waiting for /dev/random, and without them a dead device is still a refusal.
+ID8="$WORK/id8"
+ST8="$WORK/st8"
+mkdir -p "$ID8" "$ST8"
+chmod 700 "$ST8"
+printf '%s\n' "$DEV" >"$ID8/device-id"
+"$MANAGER" identity --identity-dir "$ID8" --state-dir "$ST8" --hostname goheishamon >"$WORK/e8.out" 2>&1
+check "entropy: a cold start in a private state directory succeeds" 0 $?
+has "entropy: the cold start says so" "$WORK/e8.out" "no seed file: kernel seed collected, 32 bytes"
+check "entropy: the seed file is 0600" 600 "$(mode_of "$ST8/entropy-seed")"
+check "entropy: the seed file is 64 bytes" 64 "$(wc -c <"$ST8/entropy-seed" 2>/dev/null | tr -d ' ')"
+cp "$ST8/entropy-seed" "$WORK/seed.before"
+"$MANAGER" identity --identity-dir "$ID8" --state-dir "$ST8" --urandom /dev/null \
+    --hostname goheishamon >"$WORK/e9.out" 2>&1
+check "entropy: a warm start needs nothing from /dev/random" 0 $?
+has "entropy: the warm start says so" "$WORK/e9.out" "seeded from the seed file"
+if cmp -s "$ST8/entropy-seed" "$WORK/seed.before"; then
+    bad "entropy: the seed file was not rewritten"
+else
+    ok "entropy: every start rewrites the seed file"
+fi
+rm -f "$ST8/entropy-seed"
+"$MANAGER" identity --identity-dir "$ID8" --state-dir "$ST8" --urandom /dev/null \
+    --hostname goheishamon >"$WORK/e10.out" 2>&1
+if [ $? = 0 ]; then bad "entropy: no seed file and no /dev/random still started"; else ok "entropy: no seed file and no /dev/random is a refusal"; fi
+if [ -e "$ST8/entropy-seed" ]; then bad "entropy: a refused start wrote a seed file"; else ok "entropy: a refused start writes no seed file"; fi
 
 # ---------------------------------------------------------------------------
 # 7. replacing a credential from the device console (--confirm-replace)

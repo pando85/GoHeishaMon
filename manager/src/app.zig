@@ -421,6 +421,18 @@ pub const default_update_program = "/usr/bin/gh_update.sh";
 /// root scripts (/tmp/gh-op-report): never a path or a value from a request.
 pub const update_report_path = "/var/run/goheishamon-manager/gh-update-report";
 pub const max_update_report_bytes = 2 * 1024;
+/// The time-sync marker: BusyBox ntpd runs /usr/bin/ghm-ntp-hook (-S) as root, and the hook
+/// leaves this root-owned 0644 file once ntpd has set the clock from a server, and removes it
+/// when ntpd reports it lost sync. tmpfs, so a reboot (no RTC: the clock restarts at the build
+/// date) clears it. Only a uid-0, single-link regular file counts; see sys.rootMarker.
+pub const clock_marker_path = "/var/run/ghm-clock-synced";
+/// The console's copy of the system log tail. logd creates /tmp/log/messages root:root 0600,
+/// which this uid cannot open, so the helper's `log-tail` operation reads it as root (and the
+/// `.old` file logd rotates it to), redacts it with the manager's own redactor, and leaves
+/// the result here as root:ghmmanager 0640. /var/run is root's 0755 tmpfs directory: nothing
+/// but root can create a name in it. The manager asks at most once per refresh interval.
+pub const log_tail_path = "/var/run/ghm-log-tail";
+pub const log_tail_refresh_ms: u64 = 2_000;
 
 // ---------------------------------------------------------------------------
 // Cryptographic parameters

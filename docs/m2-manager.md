@@ -101,6 +101,9 @@ the status page, and only on hardware can we say what is actually free — see
 | `/etc/gh/identity/https-cert.pem` | 0600 | `identity` |
 | `/etc/gh/manager/state` | 0600 | enrolment, password change, lockout counters |
 | `/etc/gh/manager/authorized_keys` | 0600 | the enrolment bundle, and nothing else since R04 |
+| `/etc/gh/manager/entropy-seed` | 0600 | every successful start: 64 fresh DRBG bytes for the next warm start (§7) |
+| `/var/run/ghm-log-tail` | 0640 `root:ghmmanager` | helper `log-tail`: the redacted tail of a log the manager cannot read (§9) |
+| `/var/run/ghm-clock-synced` | 0644 `root:root` | `ghm-ntp-hook`, never the manager: a time server has set the clock (§9) |
 | `/etc/dropbear/authorized_keys` | 0600 | no manager path to it (R04): staged by the factory build, or written by a root the manager does not have |
 | `/var/run/goheishamon-manager/helper.sock` | 0660 (`root:ghmsock` on the appliance) | helper |
 
@@ -203,6 +206,24 @@ key (or the console) is explicit:
 ```sh
 goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace
 ```
+
+On the appliance the usual case, a forgotten web password, is one command over
+the owner's SSH login:
+
+```sh
+ssh -t root@<device> ghm-enroll --confirm-replace   # omit the flag for a first enrolment
+```
+
+`/usr/bin/ghm-enroll` (factory overlay) asks twice with echo off (ash `read -s`:
+the image has no `stty`), or takes the first line of stdin when there is no
+terminal — `-t` is what gives it one, and without it the password is echoed by
+the local terminal. It checks 12–128 bytes and no control characters, writes a
+`ghm-bundle v=3` / `admin_password=` bundle to a 0600 tmpfs file owned by uid
+423, runs the `enroll` verb as `ghmmanager` through `start-stop-daemon -c` (the
+init script's privilege drop), and removes the file on every exit path. The
+password never reaches a command line or the log. The hostname is kept; the
+manager's key record is emptied, which changes nothing about root's SSH login
+(below).
 
 R04 removed the second line that used to follow it (`helper-call --op
 install-ssh-keys`). Enrolment refreshes the bundle's key record, which is inert:
@@ -403,8 +424,42 @@ cannot be provoked on a device that has no password to check, and the throttle
 runs before evaluation so a locked device costs nothing to poke. On top of that,
 `login_min_interval_ms` (250 ms) spaces consecutive evaluations, which is what
 keeps one client from burning the CPU the serial loop needs. `src/kdf.zig` refuses to use
-`std.Random`; every byte comes from the `/dev/urandom`-backed CTR_DRBG, and
-`entropy.init` fails closed (exit 3) when the pool is unusable.
+`std.Random`; every byte comes from the CTR_DRBG seeded below, and
+`entropy.init` fails closed (exit 3) when it cannot be seeded.
+
+### Startup entropy and the seed file
+
+The board has no RTC and no hwrng, and kernel 3.14 has no `getrandom`. The DRBG
+is seeded one of two ways (`src/entropy.zig`):
+
+* **Warm start** — `entropy-seed` in the state directory (64 bytes, 0600, this
+  uid, in this uid's own 0700 directory, opened without following a link) is mixed
+  with whatever `/dev/random` returns without waiting (up to 32 bytes) and 32
+  bytes of `/dev/urandom`. No wait: milliseconds.
+* **Cold start** — no usable seed file (first boot, factory reset, a failed
+  rewrite). The manager collects 32 bytes of kernel-credited entropy from
+  `/dev/random`, non-blocking, polling every 200 ms within a 240 s budget, and
+  mixes them with `/dev/urandom`. On the board's measured refill of a few bits/s
+  that is about half the 64 bytes earlier releases waited for after a power cut.
+
+After every successful seed a fresh 64-byte file is drawn from the DRBG and
+renamed into place, so no seed is the warm start of two boots; if the rewrite
+fails the old file is removed and the next start is cold. A verb run as another
+account (root) neither reads nor writes the manager's seed. Seed bytes are never
+logged — only which path was taken and how long it took
+(`entropy: seeded from the seed file plus N kernel and 32 urandom bytes in T ms`).
+
+The trade-off: someone who can read `/etc/gh/manager` offline (the flash, or root
+on the box) learns most of the next boot's seed input. That attacker already holds
+the HTTPS key and the state file in the same directory tree, so the seed file adds
+no new secret to steal. The `/dev/random` and `/dev/urandom` bytes mixed in at every
+start still differ per boot. With neither a seed file nor any kernel entropy within
+the budget, the manager still refuses to start (exit 3), and procd retries.
+
+`entropy_avail` is a diagnostic (`entropy_bits` in status, `entropy-probe`) and
+gates nothing. Earlier releases logged `entropy: pool below minimum` on every cold
+start: the estimate was read straight after the seed collection, which is the read
+that empties it. That line was a false alarm that gated nothing, and it is gone.
 
 Calibration with `kdf-bench --target-ms N`, on the MIPS `ReleaseSmall` binary
 under qemu-user TCG (host: AMD, 16 threads — the numbers below are the emulated
@@ -459,8 +514,17 @@ goheishamon-manager helper-call --socket PATH --op NAME
   → exit 2, denial → exit 5. No TLS, no secrets on the socket: the socket's
   filesystem permissions and the peer-uid check are the whole boundary, and the
   manager's own process is the only permitted peer in the intended deployment.
+* `log-tail` is the one operation that runs no program (`Exec.native`): the
+  helper itself reads the tail of `/tmp/log/messages` (plus `messages.old` when
+  the current file is short, i.e. just after logd rotated it), opened without
+  following a link and believed only as a root-owned, single-link regular file
+  that is not group- or world-writable. It redacts it with the status page's own
+  `src/redact.zig`, then writes `/var/run/ghm-log-tail` atomically as `root:ghmmanager`
+  0640. The request carries no path, line count or other parameter, and the reply is the usual
+  fixed token. Paths come from `--log-path` / `--log-tail` at helper start, for
+  tests. Under `--dry-run` it logs `helper: native log-tail` and touches nothing.
 * There is no `sudo`/setuid helper and nothing that takes a password: the
-  manager cannot become root, only ask for one of five things.
+  manager cannot become root, only ask for one of a fixed list of things.
 
 ## 9. Status page and log redaction
 
@@ -471,7 +535,10 @@ by root's activation policy from the same path), `model` (the compiled-in model 
 `cz-taw1b`, which is what release manifests name) and `board` (the raw
 `/tmp/sysinfo/model` string, informational only), `app_version` (the version of
 a committed update, else `/etc/gh/app-version` from the image, else `null`),
-`clock_synced` (the `--release-clock` assertion the GitHub update path is gated on),
+`clock_synced` (true when a time server has set the clock — the root-owned
+`/var/run/ghm-clock-synced` marker that `ghm-ntp-hook`, BusyBox ntpd's `-S`
+program, writes on a step or a stratum below 16 — or when `--release-clock`
+asserts it; the GitHub update path is gated on it),
 `uptime_sec`, `entropy_bits`, `mem_total_kb` / `mem_available_kb`,
 `overlay_free_bytes` / `overlay_total_bytes` (`statfs` on the overlay mount),
 `flash_total_bytes` (the sum of the top-level `/proc/mtd` partitions; the nested
@@ -488,6 +555,19 @@ difference between "no daemon running" and "we could not look" is the whole
 point of a status page. The log tail reads at most 64 KiB backwards, keeps 200
 lines of at most 512 bytes, caps the response at 32 KiB, and counts what it
 dropped so the UI can say so.
+
+The tail is rotation-aware: when the current file holds less than the window,
+the rest comes from the end of `messages.old`, never across a symlink and never
+from the same file twice. On the appliance logd recreates `/tmp/log/messages` as
+`root:root 0600` at every rotation, so after the first one the manager (uid 423)
+can no longer open it. When the direct read is `unreadable`, `GET /api/status` asks
+the helper for `log-tail` (at most once every 2 s; the manager is a single
+thread and the op is bounded at 64 KiB) and reads the mirror
+`/var/run/ghm-log-tail` instead. It believes the mirror only as `root:ghmmanager`
+0640, single-link, regular, with an exact `#ghm-log-tail v=1 state=… dropped=N`
+header, and it redacts the mirror again. If the helper is down or the mirror fails
+a check, `log_source` stays `unreadable`; a mirror that says `missing` is reported
+as `missing`.
 
 Every line passes `src/redact.zig` before it leaves the process:
 
@@ -583,6 +663,23 @@ the same checks, shaped for the console:
 * `GET` only; there is no write path. The TOML itself (`root:goheishamon 0640`)
   is never opened by the manager.
 
+`GET /api/mqtt` carries the same view as `collector`, shaped for the MQTT page:
+what the collector actually connected with, next to what this console manages
+(which, until the first save from the console, is nothing: the collector keeps
+its own settings file).
+
+```json
+"collector":{"source":"ok","host":"broker.lan","port":1883,"topic_base":"panasonic_heat_pump",
+  "set_base":"panasonic_heat_pump/commands","client_id":"heishamon","keepalive":60,"tls":false,
+  "readonly":false,"username_set":true,"password_set":true}
+```
+
+Every value is from the allowlist above, or `null`; credentials come back only as
+`username_set` / `password_set`, from the collector's `"set"` flag
+(docs/p4-daemon-progress.md), never as text. The page labels the two cards "What
+the collector uses" and "Managed by this console". The Network page already
+separates the live network from the settings it manages, and is unchanged.
+
 ## 10. Test evidence
 
 | Suite | Result | What it proves |
@@ -647,12 +744,11 @@ device-management.md line 154).
 These are stated as unverified rather than assumed, because they cannot be
 checked on a development host:
 
-1. **Entropy at cold boot.** `/dev/urandom` on 3.14 never blocks; the pool-bit
-   gate (`--min-entropy 256`, read from
-   `/proc/sys/kernel/random/entropy_avail`) can legitimately refuse to start the
-   manager seconds after power-on. On the module there is no RTC and no hwrng,
-   so first-boot enrolment needs a deliberate wait. `entropy-probe`'s exit 3 is
-   the hook an init script should use.
+1. **Entropy at cold boot.** Measured on the module: the 64-byte `/dev/random`
+   seed earlier releases collected took ~127–160 s after a power cut. A warm start
+   from the seed file (§7) does not wait; a cold start (first boot, factory reset)
+   still collects 32 bytes, about half that wait. The start-up wrapper retries a
+   failed attempt and procd respawns it; `entropy-probe`'s exit 3 is the hook.
 2. **KDF cost on the real CPU** (§7) and the resulting `kdf-iters` written to
    the state file.
 3. **mDNS and browser trust.** `goheishamon.local` is only resolvable if a
@@ -669,9 +765,10 @@ checked on a development host:
 5. **procd / privilege model.** The intended supervisor, uid allowlist value,
    socket path, and restart semantics are all defaults that must be set by the
    init script; `--allow-uid` refusing to start empty is the only guarantee.
-6. **Real flash and RAM numbers, `/proc/mtd`, and the actual log path**
-   (`/tmp/log/messages` is a guess derived from the existing layout; the device
-   is where that gets checked).
+6. **Real flash and RAM numbers and `/proc/mtd`.** The log path is confirmed on
+   the device: `/tmp/log/messages`, written by `logread -F … -S` and rotated to
+   `messages.old` as a new `root:root 0600` file, which is why the status page
+   falls back to the helper's `log-tail` mirror (§9).
 7. **Watchdog behaviour during long KDF evaluations** — 20 000 iterations is
    ~0.1 s under emulation but must be measured against the boot watchdog.
 8. **The 3.14 `*_time64` → legacy fallback** (§11).

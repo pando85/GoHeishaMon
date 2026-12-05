@@ -15,6 +15,9 @@ for f in \
 	"$BUTTONS_BIN" \
 	"$MANAGER_START" \
 	usr/bin/ghm_entropy_acquire \
+	usr/bin/ghm-enroll \
+	usr/bin/ghm-ntp-hook \
+	etc/init.d/sysntpd \
 	"$DAEMON_INIT" \
 	"$MANAGER_INIT" \
 	"$BUTTONS_INIT" \
@@ -121,6 +124,9 @@ for f in \
 	etc/init.d/goheishamon-buttons \
 	etc/fw_env.config \
 	etc/config/system \
+	etc/init.d/sysntpd \
+	usr/bin/ghm-enroll \
+	usr/bin/ghm-ntp-hook \
 	usr/bin/goheishamon-manager-start; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
 	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)
@@ -170,7 +176,7 @@ resolve_in_image() {
 # /usr/bin|/usr/sbin token the command arguments consume (--settings-script
 # and friends).
 missing=0
-for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT"; do
+for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT" etc/init.d/sysntpd; do
 	[ -f "$init" ] || { echo "missing $init"; missing=1; continue; }
 	body=$(sed 's/#.*$//' "$init")
 	targets=$(printf '%s\n' "$body" |
@@ -198,6 +204,31 @@ for init in "$DAEMON_INIT" "$MANAGER_INIT" "$BUTTONS_INIT"; do
 	[ -e etc/rc.common ] || { echo "$init: /etc/rc.common missing"; missing=1; }
 done
 [ "$missing" -eq 0 ] || exit 1
+
+# --- the two shell tools the manager's console points at ---------------------
+# ghm-enroll is what the sign-in page tells an unenrolled owner to run; the ntpd
+# hook is the only thing that can make clock_synced true on a device. Both are
+# executable ash/sh scripts, sysntpd hands the hook to ntpd, and every program
+# they call is an applet the shipped busybox really has.
+for f in usr/bin/ghm-enroll usr/bin/ghm-ntp-hook etc/init.d/sysntpd; do
+	[ -x "$f" ] || { echo "$f is not executable"; exit 1; }
+done
+head -1 usr/bin/ghm-enroll | grep -q '^#!/bin/ash' || { echo "ghm-enroll: unexpected interpreter"; exit 1; }
+head -1 usr/bin/ghm-ntp-hook | grep -q '^#!/bin/sh' || { echo "ghm-ntp-hook: unexpected interpreter"; exit 1; }
+[ -L etc/rc.d/S98sysntpd ] && [ "$(readlink etc/rc.d/S98sysntpd)" = ../init.d/sysntpd ] ||
+	{ echo "sysntpd is not started at boot (etc/rc.d/S98sysntpd)"; exit 1; }
+grep -q '^HOOK=/usr/bin/ghm-ntp-hook$' etc/init.d/sysntpd &&
+	grep -q 'procd_set_param command "$PROG" -n -S "$HOOK"' etc/init.d/sysntpd ||
+	{ echo "sysntpd does not hand ghm-ntp-hook to ntpd"; exit 1; }
+for t in /sbin/start-stop-daemon /usr/bin/goheishamon-manager /usr/sbin/ntpd; do
+	resolve_in_image "$t" >/dev/null || { echo "ghm tools: $t unresolvable"; exit 1; }
+done
+for t in /bin/mktemp /bin/chown /bin/chmod /bin/rm /bin/mv /usr/bin/wc /usr/bin/id; do
+	resolve_in_image "$t" >/dev/null || { echo "ghm tools: $t unresolvable"; exit 1; }
+done
+# No stty on this image: the password prompt must use ash's `read -s`.
+grep -v '^[[:space:]]*#' usr/bin/ghm-enroll | grep -q 'stty' && { echo "ghm-enroll calls stty, which the image lacks"; exit 1; }
+grep -q 'read -r -s pw' usr/bin/ghm-enroll || { echo "ghm-enroll does not read the password without echo"; exit 1; }
 
 # --- all files uid=0 gid=0 (mksquashfs -force-uid 0 -force-gid 0) ------------
 # unsquashfs -ll lists metadata; the owner field is "uid/gid" (e.g., "root/root").

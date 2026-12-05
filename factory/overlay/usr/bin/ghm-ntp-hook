@@ -1,0 +1,48 @@
+#!/bin/sh
+# /usr/bin/ghm-ntp-hook — BusyBox ntpd's -S program (factory/overlay/etc/init.d/sysntpd).
+#
+# The board has no RTC: every boot starts at the image's build date, and only ntpd
+# knows when a time server has set the clock. ntpd (v1.19.4 on this image) runs this
+# as root with one argument and the current stratum in the environment:
+#
+#   step      ntpd just stepped the clock to a server's time (the first sync after
+#             a boot is always a step: the clock is months off). Synced.
+#   stratum   the stratum changed; below 16 is synced, 16 is "no server".
+#   periodic  about every 11 minutes while ntpd is disciplining the clock.
+#
+# The answer is one root-owned 0644 marker on tmpfs, /var/run/ghm-clock-synced. The
+# manager (uid 423) trusts it only as a uid-0, single-link regular file reached
+# without a symlink (manager/src/sys.zig rootMarker), and uses it for the console's
+# clock line and for the GitHub update check. A reboot clears it with the clock.
+#
+# NTP here is unauthenticated, as it is on every OpenWrt box: the marker says "a
+# server on the network set the time", not more. The manager still validates the
+# release's TLS chain and signature against that clock.
+MARKER=/var/run/ghm-clock-synced
+
+mark() {
+	tmp=$(mktemp /var/run/ghm-clock-synced.XXXXXX) || return 0
+	if echo synced >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$MARKER"; then
+		return 0
+	fi
+	rm -f "$tmp"
+}
+
+case "$1" in
+step)
+	mark
+	;;
+stratum | periodic)
+	case "${stratum:-}" in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$stratum" -lt 16 ]; then
+			mark
+		else
+			rm -f "$MARKER"
+		fi
+		;;
+	esac
+	;;
+esac
+exit 0

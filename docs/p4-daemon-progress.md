@@ -278,14 +278,15 @@ is made by root, not by either daemon:
   bit gives every file the `ghmmanager` group, and the collector writes them 0640
   with the same write-temp-then-rename as before.
 - Once at start it writes `settings.json` (≤ 8 KiB, 0640): its identity and the
-  options it loaded. `MqttLogin` and `MqttPass` are written as `null`: every
-  option has an explicit show/withhold decision in `setting_specs`, tested to
-  cover each config field exactly once.
+  options it loaded. `MqttLogin` and `MqttPass` are written as `null`, with
+  `"set":true|false` saying only whether the option is non-empty: every option
+  has an explicit show/withhold decision in `setting_specs`, tested to cover each
+  config field exactly once, and only withheld options carry the flag.
 
 ```json
 {"v":1,"pid":1753,"start_ticks":999,"boot_id":"…","path":"/etc/config/goheishamon.toml","items":[
  {"k":"Device","v":"/dev/ttyUSB0"},{"k":"MqttServer","v":"broker.lan"},{"k":"MqttPort","v":"8883"},
- {"k":"MqttLogin","v":null},{"k":"MqttPass","v":null},{"k":"MqttUseTLS","v":"true"}, …]}
+ {"k":"MqttLogin","v":null,"set":true},{"k":"MqttPass","v":null,"set":true},{"k":"MqttUseTLS","v":"true"}, …]}
 ```
 
 - On a clean stop both files are removed.

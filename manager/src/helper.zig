@@ -20,6 +20,8 @@ const std = @import("std");
 const app = @import("app.zig");
 const ct = @import("ct.zig");
 const sys = @import("sys.zig");
+const status_mod = @import("status.zig");
+const redact = @import("redact.zig");
 
 pub const Op = enum {
     restart_app,
@@ -61,6 +63,12 @@ pub const Op = enum {
     update_trial,
     update_restore,
     update_status,
+    // v2.1.1: the console's log tail. logd writes /tmp/log/messages root:root 0600, so
+    // the manager cannot read the device's own log. This is the one native operation: the
+    // helper runs no program for it, it reads the fixed log path (and the `.old` file logd
+    // rotates to), redacts it with the same redactor the status page uses, and replaces
+    // the fixed mirror path. A request still carries nothing but the name.
+    log_tail,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -79,6 +87,7 @@ pub const Op = enum {
             .update_trial => "update-trial",
             .update_restore => "update-restore",
             .update_status => "update-status",
+            .log_tail => "log-tail",
         };
     }
 
@@ -93,7 +102,7 @@ pub const Op = enum {
             // A status poll re-derives evidence from files that are already open. Neither one runs
             // the uci/netifd cycle, and both have to answer well inside the manager's tick.
             .update_restore => true,
-            .update_trial, .update_status => false,
+            .update_trial, .update_status, .log_tail => false,
             else => false,
         };
     }
@@ -142,6 +151,8 @@ pub const Exec = struct {
     argv: Argv,
     label: []const u8,
     op: Op,
+    /// Done inside the helper itself (argv is all null): see Op.log_tail.
+    native: bool = false,
 };
 
 /// Build the fixed argv for an operation. Null for anything unknown.
@@ -226,6 +237,12 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .label = "update-status",
             .op = .update_status,
         },
+        .log_tail => Exec{
+            .argv = .{ null, null, null, null },
+            .label = "log-tail",
+            .op = .log_tail,
+            .native = true,
+        },
     };
 }
 
@@ -236,6 +253,10 @@ pub const Policy = struct {
     require_exe: [*:0]const u8 = "",
     dry_run: bool = false,
     paths: Paths = .{},
+    /// log-tail: the log it reads and the mirror it writes. Operator configuration, like
+    /// `paths`; a request can name neither.
+    log_path: []const u8 = app.default_log_path,
+    log_tail_path: []const u8 = app.log_tail_path,
 
     pub fn allowsUid(self: *const Policy, uid: u32) bool {
         if (self.allow_count == 0) return false;
@@ -360,6 +381,16 @@ fn handle(client: sys.Fd, policy: Policy) void {
             reply(client, .denied, why.text());
         },
         .allow => |exec| {
+            if (exec.native) {
+                if (policy.dry_run) {
+                    sys.logMsg("helper", "dry-run allowed");
+                    sys.logMsg("helper", "native log-tail");
+                    reply(client, .ok, "dry-run");
+                    return;
+                }
+                if (writeLogTail(&policy)) reply(client, .ok, "done") else reply(client, .failed, "exit-nonzero");
+                return;
+            }
             if (policy.dry_run) {
                 // Nothing is spawned; the operator sees exactly what would run.
                 sys.logMsg("helper", "dry-run allowed");
@@ -378,6 +409,45 @@ fn handle(client: sys.Fd, policy: Policy) void {
             if (sys.exitOk(status.?)) reply(client, .ok, "done") else reply(client, .failed, "exit-nonzero");
         },
     }
+}
+
+// One request at a time, so one set of buffers: the raw tail, its redacted form, and the
+// mirror (header plus redacted lines). Static rather than on the helper's stack.
+var lt_raw: [app.max_log_tail_bytes]u8 = undefined;
+var lt_red: [app.max_log_tail_bytes - 128]u8 = undefined;
+var lt_out: [app.max_log_tail_bytes]u8 = undefined;
+
+/// log-tail: read the rotation-aware tail of the log as root, redact it, and replace the
+/// mirror (root:manager 0640 when the helper is root; a test helper keeps its own group).
+/// Both log files must be regular, single-link, owned by the helper's own uid and
+/// writable by nobody else: under /tmp a name proves nothing, so the open file is checked.
+/// Nothing from the log is logged; the mirror holds only what the redactor returned.
+pub fn writeLogTail(policy: *const Policy) bool {
+    const self_uid = sys.uidSelf();
+    var state: status_mod.LogSource = .ok;
+    var dropped: usize = 0;
+    var body: []const u8 = "";
+    switch (status_mod.readRotatedTail(policy.log_path, &lt_raw, self_uid)) {
+        .ok => |n| {
+            if (n > 0) {
+                body = redact.tailAndRedact(&lt_red, lt_raw[0..n], app.max_log_tail_lines, &dropped) catch blk: {
+                    state = .unreadable;
+                    break :blk "";
+                };
+            }
+        },
+        .missing => state = .missing,
+        .unreadable => state = .unreadable,
+    }
+    const head = status_mod.mirrorHeader(&lt_out, state, dropped) orelse return false;
+    if (head.len + body.len > lt_out.len) return false;
+    @memcpy(lt_out[head.len .. head.len + body.len], body);
+    const gid: ?u32 = if (self_uid == 0) app.manager_gid else null;
+    sys.writeReportAtomic(policy.log_tail_path, lt_out[0 .. head.len + body.len], gid, 0o640) catch {
+        sys.logMsg("helper", "log-tail write failed");
+        return false;
+    };
+    return true;
 }
 
 const ReplyKind = enum { ok, denied, failed };
@@ -565,6 +635,11 @@ test "no operation reaches the SSH server or the key file" {
             try std.testing.expect(std.mem.indexOf(u8, n, bad) == null);
         }
         if (plan(.{}, op)) |e| {
+            if (e.native) {
+                // Runs no program at all.
+                for (e.argv) |a| try std.testing.expectEqual(@as(?[*:0]const u8, null), a);
+                continue;
+            }
             const prog = std.mem.sliceTo(e.argv[0].?, 0);
             for ([_][]const u8{ "dropbear", "/bin/cp", "sshd" }) |bad| {
                 try std.testing.expect(std.mem.indexOf(u8, prog, bad) == null);
@@ -596,6 +671,10 @@ test "every operation's argv is program plus fixed subcommand" {
     // derived from anything but a compile-time constant has to break this test.
     for (std.enums.values(Op)) |op| {
         const e = plan(.{}, op) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(op.name(), e.label);
+        // Only log-tail is native, and a native operation has no argv to shape.
+        try std.testing.expectEqual(op == .log_tail, e.native);
+        if (e.native) continue;
         try std.testing.expect(e.argv[0] != null);
         const prog = std.mem.sliceTo(e.argv[0].?, 0);
         try std.testing.expectEqual(@as(u8, '/'), prog[0]);
@@ -624,6 +703,48 @@ test "the reply wait always outlasts the operation" {
             try std.testing.expectEqual(app.helper_max_runtime_ms, runtimeMs(op));
         }
     }
+}
+
+test "log-tail: a redacted, rotation-aware copy, and nothing for a file someone else owns" {
+    var lb: [96]u8 = undefined;
+    const log = std.fmt.bufPrint(&lb, "/tmp/ghm-lt-log-{d}", .{sys.pidSelf()}) catch return;
+    var ob: [100]u8 = undefined;
+    const old = std.fmt.bufPrint(&ob, "{s}.old", .{log}) catch return;
+    var mb: [96]u8 = undefined;
+    const mirror = std.fmt.bufPrint(&mb, "/tmp/ghm-lt-mirror-{d}", .{sys.pidSelf()}) catch return;
+    defer sys.remove(log);
+    defer sys.remove(old);
+    defer sys.remove(mirror);
+    sys.writePrivateFile(old, "before rotation\n") catch return;
+    sys.writePrivateFile(log, "mqtt password=hunter2secret\nafter rotation\n") catch return;
+
+    const policy = Policy{ .log_path = log, .log_tail_path = mirror };
+    try std.testing.expect(writeLogTail(&policy));
+    var dst: [512]u8 = undefined;
+    const m = status_mod.readMirror(mirror, sys.uidSelf(), std.os.linux.getegid(), &dst) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(m.state == .ok);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "before rotation\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "after rotation\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "hunter2secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, "[redacted]") != null);
+
+    // A missing log leaves a mirror that says so, with no lines.
+    sys.remove(log);
+    sys.remove(old);
+    try std.testing.expect(writeLogTail(&policy));
+    const gone = status_mod.readMirror(mirror, sys.uidSelf(), std.os.linux.getegid(), &dst) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(gone.state == .missing);
+    try std.testing.expectEqual(@as(usize, 0), gone.body.len);
+
+    // A log reached through a symlink is not read: root would follow it anywhere.
+    _ = std.c.symlink("/etc/passwd", sys.pathZ(log).constPtr());
+    try std.testing.expect(writeLogTail(&policy));
+    const linked = status_mod.readMirror(mirror, sys.uidSelf(), std.os.linux.getegid(), &dst) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(linked.state == .unreadable);
+    try std.testing.expectEqual(@as(usize, 0), linked.body.len);
 }
 
 test "plan uses fixed absolute argv only" {

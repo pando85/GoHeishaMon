@@ -127,7 +127,7 @@
 <details><summary>Show the procedure</summary>
 <ol class="steps">
 <li>SSH with an owner RSA key: <code>ssh root@&lt;device&gt;</code>.</li>
-<li>Lost the web password: <code>goheishamon-manager enroll --bundle /mnt/usb/ghm-bundle.txt --confirm-replace</code> with a fresh bundle.</li>
+<li>Lost the web password: run <code>ghm-enroll --confirm-replace</code> there.</li>
 <li>Lost both: hold WPS for five seconds, then <code>goheishamon-manager re-enroll --bundle /mnt/usb/ghm-bundle.txt --witness /tmp/gh-recovery-witness --export /mnt/usb</code> with a <code>v=2</code>, <code>intent=re-enrol</code> bundle for this device.</li>
 <li>Broken application: follow the USB recovery runbook.</li>
 </ol>
@@ -203,7 +203,10 @@
 <div class="head"><h1 id="h-mqtt" tabindex="-1">MQTT</h1></div>
 <div class="cols">
 <section class="card">
-<h2>Broker connection</h2>
+<h2>What the collector uses</h2>
+<p class="help">Read-only, from its settings file. Credentials show only as set or not.</p>
+<dl class="kv" id="mq-live"></dl>
+<h3>Managed by this console</h3>
 <dl class="kv" id="mq-kv"></dl>
 <div id="mq-txn-box" hidden><h3>Last change</h3><dl class="kv" id="mq-txn"></dl></div>
 <form id="revert-mqtt-form" class="row"><input type="hidden" name="kind" value="mqtt"><button type="submit">Revert to the previous MQTT configuration</button></form>

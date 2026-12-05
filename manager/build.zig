@@ -176,6 +176,9 @@ pub fn build(b: *std.Build) void {
 
     // Real TLS client used by the integration tests (no curl/openssl dependency).
     const probe = buildExe(b, "tls-probe", "src/tlsprobe.zig", target, optimize, mb, options, "trust/pin.zig");
+    // The probe seeds its DRBG through src/entropy.zig, whose seed-file reader uses the
+    // same descriptor checks as the manager.
+    probe.root_module.addCSourceFile(.{ .file = b.path("src/mqtt_material.c"), .flags = &.{} });
     b.installArtifact(probe);
 
     // Explicit, non-shipped harness. It runs only in operator-created scratch directories.

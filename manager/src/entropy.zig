@@ -5,9 +5,17 @@
 //!     returns ENOSYS and Zig silently falls back to a PID + CLOCK_REALTIME seed.
 //!   - Mbed TLS is built with MBEDTLS_NO_PLATFORM_ENTROPY, so nothing is seeded
 //!     until this module registers a /dev/random source and seeds the DRBG.
-//!   - Before key material is produced, acquire 64 full bytes of kernel-credited
-//!     entropy from /dev/random (NOT /dev/urandom). The pool counter is a
-//!     diagnostic, not a reservation or a substitute for successful reads.
+//!   - Before key material is produced, the DRBG is seeded from one of two
+//!     sources (docs/m2-manager.md "Startup entropy and the seed file"):
+//!       * warm start: the 64-byte seed file the previous run left in the state
+//!         directory, mixed with whatever /dev/random returns without waiting and
+//!         32 bytes of /dev/urandom. No wait at all.
+//!       * cold start (no usable seed file): 32 full bytes of kernel-credited
+//!         entropy from /dev/random (NOT /dev/urandom), collected with a bounded
+//!         wait, mixed with /dev/urandom.
+//!     After every successful seed a fresh seed file is drawn from the DRBG.
+//!     The pool counter is a diagnostic, not a reservation or a substitute for
+//!     successful reads, and it gates nothing.
 //!   - On Linux 3.14, /dev/random only returns kernel-credited entropy bits and
 //!     may return short reads (13 bytes typical). The callback handles partial
 //!     reads correctly and init() pre-accumulates seed bytes with bounded retries.
@@ -50,6 +58,23 @@ var pool_path: [*:0]const u8 = "/proc/sys/kernel/random/entropy_avail";
 var ready: bool = false;
 var seeded: bool = false;
 
+/// The nonblocking companion source. Never a substitute for credited bytes on a
+/// cold start, only mixed in next to them. Overridable for tests only.
+var urandom_buf: [256:0]u8 = undefined;
+var urandom_path: [*:0]const u8 = "/dev/urandom";
+
+/// The persisted seed: a fixed name in the state directory, which is the
+/// manager's own 0700 tree. Empty directory: no seed file is read or written
+/// (entropy-probe, kdf-bench, and every caller that never names one).
+pub const seed_file_name = "entropy-seed";
+pub const seed_file_bytes: usize = 64;
+var seed_dir_buf: [256:0]u8 = undefined;
+var seed_dir_len: usize = 0;
+
+/// Where the seed of the last successful init came from.
+pub const SeedSource = enum { none, seed_file, kernel };
+var last_source: SeedSource = .none;
+
 var entropy_ctx: c.mbedtls_entropy_context = undefined;
 var drbg_ctx: c.mbedtls_ctr_drbg_context = undefined;
 
@@ -59,22 +84,30 @@ var drbg_ctx: c.mbedtls_ctr_drbg_context = undefined;
 /// the kernel cannot refill between source calls within a single seed attempt.
 /// We pre-accumulate bytes across timed reads before handing them to Mbed TLS.
 ///
-/// Bounded: at most `pre_seed_target` bytes, accumulated within `pre_seed_max_ms`.
-/// Cleared (zeroed) after the DRBG seed consumes them or on timeout.
-///
-/// 64 bytes provides 256-bit security with SHA256 accumulator (Mbed TLS default).
-/// Board refill timing is variable; this is a bounded acquisition, not a
-/// promise that the pool will supply the seed within any particular interval.
+/// The buffer holds what Mbed TLS's two strong-source gathers consume (32 bytes
+/// for the entropy input, 32 for the nonce): two SHA-256 outputs over the seed
+/// material, see `derive`. Cleared (zeroed) after the DRBG seed consumes them or
+/// on failure.
 const pre_seed_capacity: usize = 64;
-const pre_seed_target: usize = pre_seed_capacity;
 var pre_seed_buf: [pre_seed_capacity]u8 = undefined;
 var pre_seed_len: usize = 0;
 var pre_seed_pos: usize = 0;
 
+/// Cold start: kernel-credited bytes collected from /dev/random before seeding.
+/// 32 bytes is 256 bits, the security strength of the CTR_DRBG (AES-256) it seeds;
+/// the old 64-byte target existed only because each of Mbed TLS's two gathers was
+/// fed raw /dev/random bytes. Board refill timing is variable; this is a bounded
+/// acquisition, not a promise that the pool will supply it within any interval.
+const cold_seed_target: usize = 32;
+/// Warm start: at most this many /dev/random bytes, read without waiting.
+const warm_kernel_max: usize = 32;
+const urandom_bytes: usize = 32;
+var kernel_buf: [32]u8 = undefined;
+var kernel_len: usize = 0;
+
 /// Bound one startup attempt; procd may retry a failed attempt. The independent
 /// 600-second firmware trial still applies and is not extended by this budget.
-/// 240 s: the board's measured cold-boot refill is only a few bits/s, and the
-/// 64-byte seed (512 bits) can legitimately take ~3 minutes to accumulate.
+/// 240 s: the board's measured cold-boot refill is only a few bits/s.
 const pre_seed_poll_ms: u64 = 200;
 const pre_seed_max_ms: u64 = 240_000;
 
@@ -87,6 +120,30 @@ pub fn setRandomPath(path: []const u8) void {
     @memcpy(random_buf[0..path.len], path);
     random_buf[path.len] = 0;
     random_path = &random_buf;
+}
+
+/// Test-only override of the nonblocking companion source.
+pub fn setUrandomPath(path: []const u8) void {
+    if (path.len == 0 or path.len >= urandom_buf.len - 1) return;
+    @memcpy(urandom_buf[0..path.len], path);
+    urandom_buf[path.len] = 0;
+    urandom_path = &urandom_buf;
+}
+
+/// Name the directory the seed file lives in (the manager's state directory).
+/// Copied into a fixed buffer; an empty or oversized path turns the seed file off.
+pub fn setSeedDir(dir: []const u8) void {
+    if (dir.len == 0 or dir.len >= seed_dir_buf.len - 1) {
+        seed_dir_len = 0;
+        return;
+    }
+    @memcpy(seed_dir_buf[0..dir.len], dir);
+    seed_dir_buf[dir.len] = 0;
+    seed_dir_len = dir.len;
+}
+
+pub fn seedSource() SeedSource {
+    return last_source;
 }
 
 /// Test-only override of the pool estimate path.
@@ -211,25 +268,27 @@ pub fn checkReady(min_bits: u64) Readiness {
 
 /// Seed the DRBG. Must be called once, before any use of random() or TLS.
 ///
-/// On Linux 3.14, /dev/random returns only kernel-credited bits, often as short
-/// reads. Mbed TLS's gather loop runs in a tight loop with
-/// no delay between rounds, so the kernel cannot refill between source calls within
-/// a single seed attempt. We pre-accumulate bytes from /dev/random with bounded
-/// retries before handing them to Mbed TLS, so the DRBG seed sees a full buffer.
+/// Warm start: when the state directory holds a valid seed file (64 bytes, regular,
+/// 0600, owned by this uid, single link, in this uid's 0700 directory), it is mixed
+/// with whatever /dev/random returns without waiting, 32 bytes of /dev/urandom and
+/// the clocks and pid, and the DRBG is seeded at once.
 ///
-/// Bounded accumulation: polls every 200 ms, up to 240 s total. If the pool cannot
-/// provide enough credited bytes within that window, init() fails closed and clears
-/// the partial buffer. procd restarts the manager, and the next attempt may succeed
-/// as the pool refills.
+/// Cold start (no usable seed file): 32 bytes of kernel-credited entropy are
+/// collected from /dev/random. On Linux 3.14 that device returns only credited bits,
+/// often as short reads, and Mbed TLS's gather loop runs in a tight loop with no
+/// delay, so the bytes are pre-accumulated here: polls every 200 ms, up to 240 s.
+/// If the pool cannot supply them in that window, init() fails closed and clears the
+/// partial buffer; procd restarts the manager, and the next attempt may succeed.
 ///
-/// 64 bytes is the minimum for Mbed TLS's two strong-source gathers (32-byte
-/// entropy + nonce gather, each reaching the 32-byte source threshold).
+/// Either way Mbed TLS's two strong-source gathers (entropy input + nonce, 32 bytes
+/// each) are fed two SHA-256 outputs over that material, and a fresh seed file is
+/// written for the next start. Neither a seed file nor kernel bytes: closed.
 pub fn init(min_bits: u64) Error!void {
     try initWithBudget(min_bits, pre_seed_max_ms);
 }
 
-fn collectSeed(budget_ms: u64) Error!void {
-    if (pre_seed_target == 0 or pre_seed_target > pre_seed_buf.len) return error.InitFailed;
+fn collectKernel(budget_ms: u64, target: usize) Error!void {
+    if (target == 0 or target > kernel_buf.len) return error.InitFailed;
     const fd = libc.open(random_path, libc.O_RDONLY | libc.O_NONBLOCK | libc.O_CLOEXEC, @as(c_uint, 0));
     if (fd < 0) return error.EntropyUnavailable;
     defer _ = libc.close(fd);
@@ -238,19 +297,19 @@ fn collectSeed(budget_ms: u64) Error!void {
     if (start == 0) return error.EntropyUnavailable;
     const deadline = start + budget_ms;
     var next_log = start + 30_000;
-    while (pre_seed_len < pre_seed_target) {
+    while (kernel_len < target) {
         const now = sys.monotonicMs();
         if (now < start or now >= deadline) return error.EntropyUnavailable;
         if (now >= next_log) {
             // Non-secret progress: counts and timing only, never seed bytes.
             var msg: [96]u8 = undefined;
-            const line = std.fmt.bufPrint(&msg, "seed collection in progress: {d}/{d} bytes after {d} ms", .{ pre_seed_len, pre_seed_target, now - start }) catch "seed collection in progress";
+            const line = std.fmt.bufPrint(&msg, "seed collection in progress: {d}/{d} bytes after {d} ms", .{ kernel_len, target, now - start }) catch "seed collection in progress";
             sys.logMsg("entropy", line);
             next_log = now + 30_000;
         }
-        const r = libc.read(fd, pre_seed_buf[pre_seed_len..].ptr, pre_seed_target - pre_seed_len);
+        const r = libc.read(fd, kernel_buf[kernel_len..].ptr, target - kernel_len);
         if (r > 0) {
-            pre_seed_len += @intCast(r);
+            kernel_len += @intCast(r);
             continue;
         }
         if (r == 0) return error.EntropyUnavailable;
@@ -262,33 +321,118 @@ fn collectSeed(budget_ms: u64) Error!void {
     }
 }
 
+/// Whatever `path` returns right now, without waiting: 0 on any failure.
+fn readNow(path: [*:0]const u8, dst: []u8) usize {
+    const fd = libc.open(path, libc.O_RDONLY | libc.O_NONBLOCK | libc.O_CLOEXEC, @as(c_uint, 0));
+    if (fd < 0) return 0;
+    defer _ = libc.close(fd);
+    var got: usize = 0;
+    var interruptions: usize = 0;
+    while (got < dst.len) {
+        const r = libc.read(fd, dst[got..].ptr, dst.len - got);
+        if (r > 0) {
+            got += @intCast(r);
+            continue;
+        }
+        if (r < 0 and std.c._errno().* == 4 and interruptions < 8) {
+            interruptions += 1;
+            continue;
+        }
+        break; // EOF, EAGAIN or an error: take what arrived
+    }
+    return got;
+}
+
+extern "c" fn ghm_open_private_input(dir: [*:0]const u8, name: [*:0]const u8, owner: u32) c_int;
+
+/// The persisted seed, only when it passes the same provenance check as every
+/// other private input: this uid's 0700 directory, a regular 0600 file it owns,
+/// one link, exactly 64 bytes. Anything else is ignored (a cold start follows).
+fn readSeedFile(dst: *[seed_file_bytes]u8) bool {
+    if (seed_dir_len == 0) return false;
+    const fd = ghm_open_private_input(seed_dir_buf[0..seed_dir_len :0].ptr, seed_file_name, sys.uidSelf());
+    if (fd < 0) return false;
+    defer sys.closeFd(fd);
+    var tmp: [seed_file_bytes + 1]u8 = undefined;
+    defer ct.zeroBytes(&tmp);
+    const n = sys.readBounded(fd, &tmp) catch return false;
+    if (n != seed_file_bytes) return false;
+    @memcpy(dst, tmp[0..seed_file_bytes]);
+    return true;
+}
+
+/// Fill the 64-byte pre-seed buffer with two SHA-256 outputs over the material.
+/// Each part is length-prefixed so no two different inputs hash alike.
+fn derive(parts: []const []const u8) void {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    for (0..2) |i| {
+        var h = Sha256.init(.{});
+        h.update(personalization ++ " seed v1");
+        h.update(&[_]u8{@intCast(i)});
+        for (parts) |part| {
+            h.update(&[_]u8{@intCast(part.len)});
+            h.update(part);
+        }
+        h.final(pre_seed_buf[i * 32 ..][0..32]);
+        ct.zeroBytes(std.mem.asBytes(&h));
+    }
+    pre_seed_len = pre_seed_capacity;
+    pre_seed_pos = 0;
+}
+
 fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
+    _ = min_bits; // the pool estimate is a diagnostic (entropy-probe); it gates nothing
     pre_seed_len = 0;
     pre_seed_pos = 0;
+    kernel_len = 0;
+    last_source = .none;
+    var file_seed: [seed_file_bytes]u8 = undefined;
+    var extra: [urandom_bytes]u8 = undefined;
     defer {
         ct.zeroBytes(&pre_seed_buf);
+        ct.zeroBytes(&kernel_buf);
+        ct.zeroBytes(&file_seed);
+        ct.zeroBytes(&extra);
         pre_seed_len = 0;
         pre_seed_pos = 0;
+        kernel_len = 0;
     }
     const t0 = sys.monotonicMs();
-    collectSeed(budget_ms) catch {
-        var msg: [128]u8 = undefined;
-        const line = std.fmt.bufPrint(&msg, "random seed collection failed from {s}: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ std.mem.span(random_path), pre_seed_len, pre_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "could not collect the required /dev/random seed within the startup budget";
-        sys.logMsg("entropy", line);
-        return error.EntropyUnavailable;
-    };
-    {
-        var msg: [96]u8 = undefined;
-        const line = std.fmt.bufPrint(&msg, "kernel seed collected: {d} bytes in {d} ms", .{ pre_seed_target, sys.monotonicMs() -| t0 }) catch "kernel seed collected";
-        sys.logMsg("entropy", line);
+    const warm = readSeedFile(&file_seed);
+    if (warm) {
+        kernel_len = readNow(random_path, kernel_buf[0..warm_kernel_max]);
+    } else {
+        collectKernel(budget_ms, cold_seed_target) catch {
+            var msg: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&msg, "no seed file, and random seed collection failed from {s}: {d}/{d} bytes after {d} ms (budget {d} ms)", .{ std.mem.span(random_path), kernel_len, cold_seed_target, sys.monotonicMs() -| t0, budget_ms }) catch "no seed file, and the /dev/random seed could not be collected within the startup budget";
+            sys.logMsg("entropy", line);
+            return error.EntropyUnavailable;
+        };
     }
-
-    // Pool estimate check (diagnostic, not a gate).
-    const r = checkReady(min_bits);
-    if (!r.ok) {
-        sys.logMsg("entropy", r.reason);
-        // Continue anyway: we have pre-seeded bytes, so the DRBG seed should succeed.
-        // The pool estimate may be low due to timing, but the pre-seed buffer has enough.
+    const extra_len = readNow(urandom_path, &extra);
+    // Not secret, only distinct per start: two starts that read the same seed file
+    // (a crash before the rewrite, two verbs at once) still seed differently.
+    var stamp: [36]u8 = undefined;
+    for ([_]std.c.clockid_t{ .MONOTONIC, .REALTIME }, 0..) |clock, i| {
+        var ts = std.mem.zeroes(std.c.timespec);
+        _ = std.c.clock_gettime(clock, &ts);
+        std.mem.writeInt(i64, stamp[i * 16 ..][0..8], @intCast(ts.sec), .little);
+        std.mem.writeInt(i64, stamp[i * 16 + 8 ..][0..8], @intCast(ts.nsec), .little);
+    }
+    std.mem.writeInt(i32, stamp[32..36], sys.pidSelf(), .little);
+    derive(&.{
+        if (warm) file_seed[0..] else file_seed[0..0],
+        kernel_buf[0..kernel_len],
+        extra[0..extra_len],
+        &stamp,
+    });
+    {
+        var msg: [128]u8 = undefined;
+        const line = if (warm)
+            std.fmt.bufPrint(&msg, "seeded from the seed file plus {d} kernel and {d} urandom bytes in {d} ms", .{ kernel_len, extra_len, sys.monotonicMs() -| t0 }) catch "seeded from the seed file"
+        else
+            std.fmt.bufPrint(&msg, "no seed file: kernel seed collected, {d} bytes in {d} ms", .{ kernel_len, sys.monotonicMs() -| t0 }) catch "kernel seed collected";
+        sys.logMsg("entropy", line);
     }
 
     c.mbedtls_entropy_init(&entropy_ctx);
@@ -318,19 +462,41 @@ fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
     );
     if (seed != 0) {
         sys.logCode("entropy", "ctr_drbg_seed failed", seed);
-        ct.zeroBytes(pre_seed_buf[0..pre_seed_len]);
-        pre_seed_len = 0;
-        pre_seed_pos = 0;
         return error.EntropyUnavailable;
     }
 
-    // Clear pre-seed buffer after successful seed.
-    ct.zeroBytes(pre_seed_buf[0..pre_seed_len]);
-    pre_seed_len = 0;
-    pre_seed_pos = 0;
-
     seeded = true;
     ready = true;
+    last_source = if (warm) .seed_file else .kernel;
+    persistSeed();
+}
+
+/// Replace the seed file with 64 fresh DRBG bytes (atomic, 0600, this uid). Only
+/// into this uid's own 0700 state directory: a verb run as another account (root)
+/// neither reads nor writes the manager's seed. When the rewrite fails the old file
+/// is removed, so the same seed is never the warm start of two boots.
+pub fn persistSeed() void {
+    if (!ready or seed_dir_len == 0) return;
+    const dir = seed_dir_buf[0..seed_dir_len];
+    var path_buf: [seed_dir_buf.len + seed_file_name.len + 2]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, seed_file_name }) catch return;
+    if (!sys.directoryOwnedPrivate(dir, sys.uidSelf())) {
+        sys.logMsg("entropy", "seed file not written: the state directory is not this account's 0700 directory");
+        return;
+    }
+    var fresh: [seed_file_bytes]u8 = undefined;
+    defer ct.zeroBytes(&fresh);
+    randomBytes(&fresh) catch {
+        sys.remove(path);
+        sys.logMsg("entropy", "seed file not written: the generator refused; old seed file removed");
+        return;
+    };
+    sys.writePrivateFileAtomic(dir, path, &fresh) catch {
+        sys.remove(path);
+        sys.logMsg("entropy", "seed file not written; old seed file removed, the next start is a cold start");
+        return;
+    };
+    sys.logMsg("entropy", "seed file refreshed");
 }
 
 pub fn deinit() void {
@@ -340,10 +506,13 @@ pub fn deinit() void {
         seeded = false;
         ready = false;
     }
+    last_source = .none;
     // Clear any leftover pre-seed state (e.g., if init() failed partway).
     ct.zeroBytes(&pre_seed_buf);
+    ct.zeroBytes(&kernel_buf);
     pre_seed_len = 0;
     pre_seed_pos = 0;
+    kernel_len = 0;
 }
 
 pub fn isReady() bool {
@@ -652,19 +821,25 @@ test "init fails closed when random device is unavailable" {
     @memcpy(saved[0..prev.len], prev);
     setRandomPath("/nonexistent-ghm-entropy-device");
     defer setRandomPath(saved[0..prev.len]);
+    setSeedDir("");
     try std.testing.expectError(error.EntropyUnavailable, initWithBudget(128, 5));
     try std.testing.expect(!ready);
+    try std.testing.expectEqual(SeedSource.none, seedSource());
     try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
     for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    for (kernel_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
 }
 
 test "startup seeds both Mbed TLS gathers and clears its seed buffer" {
     deinit();
+    setSeedDir("");
     try initWithBudget(0, 1000);
     defer deinit();
     try std.testing.expect(ready);
+    try std.testing.expectEqual(SeedSource.kernel, seedSource());
     try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
     for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    for (kernel_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
     const identity = @import("identity.zig");
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -704,7 +879,7 @@ test "pool estimate is used as diagnostic, not gate" {
     const r = checkReady(128);
     try std.testing.expect(!r.ok);
     try std.testing.expectEqualStrings("pool below minimum", r.reason);
-    // init() would log this but continue if pre-seed has enough bytes
+    // init() never consults the estimate: a low pool neither blocks nor delays a start.
 }
 
 test "startup refuses a seed when no bytes arrive before the budget expires" {
@@ -718,10 +893,144 @@ test "startup refuses a seed when no bytes arrive before the budget expires" {
     @memcpy(saved[0..prev.len], prev);
     setRandomPath(path);
     defer setRandomPath(saved[0..prev.len]);
+    setSeedDir("");
     try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 20));
     try std.testing.expect(!ready);
     try std.testing.expectEqual(@as(usize, 0), pre_seed_len);
     for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    for (kernel_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+/// A private 0700 scratch state directory for the seed-file tests.
+const SeedTestDir = struct {
+    const dir = "/tmp/opencode/ghm-entropy-seed-test";
+    const file = dir ++ "/" ++ seed_file_name;
+    saved_random: [256]u8 = undefined,
+    saved_random_len: usize = 0,
+
+    fn open() !SeedTestDir {
+        sys.mkdirPrivate("/tmp/opencode") catch {};
+        _ = libc.chmod(dir, 0o700);
+        sys.remove(file);
+        sys.remove(dir ++ "/." ++ seed_file_name ++ ".new");
+        sys.remove(dir);
+        try sys.mkdirPrivate(dir);
+        var self = SeedTestDir{};
+        const prev = std.mem.span(random_path);
+        @memcpy(self.saved_random[0..prev.len], prev);
+        self.saved_random_len = prev.len;
+        setSeedDir(dir);
+        return self;
+    }
+
+    fn close(self: *const SeedTestDir) void {
+        setSeedDir("");
+        setRandomPath(self.saved_random[0..self.saved_random_len]);
+        sys.remove(file);
+        sys.remove(dir);
+    }
+
+    fn read(buf: *[seed_file_bytes + 1]u8) ?[]const u8 {
+        const fd = ghm_open_private_input(dir, seed_file_name, sys.uidSelf());
+        if (fd < 0) return null; // also the 0600 / owner / single-link check
+        defer sys.closeFd(fd);
+        const n = sys.readBounded(fd, buf) catch return null;
+        return buf[0..n];
+    }
+};
+
+test "a warm start seeds from the seed file without waiting for the kernel, and rewrites it" {
+    deinit();
+    const t = try SeedTestDir.open();
+    defer t.close();
+    var first: [seed_file_bytes]u8 = undefined;
+    for (&first, 0..) |*b, i| b.* = @intCast(i * 7 % 251);
+    try sys.writePrivateFile(SeedTestDir.file, &first);
+    // No kernel entropy at all: only the seed file can make this start succeed, and it
+    // must do so at once rather than after the cold-start budget.
+    setRandomPath("/nonexistent-ghm-entropy-device");
+    const t0 = sys.monotonicMs();
+    try initWithBudget(0, 60_000);
+    defer deinit();
+    try std.testing.expect(sys.monotonicMs() - t0 < 5_000);
+    try std.testing.expect(ready);
+    try std.testing.expectEqual(SeedSource.seed_file, seedSource());
+    for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    // A fresh 64-byte seed replaced the one consumed, still private to this uid.
+    var buf: [seed_file_bytes + 1]u8 = undefined;
+    const next = SeedTestDir.read(&buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(seed_file_bytes, next.len);
+    try std.testing.expect(!std.mem.eql(u8, &first, next));
+    var out: [32]u8 = undefined;
+    try randomBytes(&out);
+}
+
+test "the seed file a cold start leaves behind makes the next start warm" {
+    deinit();
+    const t = try SeedTestDir.open();
+    defer t.close();
+    try initWithBudget(0, 1000); // the host's /dev/random
+    try std.testing.expectEqual(SeedSource.kernel, seedSource());
+    var buf: [seed_file_bytes + 1]u8 = undefined;
+    var first: [seed_file_bytes]u8 = undefined;
+    @memcpy(&first, SeedTestDir.read(&buf) orelse return error.TestUnexpectedResult);
+    deinit();
+    setRandomPath("/nonexistent-ghm-entropy-device");
+    try initWithBudget(0, 1000);
+    defer deinit();
+    try std.testing.expectEqual(SeedSource.seed_file, seedSource());
+    const second = SeedTestDir.read(&buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!std.mem.eql(u8, &first, second));
+}
+
+test "a seed file of the wrong size or mode is ignored, and without kernel entropy the start fails closed" {
+    deinit();
+    const t = try SeedTestDir.open();
+    defer t.close();
+    setRandomPath("/nonexistent-ghm-entropy-device");
+    const short = [_]u8{0x5a} ** (seed_file_bytes - 1);
+    try sys.writePrivateFile(SeedTestDir.file, &short);
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 5));
+    try std.testing.expect(!ready);
+    const long = [_]u8{0x5a} ** (seed_file_bytes + 1);
+    try sys.writePrivateFile(SeedTestDir.file, &long);
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 5));
+    const exact = [_]u8{0x5a} ** seed_file_bytes;
+    try sys.writePrivateFile(SeedTestDir.file, &exact);
+    try std.testing.expectEqual(@as(c_int, 0), libc.chmod(SeedTestDir.file, 0o644));
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 5));
+    try std.testing.expect(!ready);
+    try std.testing.expectEqual(SeedSource.none, seedSource());
+    for (pre_seed_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    for (kernel_buf) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    // No seed file at all and no kernel bytes: closed, and nothing was written.
+    sys.remove(SeedTestDir.file);
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 5));
+    var buf: [seed_file_bytes + 1]u8 = undefined;
+    try std.testing.expect(SeedTestDir.read(&buf) == null);
+}
+
+test "a seed file in a directory that is not private is neither read nor written" {
+    deinit();
+    const t = try SeedTestDir.open();
+    defer t.close();
+    const exact = [_]u8{0x33} ** seed_file_bytes;
+    try sys.writePrivateFile(SeedTestDir.file, &exact);
+    try std.testing.expectEqual(@as(c_int, 0), libc.chmod(SeedTestDir.dir, 0o755));
+    defer _ = libc.chmod(SeedTestDir.dir, 0o700);
+    setRandomPath("/nonexistent-ghm-entropy-device");
+    try std.testing.expectError(error.EntropyUnavailable, initWithBudget(0, 5));
+    // With kernel entropy the start is cold, and the seed is not written into that tree.
+    setRandomPath(t.saved_random[0..t.saved_random_len]);
+    try initWithBudget(0, 1000);
+    defer deinit();
+    try std.testing.expectEqual(SeedSource.kernel, seedSource());
+    var buf: [seed_file_bytes + 1]u8 = undefined;
+    const fd = libc.open(SeedTestDir.file, libc.O_RDONLY | libc.O_CLOEXEC, @as(c_uint, 0));
+    try std.testing.expect(fd >= 0);
+    defer _ = libc.close(fd);
+    const n = try sys.readBounded(fd, &buf);
+    try std.testing.expectEqualSlices(u8, &exact, buf[0..n]);
 }
 
 // The packed manager TLS check exercises startup on a modern host kernel.
