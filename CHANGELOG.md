@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- Chown helper socket to manager gid after bind (#66)
+- Multiplexed keep-alive HTTPS, faster P-256, no hostname pinning (#67)
+- Correct status data — version, model id, base/app version, log tail, flash, live network (#68)
+- Single-shell web console with heat-pump dashboard, collector settings and themes (#69)
+- Collector health, key heat-pump readings and a redacted settings view in the manager (#70)
+- TLS reload no longer drops connections that never touched the old certificate (run.sh window checks) (#71)
+- UI/API cross-check fixes (idle update reason, config page wording and headings, collector missing state, form limits) (#72)
+
 ## 2.0.0
 
 - Cutover-proven v2 fixes: entropy acquisition/budgets, firewall posture, dual-slot tools, qualification checks (#62)
