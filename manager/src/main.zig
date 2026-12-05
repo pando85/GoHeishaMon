@@ -62,6 +62,8 @@ const usage =
     \\  sshkey-request, sshkey-report, sshkey-confirm --press-ms N
     \\                root only: the physically confirmed SSH key change (the
     \\                helper runs the first two, the button daemon the third)
+    \\  base-preseed  root only: build the inactive slot's overlay tail from the live
+    \\                state (--squashfs-bytes N --out PATH [--trial-window S])
     \\
     \\Common options:
     \\  --identity-dir DIR   (default /etc/gh/identity)
@@ -444,6 +446,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // options, its own exit codes, no entropy, no state: it only moves one request file and,
     // for `sshkey-confirm`, one key line.
     if (std.mem.startsWith(u8, command, "sshkey-")) return @import("sshkeys.zig").cli(command, &it);
+
+    // A/B base update: the root-only verb that builds the inactive slot's overlay tail from
+    // the device's own live state (base_preseed.zig). Its own options and exit codes, no
+    // entropy, no state writes: it reads a fixed table of files and creates one new file.
+    if (eq(command, "base-preseed")) return @import("base_preseed.zig").cli(&it);
 
     const a = parseArgs(&it) catch {
         printLine(usage);
