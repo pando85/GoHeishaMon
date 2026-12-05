@@ -16,6 +16,7 @@ const daemon = @import("daemon");
 const protocol = @import("protocol");
 const net = @import("net");
 const secure = @import("secure");
+const build_options = @import("build_options");
 
 const broker_mod = secure.broker;
 const clock = protocol.clock;
@@ -79,6 +80,14 @@ pub fn main(init: std.process.Init.Minimal) void {
         if (argc >= args_buf.len) break;
         args_buf[argc] = a;
     }
+    // `--version` answers before anything else is read: a version query must work on a
+    // device whose configuration is missing or broken, which is exactly when it is asked.
+    for (args_buf[0..argc]) |a| {
+        if (std.mem.eql(u8, a, "--version")) {
+            writeBytes("goheishamon " ++ build_options.version ++ "\n");
+            exit(0);
+        }
+    }
     state.launch = progress.parseArgs(args_buf[0..argc]);
     if (state.launch.signal_path.len == 0) {
         // The flags are absent, so check the environment before giving up on the signal.
@@ -110,6 +119,7 @@ fn run(path: []const u8) RunError!void {
     }
     const c = &state.parsed.config;
     state.log_level = Level.from(c.log_level.slice());
+    logAt(.info, "goheishamon {s} starting", .{build_options.version});
 
     // Keys the config struct does not have. Go decodes them into nothing and says
     // nothing, so a typo in `MqttCaCertFile` leaves the daemon running without a

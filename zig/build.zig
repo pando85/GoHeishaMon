@@ -131,6 +131,13 @@ pub fn build(b: *std.Build) void {
         main_module.addImport("net", net_module);
         main_module.addImport("secure", secure_module);
         main_module.addImport("daemon", daemon_module);
+        // The collector's own version, reported by `--version` and in its first log line.
+        // Release builds pass the release version (the same string the manager is built
+        // with); a bare `zig build` is a development build and says so.
+        const version = b.option([]const u8, "version", "collector version string") orelse "0.0.0-dev";
+        const build_options = b.addOptions();
+        build_options.addOption([]const u8, "version", version);
+        main_module.addOptions("build_options", build_options);
 
         const daemon = b.addExecutable(.{
             .name = "goheishamon-zig",
