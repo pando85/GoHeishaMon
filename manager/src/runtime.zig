@@ -382,6 +382,11 @@ pub const Runtime = struct {
         if (parsed.writes == self.st.writes and parsed.generation == self.st.generation and
             parsed.enrolled == self.st.enrolled) return true;
         const invalidated = parsed.generation != self.st.generation or parsed.enrolled != self.st.enrolled;
+        // The name the certificate carries now, copied out before the reload: cfg.hostname
+        // may be a slice of state_buf, which the reload overwrites.
+        var old_host_buf: [64]u8 = undefined;
+        const old_host_len = @min(self.cfg.hostname.len, old_host_buf.len);
+        @memcpy(old_host_buf[0..old_host_len], self.cfg.hostname[0..old_host_len]);
         // Reload through the persistent backing buffer; no field may retain a slice into refresh_buf.
         self.st = state.load(self.cfg.state_dir, &pbuf, &self.state_buf) catch {
             self.store.dropAll();
@@ -392,7 +397,13 @@ pub const Runtime = struct {
             self.throttle = .{};
             self.throttle.restore(self.st.failed_attempts, self.st.locked, sys.monotonicMs());
             self.releasePendingHostname();
-            self.tls_dirty = true;
+            // Re-issue only when the certificate's names are now wrong. An enrollment
+            // or reset by another process changes who owns the device, not what it is
+            // called: a fresh certificate for the same name would only change the
+            // fingerprint the owner just pinned (the key itself is never replaced).
+            if (old_host_len != self.cfg.hostname.len or self.cfg.hostname.len > old_host_buf.len or
+                !std.mem.eql(u8, old_host_buf[0..old_host_len], self.cfg.hostname))
+                self.tls_dirty = true;
         }
         sys.logMsg("runtime", "state reloaded");
         return true;
@@ -1812,4 +1823,43 @@ test "a cz-taw1b manifest passes the manager-side policy on a board that calls i
     var old = policy;
     old.model = "Qualcomm Atheros CUS531 reference board";
     try std.testing.expectEqual(manifest.Reason.model_mismatch, manifest.check(&m, &old).reason());
+}
+
+var refresh_test_rt: Runtime = undefined;
+
+// Field report (v2.1.0): the certificate fingerprint changed right after `enroll`. The CLI
+// verb bumps the generation, serve's refresh saw the change and re-issued the certificate
+// for the very same name: same key, new serial, new fingerprint. Only a name change may
+// do that.
+test "a state change by another process re-issues the certificate only when the name moved" {
+    var db: [96]u8 = undefined;
+    const dir = std.fmt.bufPrint(&db, "/tmp/opencode/ghm-rt-refresh-{d}", .{sys.pidSelf()}) catch return;
+    sys.mkdirPrivate("/tmp/opencode") catch {};
+    sys.mkdirPrivate(dir) catch return error.SkipZigTest;
+    var fb: [128]u8 = undefined;
+    const file = std.fmt.bufPrint(&fb, "{s}/{s}", .{ dir, app.state_file_name }) catch return;
+    defer {
+        sys.remove(file);
+        sys.remove(dir);
+    }
+    var before = state.State{ .hostname = "heatpump", .generation = 1 };
+    state.save(dir, &before) catch return error.SkipZigTest;
+    refresh_test_rt = Runtime.init(.{ .state_dir = dir, .identity_dir = dir, .hostname = "heatpump" });
+    const rt = &refresh_test_rt;
+    rt.loadState();
+    rt.tls_dirty = false;
+
+    // Enrollment by the CLI verb: new generation, same name. No new certificate.
+    var enrolled = state.State{ .enrolled = true, .hostname = "heatpump", .generation = 2 };
+    try state.save(dir, &enrolled);
+    try std.testing.expect(rt.refresh());
+    try std.testing.expect(rt.st.enrolled);
+    try std.testing.expect(!rt.tls_dirty);
+
+    // A new name does need one.
+    var renamed = state.State{ .enrolled = true, .hostname = "boiler-room", .generation = 3 };
+    try state.save(dir, &renamed);
+    try std.testing.expect(rt.refresh());
+    try std.testing.expectEqualStrings("boiler-room", rt.cfg.hostname);
+    try std.testing.expect(rt.tls_dirty);
 }

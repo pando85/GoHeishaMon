@@ -67,8 +67,8 @@ const usage =
     \\  --urandom PATH       entropy device (default /dev/random; flag name kept
     \\                       for operator compatibility — R10 requires the
     \\                       kernel-credited source on Linux 3.14)
-    \\  --min-entropy BITS   diagnostic pool threshold (default 256; full
-    \\                       /dev/random seed collection is required)
+    \\  --min-entropy BITS   accepted for compatibility; gates nothing (the
+    \\                       seed file or 32 /dev/random bytes are required)
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
     \\serve:        --bind ADDR --port N --log-path FILE [--max-connections N]
@@ -437,7 +437,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (eq(command, "helper-call")) return cmdHelperCall(a);
 
     // Everything below can touch key material, so entropy comes first: fail
-    // closed instead of generating anything from an unseeded source.
+    // closed instead of generating anything from an unseeded source. The seed file
+    // the last start left in the state directory makes this immediate; without one
+    // it waits for 32 kernel-credited bytes (docs/m2-manager.md).
+    entropy.setSeedDir(a.state_dir);
     entropy.init(a.min_entropy) catch {
         sys.logMsg("manager", "entropy unavailable: refusing to start");
         return app.Exit.entropy;
