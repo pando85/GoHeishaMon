@@ -58,7 +58,7 @@ def main():
         app_factory, manager_factory = b"factory app", b"factory manager"
         app_new, manager_new = b"signed app" * 4096, b"signed manager" * 4096
         put("factory", app_factory)
-        put("manager-factory", manager_factory)
+        put("manager-factory", manager_factory, 0o755)
         put("live/goheishamon", app_factory, 0o755)
         put("live/goheishamon-manager", manager_factory, 0o755)
         stage("app", 50, app_new)
@@ -69,6 +69,8 @@ def main():
         run("activate", "SignatureOrPolicy")
         stage("manager", 1, manager_new)
         run("manager-trial-unhealthy", "NotHealthy")
+        assert (d/"live/goheishamon-manager").is_symlink()
+        assert (d/"live/goheishamon-manager").readlink() == d/"manager-factory"
         assert (d/"live/goheishamon-manager").read_bytes() == manager_factory
         assert not (d/"manager-root/committed").exists()
         run("manager-activate")
@@ -82,6 +84,12 @@ def main():
         run("manager-trial-healthy", "SignatureOrPolicy")
         run("manager-restore")
         assert (d/"live/goheishamon-manager").read_bytes() == manager_factory
+        assert (d/"live/goheishamon-manager").is_symlink()
+        # An arbitrary symlink is not accepted as a committed or factory manager.
+        (d/"live/goheishamon-manager").unlink()
+        (d/"live/goheishamon-manager").symlink_to(d/"factory")
+        run("manager-recover")
+        assert (d/"live/goheishamon-manager").readlink() == d/"manager-factory"
         run("manager-activate", "SignatureOrPolicy")
         assert (d/"live/goheishamon").read_bytes() == app_new
         assert (d/"root/committed").exists()
