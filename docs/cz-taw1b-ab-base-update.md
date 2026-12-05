@@ -71,7 +71,7 @@ stay free for JFFS2 garbage collection.
 | `/etc/gh/base-counter` | overlay, root 0644, carried; `/rom/etc/gh/base-counter` in a base release | | The base anti-rollback floor: the larger of the two is the highest base counter this device accepts no longer. |
 | `/etc/gh/app-counter-floor` | overlay, root 0644, carried; `/rom/...` in a base release | | The app floor a slot starts from: the larger of the two, and of the committed app counter, orders app releases after a base change. |
 | `/api/base/*` | `manager/src/base_api.zig` | manager (uid 423) | Console upload of a signed base image into `/tmp`, verified before root sees it (section 3.5). |
-| `goheishamon-manager base-install[-legacy]`, `base-status`, `base-commit` | `manager/src/base_install.zig`, helper verbs | root | Re-verify the staged manifest against the pinned key, copy and re-hash the image, `write`, raise the base counter, `select-other`, reboot; publish the slot view; commit. |
+| `goheishamon-manager base-install[-legacy]`, `base-status`, `base-commit` | `manager/src/base_install.zig`, helper verbs | root | Re-verify the staged manifest against the pinned key, copy and re-hash the image, `write`, `select-other`, raise the base counter, reboot; publish the slot view; commit. |
 
 ## 3. Flows
 
@@ -196,8 +196,8 @@ reads the manifest's `component` and sends a `base` manifest to `/api/base/*`, a
    manager's uid), verifies the manifest again against the **compile-time release key only**
    and the same floors, copies the image into its own 0700 directory while hashing it, and
    runs `gh_base_slot.sh write --squashfs <copy> <sha256> --base-counter <counter>
-   [--replace-legacy-slot]`. Only after the write has read back as the signed bytes does it
-   raise `/etc/gh/base-counter`, then run `select-other` and reboot. Each step is published in
+   [--replace-legacy-slot]`, then `select-other`. Only after the selection has read back does
+   it raise `/etc/gh/base-counter` and reboot. Each step is published in
    a root-owned 0640 report the console polls.
 5. **After the reboot** the new slot boots armed (`trial-state` = `trial`, 600 s window). The
    console shows the booted slot, "on trial" and the gate's countdown (from the gate's own
@@ -263,7 +263,7 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | Stale or revoked credentials resurrected | The carried state is the live state at write time, not a host capture. |
 | Replay of an older base | The SSH path trusts the owner, as the 1.2.0 path does. The console path (section 3.5) requires a signed manifest whose base counter is strictly above the floor, checked by the manager and again by root. There is no "allow older" exception for base images: the older image is the one the trial gate returns to. |
 | **A compromised manager process, console path** | It can upload, ask for an install, and **commit an uncommitted trial** (`base-commit` is a helper verb it may call). It cannot install an unsigned or older base: root re-reads the staged files itself, verifies against the compile-time key only (adopted extra anchors never authorize root) and the floors, and re-hashes its own copy. It cannot choose a path, an argument or a slot: the verbs take none. It cannot skip the readback, the select or the trial: those are `gh_base_slot.sh` and the gate, root-owned. A planted consent (`replace_legacy_slot`) can cost the 1.2.0 fallback, as section 3.3 describes, but only for a signed newer image. |
-| A reverted base after its counter was spent | The counter is raised after a verified write and **before** `select-other`, so a base that fails its trial and is reverted has used its counter: retrying it is refused as a replay, and the fix ships as a release with a higher base counter. The opposite order would let a reverted image be installed again and again. |
+| A reverted base after its counter was spent | The counter is raised after `select-other` has read back and **before** the reboot, so a base that fails its trial and is reverted has used its counter: retrying it is refused as a replay, and the fix ships as a release with a higher base counter. A write or a select that fails spends nothing: every refusal of `select-other` leaves the environment naming the running slot (it restores it when the new one does not read back), so nothing new can boot and the owner retries the same release from the console. Raising it before the select would spend the counter on an image that never booted. If the running slot's copy cannot be saved after a good select, the install goes on and logs it: the selected slot carries the counter in its own floor (`--base-counter`), and a revert would at worst allow the same signed, newer image again, never an older one. |
 | Residual: an unmountable preseed | If the new slot's JFFS2 tail fails to mount, the overlay starts empty, there is no `trial-state`, and the gate sees a slot that was **never armed**: no automatic revert, and the device boots the new base as a fresh install (no enrolment, no keys). The write and readback make this unlikely; recovery is a manual `cutover-boot-select.sh` from SSH or the UART. Recorded, not closed. |
 
 ## 7. Failure and recovery
@@ -275,6 +275,8 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | `mtd write` fails, or readback mismatch | Target unusable, env untouched, no record | Re-run `write ... --replace-legacy-slot`. Do not run `select-other` (it refuses anyway). |
 | `select-other` readback mismatch, restore OK | env names the booted slot | Re-run `select-other`. |
 | `CRITICAL` from `select-other` | env matches neither slot | Do not reboot. `cutover-boot-select.sh slot<booted>`, check the readback. |
+| Console: install failed at `verify`, `copy` or `write` | Nothing selected, no counter spent | The console shows the reason and the script's last refusal. Upload the same release again once the cause is fixed. |
+| Console: install failed at `select` (`select-refused`) | env names the booted slot, no counter spent | Upload the same release again from the console (it writes and selects again). If the detail starts with `CRITICAL`, do not reboot: follow the row above over SSH or the UART. |
 | New slot does not come up or acceptance fails | Trial, uncommitted | Wait: the gate reverts to the previous v2 slot at the window's end. |
 | New slot is up but the other slot is not bootable | Gate stays on the trial and logs why | Commit if acceptable; otherwise UART. |
 | Kernel or flash fault (no userspace) | | UART contingency, select the previous slot by hand. |

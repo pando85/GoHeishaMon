@@ -72,7 +72,9 @@ it has `gh_base_slot.sh`, otherwise the 1.2.0 path below). Design and threat mod
 
 A refused upload names the reason (`replay-rejected`, `downgrade-rejected`, `model-mismatch`,
 `not-enough-memory`, `stage-full`, `trial-not-committed`, `legacy-slot-needs-consent`, ...). A
-failed install says which step stopped it; before `select` nothing boots differently.
+failed install says which step stopped it; until `select` has read back nothing boots differently
+and no counter is spent, so upload the same release again. A detail that starts with `CRITICAL`
+means: do not reboot, see the [failure table](cz-taw1b-ab-base-update.md#7-failure-and-recovery).
 
 ## 1. Do you need a reflash?
 

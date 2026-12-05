@@ -7,7 +7,7 @@
 //!   base-install-run        the detached runner (never reachable from the helper): verify the
 //!   base-install-legacy-run staged manifest against the pinned key, copy the image into root's
 //!                           own directory while hashing it, write the inactive slot with
-//!                           gh_base_slot.sh, raise the base counter, select the slot, reboot.
+//!                           gh_base_slot.sh, select the slot, raise the base counter, reboot.
 //!   base-status             republish what the console shows: slot, trial, countdown.
 //!   base-commit             commit the running slot's trial (gh_trial_commit.sh), then status.
 //!
@@ -251,10 +251,6 @@ pub fn install(p: *const Paths, legacy: bool) report.Install {
         .refused => |why| return fail(p, &r, .write_refused, why),
     }
 
-    // The write read back as the signed bytes: only now is the counter spent. A failure here
-    // stops before the slot is selected, so the device keeps booting what it runs.
-    counter_floor.raise(p.base_counter, m.counter) catch return fail(p, &r, .counter_not_saved, "");
-
     r.step = .select;
     publishInstall(p, &r);
     const select_argv = [_:null]?[*:0]const u8{ p.slot_program, "select-other", null };
@@ -263,6 +259,16 @@ pub fn install(p: *const Paths, legacy: bool) report.Install {
         .timeout => return fail(p, &r, .select_refused, "timeout"),
         .refused => |why| return fail(p, &r, .select_refused, why),
     }
+
+    // Selected and read back: only now is the counter spent, before the reboot, so a base that
+    // fails its trial and is reverted needs a higher counter. Every refusal of select-other
+    // leaves the boot environment naming the running slot (it restores it when the new one does
+    // not read back), so a failed select spends nothing and the owner retries the same release.
+    // The selected slot already holds this counter in its own floor (--base-counter); if the
+    // running slot's copy cannot be saved, a revert would let the same signed, newer image be
+    // installed again, never an older one, so the trial goes ahead and the failure is logged.
+    counter_floor.raise(p.base_counter, m.counter) catch
+        sys.logNum("base-install", "slot selected, but the base counter was not saved; counter", @intCast(m.counter));
 
     r.step = .reboot;
     r.state = .rebooting;
@@ -506,6 +512,15 @@ const slot_ok =
     \\exit 0
     \\
 ;
+const slot_select_refuses =
+    \\#!/bin/sh
+    \\echo "$*" >> "$(dirname "$0")/../slot.args"
+    \\[ "$1" = select-other ] || exit 0
+    \\echo "gh-base-slot: selection did not read back (rc 1); restoring slot 1"
+    \\echo "gh-base-slot: REFUSE: slot 2 was not selected; the environment names slot 1 again"
+    \\exit 1
+    \\
+;
 const slot_refuses =
     \\#!/bin/sh
     \\echo "$*" >> "$(dirname "$0")/../slot.args"
@@ -655,6 +670,23 @@ test "a refused write spends no counter and selects nothing" {
     var ab: [1024]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, tRead("slot.args", &ab), "select-other") == null);
     try std.testing.expect(!tExists("base-counter") and !tExists("rebooted"));
+}
+
+test "a refused select spends no counter, so the same release can be installed again" {
+    var p = try tSetup(slot_select_refuses);
+    defer tClean();
+    const r = install(&p, false);
+    try std.testing.expectEqual(report.Reason.select_refused, r.reason);
+    const rep = tReport().?;
+    try std.testing.expectEqual(report.Step.select, rep.step);
+    try std.testing.expectEqualStrings("slot 2 was not selected; the environment names slot 1 again", rep.detail);
+    try std.testing.expect(!tExists("base-counter") and !tExists("rebooted"));
+    // The owner uploads the same signed release again; this time the select reads back.
+    tFile("bin/gh_base_slot.sh", slot_ok, 0o700);
+    try tStage(&.{});
+    try std.testing.expectEqual(report.State.rebooting, install(&p, false).state);
+    var cb: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("3\n", tRead("base-counter", &cb));
 }
 
 test "nothing reaches the slot writer unless the signature, counter and bytes all check" {
