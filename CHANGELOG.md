@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.2.1 — 2026-12-05
+
+Console fixes: aligned base-slot rows on the Update page, no favicon 404, no crontabs error at boot. Factory image is now the install path for stock devices.
+
+## Fixes
+- Align base-slot rows on Update, silence favicon 404 and the crontabs boot message (#83)
+
+## Other changes
+- Factory image is the primary stock -> v2 install path (#82)
+
 ## v2.2.0 — 2026-12-05
 
 Base updates straight from v2: the console installs a signed base image into the other slot and keeps the certificate, enrolment and settings; a one-command flash cycle for the last reflash via 1.2.0.
