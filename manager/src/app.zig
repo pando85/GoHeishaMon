@@ -419,6 +419,8 @@ pub const cert_valid_days = 3650; // ~10 years, renewal is an explicit operation
 
 pub const default_identity_dir = "/etc/gh/identity"; // created by M1
 pub const default_state_dir = "/etc/gh/manager";
+/// Volatile manager OTA staging beneath the protected root:ghmsock runtime leaf.
+pub const manager_ota_stage_dir = "/var/run/goheishamon-manager/ota-stage";
 pub const default_bind = "0.0.0.0";
 pub const default_port: u16 = 8443;
 pub const default_hostname = "goheishamon";
