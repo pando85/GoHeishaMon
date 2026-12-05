@@ -123,7 +123,7 @@ function dur(ms) {
 }
 function mmss(sec) { return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
 function secondsLeft(ms) { return ms == null ? 0 : Math.max(0, Math.ceil(ms / 1000)); }
-const blank = (v) => v == null || v === '' || v === 'none';
+const blank = (v) => v == null || v === '' || v === 'none' || v === 'ok';
 const yesno = (v) => v === true ? 'yes' : v === false ? 'no' : null;
 const joinp = (parts) => parts.filter(Boolean).join(' · ');
 function setVersion(v) {
@@ -280,13 +280,12 @@ function renderPump(d, c) {
       box.appendChild(s);
     }
   } else {
-    box.appendChild(el('p', 'empty', c ? 'Waiting for the first frame from the heat pump.'
+    box.appendChild(el('p', 'empty', c ? c.state === 'missing' ? 'The collector has published no status yet.' : 'Waiting for the first frame from the heat pump.'
       : 'This collector reports no readings' + (d.daemon_running ? '.' : ', and it is not running.')));
   }
-  const stale = c && c.state !== 'ok';
-  if (stale) k = c.state === 'stale' ? ['warn', 'Stale'] : ['bad', 'No status'];
+  if (c && c.state !== 'ok') k = c.state === 'stale' ? ['warn', 'Stale'] : ['bad', 'No status'];
   setPill($('hp-pill'), k[0], k[1]);
-  note('hp-note', stale ? 'The collector last reported ' + (ago(c.age_ms) || 'a while ago') + '; these values may be out of date.' : '', 'warn');
+  note('hp-note', c && c.state === 'stale' ? 'The collector last reported ' + (ago(c.age_ms) || 'a while ago') + '; these values may be out of date.' : '', 'warn');
 }
 function renderStatus(d) {
   setVersion(d.manager_version);
@@ -306,7 +305,7 @@ function renderStatus(d) {
   const ph = UPDATE_PHASES[d.update_phase] || ['unk', d.update_phase || 'Unknown'];
   tile('update', ph[0], ph[1],
     d.known_good_factory ? 'Factory application' : (blank(d.known_good_version) ? null : 'Release ' + d.known_good_version),
-    !blank(d.update_reason) ? d.update_reason : (d.release_github ? 'Release channel reachable' : 'Manual upload only'));
+    !blank(d.update_reason) ? d.update_reason : (d.release_github ? 'Can fetch releases' : 'Manual upload only'));
   tile('ssh', d.sshd_listening ? 'ok' : d.sshd_running ? 'warn' : 'unk',
     d.sshd_listening ? 'Listening' : d.sshd_running ? 'Not listening' : 'Off',
     d.sshd_running ? 'Dropbear running' : 'Not running',
@@ -325,11 +324,11 @@ function renderStatus(d) {
     ['Model', !blank(d.board) && d.board !== 'unknown' ? d.model + ' (' + d.board + ')' : d.model],
     ['Device ID', d.device_id, 'm'],
     ['Manager', d.manager_version],
-    'app_version' in d && ['Application', d.app_version],
+    ['Application', d.app_version],
     ['Base image', d.base_version],
     ['Uptime', d.uptime_sec == null ? null : dur(d.uptime_sec * 1000)],
     ['Enrolled', yesno(d.enrolled)],
-    'clock_synced' in d && ['Clock', d.clock_synced ? 'synchronised' : 'not synchronised'],
+    ['Clock', d.clock_synced ? 'synchronised' : 'not synchronised'],
     ['Entropy pool', d.entropy_bits == null ? null : d.entropy_bits + ' bits'],
     ['Flash chip', bytes(d.flash_total_bytes)],
     ['Cert SHA-256', d.cert_sha256 === 'unavailable' ? null : d.cert_sha256, 'm'],
@@ -452,7 +451,7 @@ function renderRecovery(d) {
   setPill($('ap-pill'), on ? 'warn' : 'unk', on ? 'On' : 'Off');
   kv('ap-kv', [
     ['State', on ? 'on · ' + d.ap_state : (d.ap_state === 'absent' ? 'off' : 'off · ' + d.ap_state)],
-    ['Reason', on || !blank(d.ap_reason) ? (blank(d.ap_reason) ? NA : d.ap_reason) : NA],
+    ['Reason', blank(d.ap_reason) ? NA : d.ap_reason],
     ['Network name', on ? d.ssid : NA, 'm'],
     ['Interface', on ? d.iface : NA, 'm'],
     ['Time left', on ? mmss(secondsLeft(d.remaining_ms)) : NA],
@@ -531,7 +530,7 @@ function renderNetwork(d) {
   } else if (eff) {
     kv('net-live', [
       ['Interface', eff.interface, 'm'], ['Address', eff.address, 'm'], ['State', eff.state],
-      ['Carrier', eff.carrier], ['Link quality', eff.link_quality], ['Hostname', eff.hostname],
+      ['Carrier', { 1: 'yes', 0: 'no' }[eff.carrier] || eff.carrier], ['Link quality', eff.link_quality], ['Hostname', eff.hostname],
     ]);
   } else {
     kv('net-live', [['Interface', null], ['Address', null]]);
@@ -628,7 +627,7 @@ async function applyNetwork(ev, form) {
     if (d.pending) {
       note('network-note', 'Applied as a candidate. Open ' + (d.pending.url || 'the new address') + ' and confirm within ' +
         mmss(secondsLeft(d.pending.remaining_ms)) + ', or it is undone.', 'warn');
-    } else note('network-note', 'Applied and kept (' + d.reason + ').', 'ok');
+    } else note('network-note', 'Applied and kept.', 'ok');
   } else {
     const reason = errCode(r);
     if (['no-known-configuration', 'known-file-invalid', 'rollback-unverified'].includes(reason)) {
@@ -654,14 +653,14 @@ function revertTxn(kind, noteId, reload) {
   return async function () {
     if (!(await ask('Revert the last ' + (kind === 'mqtt' ? 'MQTT' : 'network') + ' change?', 'The previous stored configuration is put back.', 'Revert'))) return;
     const r = await post('/api/txn/revert', { kind });
-    note(noteId, good(r) ? 'Reverted to the previous configuration (' + r.data.reason + ').' : 'Not reverted: ' + errCode(r), good(r) ? 'ok' : 'bad');
+    note(noteId, good(r) ? 'Reverted to the previous configuration.' : 'Not reverted: ' + errCode(r), good(r) ? 'ok' : 'bad');
     await reload();
   };
 }
 const loadMqtt = () => loadView('/api/mqtt', 'mqtt', renderMqtt, 'mqtt-note', 'MQTT settings');
 function renderMqtt(d) {
   const on = !!d.configured;
-  const file = (v) => v === 'stored' ? 'stored' : v === 'none' ? '' : v;
+  const file = (v) => v === 'none' ? '' : v;
   kv('mq-kv', [
     ['Configured', on ? 'yes' : 'no · the collector publishes nothing'],
     ['Broker', on ? d.host + (d.port ? ':' + d.port : '') : NA, 'm'],
@@ -764,7 +763,7 @@ async function loadUpdate(d) {
     ['Application live', live ? d.pending_version + (phase === 'trial' ? ' (on trial)' : ' (being replaced)')
       : d.known_good_factory ? 'factory application' : d.known_good_version],
     ['Known-good release', d.known_good_factory ? 'factory application' : d.known_good_version],
-    ['Last reason', d.update_reason === 'none' ? NA : d.update_reason],
+    ['Last reason', blank(d.update_reason) ? NA : d.update_reason],
     ['Restores since commit', d.restore_count],
     ['Decided at this boot', blank(d.reconcile) ? NA : d.reconcile + (blank(d.reconcile_reason) ? '' : ' (' + d.reconcile_reason + ')')],
     ['This device', d.model + ' / ' + d.target + ' / base ' + d.base_version, 'm'],
@@ -831,7 +830,7 @@ function stopTimers() {
 async function updateAction(path, okText, noteId) {
   note(noteId, 'Working…');
   const r = await post(path);
-  note(noteId, good(r) ? okText + ' (' + r.data.reason + ').' : 'Refused: ' + errCode(r), good(r) ? 'ok' : 'bad');
+  note(noteId, good(r) ? okText + '.' : 'Refused: ' + errCode(r), good(r) ? 'ok' : 'bad');
   await loadUpdate(r.data && r.data.update_phase ? r.data : null);
 }
 async function approveUpdate() {
@@ -917,6 +916,7 @@ async function uploadBundle(ev, form) {
   }
   await loadUpdate();
 }
+const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };
 async function loadConfig() {
   const r = await api('/api/config');
   if (page !== 'config' || r.status === 401) return;
@@ -924,16 +924,16 @@ async function loadConfig() {
   const items = Array.isArray(d.items) ? d.items : [];
   const box = $('cfg');
   box.textContent = '';
-  $('cfg-path').textContent = d.path ? 'Read-only, as loaded from ' + d.path + '.' : '';
+  $('cfg-path').textContent = d.path && d.source === 'ok' ? 'Read-only, as loaded from ' + d.path + '.' : '';
   const why = r.status === 501 || r.status === 404 ? 'Not available on this firmware.'
     : r.status !== 200 ? 'Settings unavailable: ' + errCode(r)
-    : d.source === 'missing' ? 'The collector has no configuration file yet.'
-    : d.source !== 'ok' ? 'The configuration file could not be read.'
-    : !items.length ? 'The configuration file holds no settings.' : '';
+    : d.source === 'missing' ? 'The collector has not published its settings yet.'
+    : d.source !== 'ok' ? 'The published settings could not be read.'
+    : !items.length ? 'The collector published no settings.' : '';
   if (why) { box.appendChild(el('p', 'empty', why)); return; }
   const groups = new Map();
   for (const it of items) {
-    const s = it.section || 'General';
+    const s = SECTIONS[it.section] || it.section;
     if (!groups.has(s)) groups.set(s, []);
     groups.get(s).push(it);
   }
