@@ -237,6 +237,10 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
   openssl and manager (qemu-mips), with fake partitions. It covers every refusal, the write
   from slot 1 and slot 2, byte identity of the written preseed, the record, `select-other`
   including a lying readback, `--image`, and a corrupted write.
+- `factory/checks-negative/base-slot-mutations.sh`: 15 mutations of the writer (root guard,
+  commit check, SHA-256, squashfs end, legacy flag, mounted target, a write to `rootfs`, trial
+  window, readback, record, stale marker, re-hash, `fw_env.config`, readback trust, restore).
+  Check 103 must catch each one.
 
 ## 9. Not done yet
 
@@ -245,4 +249,21 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
   compare its sha256, `write` (expect `OK: slot N written`), `select-other` (expect
   `OK: slot N selected`), reboot, the existing acceptance checks, commit. G7 (enrol) and the
   browser re-trust go away.
-- Console OTA of a signed base image: [m4-ota.md](m4-ota.md) section 7.4 and PR-B.
+- Console OTA of a signed base image ([m4-ota.md](m4-ota.md) section 7.4). Not implemented.
+  What it needs, from what this path already provides:
+  - **Manifest:** `component=base` with its own asset name (the release's
+    `rootfs-squashfs.bin`), its own size bounds (1 MiB to partition − 3 blocks; today's
+    `max_artifact_bytes` is 4 MiB, too small), and its own counter. The counter must be
+    strictly increasing and **carried** in the preseed table, otherwise a base update
+    would reset its own anti-rollback floor.
+  - **Release workflow:** publish the squashfs as the base asset with a signed
+    `manifest-base-<channel>.json`, and check it the way the app manifest is checked.
+  - **Manager:** an owner-session upload that streams into a 0700 staging file in `/tmp`
+    with a running SHA-256 (6.3 MiB fits; section 4), verifies signature, model, component
+    and counter before handing it over, and records nothing durable until the write is
+    verified.
+  - **Root helper:** one new verb with a fixed argv: `gh_base_slot.sh write --squashfs
+    <fixed staging path> <sha256 from the verified manifest>`. Selecting stays a second,
+    owner-confirmed verb (`select-other`), and the reboot is a third.
+  - **UI:** the web assets are at 74,997 of 75,000 bytes. A base row in Updates does not
+    fit without first moving bytes out elsewhere.

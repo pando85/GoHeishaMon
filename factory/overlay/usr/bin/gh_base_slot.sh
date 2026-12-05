@@ -185,13 +185,15 @@ record_put() {
 	_tmp="$RECORD_FILE.tmp.$$"
 	(
 		umask 077
+		# Every test is an if: a bare `[ ] && printf` would leave the loop's
+		# status false when the last slot has no entry, and fail the write.
 		for _n in 1 2; do
 			if [ "$_n" = "$1" ]; then
-				[ -n "$2" ] && printf 'slot%s %s\n' "$_n" "$2"
+				_e=$2
 			else
 				_e=$(record_get "$_n")
-				[ -n "$_e" ] && printf 'slot%s %s\n' "$_n" "$_e"
 			fi
+			if [ -n "$_e" ]; then printf 'slot%s %s\n' "$_n" "$_e"; fi
 		done > "$_tmp"
 	) || { rm -f "$_tmp"; die "cannot write $_tmp"; }
 	chmod 600 "$_tmp" && mv "$_tmp" "$RECORD_FILE" || { rm -f "$_tmp"; die "cannot replace $RECORD_FILE"; }

@@ -43,6 +43,8 @@ if [ -z "$QEMU" ]; then
 	done
 fi
 [ -n "$QEMU" ] || { echo "qemu-mips is not available to execute the slot writer"; exit 1; }
+# The writer runs with PATH set to the stub directory only: the path must be absolute.
+QEMU=$(command -v "$QEMU") || { echo "qemu-mips ($QEMU_MIPS) is not on PATH"; exit 1; }
 MKFS=${MKFS_JFFS2:-$(command -v mkfs.jffs2 || true)}
 [ -n "$MKFS" ] || [ ! -x /usr/sbin/mkfs.jffs2 ] || MKFS=/usr/sbin/mkfs.jffs2
 [ -n "$MKFS" ] && [ -x "$MKFS" ] || { echo "mkfs.jffs2 is not available (install mtd-utils or set MKFS_JFFS2)"; exit 1; }
@@ -209,6 +211,11 @@ run() {
 	GH_FW_ENV_CONFIG="$WB/etc/fw_env.config" \
 	PATH="$WB/bin" \
 	"$QEMU" -L "$R" "$BB" ash "$TOOL" "$@" >"$WB/out" 2>&1
+	_rc=$?
+	if grep -q '^mtd:BOOTED-SLOT-WRITE' "$TRACE"; then
+		echo "a write reached the booted rootfs ($*)"; exit 1
+	fi
+	return $_rc
 }
 
 wrote_nothing() {
@@ -324,6 +331,9 @@ run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the rewrit
 
 # --- 5: select-other --------------------------------------------------------------
 rm -f "$WB/env/bootcmd" "$WB/env/bootargs" "$WB/env/.lied"
+printf '/dev/mtd1 0x0 0x10000 0x20000\n' >"$WB/etc/fw_env.config"
+refused "select with a foreign fw_env.config" "is not the canonical" -- select-other
+cp "$WB/rom/etc/fw_env.config" "$WB/etc/fw_env.config"
 run select-other || { echo "select-other failed after a verified write"; cat "$WB/out"; exit 1; }
 [ "$(grep -c '^fw_setenv:' "$TRACE")" = 2 ] &&
 	grep -qxF "fw_setenv:bootcmd:bootm 0x9fE80000" "$TRACE" &&
@@ -367,4 +377,4 @@ grep -q 'do NOT select it' "$WB/out" || { echo "a corrupted write was not report
 grep -q '^slot2 ' "$FIX/etc/gh/base-slots" && { echo "a corrupted write was recorded as v2"; exit 1; }
 refused "select after a failed write" "no write was verified" -- select-other
 
-echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write or after a change, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable"
+echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable"
