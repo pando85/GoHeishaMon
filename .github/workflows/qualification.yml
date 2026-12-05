@@ -339,6 +339,9 @@ jobs:
             manager/zig-out-mips/bin/update-transaction-fixture \
             /usr/bin/qemu-mips-static
 
+      - name: Manager HTTPS health and helper boundary
+        run: sudo -n python3 manager/tests/test-manager-health.py manager/zig-out/bin/goheishamon-manager
+
       - name: Manager transaction isolation suite (native + MIPS)
         run: |
           python3 manager/tests/test-manager-transaction.py manager/zig-out/bin/update-component-fixture
