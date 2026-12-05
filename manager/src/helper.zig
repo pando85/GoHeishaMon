@@ -283,15 +283,20 @@ pub fn decide(policy: *const Policy, cred: ?sys.Cred, request: []const u8) Decis
     return .{ .allow = exec };
 }
 
+extern "c" fn ghm_same_regular_file(a: c_int, b: c_int) c_int;
+
 fn peerExeMatches(pid: i32, want: [*:0]const u8) bool {
     if (pid <= 0) return false;
     var path_buf: [64]u8 = undefined;
     const p = std.fmt.bufPrint(&path_buf, "/proc/{d}/exe", .{pid}) catch return false;
-    var target: [512]u8 = undefined;
-    const pz = sys.pathZ(p);
-    if (!pz.ok) return false;
-    const got = sys.readlinkInto(pz.constPtr(), target[0..]) orelse return false;
-    return std.mem.eql(u8, got, std.mem.sliceTo(want, 0));
+    // Compare executable objects, not pathname strings. Factory rollback
+    // may intentionally point /usr/bin/goheishamon-manager at /rom. A
+    // different copy or a replaced running executable still fails.
+    const expected = sys.openRead(std.mem.span(want)) catch return false;
+    defer sys.closeFd(expected);
+    const running = sys.openRead(p) catch return false;
+    defer sys.closeFd(running);
+    return ghm_same_regular_file(expected, running) == 1;
 }
 
 // ---------------------------------------------------------------------------
