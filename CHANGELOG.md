@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1
+
+- V2.1.1 console fixes: entropy seed, ghm-enroll, real clock sync, rotation-safe log tail, collector MQTT view (#73)
+- Root SSH keys from the web console, confirmed by a WPS press on the device (#74)
+
 ## 2.1.0
 
 - Chown helper socket to manager gid after bind (#66)
