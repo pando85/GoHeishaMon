@@ -20,9 +20,11 @@ pub const Sources = struct {
     mtd_path: []const u8 = "/proc/mtd",
     overlay_path: []const u8 = "/",
     log_path: []const u8 = app.default_log_path,
-    base_version_file: []const u8 = "/etc/gh/base-version",
-    /// The board's own description of what it is. The release manifest names a model, and the
-    /// only honest source for the device's side of that comparison is the hardware itself.
+    base_version_file: []const u8 = app.default_base_version_file,
+    app_version_file: []const u8 = app.default_app_version_file,
+    /// The board's own description of what it is, reported verbatim as `board`. It is not the
+    /// model id: the release manifest names `app.device_model`, a compiled-in constant, so that
+    /// the manager and root compare the same string.
     model_file: []const u8 = app.default_model_file,
     process_names: []const []const u8 = &daemon_names,
     /// The SSH daemon is reported separately: knowing it is alive is not the same
@@ -40,9 +42,13 @@ pub const Snapshot = struct {
     device_id: []const u8 = "unknown",
     manager_version: []const u8 = app.manager_version,
     base_version: []const u8 = "unknown",
-    /// Reported as "unknown" when the board says nothing, which is also what makes a manifest
-    /// that names a model refuse to install here rather than match an empty string.
-    model: []const u8 = "unknown",
+    /// The compiled-in model id (`app.device_model`), the same value root's activation policy uses.
+    model: []const u8 = app.device_model,
+    /// The board's own string from /tmp/sysinfo/model; "unknown" when the board says nothing.
+    board: []const u8 = "unknown",
+    /// The collector version as shipped in the image (the factory writes it); null when absent.
+    /// api.zig prefers the version of a committed update, which this file does not follow.
+    app_version: ?[]const u8 = null,
     uptime_sec: ?u64 = null,
     daemon_running: bool = false,
     daemon_pid: ?u32 = null,
@@ -61,9 +67,23 @@ pub const Snapshot = struct {
     // even exist. The Access page states the policy, and /etc/init.d/dropbear enforces it.
     overlay_total_bytes: ?u64 = null,
     log_lines: []const u8 = "",
+    log_source: LogSource = .missing,
     log_dropped: usize = 0,
     enrolled: bool = false,
     entropy_bits: ?u64 = null,
+};
+
+/// Whether the log tail could be read: "missing" is a file that does not exist (nothing writes it
+/// yet), "unreadable" is one that exists and cannot be opened by this uid, "ok" includes an empty
+/// file. The distinction is what lets the console say which of the two to fix.
+pub const LogSource = enum {
+    ok,
+    missing,
+    unreadable,
+
+    pub fn name(self: LogSource) []const u8 {
+        return @tagName(self);
+    }
 };
 
 pub const Scratch = struct {
@@ -74,6 +94,7 @@ pub const Scratch = struct {
     model: [64]u8 = undefined,
     device_id: [128]u8 = undefined,
     base: [128]u8 = undefined,
+    app_ver: [64]u8 = undefined,
     device_id_path: [512]u8 = undefined,
     device_id_str: []const u8 = "",
 };
@@ -103,12 +124,18 @@ pub fn collect(scratch: *Scratch, src: Sources, identity_dir: []const u8, enroll
     } else |_| {}
 
     if (sys.readSmallFile(src.base_version_file, &scratch.base)) |t| {
-        s.base_version = std.mem.trim(u8, t, " \r\n");
+        const v = std.mem.trim(u8, t, " \r\n");
+        if (v.len > 0 and printable(v)) s.base_version = v;
+    } else |_| {}
+
+    if (sys.readSmallFile(src.app_version_file, &scratch.app_ver)) |t| {
+        const v = std.mem.trim(u8, t, " \r\n");
+        if (v.len > 0 and printable(v)) s.app_version = v;
     } else |_| {}
 
     if (sys.readSmallFile(src.model_file, &scratch.model)) |t| {
         const trimmed = std.mem.trim(u8, t, " \r\n\t");
-        if (trimmed.len > 0 and printable(trimmed)) s.model = trimmed;
+        if (trimmed.len > 0 and printable(trimmed)) s.board = trimmed;
     } else |_| {}
 
     if (overlaySpace(src.overlay_path)) |sp| {
@@ -133,16 +160,21 @@ pub fn collect(scratch: *Scratch, src: Sources, identity_dir: []const u8, enroll
 
     // Bounded, redacted log tail. Nothing from the log reaches a response before
     // the redactor has run over it.
-    if (readTail(src.log_path, &scratch.log)) |n| {
-        var dropped: usize = 0;
-        if (redact.tailAndRedact(&scratch.red, scratch.log[0..n], app.max_log_tail_lines, &dropped)) |out| {
-            s.log_lines = out;
-            s.log_dropped = dropped;
-        } else |_| {
-            s.log_lines = "[log unavailable]";
-        }
-    } else {
-        s.log_lines = "";
+    switch (readTailState(src.log_path, &scratch.log)) {
+        .ok => |n| {
+            s.log_source = .ok;
+            var dropped: usize = 0;
+            if (n == 0) {
+                s.log_lines = "";
+            } else if (redact.tailAndRedact(&scratch.red, scratch.log[0..n], app.max_log_tail_lines, &dropped)) |out| {
+                s.log_lines = out;
+                s.log_dropped = dropped;
+            } else |_| {
+                s.log_lines = "[log unavailable]";
+            }
+        },
+        .missing => s.log_source = .missing,
+        .unreadable => s.log_source = .unreadable,
     }
     return s;
 }
@@ -164,8 +196,12 @@ pub fn findKb(text: []const u8, key: []const u8) ?u64 {
     return null;
 }
 
-/// /proc/mtd lists `mtd0: 00650000 00010000 "rootfs"` — sum the hex sizes so the
-/// operator sees real flash, not a partition-table guess.
+/// /proc/mtd lists `mtd0: 00650000 00010000 "rootfs"`. The flash size is the size of the chip,
+/// not the sum of every row: OpenWrt's `rootfs_data` is carved out of the tail of the `rootfs`
+/// partition, so adding it counts those bytes twice (a 16 MiB board reported 17.06 MiB). Rows
+/// whose name marks them as nested are skipped; a row that names the whole chip, when the kernel
+/// has one, is the answer by itself. The table gives sizes and no offsets, so nesting is decided
+/// by name, which is the only thing the file offers.
 pub fn parseMtdSizes(text: []const u8, total: *u64) bool {
     var sum: u64 = 0;
     var found = false;
@@ -189,11 +225,37 @@ pub fn parseMtdSizes(text: []const u8, total: *u64) bool {
             if (v > (1 << 34)) return false; // absurd value: refuse to report
         }
         if (i != size_txt.len) continue;
+        const name = mtdName(after[sp..]);
+        if (isWholeChip(name)) {
+            total.* = v;
+            return true;
+        }
+        if (isNestedPartition(name)) continue;
         sum +%= v;
         found = true;
     }
     total.* = sum;
     return found;
+}
+
+/// The quoted name at the end of a /proc/mtd row, or "" when there is none.
+fn mtdName(rest: []const u8) []const u8 {
+    const open = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
+    const close = std.mem.lastIndexOfScalar(u8, rest, '"') orelse return "";
+    if (close <= open) return "";
+    return rest[open + 1 .. close];
+}
+
+/// Partitions the kernel's rootfs splitter creates inside another one.
+fn isNestedPartition(name: []const u8) bool {
+    return std.mem.eql(u8, name, "rootfs_data");
+}
+
+/// A row that spans the whole chip. None of the names a stock ar71xx kernel creates for this
+/// board is one of these (its "firmware" is kernel plus rootfs only), so on the CZ-TAW1B this
+/// never fires and the sum of the top-level partitions is used.
+fn isWholeChip(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "ALL") or std.ascii.eqlIgnoreCase(name, "flash");
 }
 
 /// A model name is printed on the console and compared against a manifest field, so it is
@@ -313,6 +375,27 @@ fn matchesComm(pid_dir: []const u8, names: []const []const u8) ?u32 {
         }
     }
     return null;
+}
+
+pub const TailState = union(enum) {
+    ok: usize,
+    missing,
+    unreadable,
+};
+
+/// readTail, but telling an absent file from one that cannot be opened and from an empty one.
+pub fn readTailState(path: []const u8, dst: []u8) TailState {
+    const pz = sys.pathZ(path);
+    if (!pz.ok) return .unreadable;
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, pz.constPtr(), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |e| {
+        return switch (e) {
+            error.FileNotFound, error.NotDir => .missing,
+            else => .unreadable,
+        };
+    };
+    sys.closeFd(fd);
+    // Opened once: an empty file is a log with nothing in it yet, which readTail reports as null.
+    return .{ .ok = readTail(path, dst) orelse 0 };
 }
 
 /// Read the last dst.len bytes of a file without loading it whole.
@@ -442,4 +525,81 @@ test "the status surface describes no key material" {
     };
     try T.check(Snapshot, "Snapshot");
     try T.check(Sources, "Sources");
+}
+
+// The board's real table: mtdparts is 256k(u-boot), 64k(u-boot-env), 6464k(rootfs1), 6464k(rootfs),
+// 64k(apl), 64k(config), 1472k(kernel1), 1472k(kernel2), 64k(art) = exactly 16 MiB, and the
+// kernel's rootfs splitter adds rootfs_data INSIDE the active rootfs. Summing every row gave
+// 17.06 MiB on the device.
+const real_mtd =
+    \\dev:    size   erasesize  name
+    \\mtd0: 00040000 00010000 "u-boot"
+    \\mtd1: 00010000 00010000 "u-boot-env"
+    \\mtd2: 00650000 00010000 "rootfs1"
+    \\mtd3: 00650000 00010000 "rootfs"
+    \\mtd4: 00010000 00010000 "apl"
+    \\mtd5: 00010000 00010000 "config"
+    \\mtd6: 00170000 00010000 "kernel1"
+    \\mtd7: 00170000 00010000 "kernel2"
+    \\mtd8: 00010000 00010000 "art"
+    \\mtd9: 0010f000 00010000 "rootfs_data"
+    \\
+;
+
+test "mtd: real layout reports the chip, not the partitions double counted" {
+    var total: u64 = 0;
+    try std.testing.expect(parseMtdSizes(real_mtd, &total));
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), total);
+}
+
+test "mtd: a whole-chip row is the answer by itself" {
+    const t =
+        \\dev:    size   erasesize  name
+        \\mtd0: 01000000 00010000 "ALL"
+        \\mtd1: 00040000 00010000 "u-boot"
+        \\mtd2: 00650000 00010000 "rootfs"
+        \\
+    ;
+    var total: u64 = 0;
+    try std.testing.expect(parseMtdSizes(t, &total));
+    try std.testing.expectEqual(@as(u64, 0x1000000), total);
+}
+
+test "log source distinguishes missing, unreadable and empty" {
+    var dst: [64]u8 = undefined;
+    try std.testing.expect(readTailState("/tmp/ghm-no-such-log-file", &dst) == .missing);
+    try std.testing.expect(readTailState("/tmp/ghm-no-such-dir/log", &dst) == .missing);
+
+    var pbuf: [80]u8 = undefined;
+    const p = std.fmt.bufPrint(&pbuf, "/tmp/ghm-logsrc-test-{d}", .{sys.pidSelf()}) catch return;
+    sys.writePrivateFile(p, "") catch return;
+    defer _ = sys.remove(p);
+    switch (readTailState(p, &dst)) {
+        .ok => |n| try std.testing.expectEqual(@as(usize, 0), n),
+        else => return error.TestUnexpectedResult,
+    }
+    sys.writePrivateFile(p, "hello\n") catch return;
+    switch (readTailState(p, &dst)) {
+        .ok => |n| try std.testing.expectEqual(@as(usize, 6), n),
+        else => return error.TestUnexpectedResult,
+    }
+    // A file this uid cannot open is "unreadable", not "missing". root opens anything, so the
+    // assertion only holds for an unprivileged test run.
+    if (sys.uidSelf() != 0) {
+        const pz = sys.pathZ(p);
+        _ = std.c.chmod(pz.constPtr(), 0);
+        try std.testing.expect(readTailState(p, &dst) == .unreadable);
+    }
+}
+
+test "board string is reported separately from the compiled-in model id" {
+    var sc: Scratch = .{};
+    var pbuf: [96]u8 = undefined;
+    const p = std.fmt.bufPrint(&pbuf, "/tmp/ghm-board-test-{d}", .{sys.pidSelf()}) catch return;
+    sys.writePrivateFile(p, "Qualcomm Atheros CUS531 reference board\n") catch return;
+    defer _ = sys.remove(p);
+    const snap = collect(&sc, .{ .model_file = p, .log_path = "/nonexistent/ghm" }, "/nonexistent", false);
+    try std.testing.expectEqualStrings("cz-taw1b", snap.model);
+    try std.testing.expectEqualStrings("Qualcomm Atheros CUS531 reference board", snap.board);
+    try std.testing.expect(snap.log_source == .missing);
 }

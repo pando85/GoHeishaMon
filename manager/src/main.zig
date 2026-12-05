@@ -146,7 +146,8 @@ const Args = struct {
     stage_limit: u64 = 0,
     channel: []const u8 = "stable",
     model_file: []const u8 = app.default_model_file,
-    base_version_file: []const u8 = "/etc/gh/base-version",
+    base_version_file: []const u8 = app.default_base_version_file,
+    app_version_file: []const u8 = app.default_app_version_file,
     ca_file: []const u8 = "",
     clock_ok: bool = false,
     release_port: u16 = app.release_port,
@@ -258,6 +259,8 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.model_file = val(it) catch return error.Usage;
         } else if (eq(arg, "--base-version-file")) {
             a.base_version_file = val(it) catch return error.Usage;
+        } else if (eq(arg, "--app-version-file")) {
+            a.app_version_file = val(it) catch return error.Usage;
         } else if (eq(arg, "--release-ca")) {
             a.ca_file = val(it) catch return error.Usage;
             if (a.ca_file.len >= 512) return error.Usage;
@@ -639,6 +642,7 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .clock_ok = a.clock_ok,
         .model_file = a.model_file,
         .base_version_file = a.base_version_file,
+        .app_version_file = a.app_version_file,
     };
 }
 

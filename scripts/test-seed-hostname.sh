@@ -17,7 +17,7 @@ BUILDER="$SCRIPT_DIR/build-preseed-overlay.sh"
 CHECK_JFFS2="$SCRIPT_DIR/check-preseed-jffs2.py"
 MKFS_JFFS2=${MKFS_JFFS2:-/tmp/opencode/tools/mkfs.jffs2}
 JFFS2DUMP=${JFFS2DUMP:-/tmp/opencode/tools/jffs2dump}
-FACTORY_SYSTEM="$SCRIPT_DIR/../OS/RootFS/etc/config/system"
+FACTORY_SYSTEM="$SCRIPT_DIR/../factory/overlay/etc/config/system"
 
 SCRATCH=""
 pass=0

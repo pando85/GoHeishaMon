@@ -120,6 +120,7 @@ for f in \
 	etc/init.d/goheishamon-manager \
 	etc/init.d/goheishamon-buttons \
 	etc/fw_env.config \
+	etc/config/system \
 	usr/bin/goheishamon-manager-start; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
 	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)

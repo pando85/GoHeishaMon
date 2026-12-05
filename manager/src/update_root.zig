@@ -67,10 +67,10 @@ fn prepare() bool {
 /// The compatibility policy, read from the read-only partition. Every field but the base version is
 /// compiled in, so a manifest cannot ask to be compatible with something else.
 fn policy(base_buf: *[64]u8) manifest.Policy {
-    const base_raw = sys.readSmallFile("/rom/etc/gh/base-version", base_buf) catch "none";
+    const base_raw = sys.readSmallFile(app.default_base_version_file, base_buf) catch "none";
     return .{
         .target = app.target_id,
-        .model = "cz-taw1b",
+        .model = app.device_model,
         .base_version = std.mem.trim(u8, base_raw, " \r\n"),
         .manager_version = app.manager_version,
     };

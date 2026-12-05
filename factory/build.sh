@@ -34,6 +34,14 @@
 #                      a partial run produces no image.
 #   SOURCE_DATE_EPOCH  override the squashfs timestamp pin (default: HEAD
 #                      commit time)
+#   FACTORY_VERSION    the release version this image is (e.g. 2.0.3 or
+#                      2.0.3-rc1; the grammar scripts/build-release-bundle.sh
+#                      accepts). It is compiled into the manager and the collector
+#                      (-Dversion) and written to /etc/gh/base-version and
+#                      /etc/gh/app-version. The release workflow passes the version
+#                      it is publishing. Unset, it is derived from HEAD alone: the
+#                      newest entry of release-counters.json with "-dev" appended,
+#                      so a development image never claims to be a release.
 #   FACTORY_TRIAL_REVERT_ENV_FILE  captured legacy boot environment (device-specific migration image only)
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
 #                      /etc/dropbear/authorized_keys (owner keys only: the
@@ -134,6 +142,32 @@ preflight() {
 	rm -f "$ART/goheishamon.packed" "$ART/goheishamon-manager.packed"
 }
 
+# The image's version identity, resolved once and used for everything that reports it.
+# Explicit input first (the release workflow), otherwise a deterministic function of the
+# commit: the counter ledger is how releases and tags are numbered (auto-tag.yml allocates
+# the entry, auto-release.yml refuses a version without one), so its newest entry names the
+# line this commit belongs to, and "-dev" marks that this is not that release.
+resolve_version() {
+	if [ -n "${FACTORY_VERSION:-}" ]; then
+		RELEASE_VERSION=$FACTORY_VERSION
+	else
+		last=$(git -C "$REPO" show HEAD:release-counters.json 2>/dev/null |
+			grep -o '"version": *"[^"]*"' | tail -1 | sed 's/.*"\([^"]*\)"$/\1/')
+		[ -n "$last" ] || die "no FACTORY_VERSION and no version in HEAD:release-counters.json"
+		RELEASE_VERSION=$last-dev
+	fi
+	# The grammar of scripts/build-release-bundle.sh: this string ends up in a file the
+	# device compares against manifests, and on the console.
+	case "$RELEASE_VERSION" in
+		*[!0-9A-Za-z.-]*) die "version has characters outside [0-9A-Za-z.-]: $RELEASE_VERSION" ;;
+		[0-9]*) ;;
+		*) die "version must begin with a digit, like 1.2.3: $RELEASE_VERSION" ;;
+	esac
+	[ "${#RELEASE_VERSION}" -ge 5 ] && [ "${#RELEASE_VERSION}" -le 24 ] ||
+		die "version must be 5..24 characters: $RELEASE_VERSION"
+	RUN "version: $RELEASE_VERSION"
+}
+
 # --- 2. committed repository export ------------------------------------------
 # One export, every consumer. The base image, the two zig projects, the
 # manager's build script and config header, the factory overlay, and the
@@ -199,6 +233,7 @@ build_daemon() {
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSafe \
+		-Dversion="$RELEASE_VERSION" \
 		-Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC" \
 		--global-cache-dir "$SCRATCH/zg-cache" --cache-dir "$SCRATCH/zg-local" \
 		-p "$SCRATCH/daemon"
@@ -244,6 +279,7 @@ build_manager() {
 	zig build \
 		-Dtarget="$FACTORY_MIPS_TARGET" -Dcpu="$FACTORY_MIPS_CPU" \
 		-Doptimize=ReleaseSafe \
+		-Dversion="$RELEASE_VERSION" \
 		-Dmbedtls-dir="$DEPS/mbedtls-$MBEDTLS_VERSION" \
 		--global-cache-dir "$SCRATCH/zg-cache-mgr" --cache-dir "$SCRATCH/zg-local-mgr" \
 		-p "$SCRATCH/manager"
@@ -364,6 +400,19 @@ stage() (
 	cp "$SRC/factory/overlay/etc/config/goheishamon.toml" "$STAGE/etc/config/goheishamon.toml"
 	cp "$SRC/factory/overlay/etc/config/dropbear" "$STAGE/etc/config/dropbear"
 	cp "$SRC/factory/overlay/etc/config/firewall" "$STAGE/etc/config/firewall"
+	# The system config adds only a file log: /etc/init.d/log starts `logread -f -F
+	# /tmp/log/messages` when log_file is set, which is the file the manager's status page
+	# reads. Without it nothing wrote that path and the log tail was always empty.
+	cp "$SRC/factory/overlay/etc/config/system" "$STAGE/etc/config/system"
+	chmod 0644 "$STAGE/etc/config/system"
+	# Version identity. The base image and the collector it ships are one release here, so
+	# both files carry the build's version. base-version is read by the manager and by root's
+	# activation policy from /rom (the immutable image); app-version is what /api/status
+	# reports until an update commits a different collector.
+	mkdir -p "$STAGE/etc/gh"
+	printf '%s\n' "$RELEASE_VERSION" > "$STAGE/etc/gh/base-version"
+	printf '%s\n' "$RELEASE_VERSION" > "$STAGE/etc/gh/app-version"
+	chmod 0644 "$STAGE/etc/gh/base-version" "$STAGE/etc/gh/app-version"
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
 	# and the collector reads it as uid 422; a root-owned 0600 config would
 	# make the daemon fail at its own startup gate.
@@ -570,6 +619,7 @@ manifest() {
 		echo "# factory image manifest — P4a (offline, unsigned, not for deployment)"
 		echo "commit=$COMMIT"
 		echo "target_model=CZ-TAW1B"
+		echo "release_version=$RELEASE_VERSION"
 		if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}${FACTORY_SSH_KEYS_FILE:-}" ]; then
 			echo "factory_profile=device-specific"
 		else
@@ -638,6 +688,7 @@ manifest() {
 # --- main -------------------------------------------------------------------
 want preflight || die "FACTORY_STEPS must include preflight"
 preflight
+resolve_version
 
 # epoch before anything stamps files; manifest() reads it back
 DATE_SRC=${SOURCE_DATE_EPOCH:-}

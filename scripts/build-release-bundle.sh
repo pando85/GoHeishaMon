@@ -269,18 +269,25 @@ trap remove_output_on_failure EXIT
 
 printf '==> building the manager for mips-linux-musleabi / mips32r2 / ReleaseSafe\n'
 
+# The bundle's own manager build goes into a separate install prefix so it does
+# not overwrite a pre-built artifact the caller supplied via --app-binary. The
+# workflow builds the artifact once (without -Dversion) and passes it to every
+# bundle invocation; clobbering zig-out-mips/ here would embed the per-version
+# string into the artifact and break the reproducibility guarantee that the
+# binary is independent of the manifest version.
 (
     cd "$repo_root/manager"
     zig build \
-        -p zig-out-mips \
+        -p zig-out-mips-bundle \
         -Dtarget=mips-linux-musleabi \
         -Dcpu=mips32r2 \
         -Doptimize=ReleaseSafe \
+        -Dversion="$version" \
         -Dmbedtls-dir="$mbedtls_dir"
 ) || die "zig build failed. If it says the Mbed TLS libraries were not built from this tree's
     config header, run: manager/scripts/build_mbedtls.sh all"
 
-zig_bin="$repo_root/manager/zig-out-mips/bin/goheishamon-manager"
+zig_bin="$repo_root/manager/zig-out-mips-bundle/bin/goheishamon-manager"
 if [ ! -f "$zig_bin" ]; then
     die "zig build did not produce $zig_bin"
 fi

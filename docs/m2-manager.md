@@ -464,10 +464,18 @@ goheishamon-manager helper-call --socket PATH --op NAME
 ## 9. Status page and log redaction
 
 `GET /api/status` returns `device_id` (read from M1's `/etc/gh/identity/device-id`,
-never recomputed), `manager_version`, `base_version` (`/etc/gh/base-version`),
+never recomputed), `manager_version` (the release version passed as `-Dversion`),
+`base_version` (`/rom/etc/gh/base-version`, written by the factory build and read
+by root's activation policy from the same path), `model` (the compiled-in model id
+`cz-taw1b`, which is what release manifests name) and `board` (the raw
+`/tmp/sysinfo/model` string, informational only), `app_version` (the version of
+a committed update, else `/etc/gh/app-version` from the image, else `null`),
+`clock_synced` (the `--release-clock` assertion the GitHub update path is gated on),
 `uptime_sec`, `entropy_bits`, `mem_total_kb` / `mem_available_kb`,
 `overlay_free_bytes` / `overlay_total_bytes` (`statfs` on the overlay mount),
-`flash_total_bytes`, `daemon_running` / `daemon_pid` (a bounded `/proc/*/comm`
+`flash_total_bytes` (the sum of the top-level `/proc/mtd` partitions; the nested
+`rootfs_data` is not counted twice), `log_source` (`ok`, `missing` or `unreadable`),
+`daemon_running` / `daemon_pid` (a bounded `/proc/*/comm`
 scan for `taw2mqtt`), `sshd_running` / `sshd_listening`, `log` (tail) and
 `log_lines_dropped`. `ssh_key_count` and `ssh_key_file_present` were removed by
 R04: the manager no longer reads the SSH server's key file, and `sshd_running`
