@@ -434,9 +434,8 @@ async function helperOp(path, title, body, okText, done) {
 async function loadAccess() {
 	renderAccessStatus();
 	loadSsh();
-	const r = await api('/api/recovery');
-	if (r.status === 200) renderRecovery(r.data);
-	else if (r.status !== 401) note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad');
+	const r = await loadRecovery();
+	if (r.status !== 200 && r.status !== 401) note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad');
 	if (!C['/api/status'] && page === 'access' && authed) {
 		await api('/api/status');
 		renderAccessStatus();
@@ -446,6 +445,7 @@ function renderAccessStatus() {
 	const s = C['/api/status'];
 	if (!s) return;
 	setText('acc-cert', s.cert_sha256 === 'unavailable' ? null : s.cert_sha256);
+	setText('rec-dev', s.device_id);
 	setPill($('acc-ssh'), s.sshd_listening ? 'ok' : s.sshd_running ? 'warn' : 'unk',
 		s.sshd_listening ? 'Running, listening' : s.sshd_running ? 'Running, not listening' : 'Not running');
 }
@@ -484,8 +484,14 @@ async function sshReq(op, body) {
 	note('ssh-note', r.status === 202 ? '' : 'Refused: ' + errCode(r), 'bad');
 	if (r.status === 202) { f.reset(); renderSsh(r.data); }
 }
+async function loadRecovery() {
+	const r = await api('/api/recovery');
+	if (r.status === 200) renderRecovery(r.data);
+	return r;
+}
 function renderRecovery(d) {
 	const on = !!d.ap_active;
+	show('ap-stop', on);
 	setPill($('ap-pill'), on ? 'warn' : 'unk', on ? 'On' : 'Off');
 	kv('ap-kv', [
 		['State', on ? 'on · ' + d.ap_state : (d.ap_state === 'absent' ? 'off' : 'off · ' + d.ap_state)],
@@ -515,8 +521,7 @@ async function changePassword(ev, form) {
 async function stopAp() {
 	const r = await post('/api/recovery/stop', {});
 	note('recovery-note', r.status === 200 ? 'Recovery access point stopped.' : 'Refused: ' + errCode(r), r.status === 200 ? 'ok' : 'bad');
-	const v = await api('/api/recovery');
-	if (v.status === 200) renderRecovery(v.data);
+	await loadRecovery();
 }
 async function rotateCredential(ev, form) {
 	if (!(await ask('Rotate the recovery credential?', 'The USB credential stops working and a running access point turns off.', 'Rotate'))) return;
@@ -524,12 +529,11 @@ async function rotateCredential(ev, form) {
 	form.reset();
 	const d = r.data || {};
 	if (r.status === 200 && d.ok) {
-		note('recovery-note', 'New recovery credential, fingerprint ' + d.credential_fingerprint + '. Export it with goheishamon-manager re-enroll --export DIR.', 'ok');
+		note('recovery-note', 'New recovery credential, fingerprint ' + d.credential_fingerprint + '. Only a USB re-enrolment writes it out.', 'ok');
 	} else {
 		note('recovery-note', 'Not rotated: ' + errCode(r), 'bad');
 	}
-	const v = await api('/api/recovery');
-	if (v.status === 200) renderRecovery(v.data);
+	await loadRecovery();
 }
 async function factoryReset(ev, form) {
 	if (form.confirm.value !== 'ERASE') { note('reset-note', 'Type ERASE exactly to confirm.', 'bad'); return; }
@@ -731,12 +735,14 @@ function renderMqtt(d) {
 		['Client key', file(d.client_key)],
 	]);
 	renderTxn('mq-txn', d.txn);
-	if (on && !prefilled.mqtt) {
+	const s = on ? d : c.source === 'ok' ? c : null;
+	if (s && !prefilled.mqtt) {
 		for (const k of ['host', 'port', 'keepalive', 'topic_base', 'set_base', 'client_id', 'username']) {
-			if (!$(k).value && d[k] != null && d[k] !== '') $(k).value = d[k];
+			if (!$(k).value && s[k] != null && s[k] !== '') $(k).value = s[k];
 		}
-		$('tls').checked = !!d.tls;
-		$('readonly').checked = !!d.readonly;
+		if (s.tls != null) $('tls').checked = !!s.tls;
+		if (s.readonly != null) $('readonly').checked = !!s.readonly;
+		if (!on && (c.username_set || c.password_set)) note('mqtt-note', 'Re-enter the collector\'s broker login.');
 		prefilled.mqtt = true;
 	}
 }

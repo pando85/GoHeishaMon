@@ -28,6 +28,29 @@ ssh -t root@<device> ghm-enroll --confirm-replace   # lost or changed password
 
 `-t` matters: it gives the command a terminal so the password is read with echo off (asked twice). Without a terminal, the first line of stdin is the password (`printf '%s\n' "$PW" | ssh root@<device> ghm-enroll`). It must be 12–128 bytes. The script runs the manager's `enroll` verb as the `ghmmanager` service account and never puts the password on a command line or in the log. Replacing the password signs out every session and keeps the hostname. It does not touch SSH access or the HTTPS certificate. Details: [m2-manager.md](m2-manager.md), "Replacing a credential locally".
 
+## Lost both the web password and SSH
+
+Only someone at the device can do this, and it replaces the owner credential:
+
+1. Find the device ID: the Status page's **Device ID**, the `device=` line of the recovery handout from the last USB enrollment, or the Access page's recovery steps (filled in while signed in).
+2. Put `goheishamon-bundle.txt` at the root of a FAT32 stick, which must be writable (the new handout is written back to it):
+
+   ```text
+   ghm-bundle v=2
+   intent=re-enrol
+   confirm_wipe=yes
+   device=<device id>
+   admin_password=<12 to 128 bytes>
+   ```
+
+3. Insert it and hold **WPS + Reset** for at least 10 seconds, until the middle LED flashes blue, then release. Steady amber means it is working; two green blinks mean the import succeeded; three amber blinks mean nothing was applied; a long red pulse is a refusal (wrong device ID, a read-only stick, a malformed bundle).
+4. Sign in with the new password. Root SSH keys are not restored by a bundle (`ssh_key=` there grants no root access): add one under **Access → Root SSH** and confirm it with a short WPS press on the device.
+5. Keep `goheishamon-recovery.txt` from the stick, and treat it and the bundle as secrets.
+
+A WPS-only hold of five seconds or more is refused in this build and writes no witness; it does not start the recovery access point.
+
+`goheishamon-manager identity` and `cert-export` read the existing key pair and certificate; they do not wait for the entropy seed, so they answer at once on a device whose identity already exists.
+
 ## Hostname changes and renewal
 
 A DNS alias or changed address does not change the certificate. Keep the existing hostname while it remains valid. Before an intentional certificate or hostname change, keep a separate authenticated owner channel available, export and verify the replacement certificate over that channel, and confirm the new SAN, fingerprint, and trust before relying on the browser again. Remove the old trust entry after validation. If the browser reports a changed certificate unexpectedly, stop and verify the device out of band. Seamless renewal and platform-specific browser trust behavior are not yet qualified on the board.

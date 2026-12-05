@@ -1204,9 +1204,26 @@ has "entropy: the cold start says so" "$WORK/e8.out" "no seed file: kernel seed 
 check "entropy: the seed file is 0600" 600 "$(mode_of "$ST8/entropy-seed")"
 check "entropy: the seed file is 64 bytes" 64 "$(wc -c <"$ST8/entropy-seed" 2>/dev/null | tr -d ' ')"
 cp "$ST8/entropy-seed" "$WORK/seed.before"
+# A report of an identity that already exists is read-only (v2.1.2): no entropy, no seed
+# file touched, so root asking for the fingerprint no longer waits for /dev/random.
 "$MANAGER" identity --identity-dir "$ID8" --state-dir "$ST8" --urandom /dev/null \
+    --hostname goheishamon >"$WORK/e8r.out" 2>&1
+check "identity: an existing identity is reported without entropy" 0 $?
+has "identity: the read-only report still names the fingerprint" "$WORK/e8r.out" "fingerprint-sha256="
+has "identity: the read-only report still names the manager" "$WORK/e8r.out" "manager="
+if grep -q '^entropy:' "$WORK/e8r.out"; then bad "identity: the read-only report initialised entropy"; else ok "identity: the read-only report never touches entropy"; fi
+if cmp -s "$ST8/entropy-seed" "$WORK/seed.before"; then ok "identity: the read-only report leaves the seed file alone"; else bad "identity: the read-only report rewrote the seed file"; fi
+"$MANAGER" cert-export --identity-dir "$ID8" --to "$WORK/certs8" --urandom /dev/null >"$WORK/e8c.out" 2>&1
+check "cert-export: needs no entropy" 0 $?
+[ -s "$WORK/certs8/goheishamon-device-cert.pem" ] && ok "cert-export: wrote the certificate without entropy" || bad "cert-export: no certificate without entropy"
+# The seed file is exercised by starts that need entropy: an identity that has to be created.
+ID9="$WORK/id9"
+mkdir -p "$ID9"
+printf '%s\n' "$DEV" >"$ID9/device-id"
+"$MANAGER" identity --identity-dir "$ID9" --state-dir "$ST8" --urandom /dev/null \
     --hostname goheishamon >"$WORK/e9.out" 2>&1
 check "entropy: a warm start needs nothing from /dev/random" 0 $?
+[ -s "$ID9/https-key.pem" ] && ok "entropy: the warm start minted the key" || bad "entropy: the warm start minted no key"
 has "entropy: the warm start says so" "$WORK/e9.out" "seeded from the seed file"
 if cmp -s "$ST8/entropy-seed" "$WORK/seed.before"; then
     bad "entropy: the seed file was not rewritten"
@@ -1214,9 +1231,13 @@ else
     ok "entropy: every start rewrites the seed file"
 fi
 rm -f "$ST8/entropy-seed"
-"$MANAGER" identity --identity-dir "$ID8" --state-dir "$ST8" --urandom /dev/null \
+ID10="$WORK/id10"
+mkdir -p "$ID10"
+printf '%s\n' "$DEV" >"$ID10/device-id"
+"$MANAGER" identity --identity-dir "$ID10" --state-dir "$ST8" --urandom /dev/null \
     --hostname goheishamon >"$WORK/e10.out" 2>&1
 if [ $? = 0 ]; then bad "entropy: no seed file and no /dev/random still started"; else ok "entropy: no seed file and no /dev/random is a refusal"; fi
+if [ -e "$ID10/https-key.pem" ]; then bad "entropy: a refused start minted a key"; else ok "entropy: a refused start mints no key"; fi
 if [ -e "$ST8/entropy-seed" ]; then bad "entropy: a refused start wrote a seed file"; else ok "entropy: a refused start writes no seed file"; fi
 
 # ---------------------------------------------------------------------------

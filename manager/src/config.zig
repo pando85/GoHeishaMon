@@ -987,6 +987,28 @@ pub fn mergeMqtt(base: ?settings.Mqtt, fields: []const http.QueryField, stored: 
     return m;
 }
 
+/// The broker login the running collector reports, as flags (collector.brokerLogin).
+pub const LiveLogin = struct { username: bool = false, password: bool = false };
+
+/// True when applying `fields` over `base` would leave the collector without a broker login it
+/// has now. The root side rewrites MqttLogin/MqttPass from the manager's record alone
+/// (gh_settings.sh apply_mqtt_toml): an empty one deletes them. The manager only ever sees the
+/// collector's `set` flags, never the values, so it cannot carry them over; and a root-side
+/// carry-over would leave the console's record (and its rollback copy) describing a broker
+/// login that is not the one in use. So the login has to be in the record: submitted in this
+/// request, or already stored by an earlier apply. Otherwise the apply is refused before
+/// anything (certificate uploads included) is written.
+pub fn loginDropped(base: ?settings.Mqtt, fields: []const http.QueryField, live: LiveLogin) bool {
+    const user = submitted(fields, "username") or (if (base) |b| b.username_len > 0 else false);
+    const pass = submitted(fields, "password") or (if (base) |b| b.hasPassword() else false);
+    return (live.username and !user) or (live.password and !pass);
+}
+
+fn submitted(fields: []const http.QueryField, name: []const u8) bool {
+    const v = find(fields, name) orelse return false;
+    return !settings.keepSubmitted(v);
+}
+
 /// Which certificate material the device holds right now.
 pub const Material = struct {
     ca: bool = false,
@@ -1802,6 +1824,37 @@ test "mqtt merge protects the broker password" {
     try std.testing.expectError(settings.Error.MqttPortInvalid, mergeMqtt(base, &h, Material{}));
     var i = [_]http.QueryField{field("topic_base", "a/#")};
     try std.testing.expectError(settings.Error.MqttTopicInvalid, mergeMqtt(base, &i, Material{}));
+}
+
+test "an MQTT apply never drops the collector's broker login" {
+    const both = LiveLogin{ .username = true, .password = true };
+    // First apply from the console (no record yet), the collector has a login: the host-only
+    // form the page used to send would have deleted it.
+    var host_only = [_]http.QueryField{ field("host", "10.1.1.2"), field("tls", "false") };
+    try std.testing.expect(loginDropped(null, &host_only, both));
+    // Empty values and the mask are "keep", which keeps nothing when nothing is stored.
+    var empty = [_]http.QueryField{ field("host", "10.1.1.2"), field("username", ""), field("password", app.secret_mask) };
+    try std.testing.expect(loginDropped(null, &empty, both));
+    // Only half of it: still a dropped login.
+    var user_only = [_]http.QueryField{ field("host", "10.1.1.2"), field("username", "collector") };
+    try std.testing.expect(loginDropped(null, &user_only, both));
+    try std.testing.expect(!loginDropped(null, &user_only, .{ .username = true }));
+    // Entered again: applied.
+    var full = [_]http.QueryField{ field("username", "collector"), field("password", "Broker-Password-77") };
+    try std.testing.expect(!loginDropped(null, &full, both));
+    // A collector without a login (or with no current view): nothing to drop.
+    try std.testing.expect(!loginDropped(null, &host_only, .{}));
+
+    // A record that already holds the login keeps it, so a change that does not mention it
+    // is fine; one that holds only the username is not enough for a password-protected broker.
+    var base = settings.Mqtt{};
+    base.username_len = "collector".len;
+    @memcpy(base.username[0.."collector".len], "collector");
+    try std.testing.expect(loginDropped(base, &host_only, both));
+    base.password_len = "broker-pw".len;
+    @memcpy(base.password[0.."broker-pw".len], "broker-pw");
+    try std.testing.expect(!loginDropped(base, &host_only, both));
+    try std.testing.expect(!loginDropped(base, &empty, both));
 }
 
 test "certificate material actions are explicit" {

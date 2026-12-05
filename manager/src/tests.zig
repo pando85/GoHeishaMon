@@ -105,6 +105,23 @@ test "the embedded console references no external origin and keeps markup out of
     }
 }
 
+test "the recovery steps describe the physical path this build actually has" {
+    // v2.1.2: the page told an owner who had lost both the password and SSH to hold WPS for
+    // five seconds and run a re-enroll command, which needs the SSH access they had lost; and
+    // WPS >= 5 s writes no witness in v2 (buttons/src/panel.zig: refused, red pulse). The path
+    // that works is the USB bundle plus Reset+WPS >= 10 s (usb_recovery.sh writes its own
+    // witness and runs the import as the manager account).
+    const h = web.index_html;
+    for ([_][]const u8{ "/tmp/gh-recovery-witness", "re-enroll --bundle", "five seconds", "USB recovery runbook" }) |gone|
+        try std.testing.expect(std.mem.indexOf(u8, h, gone) == null);
+    for ([_][]const u8{ "goheishamon-bundle.txt", "ghm-bundle v=2", "intent=re-enrol", "confirm_wipe=yes", "device=<span id=\"rec-dev\">", "admin_password=", "Reset+WPS 10 s", "ghm-enroll --confirm-replace" }) |want|
+        try std.testing.expect(std.mem.indexOf(u8, h, want) != null);
+    // The access point's off switch is hidden until the AP is starting or up.
+    try std.testing.expect(std.mem.indexOf(u8, h, "<div class=row id=\"ap-stop\" hidden><form id=\"ap-stop-form\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, web.app_js, "show('ap-stop', on);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, web.app_js, "re-enroll --export") == null);
+}
+
 test "the console fits its size budget" {
     // Everything the browser loads lives in the manager binary on a 16 MiB flash and is sent
     // over a slow board's TLS: the served assets together stay within 75,000 bytes.

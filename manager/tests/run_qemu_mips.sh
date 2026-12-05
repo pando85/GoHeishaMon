@@ -157,10 +157,18 @@ $RUN "$TARGET" identity --identity-dir "$WORK/seed-id" --state-dir "$WORK/seed-s
 check "entropy: a cold start leaves a seed file" 0 "$?"
 seed_mode=$(ls -l "$WORK/seed-st/entropy-seed" 2>/dev/null | cut -c1-10)
 check "entropy: the seed file is 0600" "-rw-------" "$seed_mode"
-$RUN "$TARGET" identity --identity-dir "$WORK/seed-id" --state-dir "$WORK/seed-st" --urandom /dev/null \
+# An existing identity is only reported (no entropy); a second identity has to be minted,
+# so that start is the one that seeds from the file.
+mkdir -p "$WORK/seed-id2"
+printf '%s\n' "$DEV" >"$WORK/seed-id2/device-id"
+$RUN "$TARGET" identity --identity-dir "$WORK/seed-id2" --state-dir "$WORK/seed-st" --urandom /dev/null \
     >"$WORK/seed2.out" 2>&1
 check "entropy: the next start seeds from it without /dev/random" 0 "$?"
 has "entropy: and says so" "$WORK/seed2.out" "seeded from the seed file"
+$RUN "$TARGET" identity --identity-dir "$WORK/seed-id" --state-dir "$WORK/seed-st" --urandom /dev/null \
+    >"$WORK/seed3.out" 2>&1
+check "identity: an existing identity is reported without entropy" 0 "$?"
+if grep -q '^entropy:' "$WORK/seed3.out"; then bad "identity: the report initialised entropy"; else ok "identity: the report never touches entropy"; fi
 
 $RUN "$TARGET" identity --identity-dir "$ID" --state-dir "$ST" >"$WORK/identity.out" 2>&1
 check "identity: key and certificate created" 0 "$?"

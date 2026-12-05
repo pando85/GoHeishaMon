@@ -24,11 +24,10 @@
 #   WPS+Reset long       → /usr/bin/usb_recovery.sh (USB recovery)
 #   All three long       → refused (no fwupdate action)
 #
-# USB re-enrollment is gated (see usb_recovery.sh apply_bundle): this build
-# refuses to run the manager as root against a ghmmanager-owned state tree,
-# because the records it writes would not be readable by the running service.
-# A narrow manager command that can be invoked as ghmmanager is the fix;
-# until then apply_bundle fails visibly with exit 1 and no state is touched.
+# USB re-enrollment (see usb_recovery.sh apply_bundle) runs the manager's
+# `import-bundle` as ghmmanager, never as root, so the records it writes stay
+# readable by the running service; usb_recovery.sh writes its own usb-present
+# witness for the bundle in the slot. WPS long writes no witness.
 
 USE_PROCD=1
 START=24

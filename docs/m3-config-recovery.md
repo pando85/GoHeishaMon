@@ -269,9 +269,25 @@ Certificate material is handled as a unit:
   change never touches it (`keep` is the default action for all three).
 * Factory reset deletes all three files.
 
+The broker login is never shown and never prefilled (v2.1.2). Before the first console
+apply, the form takes its non-secret fields from the collector's own view
+(`/api/mqtt` `collector`, when `configured` is false), and the collector reports only
+whether `MqttLogin` / `MqttPass` are set. `gh_settings.sh` writes those two keys only from
+the manager's record, so an apply whose merged record lacks a login the collector has would
+silently drop it. The manager cannot carry the value over (it never sees it), so it refuses
+the apply first, before any PEM is written: `409 broker-login-required`. Re-enter the login
+and password in the form. A deliberate removal of a broker login is not offered by the
+console.
+
 ---
 
 ## 6. Recovery access point
+
+**v2 builds:** the access point is unavailable. The v2 button watcher
+(`buttons/src/panel.zig`) refuses a WPS hold of five seconds or more with a long red pulse
+and writes no witness, so the flow below never starts on a v2 device. It is kept as the
+design record. The Access page shows **Turn the access point off** only while the helper
+reports the access point as starting or active.
 
 ### 6.1 Flow
 
@@ -353,7 +369,10 @@ Requires the board:
 
 ## 7. Physical re-enrolment (all credentials lost)
 
-The one flow with no network path at all.
+The one flow with no network path at all, and the one the Access page's recovery steps
+describe for an owner who has lost both the web password and root SSH. The operator needs
+the device ID: it is on the Status page, on the `device=` line of the last recovery handout,
+and filled into the Access page's bundle template while signed in.
 
 ```
 1. WPS + Reset ≥10s → usb_recovery.sh (M1's gesture, unchanged)
@@ -373,7 +392,13 @@ The one flow with no network path at all.
 6. the handout goheishamon-recovery.txt (0600) lands on the stick: the new AP
    credential, its fingerprint, the recovery SSID, the device id, and the intent
 7. the operator is told this file is the only copy
+8. root SSH is not restored: a bundle `ssh_key=` never reaches authorized_keys. The
+   owner signs in with the new password and adds a key under Access → Root SSH,
+   confirmed by a WPS press (§15)
 ```
+
+On a v2 build the handout's AP credential opens nothing (§6): its `recovery-ap=` line says
+so. The rest of the handout (device id, certificate fingerprint) is still the trusted record.
 
 What is destroyed: the password verifier, `authorized_keys`, all sessions
 (`generation` moves forward), network and MQTT configuration, uploaded certificate

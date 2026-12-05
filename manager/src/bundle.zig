@@ -893,7 +893,7 @@ pub fn renderRecoveryExport(dst: []u8, e: Export) ![]const u8 {
     // can scan for networks.
     const cred = std.fmt.bufPrint(dst[w..], "recovery-credential={s}\n", .{e.credential}) catch return error.NoSpace;
     w += cred.len;
-    const note = std.fmt.bufPrint(dst[w..], "recovery-ap=Hold WPS for 5 seconds to open it for 10 minutes; it never starts on its own.\n", .{}) catch return error.NoSpace;
+    const note = std.fmt.bufPrint(dst[w..], "recovery-ap=Not available in this build: no gesture starts it, and it never starts on its own.\n", .{}) catch return error.NoSpace;
     w += note.len;
     return dst[0..w];
 }

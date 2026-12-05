@@ -1269,6 +1269,14 @@ fn apiMqttApply(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Reques
     if (scratch.form_dropped != 0) return err(scratch, 413, "field-too-large");
     var e = rt.engine();
 
+    // v2.1.2: a change that would delete the broker login the collector runs with is refused
+    // before anything is written. The console never holds the collector's login (only its
+    // `set` flags), so it has to be typed again; config.loginDropped says why the alternatives
+    // are worse.
+    const live = collector.brokerLogin(collectorSource(rt));
+    if (config.loginDropped(e.knownMqtt(), fields, .{ .username = live.username, .password = live.password }))
+        return err(scratch, 409, "broker-login-required");
+
     // Certificate material first: the merge checks TLS against what is actually on
     // the device, so the files have to be in place (or gone) before it runs. An
     // upload is parsed before it is written, and a refusal here changes nothing.
@@ -1427,9 +1435,9 @@ fn apiRecoveryRotate(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.R
     return respond(scratch, if (res.ok) 200 else 503, "application/json", scratch.body[0..j.n], .none, "", null);
 }
 
-/// Secure factory reset over an authenticated session. The physically gated path
-/// (button witness plus USB re-enrolment) is `goheishamon re-enroll`, because a
-/// device whose owner lost their password cannot authenticate to prove it.
+/// Secure factory reset over an authenticated session. The physically gated path is USB
+/// re-enrolment (a bundle on a stick, Reset+WPS >= 10 s, usb_recovery.sh), because a device
+/// whose owner lost their password cannot authenticate to prove it.
 fn apiReset(scratch: *Scratch, rt: *runtime.Runtime, req: *const http.Request, now: u64) []const u8 {
     _ = now;
     const confirm = formValue(scratch, req, "confirm") orelse return err(scratch, 400, "confirmation-required");
@@ -1811,6 +1819,48 @@ test "status carries the collector member: null without a status directory, a re
     try std.testing.expect(isJson(live));
     try std.testing.expect(std.mem.indexOf(u8, live, "\"collector\":{\"state\":\"ok\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, live, "\"outdoor_temp\":-7") != null);
+}
+
+test "an MQTT apply that would drop the collector's broker login is refused first" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    const csrf = rt.csrfFor(0) orelse return;
+    const m = try collector.me();
+    var td = collector.TestDir{};
+    const src = try td.make("api-mqtt-login");
+    defer td.clean();
+    rt.cfg.collector_dir = src.dir;
+    rt.cfg.collector_uid = src.uid;
+    rt.cfg.collector_gid = src.gid;
+    var rb: [1024]u8 = undefined;
+    const flagged = try std.fmt.bufPrint(&rb, "{{\"v\":1,\"pid\":{d},\"start_ticks\":{d},\"boot_id\":\"{s}\",\"path\":\"/p\",\"items\":[" ++
+        "{{\"k\":\"MqttServer\",\"v\":\"broker.lan\"}},{{\"k\":\"MqttLogin\",\"v\":null,\"set\":true}},{{\"k\":\"MqttPass\",\"v\":null,\"set\":true}}]}}\n", .{ m.pid, m.ticks, m.boot });
+    try td.file(collector.settings_name, flagged, 0o640);
+
+    const bodies = [_][]const u8{
+        "host=10.1.1.2&tls=false&readonly=true", // what the page sent before it knew better
+        "host=10.1.1.2&username=collector&password=", // half a login
+        "host=10.1.1.2&username=collector&password=Broker-Password-77", // the login, typed again
+    };
+    for (bodies, 0..) |body, i| {
+        const req = try std.fmt.bufPrint(
+            &test_head,
+            "POST /api/mqtt/apply HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n" ++
+                "X-GHM-CSRF: {s}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n",
+            .{ app.session_cookie_name, tok[0..], csrf, body.len },
+        );
+        const rsp = handle(&test_scratch, rt, req, body, 1_001, null);
+        const refused = std.mem.indexOf(u8, rsp, "broker-login-required") != null;
+        if (i < 2) {
+            try std.testing.expect(refused);
+            try std.testing.expect(std.mem.indexOf(u8, rsp, " 409 ") != null);
+        } else {
+            // Past the guard (this host has no state directory, so it fails later, elsewhere).
+            try std.testing.expect(!refused);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, rsp, "Broker-Password-77") == null);
+    }
 }
 
 test "config is authenticated, read only, and never carries a credential" {

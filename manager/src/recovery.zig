@@ -372,8 +372,9 @@ pub fn witnessOk(path: []const u8, now: u64, want: []const u8) bool {
 /// Is a physically gated operation permitted right now?
 ///
 /// Either physical gesture counts, and both are written by root during this boot:
-/// the WPS key held for five seconds, or the vendor USB path recording that a bundle
-/// was in the slot. They mean the same thing to the gate — a person was standing at
+/// the WPS key held for five seconds (`wps-5s`: a v2 build's button watcher refuses that
+/// gesture and never writes it), or the vendor USB path recording that a bundle was in
+/// the slot (`usb-present`, written by usb_recovery.sh after Reset+WPS >= 10 s). They mean the same thing to the gate — a person was standing at
 /// this device — and neither can be produced by anything on the network.
 pub fn physicalWitnessOk(path: []const u8, now: u64) bool {
     return witnessOk(path, now, "wps-5s") or witnessOk(path, now, "usb-present");

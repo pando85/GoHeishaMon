@@ -554,6 +554,21 @@ pub fn mqttJson(src: Source, buf: []u8) ?[]const u8 {
     return if (o.failed) null else buf[0..o.n];
 }
 
+/// The running collector's broker login, as its own `set` flags: true only when the current
+/// view says the option is set. No view, an older collector that writes no flag, or a flag
+/// that is false are all "not known to be set". The values are never read here.
+pub const Login = struct { username: bool = false, password: bool = false };
+
+pub fn brokerLogin(src: Source) Login {
+    const s = readSettings(src);
+    if (s.source != .ok) return .{};
+    const items = s.record.items[0..@min(s.record.items.len, max_items)];
+    return .{
+        .username = setFlag(items, "MqttLogin") orelse false,
+        .password = setFlag(items, "MqttPass") orelse false,
+    };
+}
+
 fn findItem(items: []const SettingsItem, k: []const u8) ?SettingsItem {
     for (items) |it| {
         if (std.mem.eql(u8, it.k, k)) return it;
@@ -907,6 +922,8 @@ test "the effective MQTT view: the collector's broker settings, credentials as f
     // No view: every member null, the source says why.
     try testing.expectEqualStrings("{\"source\":\"missing\",\"host\":null,\"port\":null,\"topic_base\":null,\"set_base\":null," ++
         "\"client_id\":null,\"keepalive\":null,\"tls\":null,\"readonly\":null,\"username_set\":null,\"password_set\":null}", mqttJson(src, &out).?);
+    // No view: no login is known to exist, so nothing can be said to be dropped.
+    try testing.expect(!brokerLogin(src).username and !brokerLogin(src).password);
 
     var rb: [4096]u8 = undefined;
     // A collector that leaked the password as a value and flagged the login: the value
@@ -944,6 +961,8 @@ test "the effective MQTT view: the collector's broker settings, credentials as f
     try testing.expectEqual(@as(?bool, false), v.tls);
     try testing.expectEqual(@as(?bool, true), v.readonly);
     try testing.expect(v.username_set == null and v.password_set == null);
+    // An older collector's unflagged items are not "set".
+    try testing.expect(!brokerLogin(src).username and !brokerLogin(src).password);
 
     // The current collector's shape: flags on the withheld items.
     const flagged = try std.fmt.bufPrint(&rb, "{{\"v\":1,\"pid\":{d},\"start_ticks\":{d},\"boot_id\":\"{s}\",\"path\":\"/p\",\"items\":[" ++
@@ -951,6 +970,9 @@ test "the effective MQTT view: the collector's broker settings, credentials as f
     try td.file(settings_name, flagged, 0o640);
     const t2 = mqttJson(src, &out).?;
     try testing.expect(std.mem.indexOf(u8, t2, "\"username_set\":true,\"password_set\":false}") != null);
+    // The same flags, as the MQTT apply guard reads them.
+    const login = brokerLogin(src);
+    try testing.expect(login.username and !login.password);
     var tiny: [32]u8 = undefined;
     try testing.expect(mqttJson(src, &tiny) == null);
 }
