@@ -1,526 +1,724 @@
-/* Shared manager UI logic.
- *
- * Deliberate constraints:
- *   - no framework, no build step, no external assets (CSP allows only 'self')
- *   - never innerHTML: every value from the API is inserted with textContent,
- *     so a log line or key comment cannot become markup
- *   - the CSRF token is read from /api/session (JSON), never from a cookie
- *   - every request is same-origin, and failures show a fixed message plus the
- *     server's own error code (which is always one of our own strings)
- */
+/* GoHeishaMon manager. API data enters the DOM only via textContent; POSTs carry X-GHM-CSRF. */
 'use strict';
-
+const theme = (t) => {
+  t = t === 'light' || t === 'dark' ? t : '';
+  const h = document.documentElement;
+  if (t) h.dataset.theme = t; else delete h.dataset.theme;
+  try { localStorage.setItem('ghm-theme', t); } catch (e) { }
+  return t;
+};
+let themeNow = '';
+try { themeNow = localStorage.getItem('ghm-theme'); } catch (e) { }
+themeNow = theme(themeNow);
 const CSRF_HEADER = 'X-GHM-CSRF';
+const PEM_LIMIT = 16384;
+const NA = {};
 let csrfToken = '';
-
-async function api(path, opts) {
-  const options = opts || {};
-  const headers = {};
-  if (options.method && options.method !== 'GET') headers[CSRF_HEADER] = csrfToken;
-  const res = await fetch(path, {
-    method: options.method || 'GET',
-    headers,
-    body: options.form ? new URLSearchParams(options.form) : undefined,
-    credentials: 'same-origin',
-    redirect: 'error',
-  });
-  let data = null;
-  try { data = await res.json(); } catch (e) { data = null; }
-  return { status: res.status, data };
+let authed = false;
+let page = '';
+let C = {};
+const $ = (id) => document.getElementById(id);
+const $$ = (sel) => document.querySelectorAll(sel);
+let queue = Promise.resolve();
+const inflight = {};
+function send(path, init) {
+  const run = () => fetch(path, Object.assign({ credentials: 'same-origin', redirect: 'error' }, init))
+    .then(async (res) => {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { status: res.status, data };
+    }, () => ({ status: 0, data: null }));
+  const p = queue.then(run);
+  queue = p;
+  return p;
 }
-
-function setText(id, value) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = (value === null || value === undefined || value === '') ? 'unknown' : String(value);
+function seen(path, r, get) {
+  if (get && r.status === 200 && r.data) C[path] = r.data;
+  if (r.status === 401 && authed && path !== '/api/login') signedOut('Your session ended. Sign in again.', 'warn');
+  return r;
 }
-
-function setClass(id, cls) {
-  const el = document.getElementById(id);
-  if (el) el.className = cls;
+function api(path) {
+  if (!inflight[path]) {
+    inflight[path] = send(path, { method: 'GET' }).then((r) => { delete inflight[path]; return seen(path, r, true); });
+  }
+  return inflight[path];
 }
-
+async function post(path, body, headers) {
+  const h = Object.assign({}, headers);
+  h[CSRF_HEADER] = csrfToken;
+  if (body && !(body instanceof ArrayBuffer)) body = new URLSearchParams(body);
+  return seen(path, await send(path, { method: 'POST', headers: h, body }));
+}
+function errCode(r) {
+  if (r.status === 0) return 'no-response';
+  return (r.data && (r.data.reason || r.data.error)) || ('http-' + r.status);
+}
+const good = (r) => r.status === 200 && r.data && r.data.ok !== false;
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function put(e, v, fmt) {
+  e.classList.remove('unk', 'none', 'na');
+  e.textContent = '';
+  let cls = '';
+  let t;
+  if (v instanceof Node) { e.appendChild(v); return; }
+  if (v === NA) { t = '—'; cls = 'na'; }
+  else if (v == null || v === 'unknown') { t = 'unknown'; cls = 'unk'; }
+  else if (v === '') { t = 'not set'; cls = 'none'; }
+  else t = fmt ? fmt(v) : String(v);
+  e.textContent = t;
+  if (cls) e.classList.add(cls);
+}
+function setText(id, v, fmt) { const e = $(id); if (e) put(e, v, fmt); }
+function show(id, on) { const e = $(id); if (e) e.hidden = !on; }
 function note(id, text, kind) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.textContent = text;
-  el.className = 'msg ' + (kind || '');
+  const e = $(id);
+  if (!e) return;
+  e.textContent = text || '';
+  e.className = 'msg ' + (kind || '');
 }
-
-async function boot() {
-  const s = await api('/api/session');
-  if (s.status !== 200) { note('session-note', 'Manager API unavailable', 'bad'); return; }
-  const session = s.data;
-  csrfToken = session.csrf || '';
-  setText('who', session.authenticated ? 'signed in' : 'not signed in');
-  setText('version', session.manager_version);
-
-  const login = document.getElementById('login');
-  const panel = document.getElementById('panel');
-  if (login) login.hidden = session.authenticated;
-  if (panel) panel.hidden = !session.authenticated;
-
-  if (!session.enrolled) {
-    note('session-note', 'This device is not enrolled yet: no administrator credential exists. ' +
-      'Write an enrollment bundle and run `goheishamon-manager enroll --bundle <path>` on the device.', 'warn');
-  } else if (!session.authenticated) {
-    note('session-note', 'Sign in with the administrator password from the enrollment bundle.', '');
-  } else {
-    note('session-note', '', '');
-  }
-
-  if (session.authenticated && typeof PAGE_LOADERS[document.body.dataset.page] === 'function') {
-    await PAGE_LOADERS[document.body.dataset.page]();
+function kv(id, rows) {
+  const dl = $(id);
+  if (!dl) return;
+  dl.textContent = '';
+  for (const row of rows) {
+    if (!row) continue;
+    const dd = el('dd', row[2]);
+    put(dd, row[1]);
+    dl.append(el('dt', null, row[0]), dd);
   }
 }
-
-async function doLogin(event) {
-  event.preventDefault();
-  const form = event.target;
-  const password = form.password.value;
-  if (!password) return;
-  note('login-note', 'Signing in…', '');
-  const r = await api('/api/login', { method: 'POST', form: { password } });
-  form.password.value = '';
-  if (r.status === 200 && r.data && r.data.ok) {
-    // The session was rotated by the login, and with it the CSRF token: use the
-    // one this response handed back rather than the pre-login value.
-    if (r.data.csrf) csrfToken = r.data.csrf;
-    note('login-note', '', '');
-    await boot();
-    return;
-  }
-  const code = r.data && r.data.error ? r.data.error : ('http-' + r.status);
-  const wait = r.data && r.data.retry_after_sec ? (' (retry in ' + r.data.retry_after_sec + 's)') : '';
-  note('login-note', 'Sign-in failed: ' + code + wait, 'bad');
+function setPill(e, kind, text) { if (e) { e.className = 'pill ' + kind; e.textContent = text; } }
+function ask(title, body, okText, danger) {
+  const d = $('dlg');
+  $('dlg-t').textContent = title;
+  $('dlg-b').textContent = body;
+  const ok = $('dlg-ok');
+  ok.textContent = okText;
+  ok.className = danger === false ? 'primary' : 'danger';
+  d.returnValue = '';
+  return new Promise((resolve) => {
+    d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true });
+    d.showModal();
+  });
 }
-
-async function doLogout(event) {
-  event.preventDefault();
-  await api('/api/logout', { method: 'POST', form: {} });
-  await boot();
-}
-
-/// Fixed operations that go through the privileged helper: no arguments, and the
-/// note element is chosen per page so the result lands next to its control.
-function postOp(path, noteId, okText) {
-  return async function (event) {
-    event.preventDefault();
-    const r = await api(path, { method: 'POST', form: {} });
-    note(noteId, r.status === 200 ? okText : ('Refused: ' + errCode(r)), r.status === 200 ? 'ok' : 'bad');
-  };
-}
-
-/* ------------------------------------------------------------------ status */
-
-async function loadStatus() {
-  const r = await api('/api/status');
-  if (r.status !== 200) { note('status-note', 'Status unavailable: ' + r.status, 'bad'); return; }
-  const d = r.data;
-  setText('device-id', d.device_id);
-  setText('manager-version', d.manager_version);
-  setText('base-version', d.base_version);
-  setText('cert-sha256', d.cert_sha256);
-  setText('entropy', d.entropy_bits);
-  setText('uptime', d.uptime_sec === null ? 'unknown' : formatUptime(d.uptime_sec));
-  setText('daemon', d.daemon_running ? ('running (pid ' + d.daemon_pid + ')') : 'NOT RUNNING');
-  setClass('daemon', d.daemon_running ? 'ok' : 'bad');
-  setText('mem', d.mem_total_kb === null ? 'unknown' :
-    (d.mem_available_kb === null ? (d.mem_total_kb + ' kB total') :
-      (kB(d.mem_available_kb) + ' available of ' + kB(d.mem_total_kb))));
-  setText('flash', formatFlash(d));
-  setText('enrolled', d.enrolled ? 'yes' : 'no');
-
-  const log = document.getElementById('log');
-  if (log) {
-    log.textContent = '';
-    const lines = (d.log || '').split('\n').filter(function (l) { return l.length > 0; });
-    if (lines.length === 0) {
-      const empty = document.createElement('li');
-      empty.textContent = '(no log lines available)';
-      log.appendChild(empty);
-    }
-    for (const line of lines) {
-      const li = document.createElement('li');
-      li.textContent = line;
-      log.appendChild(li);
-    }
-  }
-  note('status-note', d.log_lines_dropped > 0
-    ? ('Older log lines were dropped: ' + d.log_lines_dropped + ' not shown.')
-    : 'Log tail is redacted before display.', '');
-}
-
-function formatFlash(d) {
-  if (d.flash_total_bytes === null && d.overlay_free_bytes === null) return 'unknown';
-  const parts = [];
-  if (d.flash_total_bytes !== null) parts.push('MTD total ' + bytes(d.flash_total_bytes));
-  if (d.overlay_free_bytes !== null) parts.push('overlay free ' + bytes(d.overlay_free_bytes) +
-    (d.overlay_total_bytes ? ' of ' + bytes(d.overlay_total_bytes) : ''));
-  return parts.join(', ');
-}
-
 function bytes(n) {
-  if (n === null || n === undefined) return 'unknown';
+  if (n == null) return null;
   if (n < 1024) return n + ' B';
-  if (n < 1048576) return (n / 1024).toFixed(0) + ' KiB';
+  if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KiB';
   return (n / 1048576).toFixed(1) + ' MiB';
 }
-
-function kB(k) {
-  return k >= 1024 ? (k / 1024).toFixed(1) + ' MiB' : k + ' KiB';
+function dur(ms) {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + ' s';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' min';
+  const h = Math.floor(m / 60);
+  if (h < 48) return h + ' h ' + (m % 60) + ' min';
+  return Math.floor(h / 24) + ' d ' + (h % 24) + ' h';
 }
-
-function formatUptime(sec) {
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  return (d > 0 ? d + 'd ' : '') + h + 'h ' + m + 'm';
+function mmss(sec) { return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+function secondsLeft(ms) { return ms == null ? 0 : Math.max(0, Math.ceil(ms / 1000)); }
+const blank = (v) => v == null || v === '' || v === 'none';
+const yesno = (v) => v === true ? 'yes' : v === false ? 'no' : null;
+const joinp = (parts) => parts.filter(Boolean).join(' · ');
+function setVersion(v) {
+  if (v) $('version').textContent = /^\d/.test(v) ? 'v' + v : v;
 }
-
-async function doRestartApp(event) {
-  event.preventDefault();
-  if (!confirm('Restart the GoHeishaMon collector?')) return;
-  const r = await api('/api/restart-app', { method: 'POST', form: {} });
-  note('ops-note', r.status === 200 ? 'Collector restart requested.' : ('Refused: ' + errCode(r)), r.status === 200 ? 'ok' : 'bad');
+function view(name) {
+  show('boot', name === 'boot');
+  show('login', name === 'login');
+  show('nav', name === 'app');
+  show('logout', name === 'app');
+  for (const s of $$('[data-page]')) s.hidden = name !== 'app' || s.dataset.page !== page;
 }
-
-async function doReboot(event) {
-  event.preventDefault();
-  if (!confirm('Reboot the cellular module?')) return;
-  const r = await api('/api/reboot', { method: 'POST', form: {} });
-  note('ops-note', r.status === 200 ? 'Reboot requested.' : ('Refused: ' + errCode(r)), r.status === 200 ? 'ok' : 'bad');
+async function boot() {
+  view('boot');
+  $('boot-msg').textContent = 'Connecting to the device…';
+  show('boot-retry', false);
+  const s = await api('/api/session');
+  if (s.status !== 200 || !s.data) {
+    $('boot-msg').textContent = 'The manager is not answering (' + errCode(s) + ').';
+    show('boot-retry', true);
+    return;
+  }
+  const d = s.data;
+  csrfToken = d.csrf || '';
+  setVersion(d.manager_version);
+  if (d.authenticated) enter();
+  else if (d.enrolled === false) {
+    signedOut('Not enrolled yet. Run goheishamon-manager enroll --bundle <path> on the device.', 'warn');
+  } else signedOut('');
 }
-
-function errCode(r) {
-  return (r.data && r.data.error) ? r.data.error : ('http-' + r.status);
+function enter() {
+  authed = true;
+  page = '';
+  route(true);
 }
-
-/* ------------------------------------------------------------------ access */
-
-// R04: `loadKeys`, `addKey` and the key-install / SSH start-stop handlers are gone with the
-// endpoints they called. Nothing on the access page has dynamic SSH behaviour any more: what
-// it says about owner keys is static text, and no code here can change them.
-
-async function changePassword(event) {
-  event.preventDefault();
-  const form = event.target;
-  const r = await api('/api/password', {
-    method: 'POST',
-    form: {
-      current_password: form.current_password.value,
-      new_password: form.new_password.value,
-      confirm_password: form.confirm_password.value,
-    },
+function signedOut(msg, kind) {
+  authed = false;
+  C = {};
+  prefilled.network = prefilled.mqtt = false;
+  stopTimers();
+  for (const f of $$('main form')) f.reset();
+  for (const e of $$('[data-page] dl.kv[id], #log, #hp, #cfg')) e.textContent = '';
+  page = '';
+  view('login');
+  const n = $('session-note');
+  n.textContent = msg || '';
+  n.className = 'callout ' + (kind || '');
+  n.hidden = !msg;
+  $('login-pw').focus();
+}
+async function doLogin(ev, form) {
+  const password = form.password.value;
+  if (!password) return;
+  note('login-note', 'Signing in…');
+  const r = await post('/api/login', { password });
+  form.password.value = '';
+  if (r.status === 200 && r.data && r.data.ok) {
+    if (r.data.csrf) csrfToken = r.data.csrf;
+    note('login-note', '');
+    $('session-note').hidden = true;
+    enter();
+    return;
+  }
+  const code = errCode(r);
+  if (code === 'already-authenticated') { note('login-note', ''); await boot(); return; }
+  const wait = r.data && r.data.retry_after_sec ? r.data.retry_after_sec : 0;
+  const text = {
+    'invalid-credentials': 'Wrong password.',
+    locked: 'Too many attempts: sign-in is locked for ' + wait + ' s.',
+    'slow-down': 'Too fast: wait ' + wait + ' s and try again.',
+    'not-enrolled': 'This device is not enrolled yet.',
+    'password-login-disabled': 'Password sign-in is disabled on this device.',
+  }[code] || ('Sign-in failed: ' + code + (wait ? ' (retry in ' + wait + ' s)' : ''));
+  note('login-note', text, 'bad');
+  $('login-pw').focus();
+}
+async function doLogout() {
+  await post('/api/logout', {});
+  signedOut('Signed out.', '');
+}
+const TITLES = { status: 'Overview', config: 'Collector settings', access: 'Access', network: 'Network', mqtt: 'MQTT', update: 'Update' };
+function route(first) {
+  if (!authed) return;
+  const key = location.pathname.replace(/^\/+|\/+$/g, '');
+  const next = TITLES[key] ? key : 'status';
+  if (next !== page) stopTimers();
+  page = next;
+  view('app');
+  for (const a of $$('nav a')) {
+    if (a.dataset.p === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  document.title = TITLES[page] + ' · GoHeishaMon';
+  if (!first) { const h = $('h-' + page); if (h) h.focus(); }
+  LOADERS[page]();
+}
+function navigate(ev) {
+  const a = ev.target.closest('a[data-nav]');
+  if (!a || ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+  ev.preventDefault();
+  if (!authed) return;
+  if (a.pathname !== location.pathname) history.pushState(null, '', a.pathname);
+  window.scrollTo(0, 0);
+  route(false);
+}
+async function loadStatus() {
+  if (C['/api/status']) renderStatus(C['/api/status']);
+  const btn = $('refresh');
+  btn.disabled = true;
+  const r = await api('/api/status');
+  if (r.status === 200 && r.data) {
+    note('st-note', '');
+    if (page === 'status') renderStatus(r.data);
+    $('st-age').textContent = 'Updated ' + new Date().toLocaleTimeString();
+  } else if (r.status !== 401) {
+    note('st-note', 'Status unavailable: ' + errCode(r), 'bad');
+  }
+  for (const p of ['/api/network', '/api/mqtt']) {
+    if (page !== 'status' || !authed) break;
+    await api(p);
+    if (page === 'status') renderTiles();
+  }
+  btn.disabled = false;
+}
+function tile(name, kind, label, value, sub) {
+  const t = $('t-' + name);
+  setPill(t.querySelector('.pill'), kind, label);
+  const v = t.querySelector('.tv');
+  if (value instanceof Node) { v.textContent = ''; v.appendChild(value); } else put(v, value);
+  const s = t.querySelector('.ts');
+  if (sub) put(s, sub); else { s.className = 'ts'; s.textContent = ' '; }
+}
+const obj = (v) => v && typeof v === 'object' ? v : null;
+const ago = (ms) => ms == null ? '' : dur(ms) + ' ago';
+const deg = (v) => v == null ? NA : (Math.round(v * 10) / 10) + ' °C';
+function renderPump(d, c) {
+  const r = c && obj(c.readings);
+  const box = $('hp');
+  box.textContent = '';
+  let k = ['unk', 'No data'];
+  if (r) {
+    k = r.defrosting ? ['warn', 'Defrosting'] : r.heatpump_on ? ['ok', 'On'] : r.heatpump_on === false ? ['unk', 'Off'] : k;
+    for (const [label, v, sub] of [
+      ['Mode', r.operating_mode == null ? NA : r.operating_mode, r.defrosting && 'defrost running'],
+      ['Outdoor', deg(r.outdoor_temp)],
+      ['Flow out', deg(r.outlet_temp), r.outlet_target_temp != null && 'target ' + deg(r.outlet_target_temp)],
+      ['Flow in', deg(r.inlet_temp), r.inlet_temp != null && r.outlet_temp != null && 'ΔT ' + (r.outlet_temp - r.inlet_temp).toFixed(1) + ' K'],
+      ['DHW tank', deg(r.dhw_temp), r.dhw_target_temp != null && 'target ' + deg(r.dhw_target_temp)],
+      ['Compressor', r.compressor_hz == null ? NA : r.compressor_hz + ' Hz', r.compressor_hz === 0 && 'idle'],
+    ]) {
+      const s = el('div');
+      const b = el('b');
+      put(b, v);
+      s.append(el('span', null, label), b, el('small', null, sub || ''));
+      box.appendChild(s);
+    }
+  } else {
+    box.appendChild(el('p', 'empty', c ? 'Waiting for the first frame from the heat pump.'
+      : 'This collector reports no readings' + (d.daemon_running ? '.' : ', and it is not running.')));
+  }
+  const stale = c && c.state !== 'ok';
+  if (stale) k = c.state === 'stale' ? ['warn', 'Stale'] : ['bad', 'No status'];
+  setPill($('hp-pill'), k[0], k[1]);
+  note('hp-note', stale ? 'The collector last reported ' + (ago(c.age_ms) || 'a while ago') + '; these values may be out of date.' : '', 'warn');
+}
+function renderStatus(d) {
+  setVersion(d.manager_version);
+  const c = obj(d.collector);
+  renderPump(d, c);
+  if (c) {
+    const k = { ok: ['ok', 'Running'], stale: ['warn', 'Stale'], missing: ['bad', 'No status'] }[c.state] || ['unk', 'Unknown'];
+    tile('collector', k[0], k[1] + (c.state === 'stale' && c.age_ms != null ? ' · ' + dur(c.age_ms) : ''),
+      c.pump_online ? 'Heat pump answering' : c.pump_online === false ? 'Heat pump not answering' : null,
+      joinp([c.last_frame_age_ms != null && 'frame ' + ago(c.last_frame_age_ms), c.polls != null && c.polls + ' polls',
+        c.frames != null && c.frames + ' frames']));
+  } else {
+    tile('collector', d.daemon_running ? 'ok' : 'bad', d.daemon_running ? 'Running' : 'Stopped',
+      d.daemon_running ? (d.app_version ? 'GoHeishaMon ' + d.app_version : 'GoHeishaMon') : 'Process not found',
+      d.daemon_pid != null ? 'pid ' + d.daemon_pid : '');
+  }
+  const ph = UPDATE_PHASES[d.update_phase] || ['unk', d.update_phase || 'Unknown'];
+  tile('update', ph[0], ph[1],
+    d.known_good_factory ? 'Factory application' : (blank(d.known_good_version) ? null : 'Release ' + d.known_good_version),
+    !blank(d.update_reason) ? d.update_reason : (d.release_github ? 'Release channel reachable' : 'Manual upload only'));
+  tile('ssh', d.sshd_listening ? 'ok' : d.sshd_running ? 'warn' : 'unk',
+    d.sshd_listening ? 'Listening' : d.sshd_running ? 'Not listening' : 'Off',
+    d.sshd_running ? 'Dropbear running' : 'Not running',
+    d.sshd_running ? 'Owner RSA keys only' : 'Starts only with staged owner keys');
+  const box = el('div');
+  let worst = -1;
+  if (d.mem_total_kb && d.mem_available_kb != null) {
+    worst = Math.max(worst, meter(box, 'Memory', (d.mem_total_kb - d.mem_available_kb) * 1024, d.mem_total_kb * 1024));
+  }
+  if (d.overlay_total_bytes && d.overlay_free_bytes != null) {
+    worst = Math.max(worst, meter(box, 'Overlay', d.overlay_total_bytes - d.overlay_free_bytes, d.overlay_total_bytes));
+  }
+  tile('storage', worst < 0 ? 'unk' : ['ok', 'warn', 'bad'][worst], worst < 0 ? 'Unknown' : ['OK', 'Low', 'Critical'][worst],
+    box.childElementCount ? box : null, d.uptime_sec != null ? 'up ' + dur(d.uptime_sec * 1000) : '');
+  kv('st-device', [
+    ['Model', !blank(d.board) && d.board !== 'unknown' ? d.model + ' (' + d.board + ')' : d.model],
+    ['Device ID', d.device_id, 'm'],
+    ['Manager', d.manager_version],
+    'app_version' in d && ['Application', d.app_version],
+    ['Base image', d.base_version],
+    ['Uptime', d.uptime_sec == null ? null : dur(d.uptime_sec * 1000)],
+    ['Enrolled', yesno(d.enrolled)],
+    'clock_synced' in d && ['Clock', d.clock_synced ? 'synchronised' : 'not synchronised'],
+    ['Entropy pool', d.entropy_bits == null ? null : d.entropy_bits + ' bits'],
+    ['Flash chip', bytes(d.flash_total_bytes)],
+    ['Cert SHA-256', d.cert_sha256 === 'unavailable' ? null : d.cert_sha256, 'm'],
+  ]);
+  renderLog(d);
+  renderTiles();
+}
+function meter(host, label, used, total) {
+  const m = el('div', 'meter');
+  const frac = used / total;
+  const lvl = frac >= 0.95 ? 2 : frac >= 0.85 ? 1 : 0;
+  const bar = el('i', ['', 'warn', 'bad'][lvl]);
+  bar.style.width = Math.min(100, Math.round(frac * 100)) + '%';
+  const b = el('b');
+  b.appendChild(bar);
+  m.append(el('span', null, label + ' ' + Math.round(frac * 100) + '%'), el('span', null, bytes(used) + ' / ' + bytes(total)), b);
+  host.appendChild(m);
+  return lvl;
+}
+const UPDATE_PHASES = {
+  none: ['ok', 'Idle'], staging: ['warn', 'Receiving'], staged: ['warn', 'Staged'], pending: ['warn', 'Awaiting approval'],
+  trial: ['warn', 'On trial'], committed: ['ok', 'Committed'], restoring: ['warn', 'Restoring'],
+  restored: ['warn', 'Rolled back'], failed: ['bad', 'Failed'],
+};
+function renderTiles() {
+  const s = C['/api/status'] || {};
+  const m = C['/api/mqtt'];
+  const c = obj(s.collector);
+  if (c && c.mqtt_online != null) {
+    tile('mqtt', c.mqtt_online ? 'ok' : 'bad', c.mqtt_online ? 'Connected' : 'Disconnected',
+      m && m.host ? m.host + ':' + (m.port || 1883) : null,
+      joinp([c.broker_state !== 'connected' && c.broker_state, c.last_publish_age_ms != null && 'published ' + ago(c.last_publish_age_ms),
+        c.sent != null && c.sent + ' sent']));
+  } else if (m) {
+    tile('mqtt', m.configured ? 'unk' : 'warn', m.configured ? 'Configured' : 'Not set',
+      m.configured ? m.host + ':' + (m.port || 1883) : 'No broker', m.configured ? m.topic_base : 'The collector publishes nothing');
+  }
+  const n = C['/api/network'];
+  const alerts = $('st-alerts');
+  alerts.textContent = '';
+  if (n) {
+    const live = n.live;
+    const eff = n.effective;
+    const addr = live ? (live.address ? live.address + (live.prefix != null ? '/' + live.prefix : '') : null) : (eff ? eff.address : null);
+    const carrier = live ? live.carrier : (eff ? ({ up: true, down: false, '1': true, '0': false })[eff.carrier] : undefined);
+    let k = addr && addr !== 'unknown' ? ['ok', 'Online'] : ['unk', 'Unknown'];
+    if (carrier === false) k = ['bad', 'No link'];
+    if (n.pending) k = ['warn', 'Confirm pending'];
+    tile('network', k[0], k[1], addr,
+      live ? joinp([live.interface, live.kind === 'wifi' ? (live.ssid ? 'Wi-Fi ' + live.ssid : 'Wi-Fi') : live.kind, live.hostname])
+        : joinp([eff && eff.interface !== 'unknown' && eff.interface, n.configured ? 'managed' : 'not managed here']));
+    if (n.pending) {
+      alert(alerts, 'warn', 'A network change awaits confirmation (' + mmss(secondsLeft(n.pending.remaining_ms)) + ' left).', '/network', 'Review');
+    }
+  }
+  const up = s.update_phase;
+  if (up === 'pending') alert(alerts, 'warn', 'A signed release awaits your approval.', '/update', 'Review');
+  if (up === 'trial' || up === 'restoring') alert(alerts, 'warn', 'An update transaction is in progress.', '/update', 'Watch');
+  if (up === 'restored' || up === 'failed') alert(alerts, up === 'failed' ? 'bad' : 'warn', 'The last update ' + (up === 'failed' ? 'failed' : 'was rolled back') + (blank(s.update_reason) ? '.' : ' (' + s.update_reason + ').'), '/update', 'Details');
+}
+function alert(host, kind, text, href, label) {
+  const p = el('p', 'callout alert ' + kind);
+  const a = el('a', null, label);
+  a.href = href;
+  a.setAttribute('data-nav', '');
+  p.append(el('span', null, text), a);
+  host.appendChild(p);
+}
+function renderLog(d) {
+  const ol = $('log');
+  ol.textContent = '';
+  const lines = (typeof d.log === 'string' ? d.log : '').split('\n').filter((l) => l.length > 0);
+  for (const line of lines) {
+    ol.appendChild(el('li', /\b(error|fail|failed|refused|denied|panic)\b/i.test(line) ? 'e' : /\bwarn/i.test(line) ? 'w' : '', line));
+  }
+  if (!lines.length) {
+    ol.appendChild(el('li', 'x', d.log_source === 'missing' ? 'The collector has not written a log yet.'
+      : d.log_source === 'unreadable' ? 'The log file exists but could not be read.' : 'No log lines available.'));
+  }
+  const dropped = d.log_lines_dropped > 0 ? ' ' + d.log_lines_dropped + ' older lines were not sent.' : '';
+  $('log-note').textContent = 'Redacted on the device before it is sent.' + dropped;
+  filterLog();
+  ol.scrollTop = ol.scrollHeight;
+}
+function filterLog() {
+  const q = $('log-filter').value.trim().toLowerCase();
+  const items = $('log').querySelectorAll('li:not(.x)');
+  let shown = 0;
+  for (const li of items) {
+    const hit = !q || li.textContent.toLowerCase().includes(q);
+    li.hidden = !hit;
+    if (hit) shown += 1;
+  }
+  $('log-count').textContent = items.length ? (q ? shown + ' of ' + items.length + ' lines' : items.length + ' lines') : '';
+}
+async function helperOp(path, title, body, okText, done) {
+  if (!(await ask(title, body, okText))) return;
+  const r = await post(path, {});
+  note('ops-note', r.status === 200 ? done : 'Refused: ' + errCode(r), r.status === 200 ? 'ok' : 'bad');
+}
+async function loadAccess() {
+  renderAccessStatus();
+  const r = await api('/api/recovery');
+  if (r.status === 200) renderRecovery(r.data);
+  else if (r.status !== 401) note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad');
+  if (!C['/api/status'] && page === 'access' && authed) {
+    await api('/api/status');
+    renderAccessStatus();
+  }
+}
+function renderAccessStatus() {
+  const s = C['/api/status'];
+  if (!s) return;
+  setText('acc-cert', s.cert_sha256 === 'unavailable' ? null : s.cert_sha256);
+  setPill($('acc-ssh'), s.sshd_listening ? 'ok' : s.sshd_running ? 'warn' : 'unk',
+    s.sshd_listening ? 'Running, listening' : s.sshd_running ? 'Running, not listening' : 'Not running');
+}
+function renderRecovery(d) {
+  const on = !!d.ap_active;
+  setPill($('ap-pill'), on ? 'warn' : 'unk', on ? 'On' : 'Off');
+  kv('ap-kv', [
+    ['State', on ? 'on · ' + d.ap_state : (d.ap_state === 'absent' ? 'off' : 'off · ' + d.ap_state)],
+    ['Reason', on || !blank(d.ap_reason) ? (blank(d.ap_reason) ? NA : d.ap_reason) : NA],
+    ['Network name', on ? d.ssid : NA, 'm'],
+    ['Interface', on ? d.iface : NA, 'm'],
+    ['Time left', on ? mmss(secondsLeft(d.remaining_ms)) : NA],
+    ['Button witness', d.witnessed ? 'yes · ' + (d.gesture || 'gesture not named') + (d.boot_matches ? ', this boot' : ', older boot (ignored)')
+      : 'none · hold WPS for five seconds'],
+    ['Recovery credential', d.credential_present ? 'stored' : ''],
+    ['Fingerprint', d.credential_present ? d.credential_fingerprint : NA, 'm'],
+  ]);
+}
+async function changePassword(ev, form) {
+  const r = await post('/api/password', {
+    current_password: form.current_password.value,
+    new_password: form.new_password.value,
+    confirm_password: form.confirm_password.value,
   });
   form.reset();
   if (r.status === 200) {
-    note('password-note', 'Password changed. All sessions were invalidated, including this one: sign in again.', 'ok');
-    await boot();
+    signedOut('Password changed; every session was signed out.', 'ok');
     return;
   }
   note('password-note', 'Not changed: ' + errCode(r), 'bad');
 }
-
-async function exportCert() {
-  window.location.assign('/api/cert');
+async function stopAp() {
+  const r = await post('/api/recovery/stop', {});
+  note('recovery-note', r.status === 200 ? 'Recovery access point stopped.' : 'Refused: ' + errCode(r), r.status === 200 ? 'ok' : 'bad');
+  const v = await api('/api/recovery');
+  if (v.status === 200) renderRecovery(v.data);
 }
-
-/* ------------------------------------------------------------- M3: network */
-
-/* The confirmation window is the same widget on /network and /status-free pages
- * that show it, driven only by what the device reports about its own state. The
- * countdown is local: it exists so an operator watching it can tell that the
- * device will undo the change by itself, and when it reaches zero the only honest
- * message is "reload and see". */
-let pendingDeadline = 0;
-let pendingTimer = null;
-
-function secondsLeft(ms) {
-  if (ms === null || ms === undefined) return 0;
-  return Math.max(0, Math.ceil(ms / 1000));
-}
-
-function renderPending(pending) {
-  const card = document.getElementById('pending-card');
-  if (!card) return;
-  if (pendingTimer) { clearInterval(pendingTimer); pendingTimer = null; }
-  pendingDeadline = 0;
-  card.hidden = !pending;
-  if (!pending) return;
-  setText('pending-id', pending.id);
-  const hidden = document.getElementById('confirm-id');
-  if (hidden) hidden.value = pending.id || '';
-  const link = document.getElementById('pending-url');
-  if (link && pending.url) {
-    // The URL is built by the device from the address its own candidate pins, so
-    // it is the one thing on this page the operator cannot get wrong by typing.
-    link.href = pending.url;
-    link.textContent = pending.address || pending.url;
+async function rotateCredential(ev, form) {
+  if (!(await ask('Rotate the recovery credential?', 'The USB credential stops working and a running access point turns off.', 'Rotate'))) return;
+  const r = await post('/api/recovery/rotate', { confirm: 'ROTATE', password: form.password.value });
+  form.reset();
+  const d = r.data || {};
+  if (r.status === 200 && d.ok) {
+    note('recovery-note', 'New recovery credential, fingerprint ' + d.credential_fingerprint + '. Export it with goheishamon-manager re-enroll --export DIR.', 'ok');
+  } else {
+    note('recovery-note', 'Not rotated: ' + errCode(r), 'bad');
   }
-  pendingDeadline = Date.now() + secondsLeft(pending.remaining_ms) * 1000;
+  const v = await api('/api/recovery');
+  if (v.status === 200) renderRecovery(v.data);
+}
+async function factoryReset(ev, form) {
+  if (form.confirm.value !== 'ERASE') { note('reset-note', 'Type ERASE exactly to confirm.', 'bad'); return; }
+  if (!(await ask('Factory reset this device?', 'Every password, session, credential and certificate is destroyed. This cannot be undone.', 'Erase everything'))) return;
+  const r = await post('/api/reset', { confirm: form.confirm.value, password: form.password.value });
+  form.reset();
+  if (r.status === 200 && r.data && r.data.ok) return boot();
+  note('reset-note', 'Not reset: ' + errCode(r), 'bad');
+}
+const prefilled = { network: false, mqtt: false };
+let pendingDeadline = 0;
+let pendingTimer = 0;
+let pendingReload = 0;
+async function loadView(path, name, render, noteId, what) {
+  if (C[path]) render(C[path]);
+  const r = await api(path);
+  if (r.status === 200) { if (page === name) render(r.data); }
+  else if (r.status !== 401) note(noteId, what + ' unavailable: ' + errCode(r), 'bad');
+}
+const loadNetwork = () => loadView('/api/network', 'network', renderNetwork, 'network-note', 'Network settings');
+function renderNetwork(d) {
+  const live = obj(d.live);
+  const eff = d.effective;
+  if (live) {
+    const wifi = live.kind === 'wifi';
+    kv('net-live', [
+      ['Interface', joinp([live.interface, wifi ? 'Wi-Fi' : live.kind === 'wired' && 'wired'])],
+      ['Wi-Fi network', wifi ? live.ssid : NA],
+      ['Address', live.address ? live.address + (live.prefix != null ? '/' + live.prefix : '') : live.address, 'm'],
+      ['Gateway', live.gateway === null ? '' : live.gateway, 'm'],
+      ['DNS', Array.isArray(live.dns) ? live.dns.join(', ') : null, 'm'],
+      ['Hostname', live.hostname],
+      ['Link', joinp([live.carrier === true ? 'carrier' : live.carrier === false ? 'no carrier' : '', live.operstate]) || null],
+      ['Link quality', wifi ? live.link_quality : NA],
+    ]);
+  } else if (eff) {
+    kv('net-live', [
+      ['Interface', eff.interface, 'm'], ['Address', eff.address, 'm'], ['State', eff.state],
+      ['Carrier', eff.carrier], ['Link quality', eff.link_quality], ['Hostname', eff.hostname],
+    ]);
+  } else {
+    kv('net-live', [['Interface', null], ['Address', null]]);
+  }
+  const age = eff && eff.written_ms != null ? 'Changed at uptime ' + dur(eff.written_ms) + '.' : '';
+  $('net-live-note').textContent = live ? 'Live from the kernel. ' + age : (d.live === null ? 'No interface is up right now. ' : '') +
+    (eff ? 'From the last change report. ' + age : 'No address reported yet.');
+  show('net-unmanaged', !d.configured);
+  if (d.configured) {
+    const st = d.protocol === 'static';
+    kv('net-stored', [
+      ['Addressing', d.protocol === 'dhcp' ? 'DHCP' : d.protocol],
+      ['Wi-Fi network', d.ssid ? d.ssid : 'none (wired only)'],
+      ['Passphrase', d.ssid ? (d.psk_present ? 'stored' : '') : NA],
+      ['IP address', st ? d.ip : NA, 'm'], ['Netmask', st ? d.netmask : NA, 'm'],
+      ['Gateway', st ? d.gateway : NA, 'm'], ['DNS', st ? d.dns : NA, 'm'],
+      ['Hostname', d.hostname],
+    ]);
+  } else {
+    $('net-stored').textContent = '';
+  }
+  $('net-stored').hidden = !d.configured;
+  renderTxn('net-txn', d.txn);
+  if (d.configured && !prefilled.network) {
+    $('protocol').value = d.protocol === 'static' ? 'static' : 'dhcp';
+    for (const k of ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname']) if (!$(k).value && d[k]) $(k).value = d[k];
+    prefilled.network = true;
+  }
+  showStatic();
+  renderPending(d.pending);
+}
+function renderTxn(id, t) {
+  show(id + '-box', !!t);
+  if (!t) return;
+  kv(id, [
+    ['Phase', joinp([t.phase, t.window_open ? 'window open' : ''])],
+    ['Outcome', t.outcome === 'none' ? NA : t.outcome],
+    t.gates_access && ['Fallback', t.fallback],
+    t.attempts != null && ['Restore attempts', t.attempts],
+    t.access_pinned && t.access_address && ['Access address', t.access_address, 'm'],
+    ['Transaction', t.id, 'm'],
+  ]);
+}
+function renderPending(p) {
+  clearInterval(pendingTimer);
+  pendingTimer = 0;
+  show('pending-card', !!p);
+  if (!p) return;
+  setText('pending-id', p.id);
+  $('confirm-id').value = p.id || '';
+  const link = $('pending-url');
+  if (p.url) {
+    link.href = p.url;
+    link.textContent = p.address || p.url;
+  }
+  pendingDeadline = Date.now() + secondsLeft(p.remaining_ms) * 1000;
   tickPending();
   pendingTimer = setInterval(tickPending, 1000);
 }
-
 function tickPending() {
   const left = secondsLeft(pendingDeadline - Date.now());
-  setText('pending-remaining', left);
-  if (left === 0) {
-    if (pendingTimer) { clearInterval(pendingTimer); pendingTimer = null; }
-    note('pending-note', 'The window has closed. The device has restored the previous ' +
-      'configuration on its own; reload this page to see what it fell back to.', 'warn');
-  }
+  $('pending-remaining').textContent = mmss(left);
+  if (left > 0) return;
+  clearInterval(pendingTimer);
+  pendingTimer = 0;
+  note('network-note', 'The window closed: the previous configuration is being restored.', 'warn');
+  clearTimeout(pendingReload);
+  pendingReload = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
 }
-
-let networkPrefilled = false;
-
-async function loadNetwork() {
-  const r = await api('/api/network');
-  if (r.status !== 200) { note('network-note', 'Network settings unavailable: ' + errCode(r), 'bad'); return; }
-  const d = r.data;
-
-  setText('net-protocol', d.protocol);
-  setText('net-ssid', d.ssid ? d.ssid : 'none (wired)');
-  setText('net-psk', d.psk_present ? ('stored — ' + d.psk) : 'none');
-  setText('net-ip', d.ip);
-  setText('net-netmask', d.netmask);
-  setText('net-gateway', d.gateway);
-  setText('net-dns', d.dns);
-  setText('net-hostname', d.hostname);
-  setText('configured', d.configured ? 'yes' : 'no (nothing applied yet)');
-
-  const eff = d.effective;
-  if (eff) {
-    setText('eff-interface', eff.interface);
-    setText('eff-address', eff.address);
-    setText('eff-state', eff.state);
-    setText('eff-carrier', eff.carrier);
-    setText('eff-quality', eff.link_quality);
-    setText('eff-hostname', eff.hostname);
-  } else {
-    for (const id of ['eff-interface', 'eff-address', 'eff-state', 'eff-carrier', 'eff-quality', 'eff-hostname']) {
-      setText(id, 'not reported');
-    }
-  }
-
-  // Prefill the editable fields from the stored configuration once, so a page
-  // reload cannot type over something the operator is in the middle of editing.
-  if (!networkPrefilled) {
-    const protocol = document.getElementById('protocol');
-    if (protocol && d.protocol) protocol.value = d.protocol;
-    setInputIfEmpty('ssid', d.ssid);
-    setInputIfEmpty('ip', d.ip);
-    setInputIfEmpty('netmask', d.netmask);
-    setInputIfEmpty('gateway', d.gateway);
-    setInputIfEmpty('dns', d.dns);
-    setInputIfEmpty('hostname', d.hostname);
-    showStatic();
-    networkPrefilled = true;
-  }
-  renderPending(d.pending);
-  const txn = d.txn;
-  if (txn && txn.window_open) {
-    note('network-note', 'A change is waiting (' + txn.kind + '/' + txn.phase +
-      '). Until it is confirmed this configuration is provisional.', 'warn');
-  }
-}
-
-function setInputIfEmpty(id, value) {
-  const el = document.getElementById(id);
-  if (el && !el.value && value) el.value = value;
-}
-
-function showStatic() {
-  const protocol = document.getElementById('protocol');
-  const box = document.getElementById('static-fields');
-  if (protocol && box) box.hidden = protocol.value !== 'static';
-}
-
+function showStatic() { $('static-fields').hidden = $('protocol').value !== 'static'; }
 function networkFields(form) {
   const out = { protocol: form.protocol.value };
-  // Only send what the operator actually wrote, except the addressing mode. An
-  // empty passphrase means "keep the stored one", and that is what the field is
-  // for; an empty SSID means "I did not touch it" and is left out entirely.
   for (const name of ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname']) {
-    const el = form.elements.namedItem(name);
-    if (el && el.value) out[name] = el.value;
+    const e = form.elements.namedItem(name);
+    if (e && e.value) out[name] = e.value;
   }
-  const psk = form.elements.namedItem('psk');
-  if (psk && psk.value) out.psk = psk.value;
-  if (document.getElementById('wifi-remove') && document.getElementById('wifi-remove').checked) {
-    // Both halves say clear: turning wireless off is a pair, and an empty value
-    // here would mean "keep the stored passphrase", which is the opposite.
+  if (form.psk.value) out.psk = form.psk.value;
+  if ($('wifi-remove').checked) {
     out.ssid = 'clear';
     out.psk = 'clear';
   }
   return out;
 }
-
-async function applyNetwork(event) {
-  event.preventDefault();
-  const form = event.target;
-  const fields = networkFields(form);
-  note('network-note', 'Applying…', '');
-  let r;
-  try {
-    r = await api('/api/network/apply', { method: 'POST', form: fields });
-  } catch (e) {
-    note('network-note', 'The device stopped responding during the apply. Check both the new ' +
-      'and previous addresses before retrying. Use local recovery if neither responds.', 'warn');
+async function applyNetwork(ev, form) {
+  if (!(await ask('Apply the network change?', 'Confirm from the new address in time, or the device restores the previous settings itself.', 'Apply', false))) return;
+  note('network-note', 'Applying…');
+  const r = await post('/api/network/apply', networkFields(form));
+  const d = r.data || {};
+  if (r.status === 0) {
+    note('network-note', 'The device stopped answering. Try the new and old address, then local recovery.', 'warn');
     return;
   }
-  const d = r.data || {};
   if (r.status === 200 && d.ok) {
-    const left = secondsLeft(d.pending ? d.pending.remaining_ms : 0);
     if (d.pending) {
-      note('network-note', 'Applied as a candidate. Open ' + (d.pending.url || 'the new address') +
-        ', sign in again, and confirm within about ' + left + ' seconds — otherwise the device ' +
-        'puts the old configuration back by itself.', 'warn');
-    } else {
-      note('network-note', 'Applied and kept (' + d.reason + ').', 'ok');
-    }
-    if (d.candidate_hostname) setText('eff-hostname', d.candidate_hostname + ' (pending)');
+      note('network-note', 'Applied as a candidate. Open ' + (d.pending.url || 'the new address') + ' and confirm within ' +
+        mmss(secondsLeft(d.pending.remaining_ms)) + ', or it is undone.', 'warn');
+    } else note('network-note', 'Applied and kept (' + d.reason + ').', 'ok');
   } else {
-    const reason = d.reason || errCode(r);
+    const reason = errCode(r);
     if (['no-known-configuration', 'known-file-invalid', 'rollback-unverified'].includes(reason)) {
-      note('network-note', 'Network change refused before applying: there is no verified rollback ' +
-        'configuration (' + reason + '). Local provisioning is required; this page cannot ' +
-        'set up the first network configuration.', 'bad');
+      note('network-note', 'Refused: no verified rollback configuration (' + reason + '). Provision the first configuration locally.', 'bad');
     } else if (d.txn && d.txn.phase === 'staged') {
-      note('network-note', 'The apply could not be confirmed. The device will retry restoring the ' +
-        'previous settings. Use local recovery if access does not return (' + reason + ').', 'warn');
+      note('network-note', 'Not confirmed (' + reason + '): the previous settings are being restored.', 'warn');
     } else {
-      note('network-note', 'Network apply did not complete (' + reason + '). Check the effective ' +
-        'settings before retrying.', 'bad');
+      note('network-note', 'Apply did not complete (' + reason + '). Check the live settings before retrying.', 'bad');
     }
   }
   await loadNetwork();
 }
-
-async function confirmTxn(event) {
-  event.preventDefault();
-  const form = event.target;
-  const id = document.getElementById('confirm-id');
-  const kind = form.elements.namedItem('kind');
-  const r = await api('/api/txn/confirm', {
-    method: 'POST',
-    form: { kind: kind ? kind.value : 'network', id: id ? id.value : '' },
-  });
-  const d = r.data || {};
-  if (r.status === 200 && d.ok) {
-    note('pending-note', 'Confirmed — this configuration is now the stored one. If the ' +
-      'hostname changed, the HTTPS certificate was re-issued for it.', 'ok');
+async function confirmTxn(ev, form) {
+  const r = await post('/api/txn/confirm', { kind: form.kind.value, id: $('confirm-id').value });
+  if (good(r)) {
+    note('network-note', 'Confirmed and stored.', 'ok');
   } else {
-    note('pending-note', 'Not confirmed: ' + (d.reason || errCode(r)) +
-      '. The device restores the previous configuration when the window closes.', 'bad');
+    note('pending-note', 'Not confirmed: ' + errCode(r) + '. It is undone when the window closes.', 'bad');
   }
   await loadNetwork();
 }
-
 function revertTxn(kind, noteId, reload) {
-  return async function (event) {
-    event.preventDefault();
-    const r = await api('/api/txn/revert', { method: 'POST', form: { kind: kind } });
-    const d = r.data || {};
-    if (r.status === 200 && d.ok) {
-      note(noteId, 'Reverted to the previous configuration (' + d.reason + ').', 'ok');
-    } else {
-      note(noteId, 'Not reverted: ' + (d.reason || errCode(r)), 'bad');
-    }
-    if (reload) await reload();
+  return async function () {
+    if (!(await ask('Revert the last ' + (kind === 'mqtt' ? 'MQTT' : 'network') + ' change?', 'The previous stored configuration is put back.', 'Revert'))) return;
+    const r = await post('/api/txn/revert', { kind });
+    note(noteId, good(r) ? 'Reverted to the previous configuration (' + r.data.reason + ').' : 'Not reverted: ' + errCode(r), good(r) ? 'ok' : 'bad');
+    await reload();
   };
 }
-
-/* ------------------------------------------------------------- M3: MQTT */
-
-let mqttPrefilled = false;
-
-async function loadMqtt() {
-  const r = await api('/api/mqtt');
-  if (r.status !== 200) { note('mqtt-note', 'MQTT settings unavailable: ' + errCode(r), 'bad'); return; }
-  const d = r.data;
-  setText('mqtt-configured', d.configured ? 'yes' : 'no (the collector publishes nothing)');
-  setText('mqtt-host', d.host);
-  setText('mqtt-port', d.port);
-  setText('mqtt-topic', d.topic_base);
-  setText('mqtt-set', d.set_base ? d.set_base : 'none (read-only)');
-  setText('mqtt-client', d.client_id);
-  setText('mqtt-user', d.username);
-  setText('mqtt-password', d.password_present ? ('stored — ' + d.password) : 'none');
-  setText('mqtt-tls', d.tls ? 'enabled' : 'disabled');
-  setText('mqtt-readonly', d.readonly ? 'read-only (commands refused)' : 'writes allowed');
-  setText('mqtt-keepalive', d.keepalive);
-  setText('mqtt-ca', d.ca);
-  setText('mqtt-clientcert', d.client_cert);
-  setText('mqtt-clientkey', d.client_key);
-
-  if (!mqttPrefilled) {
-    setInputIfEmpty('host', d.host);
-    setInputIfEmpty('port', d.port);
-    setInputIfEmpty('topic_base', d.topic_base);
-    setInputIfEmpty('set_base', d.set_base);
-    setInputIfEmpty('client_id', d.client_id);
-    setInputIfEmpty('username', d.username);
-    const tls = document.getElementById('tls');
-    if (tls) tls.checked = !!d.tls;
-    const ro = document.getElementById('readonly');
-    if (ro) ro.checked = !!d.readonly;
-    mqttPrefilled = true;
-  }
-  const txn = d.txn;
-  if (txn && txn.window_open) {
-    note('mqtt-note', 'An MQTT change is open (' + txn.phase + '). MQTT does not gate access, ' +
-      'so it is kept unless you revert it.', 'warn');
+const loadMqtt = () => loadView('/api/mqtt', 'mqtt', renderMqtt, 'mqtt-note', 'MQTT settings');
+function renderMqtt(d) {
+  const on = !!d.configured;
+  const file = (v) => v === 'stored' ? 'stored' : v === 'none' ? '' : v;
+  kv('mq-kv', [
+    ['Configured', on ? 'yes' : 'no · the collector publishes nothing'],
+    ['Broker', on ? d.host + (d.port ? ':' + d.port : '') : NA, 'm'],
+    ['Topic base', on ? d.topic_base : NA, 'm'],
+    ['Command topic', on ? (d.readonly ? NA : d.set_base) : NA, 'm'],
+    ['Client id', on ? d.client_id : NA, 'm'],
+    ['Username', on ? d.username : NA],
+    ['Password', on ? (d.password_present ? 'stored' : '') : NA],
+    ['TLS', on ? (d.tls ? 'on' : 'off') : NA],
+    ['Writes', on ? (d.readonly ? 'read-only, commands refused' : 'allowed') : NA],
+    ['Keepalive', on && d.keepalive != null ? d.keepalive + ' s' : NA],
+    ['CA certificate', file(d.ca)],
+    ['Client certificate', file(d.client_cert)],
+    ['Client key', file(d.client_key)],
+  ]);
+  renderTxn('mq-txn', d.txn);
+  if (on && !prefilled.mqtt) {
+    for (const k of ['host', 'port', 'keepalive', 'topic_base', 'set_base', 'client_id', 'username']) {
+      if (!$(k).value && d[k] != null && d[k] !== '') $(k).value = d[k];
+    }
+    $('tls').checked = !!d.tls;
+    $('readonly').checked = !!d.readonly;
+    prefilled.mqtt = true;
   }
 }
-
 function mqttFormFields(form) {
   const out = {};
   for (const name of ['host', 'port', 'topic_base', 'set_base', 'client_id', 'username', 'keepalive']) {
-    const el = form.elements.namedItem(name);
-    if (el && el.value) out[name] = el.value;
+    const e = form.elements.namedItem(name);
+    if (e && e.value) out[name] = e.value;
   }
-  const pw = form.elements.namedItem('password');
-  if (pw && pw.value) out.password = pw.value;
-  if (document.getElementById('ca-remove').checked) out.ca_pem = 'clear';
-  out.tls = document.getElementById('tls').checked ? 'true' : 'false';
-  out.readonly = document.getElementById('readonly').checked ? 'true' : 'false';
+  if (form.password.value) out.password = form.password.value;
+  if ($('ca-remove').checked) out.ca_pem = 'clear';
+  out.tls = $('tls').checked ? 'true' : 'false';
+  out.readonly = $('readonly').checked ? 'true' : 'false';
   return out;
 }
-
-/* Reads one of the file inputs as text, refusing anything over the manager's own
- * limit before it leaves the browser. The server re-checks size and parses the
- * PEM; this only saves an operator from watching a 413. */
-async function pemText(id, limit, label) {
-  const el = document.getElementById(id);
-  if (!el || !el.files || el.files.length === 0) return null;
-  const file = el.files[0];
-  if (file.size > limit) {
-    throw new Error(label + ' is ' + bytes(file.size) + ', over the ' + bytes(limit) + ' limit');
-  }
-  return await file.text();
+async function pemText(id, label) {
+  const e = $(id);
+  if (!e.files || e.files.length === 0) return null;
+  const f = e.files[0];
+  if (f.size > PEM_LIMIT) throw new Error(label + ' is ' + bytes(f.size) + ', over the ' + bytes(PEM_LIMIT) + ' limit');
+  return await f.text();
 }
-
-const PEM_LIMIT = 16384;
-
-async function applyMqtt(event) {
-  event.preventDefault();
-  const form = event.target;
+async function applyMqtt(ev, form) {
   let fields;
   try {
     fields = mqttFormFields(form);
-    const ca = await pemText('ca-file', PEM_LIMIT, 'CA certificate');
+    const ca = await pemText('ca-file', 'CA certificate');
     if (ca !== null) fields.ca_pem = ca;
-    const removePair = document.getElementById('cert-remove').checked;
-    const cert = await pemText('cert-file', PEM_LIMIT, 'Client certificate');
-    const key = await pemText('key-file', PEM_LIMIT, 'Client key');
-    if (removePair) {
-      if (cert !== null || key !== null) throw new Error('deselect "remove" if you are uploading new material');
+    const cert = await pemText('cert-file', 'Client certificate');
+    const key = await pemText('key-file', 'Client key');
+    if ($('cert-remove').checked) {
+      if (cert !== null || key !== null) throw new Error('untick "remove" if you are uploading new material');
       fields.cert_pem = 'clear';
       fields.key_pem = 'clear';
     } else if ((cert === null) !== (key === null)) {
-      // Sent together or not at all: half a pair authenticates nothing, and the
-      // device refuses it. Saying so here saves the round trip.
       throw new Error('a client certificate and its key must be chosen together');
     } else if (cert !== null) {
       fields.cert_pem = cert;
@@ -530,346 +728,299 @@ async function applyMqtt(event) {
     note('pem-note', 'Not applied: ' + e.message, 'bad');
     return;
   }
-  note('pem-note', 'Applying…', '');
-  const r = await api('/api/mqtt/apply', { method: 'POST', form: fields });
-  const d = r.data || {};
-  if (r.status === 200 && d.ok) {
-    note('mqtt-note', 'Applied (' + d.reason + '). The collector needs a restart to use it.', 'ok');
-    note('pem-note', '', '');
-  } else {
-    note('mqtt-note', 'Nothing was changed: ' + (d.reason || errCode(r)), 'bad');
-    note('pem-note', '', '');
-  }
-  const caFile = document.getElementById('ca-file');
-  if (caFile) caFile.value = '';
-  const certFile = document.getElementById('cert-file');
-  if (certFile) certFile.value = '';
-  const keyFile = document.getElementById('key-file');
-  if (keyFile) keyFile.value = '';
+  note('pem-note', '');
+  note('mqtt-note', 'Applying…');
+  const r = await post('/api/mqtt/apply', fields);
+  if (good(r)) note('mqtt-note', 'Applied; collector restarted.', 'ok');
+  else note('mqtt-note', 'Nothing was changed: ' + errCode(r), 'bad');
+  for (const id of ['ca-file', 'cert-file', 'key-file']) $(id).value = '';
+  form.password.value = '';
   await loadMqtt();
 }
-
-/* -------------------------------------------------------- M3: recovery, reset */
-
-async function loadRecovery() {
-  const r = await api('/api/recovery');
-  if (r.status !== 200) { note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad'); return; }
-  const d = r.data;
-  setText('ap-state', d.ap_active ? ('on — ' + d.ap_state) : d.ap_state);
-  setText('ap-reason', d.ap_reason);
-  setText('ap-ssid', d.ssid);
-  setText('ap-iface', d.iface);
-  setText('ap-remaining', d.remaining_ms === null ? 'not running' : (secondsLeft(d.remaining_ms) + 's'));
-  setText('ap-witness', d.witnessed
-    ? ('yes — ' + (d.gesture || 'unknown gesture') + (d.boot_matches ? ' (this boot)' : ' (older boot, ignored)'))
-    : 'no — hold WPS for five seconds');
-  setText('cred-state', d.credential_present ? 'one is stored' : 'none yet');
-  setText('cred-fingerprint', d.credential_fingerprint);
-}
-
-async function rotateCredential(event) {
-  event.preventDefault();
-  const form = event.target;
-  const r = await api('/api/recovery/rotate', {
-    method: 'POST',
-    form: { confirm: 'ROTATE', password: form.password.value },
-  });
-  form.reset();
-  const d = r.data || {};
-  if (r.status === 200 && d.ok) {
-    note('recovery-note', 'New recovery credential generated (fingerprint ' + d.credential_fingerprint +
-      '). It is on the device only: hand it out with `goheishamon-manager re-enroll --export DIR` on a USB stick, ' +
-      'or read it from ' + app_file_path + '. The old one no longer works.', 'ok');
-  } else {
-    note('recovery-note', 'Not rotated: ' + (d.reason || errCode(r)), 'bad');
+const hexOf = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+let pollTimer = 0;
+let pollWanted = false;
+let uploading = false;
+let trialNoted = false;
+async function loadUpdate(d) {
+  if (!d) {
+    const r = await api('/api/update');
+    if (r.status !== 200 || !r.data) {
+      if (r.status !== 401) note('update-note', 'Update state unavailable: ' + errCode(r), 'bad');
+      if (pollWanted) schedulePoll(5000);
+      return null;
+    }
+    d = r.data;
   }
-  await loadRecovery();
-}
-
-const app_file_path = '/etc/gh/manager/recovery-credential';
-
-async function factoryReset(event) {
-  event.preventDefault();
-  const form = event.target;
-  if (!confirm('This destroys the administrator password, every SSH key, the stored Wi-Fi ' +
-      'passphrase, broker credentials and the recovery credential. Continue?')) return;
-  const r = await api('/api/reset', {
-    method: 'POST',
-    form: { confirm: form.confirm.value, password: form.password.value },
-  });
-  form.reset();
-  const d = r.data || {};
-  if (r.status === 200 && d.ok) {
-    note('reset-note', 'Device reset. Every session is gone — enroll a new bundle (or sign in ' +
-      'again if you kept a credential).', 'ok');
-    await boot();
-    return;
-  }
-  note('reset-note', 'Not reset: ' + (d.reason || errCode(r)), 'bad');
-}
-
-async function loadAccess() {
-  // R04: only the recovery-AP view is dynamic on this page. Key staging is not a web
-  // concern, so there is nothing to load for it.
-  await loadRecovery();
-}
-
-/* ------------------------------------------------------------- navigation */
-
-
-/* ------------------------------------------------------------- M4: updates */
-
-/* The update page is the only one that moves files, so it needs a request with a raw body and
- * one extra header. Everything else about it is the same: same-origin, cookie session, CSRF
- * header, and textContent for every value that came from the device. */
-async function apiRaw(path, method, body, headers) {
-  const h = headers || {};
-  h[CSRF_HEADER] = csrfToken;
-  const res = await fetch(path, { method: method, headers: h, body: body, credentials: 'same-origin', redirect: 'error' });
-  let data = null;
-  try { data = await res.json(); } catch (e) { data = null; }
-  return { status: res.status, data };
-}
-
-function bytes(n) {
-  if (n === null || n === undefined) return 'unknown';
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
-  return (n / (1024 * 1024)).toFixed(2) + ' MiB';
-}
-
-function hexOf(buffer) {
-  const b = new Uint8Array(buffer);
-  let out = '';
-  for (let i = 0; i < b.length; i += 1) out += (b[i] < 16 ? '0' : '') + b[i].toString(16);
-  return out;
-}
-
-async function loadUpdate() {
-  const r = await api('/api/update');
-  if (r.status !== 200) { note('update-note', 'Update state unavailable: ' + errCode(r), 'bad'); return; }
-  const d = r.data;
-
-  setText('phase', d.update_phase);
-  setText('reason', d.update_reason);
-  setText('restores', d.restore_count);
-  setText('reconcile', d.reconcile === 'none' || d.reconcile === null ? 'nothing to decide' : d.reconcile + ' (' + d.reconcile_reason + ')');
-  setText('ident', d.model + ' / ' + d.target + ' / base ' + d.base_version);
-  setText('channel', d.channel);
-  setText('known-good', d.known_good_factory ? 'the factory application (nothing committed yet)' : d.known_good_version);
-  setText('app-live', d.known_good_factory ? 'factory application' : d.known_good_version);
-  setText('pending-version', d.pending_version);
-  setText('pending-counter', d.pending_counter);
-  setText('pending-size', bytes(d.pending_bytes));
-  setText('received', bytes(d.received_bytes) + (d.download_stage ? ' (' + d.download_stage + ')' : ''));
-  setText('pending-digest', d.staged_digest);
-  setText('source', d.update_source);
-  setText('free', bytes(d.stage_free_bytes) + (d.stage_limit_bytes ? ' (capped at ' + bytes(d.stage_limit_bytes) + ')' : ''));
-  setText('detail', d.manifest_refusal || d.github_refusal || d.download_reason || 'none');
-
-  const pending = d.update_phase === 'pending';
-  const live = d.update_phase === 'trial' || d.update_phase === 'restoring';
-  const staging = d.update_phase === 'staging' || d.update_phase === 'staged';
-  const approve = document.getElementById('approve');
-  if (approve) {
-    approve.disabled = !pending;
-    approve.textContent = pending ? 'Approve and activate (' + (d.pending_version || 'candidate') + ')' : 'Approve and activate';
-  }
-  const discard = document.getElementById('discard');
-  if (discard) discard.disabled = !(pending || staging);
-  const check = document.getElementById('check');
-  if (check) check.disabled = !d.github_available;
+  if (page !== 'update') return d;
+  const phase = d.update_phase;
+  const none = phase === 'none';
+  const live = phase === 'trial' || phase === 'restoring';
+  const pending = phase === 'pending';
+  const staging = phase === 'staging' || phase === 'staged';
+  const ph = UPDATE_PHASES[phase] || ['unk', phase];
+  setPill($('phase'), ph[0], ph[1]);
+  kv('run-kv', [
+    ['Application live', live ? d.pending_version + (phase === 'trial' ? ' (on trial)' : ' (being replaced)')
+      : d.known_good_factory ? 'factory application' : d.known_good_version],
+    ['Known-good release', d.known_good_factory ? 'factory application' : d.known_good_version],
+    ['Last reason', d.update_reason === 'none' ? NA : d.update_reason],
+    ['Restores since commit', d.restore_count],
+    ['Decided at this boot', blank(d.reconcile) ? NA : d.reconcile + (blank(d.reconcile_reason) ? '' : ' (' + d.reconcile_reason + ')')],
+    ['This device', d.model + ' / ' + d.target + ' / base ' + d.base_version, 'm'],
+    ['Channel', d.channel],
+  ]);
+  show('cand-none', none);
+  show('cand-kv', !none);
+  kv('cand-kv', none ? [] : [
+    ['Version', d.pending_version],
+    ['Release counter', d.pending_counter === null ? '' : d.pending_counter],
+    ['Size', bytes(d.pending_bytes)],
+    ['Received', d.pending_bytes ? bytes(d.received_bytes) + ' (' + Math.floor((100 * d.received_bytes) / d.pending_bytes) + '%)' +
+      (d.download_stage ? ' · ' + d.download_stage : '') : bytes(d.received_bytes)],
+    ['Digest', d.staged_digest, 'm'],
+    ['Source', d.update_source],
+  ]);
+  const details = [d.manifest_refusal, d.download_reason].filter((x) => !blank(x));
+  if (d.release_extra_anchors > 0) details.push(d.release_extra_anchors + ' extra signing key(s) adopted at startup');
+  show('detail-row', details.length > 0);
+  kv('detail-row', [['Detail', details.join(' · ')]]);
+  setText('free', d.stage_free_bytes === null ? null : bytes(d.stage_free_bytes) + ' free' +
+    (d.stage_limit_bytes ? ', capped at ' + bytes(d.stage_limit_bytes) : ''));
+  const approve = $('approve');
+  approve.disabled = !pending;
+  approve.textContent = pending ? 'Approve and activate ' + (d.pending_version || 'candidate') : 'Approve and activate';
+  $('discard').disabled = !(pending || staging);
+  $('check').disabled = !d.github_available || live || uploading;
   setText('github-state', d.github_available
-    ? 'This device can fetch releases: a trusted clock and a CA bundle were given at startup.'
-    : 'Over-the-air fetching is off: ' + d.github_refusal + '. The upload below is the way to update.');
-  if (d.release_extra_anchors) {
-    setText('detail', (d.manifest_refusal || 'none') + ' — note: ' + d.release_extra_anchors + ' extra signing key(s) adopted at startup');
-  }
+    ? 'This device can fetch releases itself.'
+    : 'Over-the-air fetch is off (' + (d.github_refusal || 'unavailable') + '). Upload a signed bundle.');
+  const tp = $('trial-progress');
+  tp.hidden = !(staging && d.pending_bytes);
+  if (!tp.hidden) tp.value = Math.floor((100 * d.received_bytes) / d.pending_bytes);
   if (live) {
-    note('update-note', 'A transaction owns the device (' + (d.trial_seq || 0) +
-      ' polls so far, ' + Math.ceil((d.trial_remaining_ms || 0) / 1000) + 's left). ' +
-      'If the application is not working, restore the known-good one below; otherwise this keeps itself.', 'warn');
+    note('update-note', 'A transaction owns the device: ' + (d.trial_polls || 0) + ' health check' + (d.trial_polls === 1 ? '' : 's') + ' so far' +
+      (d.trial_remaining_ms != null ? ', ' + Math.ceil(d.trial_remaining_ms / 1000) + ' s left' : '') +
+      '. If the application misbehaves, restore the factory one.', 'warn');
+    trialNoted = true;
+  } else if (trialNoted) {
+    note('update-note', '');
+    trialNoted = false;
   }
-  // Bytes arriving and the transaction's own observation are both driven by the server's clock
-  // rather than by this page, so the only way to show the truth is to ask again. Polling stops as
-  // soon as the machine reaches a state where waiting changes nothing.
-  if (staging || live) startUpdatePolling();
+  const busy = phase === 'staging' || live || !!d.download_stage;
+  if (busy && !uploading) schedulePoll(2000);
+  else stopPoll();
   return d;
 }
-
-function updateAction(path, okText, noteId) {
-  return async function () {
-    const el = document.getElementById(noteId);
-    if (el) el.textContent = 'Working…';
-    const r = await api(path, { method: 'POST' });
-    const d = r.data || {};
-    if (r.status === 200 && d.ok) {
-      note(noteId, okText + ' (' + d.reason + ')', 'ok');
-    } else {
-      note(noteId, 'Refused: ' + (d.reason || d.error || errCode(r)), 'bad');
-    }
-    await loadUpdate();
-  };
+function schedulePoll(ms) {
+  pollWanted = true;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    pollTimer = 0;
+    if (!authed || page !== 'update' || uploading || document.hidden) return;
+    loadUpdate();
+  }, ms);
 }
-
+function stopPoll() { pollWanted = false; clearTimeout(pollTimer); pollTimer = 0; }
+function stopTimers() {
+  stopPoll();
+  clearInterval(pendingTimer);
+  pendingTimer = 0;
+  clearTimeout(pendingReload);
+}
+async function updateAction(path, okText, noteId) {
+  note(noteId, 'Working…');
+  const r = await post(path);
+  note(noteId, good(r) ? okText + ' (' + r.data.reason + ').' : 'Refused: ' + errCode(r), good(r) ? 'ok' : 'bad');
+  await loadUpdate(r.data && r.data.update_phase ? r.data : null);
+}
+async function approveUpdate() {
+  if (!(await ask('Activate this release?', 'The application restarts; the previous one returns if the new one is not healthy.', 'Activate', false))) return;
+  await updateAction('/api/update/approve', 'Activated; watching the application now', 'update-note');
+}
+async function discardUpdate() {
+  if (!(await ask('Discard the candidate?', 'The staged bytes are thrown away.', 'Discard'))) return;
+  await updateAction('/api/update/discard', 'Candidate discarded', 'update-note');
+}
+async function restoreFactory() {
+  if (!(await ask('Restore the factory application?', 'The factory copy replaces the running binary and restarts. Configuration stays.', 'Restore'))) return;
+  await updateAction('/api/update/restore', 'Factory application restored', 'restore-note');
+}
 async function checkReleases() {
-  const r = await api('/api/update/check', { method: 'POST' });
-  const d = r.data || {};
-  if (r.status === 200 && d.ok) {
-    note('update-note', 'Asking the release channel now. This page updates itself as bytes arrive.', 'ok');
-  } else {
-    note('update-note', 'Not checked: ' + (d.reason || d.error || errCode(r)), 'bad');
-  }
-  await loadUpdate();
+  note('update-note', 'Asking the release channel…');
+  const r = await post('/api/update/check');
+  note('update-note', good(r) ? 'Checking the release channel.' : 'Not checked: ' + errCode(r), good(r) ? 'ok' : 'bad');
+  await loadUpdate(r.data && r.data.update_phase ? r.data : null);
 }
-
-async function uploadBundle(event) {
-  event.preventDefault();
-  const form = event.target;
-  const manifest = form.elements.namedItem('manifest-file').files[0];
-  const signature = form.elements.namedItem('signature-file').files[0];
-  const artifact = form.elements.namedItem('artifact-file').files[0];
-  const bar = document.getElementById('upload-progress');
+async function uploadBundle(ev, form) {
+  const manifest = $('manifest-file').files[0];
+  const signature = $('signature-file').files[0];
+  const artifact = $('artifact-file').files[0];
+  const bar = $('upload-progress');
   if (!manifest || !signature || !artifact) {
-    note('update-note', 'Pick all three files: the manifest, its .sig, and the artifact the manifest names.', 'bad');
+    note('update-note', 'Pick the manifest, its .sig and the artifact it names.', 'bad');
     return;
   }
   if (signature.size !== 64) {
-    note('update-note', 'The signature file must be exactly 64 bytes; this one is ' + signature.size + '. ' +
-      'Use the binary .sig from the release, not a text checksum list.', 'bad');
+    note('update-note', 'A signature is 64 bytes; this file is ' + signature.size + '. Use the binary .sig, not a checksum list.', 'bad');
     return;
   }
+  uploading = true;
+  stopPoll();
   bar.hidden = false;
   bar.value = 0;
-  note('update-note', 'Verifying the manifest…', '');
+  note('update-note', 'Verifying the manifest…');
   try {
-    const sigBuf = await signature.arrayBuffer();
-    const manBuf = await manifest.arrayBuffer();
-    const r = await apiRaw('/api/update/manifest', 'POST', manBuf, {
+    const r = await post('/api/update/manifest', await manifest.arrayBuffer(), {
       'Content-Type': 'application/json',
-      'X-GHM-Signature': hexOf(sigBuf),
+      'X-GHM-Signature': hexOf(await signature.arrayBuffer()),
     });
     const d = r.data || {};
-    if (!(r.status === 200 && d.ok)) {
-      note('update-note', 'Manifest refused: ' + (d.reason || d.error || errCode(r)) +
-        (d.manifest_refusal ? ' (' + d.manifest_refusal + ')' : ''), 'bad');
+    if (!good(r)) {
+      note('update-note', 'Manifest refused: ' + errCode(r) + (d.manifest_refusal ? ' (' + d.manifest_refusal + ')' : ''), 'bad');
       return;
     }
     const total = d.pending_bytes;
     const chunk = d.upload_chunk_bytes || 40960;
     const buf = await artifact.arrayBuffer();
     if (buf.byteLength !== total) {
-      note('update-note', 'This artifact is ' + buf.byteLength + ' bytes and the signed manifest promises ' +
-        total + '. Nothing further was written; discard the candidate if you meant to send a different file.', 'bad');
+      note('update-note', 'This artifact is ' + buf.byteLength + ' bytes; the manifest promises ' + total + '. Discard the candidate to start over.', 'bad');
       return;
     }
     let off = 0;
     while (off < buf.byteLength) {
       const n = Math.min(chunk, buf.byteLength - off);
-      const part = buf.slice(off, off + n);
-      const u = await apiRaw('/api/update/upload', 'POST', part, {
+      const u = await post('/api/update/upload', buf.slice(off, off + n), {
         'Content-Type': 'application/octet-stream',
         'X-GHM-Offset': String(off),
       });
-      const ud = u.data || {};
-      if (!(u.status === 200 && ud.ok)) {
-        note('update-note', 'Upload stopped at ' + bytes(off) + ': ' + (ud.reason || ud.error || errCode(u)), 'bad');
-        await loadUpdate();
+      if (!good(u)) {
+        note('update-note', 'Upload stopped at ' + bytes(off) + ': ' + errCode(u), 'bad');
         return;
       }
       off += n;
       bar.value = Math.round((off / buf.byteLength) * 100);
+      note('update-note', 'Uploading… ' + bytes(off) + ' of ' + bytes(buf.byteLength));
     }
-    const f = await api('/api/update/upload/finish', { method: 'POST' });
-    const fd = f.data || {};
-    if (f.status === 200 && fd.ok) {
-      note('update-note', 'Staged and hashed: ' + (fd.pending_version || 'candidate') +
-        ' matches the signed manifest. Approve it below to activate.', 'ok');
+    const f = await post('/api/update/upload/finish');
+    if (good(f)) {
+      note('update-note', 'Staged and hashed: ' + (f.data.pending_version || 'the candidate') + ' matches the signed manifest.', 'ok');
+      form.reset();
     } else {
-      note('update-note', 'Not staged: ' + (fd.reason || errCode(f)) +
-        ' — the bytes did not hash to what the manifest promised.', 'bad');
+      note('update-note', 'Not staged: ' + errCode(f) + '. The bytes do not match the manifest.', 'bad');
     }
   } catch (e) {
-    note('update-note', 'Upload failed: the request did not complete. Nothing was activated.', 'bad');
+    note('update-note', 'Upload failed: a file could not be read.', 'bad');
+  } finally {
+    uploading = false;
+    bar.hidden = true;
   }
   await loadUpdate();
 }
-
-let updateTimer = null;
-
-function startUpdatePolling() {
-  if (updateTimer) return;
-  updateTimer = setInterval(async function () {
-    const d = await loadUpdate();
-    if (!d) return;
-    const quiet = d.update_phase !== 'staging' && d.update_phase !== 'trial' && d.update_phase !== 'restoring';
-    if (quiet && d.update_phase !== 'none') {
-      clearInterval(updateTimer);
-      updateTimer = null;
+async function loadConfig() {
+  const r = await api('/api/config');
+  if (page !== 'config' || r.status === 401) return;
+  const d = obj(r.data) || {};
+  const items = Array.isArray(d.items) ? d.items : [];
+  const box = $('cfg');
+  box.textContent = '';
+  $('cfg-path').textContent = d.path ? 'Read-only, as loaded from ' + d.path + '.' : '';
+  const why = r.status === 501 || r.status === 404 ? 'Not available on this firmware.'
+    : r.status !== 200 ? 'Settings unavailable: ' + errCode(r)
+    : d.source === 'missing' ? 'The collector has no configuration file yet.'
+    : d.source !== 'ok' ? 'The configuration file could not be read.'
+    : !items.length ? 'The configuration file holds no settings.' : '';
+  if (why) { box.appendChild(el('p', 'empty', why)); return; }
+  const groups = new Map();
+  for (const it of items) {
+    const s = it.section || 'General';
+    if (!groups.has(s)) groups.set(s, []);
+    groups.get(s).push(it);
+  }
+  for (const [name, list] of groups) {
+    const card = el('section', 'card');
+    const dl = el('dl', 'kv');
+    card.append(el('h2', null, name), dl);
+    for (const it of list) {
+      const dd = el('dd', 'm');
+      put(dd, it.secret ? el('span', 'chip', '•••••• secret') : it.value);
+      dl.append(el('dt', 'm', it.key), dd);
     }
-  }, 1000);
+    box.appendChild(card);
+  }
+  filterCfg();
 }
-
-const PAGE_LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: loadUpdate };
-
-document.addEventListener('DOMContentLoaded', function () {
-  const loginForm = document.getElementById('login-form');
-  if (loginForm) loginForm.addEventListener('submit', doLogin);
-  const logoutForm = document.getElementById('logout-form');
-  if (logoutForm) logoutForm.addEventListener('submit', doLogout);
-  const restartForm = document.getElementById('restart-app-form');
-  if (restartForm) restartForm.addEventListener('submit', doRestartApp);
-  const rebootForm = document.getElementById('reboot-form');
-  if (rebootForm) rebootForm.addEventListener('submit', doReboot);
-  const passwordForm = document.getElementById('password-form');
-  if (passwordForm) passwordForm.addEventListener('submit', changePassword);
-  const refresh = document.getElementById('refresh');
-  if (refresh) refresh.addEventListener('click', function () { loadStatus(); });
-  const cert = document.getElementById('export-cert');
-  if (cert) cert.addEventListener('click', exportCert);
-  // R04: no key-install and no SSH start/stop wiring: those routes do not exist.
-
-  // M3
-  const protocol = document.getElementById('protocol');
-  if (protocol) protocol.addEventListener('change', showStatic);
-  const networkForm = document.getElementById('network-form');
-  if (networkForm) networkForm.addEventListener('submit', applyNetwork);
-  const confirmForm = document.getElementById('confirm-form');
-  if (confirmForm) confirmForm.addEventListener('submit', confirmTxn);
-  const revertNetwork = document.getElementById('revert-network-form');
-  if (revertNetwork) revertNetwork.addEventListener('submit', revertTxn('network', 'pending-note', loadNetwork));
-  const revertMqtt = document.getElementById('revert-mqtt-form');
-  if (revertMqtt) revertMqtt.addEventListener('submit', revertTxn('mqtt', 'revert-note', loadMqtt));
-  const mqttForm = document.getElementById('mqtt-form');
-  if (mqttForm) mqttForm.addEventListener('submit', applyMqtt);
-  const apStop = document.getElementById('ap-stop-form');
-  if (apStop) apStop.addEventListener('submit', postOp('/api/recovery/stop', 'recovery-note', 'Recovery access point stopped.'));
-  const rotate = document.getElementById('cred-rotate-form');
-  if (rotate) rotate.addEventListener('submit', rotateCredential);
-  const reset = document.getElementById('reset-form');
-  if (reset) reset.addEventListener('submit', factoryReset);
-
-  // M4
-  const uploadForm = document.getElementById('upload-form');
-  if (uploadForm) uploadForm.addEventListener('submit', uploadBundle);
-  const approve = document.getElementById('approve');
-  if (approve) approve.addEventListener('click', function () {
-    if (!confirm('This replaces the running application and restarts it. The manager keeps the ' +
-        'previous binary and puts it back on its own if the new one does not work. Continue?')) return;
-    updateAction('/api/update/approve', 'Activated; watching the application now', 'update-note')();
-    startUpdatePolling();
+function filterCfg() {
+  const q = $('cfg-filter').value.trim().toLowerCase();
+  for (const card of $$('#cfg .card')) {
+    const sec = card.firstChild.textContent.toLowerCase().includes(q);
+    let any = false;
+    for (const dt of card.querySelectorAll('dt')) {
+      const hit = !q || sec || (dt.textContent + ' ' + dt.nextSibling.textContent).toLowerCase().includes(q);
+      dt.hidden = dt.nextSibling.hidden = !hit;
+      any = any || hit;
+    }
+    card.hidden = !any;
+  }
+}
+const LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: () => loadUpdate(), config: loadConfig };
+function on(id, type, fn) {
+  const e = $(id);
+  e.addEventListener(type, async (ev) => {
+    if (type === 'submit') ev.preventDefault();
+    if (e.dataset.busy) return;
+    const b = type === 'submit' ? e.querySelector('button[type="submit"]') : e;
+    e.dataset.busy = '1';
+    if (b) b.classList.add('busy');
+    try { await fn(ev, e); } finally {
+      delete e.dataset.busy;
+      if (b) b.classList.remove('busy');
+    }
   });
-  const updDiscard = document.getElementById('discard');
-  if (updDiscard) updDiscard.addEventListener('click', updateAction('/api/update/discard', 'Candidate thrown away', 'update-note'));
-  const check = document.getElementById('check');
-  if (check) check.addEventListener('click', function () { checkReleases(); startUpdatePolling(); });
-  const restoreForm = document.getElementById('restore-form');
-  if (restoreForm) restoreForm.addEventListener('submit', function (event) {
-    event.preventDefault();
-    if (!confirm('Put the factory application back? Anything the current release changed in its own ' +
-        'configuration stays, but the running binary is replaced and restarted.')) return;
-    updateAction('/api/update/restore', 'Factory application restored', 'restore-note')();
+}
+document.addEventListener('DOMContentLoaded', () => {
+  for (const m of $$('.msg')) m.setAttribute('role', 'status');
+  for (const [id, name] of [['collector', 'Collector'], ['mqtt', 'MQTT'], ['network', 'Network'],
+    ['update', 'Update'], ['ssh', 'SSH'], ['storage', 'Memory & storage']]) {
+    const t = el('article', 'tile');
+    const h = el('div', 'th');
+    t.id = 't-' + id;
+    h.append(el('h2', null, name), el('span', 'pill'));
+    t.append(h, el(id === 'storage' ? 'div' : 'p', 'tv'), el('p', 'ts'));
+    $('tiles').appendChild(t);
+  }
+  document.addEventListener('click', navigate);
+  window.addEventListener('popstate', () => route(false));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && pollWanted && !pollTimer && page === 'update') loadUpdate();
   });
+  on('boot-retry', 'click', boot);
+  on('login-form', 'submit', doLogin);
+  on('logout', 'click', doLogout);
+  on('refresh', 'click', loadStatus);
+  $('log-filter').addEventListener('input', filterLog);
+  $('cfg-filter').addEventListener('input', filterCfg);
+  $('theme').value = themeNow;
+  $('theme').addEventListener('change', (e) => theme(e.target.value));
+  on('restart-app', 'click', () => helperOp('/api/restart-app', 'Restart the collector?',
+    'Heat pump readings pause for a few seconds.', 'Restart', 'Collector restart requested.'));
+  on('reboot', 'click', () => helperOp('/api/reboot', 'Reboot the device?',
+    'Everything goes away for about a minute.', 'Reboot device', 'Reboot requested; back in about a minute.'));
+  on('password-form', 'submit', changePassword);
+  $('export-cert').addEventListener('click', () => location.assign('/api/cert'));
+  on('ap-stop-form', 'submit', stopAp);
+  on('cred-rotate-form', 'submit', rotateCredential);
+  on('reset-form', 'submit', factoryReset);
+  $('protocol').addEventListener('change', showStatic);
+  on('network-form', 'submit', applyNetwork);
+  on('confirm-form', 'submit', confirmTxn);
+  on('revert-network-form', 'submit', revertTxn('network', 'network-note', loadNetwork));
+  on('revert-mqtt-form', 'submit', revertTxn('mqtt', 'revert-note', loadMqtt));
+  on('mqtt-form', 'submit', applyMqtt);
+  on('upload-form', 'submit', uploadBundle);
+  on('approve', 'click', approveUpdate);
+  on('discard', 'click', discardUpdate);
+  on('check', 'click', checkReleases);
+  on('restore-form', 'submit', restoreFactory);
   boot();
 });
-

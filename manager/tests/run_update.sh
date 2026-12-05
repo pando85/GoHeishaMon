@@ -1862,7 +1862,8 @@ wait_ready "$PORT" || die "page: no instance"
 p "$WORK/pg-raw" --path /update >/dev/null
 check "page: /update is served" 200 "$(status_of "$WORK/pg-raw")"
 has "page: it is the update page" "$WORK/pg-raw" 'data-page="update"'
-has "page: with the state the API names" "$WORK/pg-raw" 'id="pending-digest"'
+# The candidate rows (version, counter, size, digest...) are drawn by app.js into this list.
+has "page: with the state the API names" "$WORK/pg-raw" 'id="cand-kv"'
 has "page: and a way to decline" "$WORK/pg-raw" 'id="discard"'
 has "page: and a way to roll back" "$WORK/pg-raw" 'id="restore-form"'
 p "$WORK/pg-css" --path /static/style.css >/dev/null
@@ -1942,7 +1943,7 @@ PYEOF
 check "page: every field the console reads is one the device can send" 0 $?
 # The names the panel writes into have to exist in the markup too, or the renderer sets nothing and
 # the operator reads a page of blanks with a 200 response behind it.
-"$PY" - "$MGR/web/app.js" "$MGR/web/update.html" <<'PYEOF'
+"$PY" - "$MGR/web/app.js" "$MGR/web/index.html" <<'PYEOF'
 import re
 import sys
 

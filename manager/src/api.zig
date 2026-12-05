@@ -380,12 +380,11 @@ pub fn handle(
     const auth_idx = rt.authIndex(presented, now);
 
     if (req.method == .get or req.method == .head) {
-        if (p(req.path, "/")) return page(scratch, web.status_html, cookie, token);
-        if (p(req.path, "/status")) return page(scratch, web.status_html, cookie, token);
-        if (p(req.path, "/access")) return page(scratch, web.access_html, cookie, token);
-        if (p(req.path, "/network")) return page(scratch, web.network_html, cookie, token);
-        if (p(req.path, "/mqtt")) return page(scratch, web.mqtt_html, cookie, token);
-        if (p(req.path, "/update")) return page(scratch, web.update_html, cookie, token);
+        // One shell for every page: app.js renders the view named by the path.
+        if (p(req.path, "/") or p(req.path, "/status") or p(req.path, "/config") or
+            p(req.path, "/access") or p(req.path, "/network") or p(req.path, "/mqtt") or
+            p(req.path, "/update"))
+            return page(scratch, web.index_html, cookie, token);
         if (p(req.path, "/static/app.js")) return staticAsset(scratch, &req, "text/javascript; charset=utf-8", web.app_js);
         if (p(req.path, "/static/style.css")) return staticAsset(scratch, &req, "text/css; charset=utf-8", web.style_css);
         if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
@@ -1447,7 +1446,8 @@ test "pages are static, safe-headed and never echo the target" {
     try std.testing.expect(std.mem.indexOf(u8, rsp, "HttpOnly") != null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, "SameSite=Strict") != null);
     try std.testing.expect(std.mem.indexOf(u8, rsp, "Secure") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rsp, "Status") != null);
+    // Every page is the same shell; the status view is the one app.js shows for this path.
+    try std.testing.expect(std.mem.indexOf(u8, rsp, "data-page=\"status\"") != null);
 
     const unknown = "GET /cgi-bin/x HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n";
     const r404 = handle(&test_scratch, rt, unknown, "", 1_000, null);

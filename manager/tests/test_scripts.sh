@@ -4368,7 +4368,7 @@ case_packaged_ssh_boundary() {
             t_ok "the web never references $_word"
         fi
     done
-    if grep -qF 'id="keys"' "$MGR/web/access.html"; then
+    if grep -qF 'id="keys"' "$MGR/web/index.html"; then
         t_bad "the access page still has a key list to fill in"
     else
         t_ok "and no element for a key list to be drawn into"

@@ -159,7 +159,7 @@ client context is alive.
 | `manager/src/update.zig` | the state machine: preflight, staging, activation, probation, commit, rollback, reconcile |
 | `manager/src/https.zig` | the bounded TLS/HTTP/1.1 GET client for the release hosts |
 | `manager/trust/release-signing.pub` | the anchor, in the OpenSSH format `sign-release.sh` checks against |
-| `manager/web/update.html`, `manager/web/app.js` | the Update page and its view |
+| `manager/web/index.html`, `manager/web/app.js` | the console shell (Update view included) and its script |
 | `OS/RootFS/usr/bin/gh_update.sh` | the root half: activate, restore |
 | `scripts/build-release-bundle.sh` | unsigned bundle: artifact, metadata, SBOM, checksums, manifest |
 | `scripts/sign-release.sh` | owner-local signing, self-verified against the pinned anchor |
@@ -188,7 +188,7 @@ window to the clock, so an expired release host verified successfully (§5.2, §
 | `manager/src/tests.zig` | unit tests for schema, anchors, state machine, URL policy, response-head reading, and the `release-info` output shape | The output shape of `release-info` is what the shell tooling parses, so it is pinned by a test rather than by prose. |
 | `manager/tests/run.sh`, `test_scripts.sh`, `run_qemu_mips.sh` | M1–M3 suites: new checks for the update view and the root script, and the syscall audit added as §5 of the qemu suite | In scope: the suites. |
 | `manager/src/tlsprobe.zig` | reads the response head through `http.zig` instead of its own loop | See below: the bug it hid was worse in the test client than on the device. |
-| `manager/web/app.js`, `manager/web/update.html` | the Update panel and page | In scope. |
+| `manager/web/app.js`, `manager/web/index.html` | the Update panel and page | In scope. |
 
 Three of those diffs are not M4 features and are called out so they are not mistaken for scope
 creep smuggled in:
@@ -1030,7 +1030,7 @@ wire until this milestone (see §2.1), so three layers hold it in place:
 
 **The page probe is derived from the source, not from one captured response.** §10 of the suite
 compares the fields `loadUpdate()` reads off the state object with the keys `updateJson` can emit,
-and the element ids it writes with the ids in `update.html`. Most of those keys are conditional —
+and the element ids it writes with the ids in `index.html` (the one shell every page is served from). Most of those keys are conditional —
 `download_stage` exists only during a fetch, `manifest_refusal` only after a refusal,
 `github_refusal` only while the path is blocked, `download_reason` only when a step failed — so a
 single snapshot could neither prove nor disprove them, and an idle one "found" seven fields missing
