@@ -310,16 +310,51 @@ rm -f "$SOCK_DIR"
 # via its primary gid. The init script creates the directory with $MGR_GROUP,
 # and helper.zig serve() chowns the socket to $MGR_GID after bind. This assertion
 # catches any regression where the directory group is changed back to ghmsock.
+#
+# The directory is root-owned, which a build host cannot create unprivileged, and
+# above both group ids are the host's own gid, which would make the two groups
+# indistinguishable. So, in a nested subshell: the socket group gets an id distinct
+# from the manager's, chown is simulated (it records the owner it was asked for,
+# resolved through the same names the script uses, without changing the inode),
+# and `ls -ldn` on the socket directory reports that recorded owner. prepare_dirs
+# itself, ensure_leaf_dir and verify_dir_owner_mode all run unmodified: a script that
+# creates the directory as root:$SOCK_GROUP and verifies $SOCK_GID passes its own
+# preflight and is refused here by the gid comparison; one that mixes the two is
+# refused by its own preflight.
+(
+SOCK_GROUP=ghmsock-under-test
+SOCK_GID=$((MGR_GID + 1))
+_owned=$WB/trace/sockdir-owner
+rm -f "$_owned"
+chown() {
+	printf 'chown:%s\n' "$*" >>"$_trace"
+	[ "$#" -eq 2 ] && [ "$2" = "$SOCK_DIR" ] || return 1
+	case "${1%%:*}" in root) _cu=0 ;; "$MGR_USER") _cu=$MGR_UID ;; *) return 1 ;; esac
+	case "${1#*:}" in "$MGR_GROUP") _cg=$MGR_GID ;; "$SOCK_GROUP") _cg=$SOCK_GID ;; root) _cg=0 ;; *) return 1 ;; esac
+	printf '%s %s\n' "$_cu" "$_cg" >"$_owned"
+}
+ls() {
+	if [ "$#" -eq 2 ] && [ "$1" = -ldn ] && [ "$2" = "$SOCK_DIR" ] && [ -f "$_owned" ]; then
+		read -r _ou _og <"$_owned"
+		command ls -ldn "$2" | awk -v u="$_ou" -v g="$_og" '{ $3 = u; $4 = g; print }'
+	else
+		command ls "$@"
+	fi
+}
 command mkdir -p "$(dirname "$SOCK_DIR")"
 : >"$_trace"
-prepare_dirs >/dev/null 2>&1 || exit 49
+prepare_dirs >/dev/null 2>&1 || {
+	echo "prepare_dirs refused a fresh socket directory: $(tr '\n' '|' <"$_trace")"; exit 49; }
+grep -qxF "chown:root:$MGR_GROUP $SOCK_DIR" "$_trace" || {
+	echo "socket directory was not created as root:$MGR_GROUP: $(grep '^chown:' "$_trace" | tr '\n' '|')"; exit 50; }
 _shape=$(dir_shape "$SOCK_DIR") || exit 50
 _have_gid=${_shape##* }
 [ "$_have_gid" = "$MGR_GID" ] || {
 	echo "socket directory has gid $_have_gid, expected $MGR_GID (manager primary group, not ghmsock)"
 	exit 51
 }
-rm -rf "$SOCK_DIR"
+command rm -rf "$SOCK_DIR"
+) || exit $?
 
 # 6e. with all three leaves right, the instances get registered with the privileges
 #     the boot path depends on. The uid strings are matched exactly: an assertion that
