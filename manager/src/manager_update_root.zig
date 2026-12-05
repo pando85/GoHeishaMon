@@ -8,6 +8,7 @@ const app = @import("app.zig");
 
 pub const paths: tx.Paths = .{
     .component = .manager,
+    .factory_link = true,
     .root_dir = "/etc/gh/root-manager-txn",
     .live_dir = "/usr/bin",
     .stage_dir = app.default_state_dir,
