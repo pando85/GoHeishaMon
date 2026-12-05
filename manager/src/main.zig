@@ -411,6 +411,20 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return cmdUpdateStatus();
     }
 
+    // Invoked through /rom by the independent root updater. No network
+    // arguments, alternative trust anchor, or unprivileged invocation.
+    if (eq(command, "probe-manager-health")) {
+        if (it.next() != null) return app.Exit.usage;
+        if (refuseNonRoot()) return app.Exit.config;
+        ignoreSigPipe();
+        const health = @import("manager_update_health.zig");
+        var pin: health.Pin = .{};
+        if (!pin.capture()) return app.Exit.update;
+        const live = sys.openReadNoFollow("/usr/bin/goheishamon-manager") catch return app.Exit.update;
+        defer sys.closeFd(live);
+        return if (health.probation(live, &pin)) app.Exit.ok else app.Exit.update;
+    }
+
     const a = parseArgs(&it) catch {
         printLine(usage);
         return app.Exit.usage;
