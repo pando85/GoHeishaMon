@@ -119,7 +119,9 @@ const Record = struct {
     defrost: ?i32 = null,
 };
 
-const SettingsItem = struct { k: []const u8, v: ?[]const u8 = null };
+/// `set` comes only with a withheld value: whether the collector has one configured.
+/// A view from a collector older than that flag has none, which reads as "unknown".
+const SettingsItem = struct { k: []const u8, v: ?[]const u8 = null, set: ?bool = null };
 const SettingsRecord = struct {
     v: u32 = 0,
     pid: u32 = 0,
@@ -522,6 +524,68 @@ pub fn configJson(src: Source, fallback_path: []const u8, buf: []u8) ?[]const u8
     return if (o.failed) null else buf[0..o.n];
 }
 
+/// The broker settings the running collector actually uses, from the same view: the
+/// `collector` member of /api/mqtt. These can differ from what the manager stores (a
+/// provisioned config file the manager has never written, or a change not yet picked
+/// up), which is why the console shows both. Credentials are never values here: the
+/// login and password are only `*_set` flags, from the collector's own `set` marker.
+///
+///   {"source":"ok","host":…,"port":…,"topic_base":…,"set_base":…,"client_id":…,
+///    "keepalive":…,"tls":bool,"readonly":bool,"username_set":bool,"password_set":bool}
+///
+/// Every member is null when the collector does not say (or `source` is not ok).
+pub fn mqttJson(src: Source, buf: []u8) ?[]const u8 {
+    const s = readSettings(src);
+    var o = Out{ .buf = buf };
+    o.raw("{");
+    o.optStr("source", @tagName(s.source));
+    const items = if (s.source == .ok) s.record.items[0..@min(s.record.items.len, max_items)] else &[_]SettingsItem{};
+    o.optStr("host", safeValue(items, "MqttServer"));
+    o.optNum("port", numValue(items, "MqttPort"));
+    o.optStr("topic_base", safeValue(items, "Mqtt_topic_base"));
+    o.optStr("set_base", safeValue(items, "Mqtt_set_base"));
+    o.optStr("client_id", safeValue(items, "MqttClientID"));
+    o.optNum("keepalive", numValue(items, "MqttKeepalive"));
+    o.optBool("tls", boolValue(items, "MqttUseTLS"));
+    o.optBool("readonly", boolValue(items, "Readonly"));
+    o.optBool("username_set", setFlag(items, "MqttLogin"));
+    o.optBool("password_set", setFlag(items, "MqttPass"));
+    o.raw("}");
+    return if (o.failed) null else buf[0..o.n];
+}
+
+fn findItem(items: []const SettingsItem, k: []const u8) ?SettingsItem {
+    for (items) |it| {
+        if (std.mem.eql(u8, it.k, k)) return it;
+    }
+    return null;
+}
+
+/// A value, only for an option the allowlist calls safe (whatever the file says).
+fn safeValue(items: []const SettingsItem, comptime k: []const u8) ?[]const u8 {
+    comptime std.debug.assert(specFor(k).?.safe);
+    const it = findItem(items, k) orelse return null;
+    return clampText(it.v orelse return null, max_value_bytes);
+}
+
+fn numValue(items: []const SettingsItem, comptime k: []const u8) ?u32 {
+    return std.fmt.parseInt(u32, safeValue(items, k) orelse return null, 10) catch null;
+}
+
+fn boolValue(items: []const SettingsItem, comptime k: []const u8) ?bool {
+    const v = safeValue(items, k) orelse return null;
+    if (std.mem.eql(u8, v, "true")) return true;
+    if (std.mem.eql(u8, v, "false")) return false;
+    return null;
+}
+
+/// Whether a withheld option is configured: the collector's flag, never its value.
+fn setFlag(items: []const SettingsItem, comptime k: []const u8) ?bool {
+    comptime std.debug.assert(!specFor(k).?.safe);
+    const it = findItem(items, k) orelse return null;
+    return it.set;
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -832,6 +896,63 @@ test "the config view says where it came from when there is nothing to show" {
 
     td.clean();
     try testing.expectEqualStrings("{\"source\":\"missing\",\"path\":\"/x\",\"items\":[]}", configJson(src, "/x", &out).?);
+}
+
+test "the effective MQTT view: the collector's broker settings, credentials as flags only" {
+    const m = try me();
+    var td = TestDir{};
+    const src = try td.make("mqtt");
+    defer td.clean();
+    var out: [2048]u8 = undefined;
+    // No view: every member null, the source says why.
+    try testing.expectEqualStrings("{\"source\":\"missing\",\"host\":null,\"port\":null,\"topic_base\":null,\"set_base\":null," ++
+        "\"client_id\":null,\"keepalive\":null,\"tls\":null,\"readonly\":null,\"username_set\":null,\"password_set\":null}", mqttJson(src, &out).?);
+
+    var rb: [4096]u8 = undefined;
+    // A collector that leaked the password as a value and flagged the login: the value
+    // is never shown, the flags are.
+    const extra = ",{\"k\":\"Readonly\",\"v\":\"true\"},{\"k\":\"MqttKeepalive\",\"v\":\"x60\"}," ++
+        "{\"k\":\"MqttLogin\",\"v\":\"LOGIN-SENTINEL\",\"set\":true},{\"k\":\"MqttPass\",\"v\":\"PASS-SENTINEL\",\"set\":false}";
+    // settingsRecord's own MqttLogin/MqttPass come first, without a flag (an older
+    // collector); the first match is what counts.
+    try td.file(settings_name, try settingsRecord(&rb, m, extra), 0o640);
+    const text = mqttJson(src, &out) orelse return error.TooLarge;
+    try testing.expect(std.mem.indexOf(u8, text, "SENTINEL") == null);
+    const View = struct {
+        source: []const u8,
+        host: ?[]const u8,
+        port: ?u32,
+        topic_base: ?[]const u8,
+        set_base: ?[]const u8,
+        client_id: ?[]const u8,
+        keepalive: ?u32,
+        tls: ?bool,
+        readonly: ?bool,
+        username_set: ?bool,
+        password_set: ?bool,
+    };
+    var arena: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&arena);
+    const v = try std.json.parseFromSliceLeaky(View, fba.allocator(), text, .{});
+    try testing.expectEqualStrings("ok", v.source);
+    try testing.expectEqualStrings("broker.lan", v.host.?);
+    try testing.expectEqual(@as(?u32, 1883), v.port);
+    try testing.expectEqualStrings("panasonic_heat_pump\"<b>", v.topic_base.?);
+    try testing.expect(v.set_base == null and v.client_id == null);
+    // Not a number: not shown as one.
+    try testing.expect(v.keepalive == null);
+    try testing.expectEqual(@as(?bool, false), v.tls);
+    try testing.expectEqual(@as(?bool, true), v.readonly);
+    try testing.expect(v.username_set == null and v.password_set == null);
+
+    // The current collector's shape: flags on the withheld items.
+    const flagged = try std.fmt.bufPrint(&rb, "{{\"v\":1,\"pid\":{d},\"start_ticks\":{d},\"boot_id\":\"{s}\",\"path\":\"/p\",\"items\":[" ++
+        "{{\"k\":\"MqttLogin\",\"v\":null,\"set\":true}},{{\"k\":\"MqttPass\",\"v\":null,\"set\":false}}]}}\n", .{ m.pid, m.ticks, m.boot });
+    try td.file(settings_name, flagged, 0o640);
+    const t2 = mqttJson(src, &out).?;
+    try testing.expect(std.mem.indexOf(u8, t2, "\"username_set\":true,\"password_set\":false}") != null);
+    var tiny: [32]u8 = undefined;
+    try testing.expect(mqttJson(src, &tiny) == null);
 }
 
 test "every option the collector names has a decision here" {

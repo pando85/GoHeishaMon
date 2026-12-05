@@ -1,0 +1,121 @@
+#!/bin/ash
+# /usr/bin/ghm-enroll — set the web console's admin password from the device shell.
+#
+#   ssh -t root@<device> ghm-enroll                     first enrollment
+#   ssh -t root@<device> ghm-enroll --confirm-replace   replace the current password
+#
+# Run as root (an SSH login; -t gives the command a terminal). The password is read
+# from stdin: with no echo when stdin is a terminal (asked twice), otherwise the
+# first line, so
+#   printf '%s\n' "$PW" | ssh root@<device> ghm-enroll
+# also works. It must be 12 to 128 bytes on one line, with no control characters.
+#
+# The script writes a one-line enrollment bundle (docs/m2-manager.md, "Enrollment
+# bundle") to a private tmpfs file owned by the manager's uid, runs
+#   goheishamon-manager enroll --bundle FILE [--confirm-replace]
+# as ghmmanager through start-stop-daemon (the same privilege drop the init script
+# uses for serve), removes the file whatever happens, and exits with the manager's
+# status. The password never appears in a command line or the log: the bundle is
+# written with the shell's builtin echo, and the manager wipes its copy after
+# converting it to a PBKDF2 verifier. The hostname is kept and root's SSH login is
+# unchanged (dropbear's key file is outside anything the manager can write); only the
+# manager's own record of bundle keys, which authorises nothing, is emptied.
+#
+# BusyBox 1.19.4: start-stop-daemon -c sets the uid and gid but does not reset
+# supplementary groups, so the enroll process keeps the SSH session's (root's
+# primary group 0 only, on this image). It reads one file and the manager's own
+# 0700 state tree; nothing it does depends on that group.
+set -u
+
+BIN=/usr/bin/goheishamon-manager
+SSD=/sbin/start-stop-daemon
+MGR_USER=ghmmanager
+MGR_GROUP=ghmmanager
+MGR_UID=423
+STATE_DIR=/etc/gh/manager
+IDENTITY_DIR=/etc/gh/identity
+# Never created: -p only stops start-stop-daemon from matching the running serve
+# (same executable) and refusing to start "an already running" manager.
+PIDFILE=/var/run/ghm-enroll.pid
+
+say() { echo "ghm-enroll: $1" >&2; }
+
+REPLACE=
+case "${1:-}" in
+'') ;;
+--confirm-replace) REPLACE=--confirm-replace ;;
+-h | --help)
+	echo "usage: ghm-enroll [--confirm-replace]   (password on stdin)"
+	exit 0
+	;;
+*)
+	say "unknown argument: $1 (usage: ghm-enroll [--confirm-replace])"
+	exit 2
+	;;
+esac
+[ $# -le 1 ] || { say "too many arguments"; exit 2; }
+
+[ "$(id -u)" = 0 ] || { say "run this as root (ssh root@<device> ghm-enroll)"; exit 1; }
+[ -x "$BIN" ] || { say "$BIN is missing"; exit 1; }
+[ -x "$SSD" ] || { say "$SSD is missing"; exit 1; }
+
+F=
+cleanup() {
+	[ -n "$F" ] && rm -f "$F"
+	F=
+	pw=
+	pw2=
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+pw=
+pw2=
+if [ -t 0 ]; then
+	# The image has no stty applet: ash's own `read -s` turns echo off for the
+	# one read and restores the terminal itself.
+	printf 'New console password: ' >&2
+	IFS= read -r -s pw || pw=
+	echo >&2
+	printf 'Again: ' >&2
+	IFS= read -r -s pw2 || pw2=
+	echo >&2
+	[ "$pw" = "$pw2" ] || { say "the two entries differ; nothing changed"; exit 1; }
+else
+	IFS= read -r pw || [ -n "$pw" ] || { say "no password on stdin"; exit 1; }
+fi
+
+CR=$(printf '\r')
+TAB=$(printf '\t')
+case "$pw" in
+*"$CR"* | *"$TAB"*)
+	say "the password contains a control character; nothing changed"
+	exit 1
+	;;
+esac
+# printf, not echo -n: a password such as "-nnnnnnnnnnnn" is an option to echo.
+n=$(printf '%s' "$pw" | wc -c)
+if [ "$n" -lt 12 ] || [ "$n" -gt 128 ]; then
+	say "the password must be 12 to 128 bytes (got $n); nothing changed"
+	exit 1
+fi
+
+umask 077
+F=$(mktemp /tmp/ghm-enroll.XXXXXX) || { F=; say "cannot create a private file in /tmp"; exit 1; }
+chown "$MGR_UID:$MGR_UID" "$F" && chmod 0600 "$F" || { say "cannot hand the bundle file to uid $MGR_UID"; exit 1; }
+{
+	echo "ghm-bundle v=3"
+	echo "admin_password=$pw"
+} >"$F" || { say "cannot write the bundle file"; exit 1; }
+pw=
+pw2=
+
+"$SSD" -S -c "$MGR_USER:$MGR_GROUP" -p "$PIDFILE" -x "$BIN" -- \
+	enroll --bundle "$F" --identity-dir "$IDENTITY_DIR" --state-dir "$STATE_DIR" $REPLACE
+rc=$?
+if [ "$rc" != 0 ] && [ -z "$REPLACE" ]; then
+	say "if the device already has a password, run: ghm-enroll --confirm-replace"
+fi
+exit "$rc"

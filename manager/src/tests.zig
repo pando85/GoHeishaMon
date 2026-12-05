@@ -103,6 +103,14 @@ test "the embedded console references no external origin and keeps markup out of
     }
 }
 
+test "the console fits its size budget" {
+    // Everything the browser loads lives in the manager binary on a 16 MiB flash and is sent
+    // over a slow board's TLS: the served assets together stay within 75,000 bytes.
+    var total: usize = 0;
+    for (web.all) |asset| total += asset.len;
+    try std.testing.expect(total <= 75_000);
+}
+
 test "a response head is read to its last line" {
     // The trap this exists for: a head sliced at "\r\n\r\n" ends without a newline, and the
     // loop that stops at the first missing newline throws away the final header. When that

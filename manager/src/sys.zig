@@ -199,6 +199,32 @@ pub fn rootReportOk(fd: Fd, owner: u32, group: u32, mode: u32) bool {
     return ghm_root_report_ok(fd, owner, group, mode) == 1;
 }
 
+/// A marker only root can have left: `path` itself (never followed through a symlink) is a
+/// regular, single-link file owned by 0:0 with mode 0644. Its content is not read: no
+/// other account can create a uid-0 file, which is the whole of the evidence.
+pub fn rootMarker(path: []const u8) bool {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
+    defer _ = std.os.linux.close(fd);
+    return rootReportOk(fd, 0, 0, 0o644);
+}
+
+/// A log file the helper may copy from: regular, one link, owned by `owner`, and not
+/// group- or world-writable.
+pub fn logFileOk(fd: Fd, owner: u32) bool {
+    return ghm_log_file_ok(fd, owner) == 1;
+}
+
+pub fn fdIsRegular(fd: Fd) bool {
+    return ghm_fd_is_regular(fd) == 1;
+}
+
+/// Both descriptors name the same regular file (same device and inode).
+pub fn sameRegularFile(a: Fd, b: Fd) bool {
+    return ghm_same_regular_file(a, b) == 1;
+}
+
+extern "c" fn ghm_same_regular_file(a: Fd, b: Fd) c_int;
+extern "c" fn ghm_log_file_ok(fd: Fd, owner: u32) c_int;
 extern "c" fn ghm_root_report_ok(fd: Fd, owner: u32, group: u32, mode: u32) c_int;
 extern "c" fn ghm_fd_is_regular(fd: Fd) c_int;
 
@@ -379,6 +405,41 @@ pub fn writePublicFileAtomic(dir: []const u8, path: []const u8, bytes: []const u
         return error.Io;
     }
     syncDirFor(path);
+}
+
+/// Atomic replacement of a report another account reads: the sibling is created fresh
+/// (O_EXCL, never through a symlink), given `gid` (when set) and `mode` on the descriptor
+/// before a byte is written, then renamed over `path`. For tmpfs reports that are rebuilt
+/// on demand, so there is no fsync: a crash loses nothing that the next request does not
+/// rewrite.
+pub fn writeReportAtomic(path: []const u8, bytes: []const u8, gid: ?u32, mode: u32) !void {
+    var tmp: [512]u8 = undefined;
+    const dir = dirName(path) catch return error.NameTooLong;
+    const tmp_path = std.fmt.bufPrint(&tmp, "{s}/.{s}.new", .{ dir, baseName(path) }) catch return error.NameTooLong;
+    const tmp_z = pathZ(tmp_path);
+    if (!tmp_z.ok) return error.NameTooLong;
+    _ = c.unlink(tmp_z.constPtr());
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o600);
+    var ok = false;
+    defer if (!ok) {
+        _ = c.unlink(tmp_z.constPtr());
+    };
+    {
+        defer _ = std.os.linux.close(fd);
+        if (gid) |g| {
+            if (c.fchown(fd, @as(c_uint, @bitCast(@as(c_int, -1))), g) != 0) return error.Io;
+        }
+        if (c.fchmod(fd, @intCast(mode)) != 0) return error.Io;
+        try writeAll(fd, bytes);
+    }
+    if (c.rename(tmp_z.constPtr(), pathZ(path).constPtr()) != 0) return error.Io;
+    ok = true;
 }
 
 pub fn syncDirFor(path: []const u8) void {

@@ -151,7 +151,7 @@ async function boot() {
   setVersion(d.manager_version);
   if (d.authenticated) enter();
   else if (d.enrolled === false) {
-    signedOut('Not enrolled yet. Run goheishamon-manager enroll --bundle <path> on the device.', 'warn');
+    signedOut('Not enrolled yet. Set the password from a shell: ssh -t root@' + location.hostname + ' ghm-enroll', 'warn');
   } else signedOut('');
 }
 function enter() {
@@ -357,14 +357,16 @@ function renderTiles() {
   const s = C['/api/status'] || {};
   const m = C['/api/mqtt'];
   const c = obj(s.collector);
+  const live = obj(m && m.collector);
   if (c && c.mqtt_online != null) {
     tile('mqtt', c.mqtt_online ? 'ok' : 'bad', c.mqtt_online ? 'Connected' : 'Disconnected',
-      m && m.host ? m.host + ':' + (m.port || 1883) : null,
+      brk(live) || brk(m),
       joinp([c.broker_state !== 'online' && c.broker_state, c.last_publish_age_ms != null && 'published ' + ago(c.last_publish_age_ms),
         c.sent != null && c.sent + ' sent']));
   } else if (m) {
-    tile('mqtt', m.configured ? 'unk' : 'warn', m.configured ? 'Configured' : 'Not set',
-      m.configured ? m.host + ':' + (m.port || 1883) : 'No broker', m.configured ? m.topic_base : 'The collector publishes nothing');
+    const x = brk(live) ? live : m;
+    const b = brk(x);
+    tile('mqtt', b ? 'unk' : 'warn', b ? 'Configured' : 'Not set', b || 'No broker', b ? x.topic_base : 'The collector publishes nothing');
   }
   const n = C['/api/network'];
   const alerts = $('st-alerts');
@@ -658,11 +660,27 @@ function revertTxn(kind, noteId, reload) {
   };
 }
 const loadMqtt = () => loadView('/api/mqtt', 'mqtt', renderMqtt, 'mqtt-note', 'MQTT settings');
+const brk = (x) => x && x.host ? x.host + ':' + (x.port || 1883) : null;
+const yn = (b, y, n) => b == null ? null : b ? y : n;
 function renderMqtt(d) {
   const on = !!d.configured;
   const file = (v) => v === 'none' ? '' : v;
+  const c = obj(d.collector) || {};
+  const lv = (v) => c.source === 'ok' ? v : NA;
+  kv('mq-live', [
+    ['Settings file', c.source === 'ok' ? 'read' : c.source],
+    ['Broker', lv(brk(c) || c.host), 'm'],
+    ['Topic base', lv(c.topic_base), 'm'],
+    ['Command topic', lv(c.readonly ? NA : c.set_base), 'm'],
+    ['Client id', lv(c.client_id), 'm'],
+    ['Username', lv(yn(c.username_set, 'set', ''))],
+    ['Password', lv(yn(c.password_set, 'set', ''))],
+    ['TLS', lv(yn(c.tls, 'on', 'off'))],
+    ['Writes', lv(yn(c.readonly, 'read-only', 'allowed'))],
+    ['Keepalive', lv(c.keepalive != null ? c.keepalive + ' s' : null)],
+  ]);
   kv('mq-kv', [
-    ['Configured', on ? 'yes' : 'no · the collector publishes nothing'],
+    ['Configured', on ? 'yes' : 'no · the collector keeps its settings file'],
     ['Broker', on ? d.host + (d.port ? ':' + d.port : '') : NA, 'm'],
     ['Topic base', on ? d.topic_base : NA, 'm'],
     ['Command topic', on ? (d.readonly ? NA : d.set_base) : NA, 'm'],

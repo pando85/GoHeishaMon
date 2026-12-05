@@ -149,6 +149,17 @@ int ghm_root_report_ok(int fd, uid_t owner, gid_t group, unsigned mode) {
     return 1;
 }
 
+/* The system log as the helper reads it for the console: a regular, single-link file
+ * owned by the account the helper runs as (root on a device, whose logd writes it), and
+ * writable by nobody else. Under /tmp a name proves nothing; the open object does. */
+int ghm_log_file_ok(int fd, uid_t owner) {
+    struct ghm_fd_meta s;
+    if (fd_meta(fd, &s)) return 0;
+    if (!S_ISREG(s.mode) || s.owner != owner || s.links != 1) return 0;
+    if (s.mode & 022) return 0;
+    return 1;
+}
+
 /* The updater holds its transaction lock for the socket's entire lifetime.
  * A checked factory-created, non-writable parent is required. */
 int ghm_open_progress_socket(int dir, gid_t collector_group) {

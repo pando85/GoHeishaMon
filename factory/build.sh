@@ -391,6 +391,16 @@ stage() (
 	mkdir -p "$STAGE/usr/bin"
 	cp "$SRC/factory/overlay/usr/bin/goheishamon-manager-start" "$STAGE/usr/bin/goheishamon-manager-start"
 	chmod 0755 "$STAGE/usr/bin/goheishamon-manager-start"
+	# Console password from the device shell (ssh root@device ghm-enroll): root reads the
+	# password without echo and runs `enroll` as ghmmanager on a private tmpfs bundle.
+	cp "$SRC/factory/overlay/usr/bin/ghm-enroll" "$STAGE/usr/bin/ghm-enroll"
+	chmod 0755 "$STAGE/usr/bin/ghm-enroll"
+	# Time sync: the base sysntpd plus `-S /usr/bin/ghm-ntp-hook`, whose root-owned marker
+	# is how the manager knows a time server has set the clock (the board has no RTC).
+	cp "$SRC/factory/overlay/usr/bin/ghm-ntp-hook" "$STAGE/usr/bin/ghm-ntp-hook"
+	chmod 0755 "$STAGE/usr/bin/ghm-ntp-hook"
+	cp "$SRC/factory/overlay/etc/init.d/sysntpd" "$STAGE/etc/init.d/sysntpd"
+	chmod 0755 "$STAGE/etc/init.d/sysntpd"
 	# /etc/gh is the root-owned parent (0755) shipped by the base image; its
 	# identity and manager leaves are created at boot by the init script and are
 	# deliberately absent here, so no pre-existing content can confuse ownership

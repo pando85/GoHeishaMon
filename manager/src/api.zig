@@ -524,8 +524,12 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     // R04: no key-file source. `/etc/dropbear/authorized_keys` is root-owned 0600 in a
     // 0700 root directory, this uid cannot see it, and reporting the manager's own list in
     // its place was the misreporting this removal ends.
+    // logd keeps the log root-only: when this uid cannot open it, root's helper refreshes
+    // its redacted copy (throttled) and the copy is what the page shows.
+    if (status.probeLog(rt.cfg.log_path) == .unreadable) rt.refreshLogTail(sys.monotonicMs());
     const src = status.Sources{
         .log_path = rt.cfg.log_path,
+        .log_mirror = rt.cfg.log_tail_path,
         .base_version_file = rt.cfg.base_version_file,
         .app_version_file = rt.cfg.app_version_file,
         .model_file = rt.cfg.model_file,
@@ -550,9 +554,9 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
         j.key("app_version");
         j.raw("null");
     }
-    // The same assertion the GitHub update path is gated on (`--release-clock`): there is no RTC
-    // and no time service, so "synced" means the operator vouched for the clock, nothing more.
-    j.keyBool("clock_synced", rt.cfg.clock_ok);
+    // The same answer the GitHub update path is gated on: ntpd has set the clock from a server
+    // (the root-owned marker its hook leaves), or the operator vouched for it (`--release-clock`).
+    j.keyBool("clock_synced", rt.clockSynced());
     // The OTA summary belongs on the page an operator already reads: a device with a candidate
     // waiting for approval, or one that rolled itself back overnight, should be obvious before
     // anyone navigates to the update page.
@@ -1155,6 +1159,12 @@ fn apiMqtt(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) 
     j.keyStr("client_key", v.client_key);
     j.key("txn");
     txnJson(&j, v.txn, e.boot, now);
+    // What the running collector actually uses, read only. Everything above is what the
+    // manager stores and applies; this is what is live, and the two can differ (a
+    // provisioned file the manager never wrote). Credentials are flags, never values.
+    j.key("collector");
+    var cbuf: [1024]u8 = undefined;
+    j.raw(collector.mqttJson(collectorSource(rt), &cbuf) orelse "null");
     j.raw("}");
     return json(scratch, 200, &j, .none, "");
 }
@@ -1753,6 +1763,9 @@ test "the settings views are valid JSON and never carry a secret" {
         }
         // None of these views may name a secret, present or otherwise.
         try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
+        // The MQTT view carries the collector's own settings beside the stored ones.
+        if (std.mem.eql(u8, path, "/api/mqtt"))
+            try std.testing.expect(std.mem.indexOf(u8, text, "\"collector\":{\"source\":\"") != null);
     }
 }
 
@@ -1851,6 +1864,22 @@ test "status and network carry the board, app version, log source, clock and liv
     const ls_missing = std.mem.indexOf(u8, st, "\"log_source\":\"missing\"") != null;
     const ls_unread = std.mem.indexOf(u8, st, "\"log_source\":\"unreadable\"") != null;
     try std.testing.expect(ls_ok or ls_missing or ls_unread);
+
+    // A marker anyone but root could have written is not time sync: only the uid-0 file the
+    // ntpd hook leaves counts (this suite never runs as root).
+    if (sys.uidSelf() != 0) {
+        var mb: [96]u8 = undefined;
+        const marker = std.fmt.bufPrint(&mb, "/tmp/opencode/ghm-clock-marker-{d}", .{sys.pidSelf()}) catch return error.TestUnexpectedResult;
+        sys.mkdirPrivate("/tmp/opencode") catch {};
+        try sys.writePrivateFile(marker, "synced\n");
+        defer sys.remove(marker);
+        _ = std.c.chmod(sys.pathZ(marker).constPtr(), 0o644);
+        rt.cfg.clock_marker = marker;
+        const st_m = rspBody(handle(&test_scratch, rt, st_req, "", 1_002, null));
+        try std.testing.expect(std.mem.indexOf(u8, st_m, "\"clock_synced\":false") != null);
+        try std.testing.expectEqual(update.Reason.clock_unavailable, update.githubBlock(rt.updater()).?);
+        rt.cfg.clock_marker = app.clock_marker_path;
+    }
 
     rt.cfg.clock_ok = true;
     const st2 = rspBody(handle(&test_scratch, rt, st_req, "", 1_002, null));

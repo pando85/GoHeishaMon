@@ -555,6 +555,7 @@ factory/
         goheishamon         Zig daemon service (canonical name, privilege drop via SSD at /sbin)
         goheishamon-manager creates and verifies the private leaves, registers helper (root:ghmsock) and serve (ghmmanager)
         goheishamon-buttons button watcher service (S24, runs /usr/bin/goheishamon-buttons as root, no collector or identity dependency)
+        sysntpd             the base script plus `-S /usr/bin/ghm-ntp-hook` (time-sync marker for the manager)
       config/
         goheishamon.toml    factory defaults (pinned)
         dropbear            key-only SSH
@@ -562,6 +563,8 @@ factory/
     usr/
       bin/
         goheishamon-manager-start  serve's launcher: re-checks the leaves as ghmmanager, generates identity, exec's serve
+        ghm-enroll          console password from the device shell (`ssh -t root@<device> ghm-enroll`), runs `enroll` as ghmmanager
+        ghm-ntp-hook        ntpd's -S program: writes the root-owned /var/run/ghm-clock-synced marker on a real sync
 ```
 
 ## What changed from the base image
@@ -573,7 +576,8 @@ The changes are:
   (all plain ELFs), goheishamon-manager init script (enabled via S23 rc.d link),
   goheishamon-manager-start (serve's launcher, run as `ghmmanager`, creates the
   device identity before the daemon binds), goheishamon-buttons init script
-  (enabled via S24 rc.d link), factory config, locked shadow, service identities
+  (enabled via S24 rc.d link), ghm-enroll and ghm-ntp-hook (with the base sysntpd
+  script replaced to pass the hook to ntpd), factory config, locked shadow, service identities
   (goheishamon uid 422, ghmmanager uid 423, ghmsock gid 421).
 - **Removed:** goheishamon-zig init script and binary (single service, single
   name), S50uhttpd rc.d link (vendor HTTP disabled), uci-defaults/dropbear

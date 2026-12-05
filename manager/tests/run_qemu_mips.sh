@@ -148,6 +148,20 @@ $RUN "$TARGET" entropy-probe --urandom /dev/null >"$WORK/noent.out" 2>&1
 check "entropy: a dead source fails closed" 3 "$?"
 has "entropy: it says why" "$WORK/noent.out" "random"
 
+# The seed file from the target build: written 0600 after a start in a private state
+# directory, and the next start needs nothing from /dev/random.
+mkdir -p "$WORK/seed-id" "$WORK/seed-st"
+chmod 700 "$WORK/seed-st"
+printf '%s\n' "$DEV" >"$WORK/seed-id/device-id"
+$RUN "$TARGET" identity --identity-dir "$WORK/seed-id" --state-dir "$WORK/seed-st" >"$WORK/seed1.out" 2>&1
+check "entropy: a cold start leaves a seed file" 0 "$?"
+seed_mode=$(ls -l "$WORK/seed-st/entropy-seed" 2>/dev/null | cut -c1-10)
+check "entropy: the seed file is 0600" "-rw-------" "$seed_mode"
+$RUN "$TARGET" identity --identity-dir "$WORK/seed-id" --state-dir "$WORK/seed-st" --urandom /dev/null \
+    >"$WORK/seed2.out" 2>&1
+check "entropy: the next start seeds from it without /dev/random" 0 "$?"
+has "entropy: and says so" "$WORK/seed2.out" "seeded from the seed file"
+
 $RUN "$TARGET" identity --identity-dir "$ID" --state-dir "$ST" >"$WORK/identity.out" 2>&1
 check "identity: key and certificate created" 0 "$?"
 [ -s "$ID/https-key.pem" ] || die "identity wrote no private key"
@@ -477,12 +491,17 @@ if [ -n "$RUN" ]; then
             bad "audit: /dev/random never opened"
         fi
         # R10 regression guard: the shipped binary must never seed from
-        # /dev/urandom — on Linux 3.14 it returns uncredited PRNG output when
-        # the pool is drained. The CLI default override once reintroduced it.
-        if grep -q '/dev/urandom' "$WORK/strace.log" 2>/dev/null; then
-            bad "audit: /dev/urandom opened (R10: seed must be kernel-credited)"
+        # /dev/urandom alone — on Linux 3.14 it returns uncredited PRNG output when
+        # the pool is drained. The CLI default override once reintroduced it. Since
+        # v2.1.1 /dev/urandom is mixed in next to the seed file or the credited
+        # bytes, so the claim is the order: /dev/random is opened first, every time,
+        # and a dead /dev/random with no seed file is a refusal (checked above).
+        rnd_line=$(grep -n '/dev/random' "$WORK/strace.log" 2>/dev/null | head -1 | cut -d: -f1)
+        urnd_line=$(grep -n '/dev/urandom' "$WORK/strace.log" 2>/dev/null | head -1 | cut -d: -f1)
+        if [ -n "$urnd_line" ] && { [ -z "$rnd_line" ] || [ "$urnd_line" -lt "$rnd_line" ]; }; then
+            bad "audit: /dev/urandom opened before /dev/random (R10: seed must be kernel-credited)"
         else
-            ok "audit: no /dev/urandom"
+            ok "audit: /dev/urandom only ever follows /dev/random"
         fi
         if grep -qE 'socket|bind|listen' "$WORK/strace.log" 2>/dev/null; then
             ok "audit: the listener uses plain socket calls"

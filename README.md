@@ -172,13 +172,15 @@ If you attempt it:
   `intent=enrol`, `admin_password=…`, optional `device=<id>` binding and `ssh_key=`),
   then hold **WPS + Reset ≥ 10 s**. Keep the recovery handout the device writes
   back to the stick — it is the credential-lost escape hatch. Operators with SSH
-  access can import the same bundle through the manager console (`enroll` verb,
-  run as the `ghmmanager` service account); see
+  access set the password with `ssh -t root@<device> ghm-enroll` (add
+  `--confirm-replace` to replace an existing one); see
   [management access](docs/cz-taw1b-management-access.md).
 - **SSH:** key-only, no shared default password. The legacy `goheishamon`
   password does not exist in v2.
-- **Cold boot:** MQTT telemetry within ~1 min; HTTPS after the kernel-entropy
-  seed (~2–3 min). Identity and certificate persist across reboots.
+- **Cold boot:** MQTT telemetry within ~1 min. HTTPS starts at once from the
+  persisted entropy seed; only the very first boot (or one after a factory reset)
+  waits for a kernel-entropy seed, about a minute or two. Identity and certificate
+  persist across reboots.
 - **Firewall:** v2 ships with the OpenWrt firewall service disabled (empty
   ACCEPT chains, matching the proven legacy runtime). Your network boundary is
   the protection: keep the device on a trusted LAN/IoT VLAN and never
@@ -189,6 +191,7 @@ If you attempt it:
 | Situation | Path |
 | --- | --- |
 | Trial boot not committed | Automatic revert to the 1.2.0 side after 600 s. |
+| Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
 | Lost web password | Physical re-enrollment: `intent=re-enrol`, `confirm_wipe=yes`, `device=<id>` bundle via WPS + Reset. Destructive to owner material, not to firmware. |
 | Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
 | Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |

@@ -84,11 +84,16 @@ pub const Runtime = struct {
         resolves: []const https.Mapping = &.{},
         release_port: u16 = app.release_port,
         channel: manifest.Channel = .stable,
-        /// `--release-clock`: the operator asserts this device's wall clock is correct. There
-        /// is no RTC and no time service here, so the manager cannot know that by itself, and
-        /// without a trustworthy clock certificate validation is meaningless: the GitHub path
-        /// stays off and only the manual upload path runs.
+        /// `--release-clock`: the operator asserts this device's wall clock is correct, as an
+        /// override. Without it the answer is the time-sync marker (`clock_marker`): there is
+        /// no RTC, and without a trustworthy clock certificate validation is meaningless, so
+        /// until ntpd has set the clock the GitHub path stays off and only upload runs.
         clock_ok: bool = false,
+        /// Where the ntpd hook leaves its root-owned marker. Tests point it elsewhere.
+        clock_marker: []const u8 = app.clock_marker_path,
+        /// The helper's redacted copy of the log tail (`--log-tail`), read when `log_path`
+        /// is root-only. It must be root's (uid 0) report for the manager's group at 0640.
+        log_tail_path: []const u8 = app.log_tail_path,
         /// The collector's health and settings records (src/collector.zig): where they are,
         /// and the owner and group a record must carry to be believed. Read only.
         collector_dir: []const u8 = app.default_collector_status_dir,
@@ -152,6 +157,8 @@ pub const Runtime = struct {
     /// The hostname as configured at startup, so a transaction that is restored can
     /// put the access policy back exactly as it was.
     base_hostname: []const u8 = app.default_hostname,
+    /// When the helper was last asked for a fresh log tail (monotonic ms; 0 = never).
+    log_tail_at_ms: u64 = 0,
     pending_host_buf: [64]u8 = [_]u8{0} ** 64,
     pending_host_len: usize = 0,
 
@@ -160,7 +167,16 @@ pub const Runtime = struct {
     /// console and the manifest policy can never disagree about what device this is.
     pub fn updater(self: *Runtime) *update.Engine {
         if (!self.upd_ready) self.initUpdate();
+        // Time sync arrives after startup (ntpd needs the network), and can be lost: the
+        // engine asks the same question as /api/status every time, never a startup copy.
+        self.upd.clock_ok = self.clockSynced();
         return &self.upd;
+    }
+
+    /// Is the wall clock trustworthy? The operator's `--release-clock` override, or the
+    /// marker root's ntpd hook leaves once a server has set the time.
+    pub fn clockSynced(self: *const Runtime) bool {
+        return self.cfg.clock_ok or sys.rootMarker(self.cfg.clock_marker);
     }
 
     fn initUpdate(self: *Runtime) void {
@@ -1425,6 +1441,16 @@ pub const Runtime = struct {
 
     pub fn callHelper(self: *Runtime, op: helper.Op) helper.CallResult {
         return helper.call(self.cfg.helper_socket, op);
+    }
+
+    /// Ask root to refresh its copy of the log tail, at most once per
+    /// `app.log_tail_refresh_ms`: a status page polled by several tabs costs one helper
+    /// round trip per interval, not one per request. The outcome is not needed here: the
+    /// status reader judges the copy itself, and a stale or missing copy reads as before.
+    pub fn refreshLogTail(self: *Runtime, now: u64) void {
+        if (self.log_tail_at_ms != 0 and now -% self.log_tail_at_ms < app.log_tail_refresh_ms) return;
+        self.log_tail_at_ms = if (now == 0) 1 else now;
+        _ = self.callHelper(.log_tail);
     }
 
     /// The one function the config engine needs to reach the device. Bound to the
