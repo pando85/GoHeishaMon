@@ -215,17 +215,17 @@
 <label>Broker host<input name="host" id="host" maxlength="253" placeholder="192.168.1.9 or mqtt.example.org"></label>
 <div class="fields f3">
 <label>Port<input name="port" id="port" type="number" min="1" max="65535" placeholder="1883"></label>
-<label>Keepalive (s)<input name="keepalive" id="keepalive" type="number" min="5" max="3600" placeholder="60"></label>
+<label>Keepalive (s)<input name="keepalive" id="keepalive" type="number" min="10" max="3600" placeholder="60"></label>
 <label>Client id<input name="client_id" id="client_id" maxlength="64"></label>
 </div>
 <label>Topic base (published state)<input name="topic_base" id="topic_base" maxlength="128" placeholder="panasonic_heat_pump/main"></label>
 <label>Command topic base (used only when writes are allowed)<input name="set_base" id="set_base" maxlength="128" placeholder="panasonic_heat_pump/commands"></label>
 <div class="fields">
 <label>Username<input name="username" id="username" maxlength="128"></label>
-<label>Password<input name="password" id="password" type="password" maxlength="128" autocomplete="new-password" placeholder="empty keeps the stored one"></label>
+<label>Password<input name="password" id="password" type="password" maxlength="256" autocomplete="new-password" placeholder="empty keeps the stored one"></label>
 </div>
 <label class="check"><input name="tls" id="tls" type="checkbox" value="true"> Use TLS</label>
-<label class="check"><input name="readonly" id="readonly" type="checkbox" value="true"> Read-only: never publish commands to the heat pump</label>
+<label class="check"><input name="readonly" id="readonly" type="checkbox" value="true" checked> Read-only: never publish commands to the heat pump</label>
 <fieldset>
 <legend>Certificates (PEM, up to 16 KiB each)</legend>
 <label>CA certificate<input type="file" id="ca-file" accept=".pem,.crt,.cer,text/plain"></label>
