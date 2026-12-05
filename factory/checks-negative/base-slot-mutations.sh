@@ -105,7 +105,9 @@ case_run "root guard removed" "non-root: " \
 	'[ "$(id -u)" = 0 ] ||' 'true ||'
 case_run "write without a committed trial" "uncommitted: accepted" \
 	'committed || die "the running slot'"'"'s trial is not committed; commit it' 'true || die "x'
-case_run "sha-256 not checked" "sha mismatch: accepted" \
+# The flash prefix hash still refuses afterwards, but only once the slot is
+# already overwritten: the up-front check is what must name the mismatch.
+case_run "sha-256 not checked" "sha mismatch: accepted\|sha mismatch: not refused for the expected reason" \
 	'[ "$_got" = "$_want" ] ||' 'true ||'
 case_run "squashfs end not matched to its block" "padded squashfs: accepted" \
 	'[ "$_mode" = image ] || [ $(( (_size + BLOCK - 1) / BLOCK )) -eq "$_blocks" ] ||' 'true ||'
@@ -125,7 +127,7 @@ case_run "factory install not committed" "a factory install is not committed" \
 	'if [ ! -e "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ]; then' 'if false; then'
 case_run "flash prefix not hashed against the caller's sha" "changed after its hash check was written as verified" \
 	'[ "$_pre" = "$_want" ] ||' 'true ||'
-case_run "readback not checked" "corrupted write was reported as verified" \
+case_run "readback not checked" "corrupted write was reported as verified\|corrupted write was not caught by the readback" \
 	'[ "$_read" = "$_expect" ] ||' 'true ||'
 drop_run "written slot not recorded" "still needed the flag\|slot record for slot 2 is wrong" \
 	'record_put "$OTHER" "$_tb $_th"'

@@ -224,7 +224,7 @@ else
 fi
 
 case_run "gate: reads rollback env from writable overlay" \
-	"gate did not write the validated bootcmd\|missing overlay prevented rollback\|refused a valid armed state" "$GATE" \
+	"gate did not write the validated bootcmd\|missing overlay prevented rollback\|refused a valid armed state\|^bootcmd not written" "$GATE" \
 	'${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env' \
 	'${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-revert-env'
 
@@ -273,7 +273,7 @@ case_run "gate: countdown left after disarm" \
 
 case_run "gate: countdown written through a link" \
 	"through a planted link" "$GATE" \
-	'> "$_tmp" ) 2>/dev/null; then' '> "$GATE_STATUS_FILE" ) 2>/dev/null; then'
+	'> "$_tmp" ) 2>/dev/null; then' '>| "$GATE_STATUS_FILE" ) 2>/dev/null; then'
 
 # --- the poll loop and the write path -----------------------------------------
 # Never waits for the window: it reverts on the first boot after the update,

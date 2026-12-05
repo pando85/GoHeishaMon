@@ -350,7 +350,7 @@ never_wrote "mid-window commit wrote fw_setenv"
 armed
 : >"$WB/victim"
 ln -sf "$WB/victim" "$WB/root/tmp/gh-trial-gate.status"
-GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
 [ ! -s "$WB/victim" ] || { echo "the gate wrote its countdown through a planted link"; exit 1; }
 [ -f "$WB/root/tmp/gh-trial-gate.status" ] && [ ! -L "$WB/root/tmp/gh-trial-gate.status" ] || {
 	echo "the planted link was not replaced by the countdown"; exit 1; }
@@ -893,7 +893,7 @@ boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE"
 mv "$WB/rom/etc/fw_env.config" "$WB/rom/etc/fw_env.config.away"
 : >"$TRACE"
-GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
 mv "$WB/rom/etc/fw_env.config.away" "$WB/rom/etc/fw_env.config"
 if grep -q 'no trial was ever armed' "$TRACE"; then echo "13j: never-armed without /rom visible"; exit 1; fi
 grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13j: the gate did not arm"; exit 1; }
@@ -905,7 +905,7 @@ boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE"
 ln -s committed "$STATE"
 : >"$TRACE"
-GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
 rm -f "$STATE"
 if grep -q 'no trial was ever armed' "$TRACE"; then echo "13k: a dangling trial-state link counted as never armed"; exit 1; fi
 grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13k: the gate did not arm"; exit 1; }

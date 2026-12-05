@@ -411,7 +411,9 @@ GHM_MTD_CORRUPT=1
 if run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot; then
 	echo "a corrupted write was reported as verified"; exit 1
 fi
-grep -q 'do NOT select it' "$WB/out" || { echo "a corrupted write was not reported as unusable"; cat "$WB/out"; exit 1; }
+# Named by the readback itself, not only by the prefix hash that follows it.
+grep -q 'does not match what was written' "$WB/out" || {
+	echo "a corrupted write was not caught by the readback"; cat "$WB/out"; exit 1; }
 grep -q '^slot2 ' "$FIX/etc/gh/base-slots" && { echo "a corrupted write was recorded as v2"; exit 1; }
 refused "select after a failed write" "no write was verified" -- select-other
 GHM_MTD_CORRUPT=
