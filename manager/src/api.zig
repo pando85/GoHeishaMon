@@ -303,6 +303,15 @@ pub fn handle(
         }
     }
 
+    // Local updater probe. No session minted, no state disclosed or mutated.
+    // The address comes from getsockname(), never from HTTP headers.
+    if (p(req.path, "/api/ota-health")) {
+        if (req.method != .get or local_ip == null or !std.mem.eql(u8, &local_ip.?, &[_]u8{ 127, 0, 0, 1 }))
+            return err(scratch, 404, "no-such-endpoint");
+        if (!helper.health(rt.cfg.helper_socket)) return err(scratch, 503, "helper-unavailable");
+        return respond(scratch, 200, "application/json", "{\"health\":\"ok\"}", .none, "", null);
+    }
+
     const presented = req.cookie(app.session_cookie_name);
     const si = rt.sessionFor(presented, now) orelse return err(scratch, 503, "session-table-full");
     var cookie = CookieState.none;
