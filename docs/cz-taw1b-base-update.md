@@ -144,6 +144,58 @@ Record both. Keep the file private: it holds your Wi-Fi and broker settings.
 Each gate is one deliberate action; stop at any failed check. Timings are from the 2026
 hardware runs. Run the multi-word `ssh` lines under bash (zsh does not word-split).
 
+### Orchestrated run: `scripts/cutover-run.sh`
+
+`scripts/cutover-run.sh` runs G1 to G8 for you. It prints each gate's exact commands and expected
+result, runs the read-only pre-check, **stops for you to type the gate id** before every state-changing
+step, runs the commands, and checks the result itself. It uses the two pinned `known_hosts` files and the
+SSH options below, never writes known_hosts, and copies `scripts/cutover-flash.sh` and
+`scripts/cutover-boot-select.sh` to the device unchanged and compares their md5 before running them.
+Any readback mismatch aborts at once. The manual procedure below stays the reference; the script is
+the same gates with the checks automated.
+
+```sh
+scripts/cutover-run.sh --env-file "$PRIVATE/cutover.env" --dry-run      # the plan: no ssh, nothing written
+scripts/cutover-run.sh --env-file "$PRIVATE/cutover.env"                # type G1 ... G8 as asked
+```
+
+`$PRIVATE/cutover.env` (mode 0600, `KEY=VALUE`, no expansion) holds the inputs; flags override it:
+
+```sh
+GHM_HOST=<device-ip>
+GHM_HOST_ALIAS=<device>                       # the name in the pinned known_hosts files
+GHM_KNOWN_HOSTS_120=<$PRIVATE>/known_hosts_120
+GHM_KNOWN_HOSTS_V2=<$PRIVATE>/known_hosts_v2
+GHM_BUILD_DIR=<$PRIVATE>/v<X.Y.Z>             # the --out of build-slot1-image.sh; or GHM_IMAGE plus GHM_IMAGE_SHA256/GHM_IMAGE_MD5
+GHM_EXPECT_VERSION=<X.Y.Z>
+GHM_MQTT_CONFIG=<$PRIVATE>/mqtt.opts          # a mosquitto_sub options file, mode 0600 (below)
+GHM_PRIVATE_DIR=<$PRIVATE>
+GHM_PASSWORD_CMD='<command that prints the new web password on its first line>'
+```
+
+The MQTT check file is read by `mosquitto_sub -o FILE`, so the credentials never reach a command line, the
+screen or the log: one option per line, for example `-h <broker>`, `-t <topic>/#`, `-u <user>`, `-P <password>`
+(add `--cafile` and so on for TLS).
+
+- **Acceptance inside the trial window.** After the G5 reboot the script records T0 and shows a live line
+  `[T+Ns | commit deadline in Ns | auto-revert in Ns]` against the 600 s window and the 480 s commit
+  deadline (`--trial-window`, `--commit-deadline`). It retries until all of these are green or T+480 s: the
+  cmdline names side 1, `state=trial window=600`, wlan0 address, the collector reports the expected
+  version, the broker is ESTABLISHED, `mosquitto_sub` receives live (non-retained) messages, the manager
+  `serve` process runs as uid 423, and port 8443 completes a TLS handshake (its fingerprint is recorded).
+- **It refuses to commit** (exit 3) if any check is red or T+480 s has passed, including while you sat at
+  the G6 prompt, and tells you what happens next: the one-shot gate reverts to 1.2.0 at about T+600 s on its
+  own, and a retry needs a reflash (`--resume-from=G3`).
+- **Re-enrolment (G7)** pipes the first line of `--password-cmd`'s output into `ssh ... ghm-enroll`. The password is
+  never in argv, in an argument or in the log. The new certificate fingerprint is printed; the browser trust step stays manual.
+- **Proof reboot (G8)** records the TLS fingerprint before and after the reboot and fails if it differs.
+- `--yes-through=Gn` pre-approves G1..Gn; `--resume-from=Gn` starts at Gn, after a read-only check that
+  the device is on the side Gn expects (a resume at G6 derives T0 from the state file or the uptime and re-runs the
+  acceptance); `--dry-run` prints the plan only. Ctrl-C prints the current gate, what it was doing, what comes next and the
+  resume flag. A 0600 log with a timestamp per step and a state file go to the 0700 `--private-dir`.
+- `--mode via-legacy` (the default) is the flow below. A `direct` mode is reserved for item 3 of the
+  [next steps](#8-how-automated-is-a-base-update-today) and is refused for now.
+
 ### SSH, set up once
 
 1.2.0 and v2 have **different host keys**; the v2 key is the one embedded in the image. Keep two
@@ -285,26 +337,28 @@ shows the fingerprint; compare it with `identity`. Do not click through a warnin
 
 | Automated | Scripted, manual gate | Manual |
 | --- | --- | --- |
-| `auto-tag.yml` (inputs `version`, `summary`, `since`, `prerelease`, `allow_stable`, `factory_assets`, `reflash=auto`): changelog, notes with the reflash decision, counter from the ledger, tag | Building the private image (`scripts/build-slot1-image.sh`) | Capturing the staging files from the live device and comparing checksums |
-| `auto-release.yml`: reproducible build twice, CI signing, `SHA256SUMS`, concise notes, publish | Writing the slot (`cutover-flash.sh`) and selecting boots (`cutover-boot-select.sh`) | Every gate G1 to G8 is a human decision |
-| `qualify` (20 checks, including reproduction) | Commit (`gh_trial_commit.sh`) and enrolment (`ghm-enroll`) | Acceptance checks, including seeing live MQTT elsewhere |
-| The flash script's safety checks and the exact readback of boot selection | | Browser re-trust of the new certificate; the WPS press for SSH keys |
-| Trial-gate auto-revert at the window's end | | Deciding whether a release needs a reflash |
+| `auto-tag.yml` (inputs `version`, `summary`, `since`, `prerelease`, `allow_stable`, `factory_assets`, `reflash=auto`): changelog, notes with the reflash decision, counter from the ledger, tag | Building the private image (`scripts/build-slot1-image.sh`) | Deciding whether a release needs a reflash |
+| `auto-release.yml`: reproducible build twice, CI signing, `SHA256SUMS`, concise notes, publish | Writing the slot (`cutover-flash.sh`) and selecting boots (`cutover-boot-select.sh`) | Every gate G1 to G8 is a typed human decision, driven by `scripts/cutover-run.sh` |
+| `qualify` (20 checks, including reproduction) | The flash cycle G1 to G8 with its acceptance checks (including live MQTT seen from another host, manager uid, TLS handshake), commit (`gh_trial_commit.sh`) and enrolment (`ghm-enroll`): `scripts/cutover-run.sh` | Browser re-trust of the new certificate; the WPS press for SSH keys |
+| The flash script's safety checks and the exact readback of boot selection | | Capturing the staging files from the live device and comparing checksums |
+| Trial-gate auto-revert at the window's end | | |
 
 **What it costs.** Two extra reboots through 1.2.0 (v2 → 1.2.0 → v2), plus the proof reboot: three
 boots of 45–90 s each without v2 telemetry, 1.2.0 reports in between, and the acceptance window adds
 more (plan for about 10 minutes of gaps). A **new TLS identity and a re-enrolment on every reflash**, and
 a new browser trust step. About 30 minutes of attended work.
 
-**Next steps, ranked.** None is tracked in an issue today.
+**Next steps, ranked.** None is tracked in an issue today (item 2 is done).
 
 1. **Carry the manager identity and enrolment across a reflash.** Remove the new-certificate and re-enrol steps
    (G7 and the browser re-trust). Trade-off: the private TLS key and the password verifier would sit in the
    preseed, so that file becomes as sensitive as the device itself and must be captured from a live device
    with the same care as the staging tree; a stale capture would also resurrect a revoked credential.
-2. **One orchestrator script** that runs G1 to G8 with the acceptance checks above, prints each command
-   and the expected result, and stops for confirmation between gates. It removes transcription errors and
-   shortens the window; it does not change what can fail.
+2. **One orchestrator script** (done: `scripts/cutover-run.sh`, see section 6). It runs G1 to G8 with the acceptance
+   checks above, prints each command and the expected result, and stops for a typed confirmation before every
+   state-changing gate. It removes transcription errors and shortens the window; it does not change what can fail.
+   `scripts/test-cutover-run.sh` exercises it against a simulated device (happy path, readback and md5
+   mismatches, a broker that never connects, the deadline passing, resume, dry run, no password in argv or the log).
 3. **Write the inactive slot directly from v2**, so 1.2.0 is no longer the flashing side. This removes two reboots and the
    1.2.0 telemetry detour. What is lost: the flashing side today is a separate, proven OS that is
    untouched while slot 1 is rewritten; flashing from v2 means the writer is part of the thing it

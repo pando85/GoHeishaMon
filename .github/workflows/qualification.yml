@@ -405,6 +405,11 @@ jobs:
           shellcheck -S warning scripts/build-slot1-image.sh scripts/test-build-slot1-image.sh
           bash scripts/test-build-slot1-image.sh
 
+      - name: Flash-cycle orchestrator (simulated device)
+        run: |
+          shellcheck -S warning scripts/cutover-run.sh scripts/test-cutover-run.sh
+          bash scripts/test-cutover-run.sh
+
       - name: Resolve pinned dependency versions
         run: |
           set -eu
