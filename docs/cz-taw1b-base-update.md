@@ -296,7 +296,7 @@ boots of 45–90 s each without v2 telemetry, 1.2.0 reports in between, and the 
 more (plan for about 10 minutes of gaps). A **new TLS identity and a re-enrolment on every reflash**, and
 a new browser trust step. About 30 minutes of attended work.
 
-**Next steps, in the order I would do them.** None is tracked in an issue today.
+**Next steps, ranked.** None is tracked in an issue today.
 
 1. **Carry the manager identity and enrolment across a reflash.** Remove the new-certificate and re-enrol steps
    (G7 and the browser re-trust). Trade-off: the private TLS key and the password verifier would sit in the
