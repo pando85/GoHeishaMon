@@ -18,6 +18,10 @@
 #   7. Commit refuses non-root, refuses during flash write, and writes "committed" atomically.
 #   8. Factory reset carries the three trial files across its wipe.
 #   9. fw_env prerequisites validation (fail-closed).
+#  13. Revert target follows the booted slot: a captured env naming the other
+#      slot is used; one naming the booted slot, or none, gives the other
+#      slot's canonical env; an other slot without a squashfs, with the wrong
+#      geometry, or missing is never a target; the booted slot never is.
 set -eu
 cd "$QSCRATCH/rootfs"
 
@@ -199,6 +203,9 @@ run_gate() {
 	GH_MTD_SYSFS="$WB/root/sys/class/mtd" \
 	GH_VAR_PATH="$WB/root/var" \
 	GH_FW_ENV_SKIP_CHAR_CHECK="${GH_FW_ENV_SKIP_CHAR_CHECK-1}" \
+	GH_PROC_CMDLINE="$WB/root/proc/cmdline" \
+	GH_PROC_MTD="$WB/root/proc/mtd" \
+	GH_MTD_DEV_DIR="$WB/root/dev" \
 	PATH="$WB/bin:/usr/bin:/bin" \
 	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE"
 }
@@ -720,4 +727,141 @@ _setenv_count=$(grep -c '^fw_setenv:bootcmd:' "$TRACE" || echo 0)
 [ ! -d "$WB/root/tmp/gh-trial-gate-flash.lock" ] || {
 	echo "gate did not release lock after giving up"; exit 1; }
 
-echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly"
+# --- 13: the revert target follows the booted slot ---------------------------
+PAIR1="6464k(rootfs),6464k(rootfs2)"
+PAIR2="6464k(rootfs1),6464k(rootfs)"
+CANON1_CMD="bootm 0x9fD10000"
+CANON1_ARGS="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro,64k(u-boot-env),$PAIR1,64k(apl),64k(config),1472k(kernel1),1472k(kernel2),64k(art) rootfstype=squashfs,jffs2 noinitrd"
+CANON2_CMD="bootm 0x9fE80000"
+CANON2_ARGS="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro,64k(u-boot-env),$PAIR2,64k(apl),64k(config),1472k(kernel1),1472k(kernel2),64k(art) rootfstype=squashfs,jffs2 noinitrd"
+
+# boot_on SLOT: the kernel command line and /proc/mtd of a boot from SLOT, with
+# both rootfs partitions holding a squashfs. The kernel inserts rootfs_data
+# right after the partition named "rootfs", so the numbering moves with the
+# slot (on the device: side 1 rootfs_data=mtd3, side 2 mtd4; art is mtd9).
+# The other slot is mtd4 when on slot 1 and mtd2 when on slot 2.
+boot_on() {
+	if [ "$1" = 1 ]; then
+		printf '%s\n' "$CANON1_ARGS" >"$WB/root/proc/cmdline"
+		_m2='"rootfs"' _m3='"rootfs_data"' _m4='"rootfs2"'
+		_s3=00130000 _s4=00650000
+	else
+		printf '%s\n' "$CANON2_ARGS" >"$WB/root/proc/cmdline"
+		_m2='"rootfs1"' _m3='"rootfs"' _m4='"rootfs_data"'
+		_s3=00650000 _s4=00130000
+	fi
+	cat >"$WB/root/proc/mtd" <<EOF
+dev:    size   erasesize  name
+mtd0: 00040000 00010000 "u-boot"
+mtd1: 00010000 00010000 "u-boot-env"
+mtd2: 00650000 00010000 $_m2
+mtd3: $_s3 00010000 $_m3
+mtd4: $_s4 00010000 $_m4
+mtd5: 00010000 00010000 "apl"
+mtd6: 00010000 00010000 "config"
+mtd7: 00170000 00010000 "kernel1"
+mtd8: 00170000 00010000 "kernel2"
+mtd9: 00010000 00010000 "art"
+EOF
+	printf 'hsqs' >"$WB/root/dev/mtd2"
+	printf 'hsqs' >"$WB/root/dev/mtd3"
+	printf 'hsqs' >"$WB/root/dev/mtd4"
+}
+
+# wrote_target CMD ARGS LABEL: the gate wrote exactly this pair and rebooted.
+wrote_target() {
+	grep -qxF "fw_setenv:bootcmd:$1" "$TRACE" || { echo "$3: bootcmd '$1' not written"; exit 1; }
+	grep -qxF "fw_setenv:bootargs:$2" "$TRACE" || { echo "$3: bootargs for the other slot not written"; exit 1; }
+	grep -q '^reboot$' "$TRACE" || { echo "$3: no reboot"; exit 1; }
+}
+
+# 13a. On slot 1 with the captured 1.2.0 env (slot 2): the captured env.
+armed
+boot_on 1
+printf 'bootcmd=%s\nbootargs=%s\n' "$CANON2_CMD" "$CANON2_ARGS" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
+	echo "13a: the gate refused slot 1 with a slot-2 captured env"; exit 1; }
+wrote_target "$CANON2_CMD" "$CANON2_ARGS" "13a"
+grep -q 'reverting to slot 2 (captured env)' "$TRACE" || { echo "13a: the log does not name slot 2"; exit 1; }
+
+# 13b. On slot 2 with a captured env that names slot 2 (a private image a base
+# update wrote into slot 2): never the booted slot, the canonical slot 1 env.
+armed
+boot_on 2
+printf 'bootcmd=%s\nbootargs=%s\n' "$CANON2_CMD" "$CANON2_ARGS" >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
+	echo "13b: the gate refused slot 2 with a slot-2 captured env"; exit 1; }
+wrote_target "$CANON1_CMD" "$CANON1_ARGS" "13b"
+grep -q 'names the booted slot 2' "$TRACE" || { echo "13b: the booted-slot env was not recognised"; exit 1; }
+
+# 13c. On slot 2 without a captured env (a generic release image): slot 1.
+armed
+boot_on 2
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
+	echo "13c: the gate refused slot 2 without a captured env"; exit 1; }
+wrote_target "$CANON1_CMD" "$CANON1_ARGS" "13c"
+grep -q 'reverting to slot 1 ' "$TRACE" || { echo "13c: the log does not name slot 1"; exit 1; }
+
+# 13d. On slot 1 without a captured env: slot 2.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
+	echo "13d: the gate refused slot 1 without a captured env"; exit 1; }
+wrote_target "$CANON2_CMD" "$CANON2_ARGS" "13d"
+
+# 13e. The other slot does not start with a squashfs: never a target.
+armed
+boot_on 2
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+printf '\377\377\377\377' >"$WB/root/dev/mtd2"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "13e: the gate reverted to an erased slot"; exit 1
+fi
+grep -q 'does not start with a squashfs superblock' "$TRACE" || { echo "13e: not refused by the squashfs rule"; exit 1; }
+never_wrote "13e: an erased other slot was written as the revert target"
+
+# 13f. The other slot has the wrong geometry: never a target.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+sed -i 's/^mtd4: 00650000/mtd4: 00640000/' "$WB/root/proc/mtd"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "13f: the gate reverted to a partition with the wrong size"; exit 1
+fi
+grep -q 'not the slot geometry' "$TRACE" || { echo "13f: not refused by the geometry rule"; exit 1; }
+never_wrote "13f: a wrong-geometry slot was written as the revert target"
+
+# 13g. The other slot is missing from /proc/mtd: never a target.
+armed
+boot_on 1
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+sed -i '/"rootfs2"/d' "$WB/root/proc/mtd"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "13g: the gate reverted without an other-slot partition"; exit 1
+fi
+grep -q 'no "rootfs2" partition' "$TRACE" || { echo "13g: not refused by the partition rule"; exit 1; }
+never_wrote "13g: a missing slot was written as the revert target"
+
+# 13h. A captured env that is present but invalid still refuses, slot known.
+armed
+boot_on 2
+printf 'bootcmd=invalid\nbootargs=invalid\n' >"$WB/rom/etc/gh/trial-revert-env"
+: >"$TRACE"
+if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
+	echo "13h: an invalid captured env was replaced by a canonical one"; exit 1
+fi
+never_wrote "13h: an invalid captured env led to a write"
+
+rm -f "$WB/root/proc/cmdline" "$WB/root/proc/mtd" "$WB/root/dev/mtd2" "$WB/root/dev/mtd3" "$WB/root/dev/mtd4"
+write_revert_env
+
+echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot"

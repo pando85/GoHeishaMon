@@ -624,6 +624,30 @@ release script enforces the same rule from the other side: it asks the binary wh
 component it accepts and refuses to build anything else without
 `--allow-unproven-component`, printing the token devices will answer with.
 
+**The base image now has an A/B path, outside this updater.** `gh_base_slot.sh` (root, 0700)
+writes the *inactive* rootfs slot and never the running one, carries the live state with the
+root-only `goheishamon-manager base-preseed`, and leaves the trial gate to revert to the
+previous slot ([cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md)). It is driven over
+SSH by the owner. The manager does not reach it: the helper's vocabulary has no base verb, so
+`component=base` stays refused here until a console flow exists.
+
+**A compromised manager process (uid 423) against the base path.** What it can do: write any
+file under `/etc/gh/manager` and `/etc/gh/identity`, which it owns. The next owner-run
+`base-preseed` copies those files into the new slot. What stops that from going further: the
+builder opens each path with `O_NOFOLLOW` one component at a time, needs a regular file with
+one link and the owner from its table, and caps each file at 16 KiB. A symlink or a hard link
+to a root file is refused. A planted file lands under the manager's own name, owner and mode,
+which it could already write; the new slot gains nothing the old one did not have. What it
+cannot do: run `gh_base_slot.sh`, `mtd` or `fw_setenv` (root only); build a tail as root
+(`base-preseed` refuses unless euid is 0, except with the test-only `--root`, which reads its
+own files and writes nothing to flash); select a slot; skip the trial. A console base update
+would add the manager to that path. It would then be held to the same rule as `app`: the
+manager verifies signature, model, component and a strictly increasing base counter, and
+passes a staged file to one fixed helper verb. The helper re-checks the hash and runs
+`gh_base_slot.sh`, which re-does every partition check itself. A compromised manager could
+then at most ask the helper to write a **signed, newer** base into the inactive slot. It
+still could not select that slot without an owner-confirmed step, or commit the trial.
+
 ---
 
 ## 8. Health probation

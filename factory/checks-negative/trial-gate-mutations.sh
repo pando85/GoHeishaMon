@@ -228,6 +228,28 @@ case_run "gate: reads rollback env from writable overlay" \
 	'${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env' \
 	'${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-revert-env'
 
+# --- the revert target follows the booted slot --------------------------------
+case_run "gate: ignores the booted slot" \
+	"13a" "$GATE" \
+	'slot_of_bootargs "$(head -c 4096 "$PROC_CMDLINE" 2>/dev/null)"' ': "$PROC_CMDLINE"'
+
+# A captured env naming the booted slot reboots into the same trial: a loop.
+case_run "gate: reverts to the booted slot" \
+	"13b" "$GATE" \
+	'if [ "$_env_slot" != "$BOOTED_SLOT" ]; then' 'if [ -n "$_env_slot" ]; then'
+
+case_run "gate: canonical target is the booted slot" \
+	"13b\|13c\|13d" "$GATE" \
+	'then _other=2; else _other=1; fi' 'then _other=1; else _other=2; fi'
+
+case_run "gate: other slot squashfs rule removed" \
+	"13e" "$GATE" \
+	'2>/dev/null)" != "hsqs" ]; then' '2>/dev/null)" = "never" ]; then'
+
+case_run "gate: other slot geometry rule removed" \
+	"13f" "$GATE" \
+	'[ "$_size" = "00650000" ] && [ "$_erase" = "00010000" ]' '[ -n "$_size" ]'
+
 # --- the poll loop and the write path -----------------------------------------
 # Never waits for the window: it reverts on the first boot after the update,
 # which would undo a trial the operator has not had time to look at.

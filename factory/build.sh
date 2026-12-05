@@ -474,6 +474,10 @@ stage() (
 	fi
 	cp "$SRC/factory/overlay/usr/bin/gh_trial_commit.sh" "$STAGE/usr/bin/gh_trial_commit.sh"
 	chmod 0755 "$STAGE/usr/bin/gh_trial_commit.sh"
+	# A/B base update: writes the inactive rootfs slot with the live private state
+	# carried in, and selects it (docs/cz-taw1b-ab-base-update.md). Root only.
+	cp "$SRC/factory/overlay/usr/bin/gh_base_slot.sh" "$STAGE/usr/bin/gh_base_slot.sh"
+	chmod 0700 "$STAGE/usr/bin/gh_base_slot.sh"
 	cp "$SRC/factory/overlay/etc/init.d/ghm-trial-gate" "$STAGE/etc/init.d/ghm-trial-gate"
 	chmod 0755 "$STAGE/etc/init.d/ghm-trial-gate"
 

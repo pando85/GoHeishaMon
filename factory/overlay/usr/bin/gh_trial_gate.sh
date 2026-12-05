@@ -1,8 +1,11 @@
 #!/bin/ash
 # gh_trial_gate.sh — firmware boot-trial gate (§5 of docs/v2-rc4-combined-plan.md).
 #
-# Fail-safe direction: if the trial is not committed within the window, revert
-# the u-boot env to the captured 1.2.0 bootcmd/bootargs and reboot.
+# Fail-safe direction: if the trial is not committed within the window, point
+# the u-boot env at the other rootfs slot and reboot. Which slot that is comes
+# from the kernel command line (resolve_revert_target): after the first
+# cutover it is 1.2.0 on slot 2, after a v2-to-v2 base update it is the
+# previous v2 slot (docs/cz-taw1b-ab-base-update.md).
 #
 # Started as S01ghm-trial-gate, before every service that could hang.
 # Independent of the manager, collector, and all other services.
@@ -13,7 +16,10 @@
 #
 # Armed behavior:
 #   1. Read window from /etc/gh/trial-window (default 1800, validate 60..86400).
-#   2. Read revert env from /rom/etc/gh/trial-revert-env (two lines: bootcmd=... bootargs=...).
+#   2. Resolve the revert target (resolve_revert_target): the captured env in
+#      /rom/etc/gh/trial-revert-env (two lines: bootcmd=... bootargs=...) when
+#      it names the other slot, else this script's own constants for the other
+#      slot. Never the booted slot, never anything from the overlay.
 #   3. STRICT validation of the revert env before any fw_setenv.
 #   4. Poll every 5s: if state becomes "committed" -> exit 0.
 #   5. Deadline reached -> fw_setenv -s -, verify readback, reboot.
@@ -56,6 +62,21 @@ FW_ENV_SIZE="${GH_FW_ENV_SIZE:-65536}"
 FW_ENV_ERASE="${GH_FW_ENV_ERASE:-65536}"
 # Volatile flash exclusion lock (prevents late commit after flash work starts).
 FLASH_LOCK="${GH_FLASH_LOCK:-/tmp/gh-trial-gate-flash.lock}"
+
+# The booted slot. This kernel mounts the mtd NAMED "rootfs"; which of the two
+# 6464k partitions carries that name is the slot. The pair is the whole truth:
+# kernel1 and kernel2 are byte-identical, so bootcmd does not decide the root.
+PROC_CMDLINE="${GH_PROC_CMDLINE:-/proc/cmdline}"
+PROC_MTD="${GH_PROC_MTD:-/proc/mtd}"
+MTD_DEV_DIR="${GH_MTD_DEV_DIR:-/dev}"
+SLOT_PAIR_1="6464k(rootfs),6464k(rootfs2)"
+SLOT_PAIR_2="6464k(rootfs1),6464k(rootfs)"
+# The canonical env of each slot, the same strings scripts/cutover-boot-select.sh
+# writes and the vendor fwupdate uses. Part of the immutable squashfs.
+CANON_BOOTCMD_1="$VALID_BOOTCMD_1"
+CANON_BOOTARGS_1="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro,64k(u-boot-env),$SLOT_PAIR_1,64k(apl),64k(config),1472k(kernel1),1472k(kernel2),64k(art) rootfstype=squashfs,jffs2 noinitrd"
+CANON_BOOTCMD_2="$VALID_BOOTCMD_2"
+CANON_BOOTARGS_2="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro,64k(u-boot-env),$SLOT_PAIR_2,64k(apl),64k(config),1472k(kernel1),1472k(kernel2),64k(art) rootfstype=squashfs,jffs2 noinitrd"
 
 log() {
 	logger -t gh_trial_gate "$1" 2>/dev/null
@@ -270,6 +291,88 @@ validate_revert_env() {
 	return 0
 }
 
+# Which slot a bootargs string mounts: 1, 2, or empty when it names neither pair.
+slot_of_bootargs() {
+	case "$1" in
+		*"$SLOT_PAIR_1"*) printf '1' ;;
+		*"$SLOT_PAIR_2"*) printf '2' ;;
+	esac
+}
+
+# The slot this boot runs from: 1, 2, or empty when the command line says neither.
+booted_slot() {
+	[ -f "$PROC_CMDLINE" ] || return 0
+	slot_of_bootargs "$(head -c 4096 "$PROC_CMDLINE" 2>/dev/null)"
+}
+
+# The other slot's rootfs must exist under its current-layout name with the
+# slot geometry and start with a squashfs superblock. A slot that does not is
+# no revert target: booting it would leave a kernel without a root, which only
+# serial or USB recovers. Staying on the trial slot is the better failure.
+other_slot_looks_bootable() {
+	case "$1" in
+		1) _want='"rootfs2"' ;;
+		2) _want='"rootfs1"' ;;
+		*) return 1 ;;
+	esac
+	_dev=""
+	while read -r _d _size _erase _name; do
+		if [ "$_name" = "$_want" ]; then
+			[ "$_size" = "00650000" ] && [ "$_erase" = "00010000" ] || {
+				log "refuse: $_want has size $_size erase $_erase, not the slot geometry"
+				return 1
+			}
+			_dev=${_d%:}
+		fi
+	done < "$PROC_MTD"
+	case "$_dev" in
+		mtd[0-9]|mtd[0-9][0-9]) ;;
+		*) log "refuse: no $_want partition in $PROC_MTD"; return 1 ;;
+	esac
+	if [ "$(head -c 4 "$MTD_DEV_DIR/$_dev" 2>/dev/null)" != "hsqs" ]; then
+		log "refuse: $_dev ($_want) does not start with a squashfs superblock"
+		return 1
+	fi
+	return 0
+}
+
+# Sets VALIDATED_BOOTCMD, VALIDATED_BOOTARGS and REVERT_TARGET, or returns 1.
+#   - Booted slot unknown: the captured env, validated, exactly as before.
+#   - Captured env present: it must validate. If it names the other slot it is
+#     used (the first cutover: 1.2.0 on slot 2). If it names the booted slot
+#     (a private image that was written into the other slot by a base update),
+#     reverting to it would reboot into this same trial: the other slot's
+#     canonical env is used instead.
+#   - No captured env (a generic release image) and the slot is known: the
+#     other slot's canonical env, when that slot holds a squashfs.
+resolve_revert_target() {
+	BOOTED_SLOT=$(booted_slot)
+	if [ -e "$TRIAL_REVERT_ENV_FILE" ] || [ -L "$TRIAL_REVERT_ENV_FILE" ] || [ -z "$BOOTED_SLOT" ]; then
+		validate_revert_env "$TRIAL_REVERT_ENV_FILE" || return 1
+		_env_slot=$(slot_of_bootargs "$VALIDATED_BOOTARGS")
+		if [ -z "$BOOTED_SLOT" ] || [ -z "$_env_slot" ]; then
+			REVERT_TARGET="the captured env"
+			return 0
+		fi
+		if [ "$_env_slot" != "$BOOTED_SLOT" ]; then
+			REVERT_TARGET="slot $_env_slot (captured env)"
+			return 0
+		fi
+		log "captured env names the booted slot $BOOTED_SLOT; using the other slot's canonical env"
+	fi
+	if [ "$BOOTED_SLOT" = 1 ]; then _other=2; else _other=1; fi
+	other_slot_looks_bootable "$BOOTED_SLOT" || return 1
+	if [ "$_other" = 1 ]; then
+		VALIDATED_BOOTCMD="$CANON_BOOTCMD_1"
+		VALIDATED_BOOTARGS="$CANON_BOOTARGS_1"
+	else
+		VALIDATED_BOOTCMD="$CANON_BOOTCMD_2"
+		VALIDATED_BOOTARGS="$CANON_BOOTARGS_2"
+	fi
+	REVERT_TARGET="slot $_other"
+	return 0
+}
+
 # Host-side validation mode: no root needed, no state touched, no writes.
 if [ "${1:-}" = "--validate-env" ]; then
 	[ -n "${2:-}" ] || exit 2
@@ -334,9 +437,10 @@ log "trial window: ${WINDOW}s"
 # Validate the revert env at startup. If invalid, we cannot revert, so we
 # must not write anything — keep polling and logging loudly.
 REVERT_VALID=0
-if validate_revert_env "$TRIAL_REVERT_ENV_FILE"; then
+REVERT_TARGET=""
+if resolve_revert_target; then
 	REVERT_VALID=1
-	log "revert env validated: bootcmd='$VALIDATED_BOOTCMD'"
+	log "revert env validated: $REVERT_TARGET bootcmd='$VALIDATED_BOOTCMD'"
 else
 	log "CRITICAL: revert env is invalid or missing; gate CANNOT revert safely"
 	log "CRITICAL: will keep polling for commit; will NEVER write invalid env"
@@ -434,7 +538,7 @@ do_revert() {
 		return 1
 	fi
 
-	log "deadline reached: reverting to 1.2.0 (bootcmd='$VALIDATED_BOOTCMD')"
+	log "deadline reached: reverting to $REVERT_TARGET (bootcmd='$VALIDATED_BOOTCMD')"
 
 	# Acquire flash lock ONCE using mkdir (POSIX-atomic) to prevent late commit.
 	# mkdir is atomic: if it succeeds, we have exclusive access; if it fails,
@@ -543,9 +647,9 @@ while [ "$_poll" -lt "$MAX_POLLS" ]; do
 
 	# Recheck immutable path if /rom was not yet visible; never use overlay metadata.
 	if [ "$REVERT_VALID" -ne 1 ]; then
-		if validate_revert_env "$TRIAL_REVERT_ENV_FILE"; then
+		if resolve_revert_target; then
 			REVERT_VALID=1
-			log "revert env now valid after re-check"
+			log "revert env now valid after re-check: $REVERT_TARGET"
 		fi
 	fi
 done
