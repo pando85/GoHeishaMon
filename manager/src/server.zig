@@ -70,6 +70,9 @@ const Phase = enum {
 const Conn = struct {
     fd: sys.Fd = sys.invalid_fd,
     phase: Phase = .free,
+    /// mbedtls_ssl_handshake has been called: from then on the handshake may have
+    /// read the ClientHello and picked the certificate and key it is bound to.
+    handshake_started: bool = false,
     ssl: c.mbedtls_ssl_context = undefined,
     bio: Bio = .{ .fd = sys.invalid_fd, .deadline_ms = 0 },
     /// Where this connection arrived, from the kernel (the confirmation gate's input).
@@ -183,7 +186,6 @@ pub const Server = struct {
     /// Time-driven work, done between connections: restore anything whose window
     /// elapsed, and pick up TLS material a committed change made stale.
     fn tick(self: *Server) void {
-        if (self.rt.tls_dirty) self.reloadTls();
         const now = sys.monotonicMs();
         var e = self.rt.engine();
         if (e.hasOpen() and now >= self.rt.last_tick_ms + app.txn_tick_ms) {
@@ -194,6 +196,11 @@ pub const Server = struct {
             }
         }
         self.rt.tickUpdate(now);
+        // Last, so a restore that moved the hostname back in this very tick is
+        // adopted before the next handshake rather than one full wait later: until
+        // then every new connection would be handshaken on the stale certificate,
+        // and then dropped by the reload if it was still mid-handshake.
+        if (self.rt.tls_dirty) self.reloadTls();
     }
 
     /// Re-issue and adopt the certificate for the current hostname. The key is
@@ -225,8 +232,13 @@ pub const Server = struct {
             return;
         }
         // Nothing may be mid-handshake on the material about to change, and no cached
-        // session may resume onto the old certificate: drop both.
-        self.closeAll();
+        // session may resume onto the old certificate: drop both. Only handshakes
+        // that have begun are bound to the material. A connection accepted but not
+        // yet driven has read nothing and picked no certificate, so it handshakes on
+        // the new one; an established connection no longer uses either. Closing
+        // those would only drop a client that did nothing wrong, and it is exactly
+        // the client that arrived just after the change that would be dropped.
+        self.closeStartedHandshakes();
         c.mbedtls_ssl_cache_free(&self.cache);
         self.initCache();
         // In place: the SSL config holds pointers into these two structs, so a
@@ -362,6 +374,7 @@ pub const Server = struct {
             return false;
         }
         c.mbedtls_ssl_set_bio(&cn.ssl, &cn.bio, bio_send, bio_recv, null);
+        cn.handshake_started = false;
         cn.phase = .handshake;
         return true;
     }
@@ -389,8 +402,12 @@ pub const Server = struct {
         return counted;
     }
 
-    fn closeAll(self: *Server) void {
-        for (&self.conns) |*cn| _ = self.close(cn);
+    /// Close every connection whose handshake is under way on the current material
+    /// (see reloadTls). Nothing it closes has been answered, so nothing is counted.
+    fn closeStartedHandshakes(self: *Server) void {
+        for (&self.conns) |*cn| {
+            if (cn.phase == .handshake and cn.handshake_started) _ = self.close(cn);
+        }
     }
 
     /// Advance one connection as far as its peer's bytes allow. Returns 1 when the
@@ -400,6 +417,7 @@ pub const Server = struct {
         cn.last_ms = now;
         if (cn.phase == .handshake) {
             cn.bio.deadline_ms = cn.deadline_ms;
+            cn.handshake_started = true;
             var guard: usize = 0;
             while (true) : (guard += 1) {
                 if (guard >= 64) {
