@@ -91,7 +91,7 @@ chmod 644 "$W/gate.status"
 printf '5\n' >"$W/base-counter"
 printf '7\n' >"$W/rom-base-counter"
 chmod 644 "$W/base-counter" "$W/rom-base-counter"
-mgr base-status --test-root "$W" || fail "base-status exited $?"
+mgr base-status --test-root "$W" >/dev/null || fail "base-status exited $?"
 S=$W/gh-base-status
 [ -f "$S" ] || fail "base-status published no report"
 _mode=$(ls -l "$S" | cut -c1-10)
@@ -105,12 +105,12 @@ _mode=$(ls -l "$S" | cut -c1-10)
 [ ! -e "$W/work/status.log" ] || fail "the status capture was left behind"
 # A gate file anyone could have written is not the gate's.
 chmod 666 "$W/gate.status"
-mgr base-status --test-root "$W" || fail "base-status exited $? with a foreign gate file"
+mgr base-status --test-root "$W" >/dev/null || fail "base-status exited $? with a foreign gate file"
 [ "$(field armed "$S")" = 0 ] || fail "a 0666 gate file was believed"
 chmod 644 "$W/gate.status"
 
 # --- 4: commit ---------------------------------------------------------------
-mgr base-commit --test-root "$W" || fail "base-commit exited $?"
+mgr base-commit --test-root "$W" >/dev/null || fail "base-commit exited $?"
 [ "$(cat "$W/commit.ran" 2>/dev/null)" = commit ] || fail "base-commit did not run the commit script once"
 [ "$(field armed "$S")" = 1 ] || fail "base-commit did not republish the status"
 grep -qx 'write.*' "$W/slot.args" && fail "status or commit asked the slot writer to write"
@@ -130,13 +130,13 @@ stage_manifest() {
 reset_root
 stage_manifest
 rc=0
-mgr base-install-run --test-root "$W" || rc=$?
+mgr base-install-run --test-root "$W" >/dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] || fail "the runner without the lock on fd 3 exited $rc, not 1"
 [ ! -e "$W/gh-base-install" ] || fail "the runner without the lock published a report"
 [ ! -e "$W/slot.args" ] || fail "the runner without the lock ran the slot writer"
 
 rc=0
-mgr base-install-run --test-root "$W" 3>>"$W/work/lock" || rc=$?
+mgr base-install-run --test-root "$W" 3>>"$W/work/lock" >/dev/null || rc=$?
 [ "$rc" = 1 ] || fail "an unsigned base install exited $rc, not 1"
 I=$W/gh-base-install
 [ -f "$I" ] || fail "the refused install published no report"
@@ -157,7 +157,7 @@ reset_root
 stage_manifest
 chmod 644 "$W/stage/manifest"
 rc=0
-mgr base-install-legacy-run --test-root "$W" 3>>"$W/work/lock" || rc=$?
+mgr base-install-legacy-run --test-root "$W" 3>>"$W/work/lock" >/dev/null || rc=$?
 [ "$rc" = 1 ] || fail "a world-readable staged manifest was not refused (exit $rc)"
 [ "$(field reason "$W/gh-base-install")" = stage-unreadable ] ||
 	fail "a 0644 staged manifest was read: $(tr '\n' ' ' <"$W/gh-base-install")"

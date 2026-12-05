@@ -20,6 +20,13 @@ name: Auto Release (signed)
 # factory kernel/rootfs as EXPERIMENTAL, unsigned install assets for the UNTESTED
 # direct stock USB fresh-install attempt (factory_assets=true). The release notes
 # must carry the untested-path warning and the request to report results.
+#
+# Base releases: when the version's ledger entry carries a base_counter (auto-tag's
+# base_image=true), the factory rootfs is built with that base counter and the release's app
+# counter floor, described by scripts/build-base-manifest.sh as the `base` component, signed
+# here like the app manifest, and published as goheishamon-base-cz-taw1b-rootfs.squashfs with
+# manifest-base-stable.json and its .sig for the console base update. The base counter is read
+# from the ledger only; no dispatch input can name one.
 
 on:
   push:
@@ -179,6 +186,8 @@ jobs:
           case "$version" in *[!0-9A-Za-z.-]*|'') echo "::error::invalid version"; exit 1;; esac
           case "$counter" in ''|*[!0-9]*) echo "::error::counter must be a positive integer"; exit 1;; esac
           [ "$counter" -gt 0 ] || { echo "::error::counter must be > 0"; exit 1; }
+          # A base release is one whose ledger entry carries a base counter; empty means app-only.
+          base_counter=$(sh scripts/allocate-counter.sh base-counter "$version")
           if [ "$prerelease" != "true" ] && [ "$allow_stable" != "true" ]; then
             echo "::error::stable/Latest publication is gated. Set allow_stable=true only after device acceptance."
             exit 1
@@ -197,8 +206,9 @@ jobs:
             echo "REL_NOTES_FILE=$notes_file"
             echo "REL_PACK=$pack"
             echo "REL_FACTORY_ASSETS=$factory_assets"
+            echo "REL_BASE_COUNTER=$base_counter"
           } >> "$GITHUB_ENV"
-          echo "version=$version counter=$counter channel=$channel prerelease=$prerelease factory_assets=$factory_assets"
+          echo "version=$version counter=$counter channel=$channel prerelease=$prerelease factory_assets=$factory_assets base_counter=${base_counter:-none}"
 
       - name: Install Zig 0.16.0
         run: |
@@ -222,7 +232,7 @@ jobs:
 
       - name: Lint release scripts
         run: |
-          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh scripts/allocate-counter.sh scripts/publish-release.sh
+          shellcheck -S warning scripts/build-release-bundle.sh scripts/sign-release.sh scripts/sign-release-ci.sh scripts/allocate-counter.sh scripts/publish-release.sh scripts/build-base-manifest.sh
           shellcheck -S warning -s sh manager/scripts/build_mbedtls.sh
 
       - name: Build Mbed TLS (native + mips)
@@ -316,8 +326,8 @@ jobs:
       # covers transfer integrity; the release notes carry the warning and the
       # request to report results. The qualification gate already proved this
       # exact commit's factory build reproducible (two byte-identical builds).
-      - name: Build factory images (experimental install assets)
-        if: ${{ inputs.factory_assets }}
+      - name: Build factory images (experimental install assets, signed base image)
+        if: ${{ env.REL_FACTORY_ASSETS == 'true' || env.REL_BASE_COUNTER != '' }}
         env:
           FACTORY_OUT: /tmp/factory-out
           FACTORY_SCRATCH: /tmp/factory-scratch
@@ -325,6 +335,10 @@ jobs:
           # The image carries the release version: manager -Dversion, collector -Dversion,
           # /etc/gh/base-version and /etc/gh/app-version all come from this one string.
           FACTORY_VERSION: ${{ env.REL_VERSION }}
+          # /etc/gh/base-counter (only on a base release) and /etc/gh/app-counter-floor: the
+          # floors a slot written with this image starts from.
+          FACTORY_BASE_COUNTER: ${{ env.REL_BASE_COUNTER }}
+          FACTORY_APP_COUNTER: ${{ env.REL_COUNTER }}
         run: |
           set -eu
           mkdir -p "$FACTORY_OUT" "$FACTORY_SCRATCH" "$FACTORY_WORK"
@@ -332,8 +346,48 @@ jobs:
           cp /tmp/coremqtt.tar.gz "$FACTORY_WORK/coreMQTT-$COREMQTT_VER.tar.gz"
           factory/build.sh
 
+      # The signed base image: the factory rootfs byte for byte, its manifest built against the
+      # mips manager's own release-info (the bundle build ran it), signed with the same key and
+      # checked against the same anchor as the app manifest.
+      - name: Build base manifest
+        if: ${{ env.REL_BASE_COUNTER != '' }}
+        run: |
+          set -eu
+          ./scripts/build-base-manifest.sh --release-info /tmp/bundle-a/release-info \
+            --rootfs /tmp/factory-out/rootfs-squashfs.bin --version "$REL_VERSION" \
+            --base-counter "$REL_BASE_COUNTER" --app-counter "$REL_COUNTER" \
+            --notes "$REL_NOTES" --output /tmp/bundle-a
+
+      - name: Sign base manifest in CI
+        if: ${{ env.REL_BASE_COUNTER != '' }}
+        env:
+          GHM_RELEASE_SIGNING_KEY: ${{ secrets.GHM_RELEASE_SIGNING_KEY }}
+        run: |
+          ./scripts/sign-release-ci.sh --manifest /tmp/bundle-a/manifest-base-stable.json
+
+      - name: Verify base signature against the device anchor
+        if: ${{ env.REL_BASE_COUNTER != '' }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64, hashlib, json, os, sys
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          man = open("/tmp/bundle-a/manifest-base-stable.json","rb").read()
+          sig = open("/tmp/bundle-a/manifest-base-stable.json.sig","rb").read()
+          if len(sig) != 64:
+              print("::error::base signature is not 64 bytes"); sys.exit(1)
+          line = open("manager/trust/release-signing.pub").read().split()
+          key = Ed25519PublicKey.from_public_bytes(base64.b64decode(line[1])[19:])
+          key.verify(sig, man)
+          m = json.loads(man)
+          img = open("/tmp/bundle-a/" + m["artifact"], "rb").read()
+          if (m["component"] != "base" or m["counter"] != int(os.environ["REL_BASE_COUNTER"])
+                  or m["size"] != len(img) or m["sha256"] != hashlib.sha256(img).hexdigest()):
+              print("::error::the base manifest does not describe the published image"); sys.exit(1)
+          print("base manifest: anchor verification OK, counter", m["counter"], "size", m["size"])
+          PYEOF
+
       - name: Stage vendor-named install pair
-        if: ${{ inputs.factory_assets }}
+        if: ${{ env.REL_FACTORY_ASSETS == 'true' }}
         run: |
           set -eu
           python3 factory/stage-stock-usb.py /tmp/factory-out /tmp/stock-usb
@@ -364,6 +418,12 @@ jobs:
           # shellcheck disable=SC2086
           set -- "$artifact" "$manifest" "$signature" $extra sbom.json buildinfo release-info publish-map.txt
           if [ "$REL_FACTORY_ASSETS" = true ]; then set -- "$@" "$kimg" "$rimg"; fi
+          base_assets=""
+          if [ -n "$REL_BASE_COUNTER" ]; then
+            base_assets="goheishamon-base-cz-taw1b-rootfs.squashfs manifest-base-stable.json manifest-base-stable.json.sig"
+            # shellcheck disable=SC2086
+            set -- "$@" $base_assets
+          fi
           sha256sum "$@" > SHA256SUMS
           # Keep each note or path as one argument all the way to gh.
           set --
@@ -377,8 +437,10 @@ jobs:
           else
             set -- "$@" --stable
           fi
-          if [ "$REL_FACTORY_ASSETS" = true ]; then
-            set -- "$@" --extra-assets "$kimg $rimg"
+          extra_assets="$base_assets"
+          if [ "$REL_FACTORY_ASSETS" = true ]; then extra_assets="$extra_assets $kimg $rimg"; fi
+          if [ -n "${extra_assets# }" ]; then
+            set -- "$@" --extra-assets "${extra_assets# }"
           fi
           "$GITHUB_WORKSPACE/scripts/publish-release.sh" \
             --tag "v$REL_VERSION" \
@@ -386,4 +448,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "GoHeishaMon $REL_VERSION ($REL_CHANNEL)" \
             "$@"
-          echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE, factory_assets=$REL_FACTORY_ASSETS)"
+          echo "Published v$REL_VERSION (prerelease=$REL_PRERELEASE, factory_assets=$REL_FACTORY_ASSETS, base_counter=${REL_BASE_COUNTER:-none})"

@@ -42,6 +42,13 @@
 #                      it is publishing. Unset, it is derived from HEAD alone: the
 #                      newest entry of release-counters.json with "-dev" appended,
 #                      so a development image never claims to be a release.
+#   FACTORY_BASE_COUNTER  the base counter of a base release (release-counters.json
+#                      base_counter), written to /etc/gh/base-counter: a slot written
+#                      with this image never accepts a base image at or below it. Unset
+#                      for an image that is not published as a signed base.
+#   FACTORY_APP_COUNTER  the release's app counter, written to /etc/gh/app-counter-floor:
+#                      a slot written with this image never accepts an app release at or
+#                      below the collector it ships. Unset: no floor file.
 #   FACTORY_TRIAL_REVERT_ENV_FILE  captured legacy boot environment (device-specific migration image only)
 #   FACTORY_SSH_KEYS_FILE  optional file of SSH public keys to stage as
 #                      /etc/dropbear/authorized_keys (owner keys only: the
@@ -166,6 +173,16 @@ resolve_version() {
 	[ "${#RELEASE_VERSION}" -ge 5 ] && [ "${#RELEASE_VERSION}" -le 24 ] ||
 		die "version must be 5..24 characters: $RELEASE_VERSION"
 	RUN "version: $RELEASE_VERSION"
+	# The counter floors this image carries. The manager reads them strict decimal and fails
+	# closed on anything else, so the build refuses what the device would refuse.
+	for _c in "${FACTORY_BASE_COUNTER:-}" "${FACTORY_APP_COUNTER:-}"; do
+		case "$_c" in
+			'') ;;
+			0* | *[!0-9]*) die "FACTORY_BASE_COUNTER and FACTORY_APP_COUNTER are positive decimal integers: '$_c'" ;;
+			*) [ "${#_c}" -le 18 ] || die "counter is too long: $_c" ;;
+		esac
+	done
+	RUN "counter floors: base ${FACTORY_BASE_COUNTER:-none}, app ${FACTORY_APP_COUNTER:-none}"
 }
 
 # --- 2. committed repository export ------------------------------------------
@@ -423,6 +440,16 @@ stage() (
 	printf '%s\n' "$RELEASE_VERSION" > "$STAGE/etc/gh/base-version"
 	printf '%s\n' "$RELEASE_VERSION" > "$STAGE/etc/gh/app-version"
 	chmod 0644 "$STAGE/etc/gh/base-version" "$STAGE/etc/gh/app-version"
+	# The floors a slot written with this image starts from (/rom/etc/gh/... on the device);
+	# 0644 because the unprivileged manager reads them, and only a release sets them.
+	if [ -n "${FACTORY_BASE_COUNTER:-}" ]; then
+		printf '%s\n' "$FACTORY_BASE_COUNTER" > "$STAGE/etc/gh/base-counter"
+		chmod 0644 "$STAGE/etc/gh/base-counter"
+	fi
+	if [ -n "${FACTORY_APP_COUNTER:-}" ]; then
+		printf '%s\n' "$FACTORY_APP_COUNTER" > "$STAGE/etc/gh/app-counter-floor"
+		chmod 0644 "$STAGE/etc/gh/app-counter-floor"
+	fi
 	# 0644, not 0600: the file carries no secret (checks/040 greps it for one)
 	# and the collector reads it as uid 422; a root-owned 0600 config would
 	# make the daemon fail at its own startup gate.
@@ -634,6 +661,8 @@ manifest() {
 		echo "commit=$COMMIT"
 		echo "target_model=CZ-TAW1B"
 		echo "release_version=$RELEASE_VERSION"
+		echo "base_counter=${FACTORY_BASE_COUNTER:-}"
+		echo "app_counter_floor=${FACTORY_APP_COUNTER:-}"
 		if [ -n "${FACTORY_TRIAL_REVERT_ENV_FILE:-}${FACTORY_SSH_KEYS_FILE:-}" ]; then
 			echo "factory_profile=device-specific"
 		else

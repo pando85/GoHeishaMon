@@ -9,6 +9,7 @@
 #   - idempotent re-add (same version + same counter)
 #   - simulated concurrent allocation (two processes race; one must fail or be retry-safe)
 #   - RC-to-final progression
+#   - optional base counters: own strictly increasing sequence, app-only releases need none
 #
 # Usage: sh scripts/test-counter-ledger.sh
 
@@ -187,6 +188,44 @@ if [ "$next" = "2000003" ]; then
 else
     bad "rc-to-final: next after final is $next (want 2000003)"
 fi
+
+# ---------------------------------------------------------------------------
+printf '\n--- base counters: optional, their own strictly increasing sequence\n'
+# ---------------------------------------------------------------------------
+d8=$(setup_ledger base)
+[ "$(run_alloc "$d8" next-base)" = 1 ] && ok "next-base with no base release is 1" || bad "next-base on an app-only ledger"
+out=$(run_alloc "$d8" base-counter 2.0.0-rc3) && [ -z "$out" ] &&
+    ok "an app-only release has no base counter (and needs none)" || bad "base-counter of an app-only release: '$out'"
+run_alloc "$d8" base-counter 9.9.9 >/dev/null 2>&1 && bad "base-counter of an unknown version succeeded" ||
+    ok "base-counter of an unknown version fails"
+run_alloc "$d8" add 2.2.0 2000001 1 >/dev/null || bad "add with base counter 1 failed"
+[ "$(run_alloc "$d8" base-counter 2.2.0)" = 1 ] && ok "base counter recorded" || bad "base counter not recorded"
+run_alloc "$d8" add 2.2.1 2000002 >/dev/null || bad "an app-only release after a base release failed"
+[ "$(run_alloc "$d8" next-base)" = 2 ] && ok "an app-only release does not move the base sequence" || bad "next-base after app-only"
+out=$(run_alloc "$d8" add 2.3.0 2000003 1 2>&1) && bad "a repeated base counter was allowed" ||
+    { echo "$out" | grep -q "base counter 1 is not greater" && ok "a repeated base counter is refused" || bad "base refusal message: $out"; }
+out=$(run_alloc "$d8" add 2.2.0 2000001 1) && echo "$out" | grep -q idempotent &&
+    ok "re-adding the same version with the same base counter is idempotent" || bad "base idempotent re-add: $out"
+run_alloc "$d8" add 2.2.0 2000001 >/dev/null 2>&1 && bad "re-adding a base release without its base counter was idempotent" ||
+    ok "re-adding a base release without its base counter is refused"
+run_alloc "$d8" add 2.3.0 2000003 0 >/dev/null 2>&1 && bad "base counter 0 was allowed" || ok "base counter 0 refused"
+run_alloc "$d8" add 2.3.0 2000003 x1 >/dev/null 2>&1 && bad "a non-numeric base counter was allowed" || ok "non-numeric base counter refused"
+run_alloc "$d8" add 2.3.0 2000003 2 >/dev/null || bad "add with base counter 2 failed"
+run_alloc "$d8" validate >/dev/null && ok "a ledger with base counters validates" || bad "base ledger does not validate"
+
+d9=$(setup_ledger basebad)
+for body in \
+    '{"version":"a","counter":1,"base_counter":0}' \
+    '{"version":"a","counter":1,"base_counter":true}' \
+    '{"version":"a","counter":1,"base_counter":"1"}' \
+    '{"version":"a","counter":1,"base_count":1}'; do
+    printf '{"schema":1,"entries":[%s]}\n' "$body" > "$d9/release-counters.json"
+    run_alloc "$d9" validate >/dev/null 2>&1 && bad "validated: $body" || ok "refused: $body"
+done
+printf '{"schema":1,"entries":[{"version":"a","counter":1,"base_counter":2},{"version":"b","counter":2,"base_counter":2}]}\n' \
+    > "$d9/release-counters.json"
+run_alloc "$d9" validate >/dev/null 2>&1 && bad "a non-increasing base counter in the ledger validated" ||
+    ok "a non-increasing base counter in the ledger is refused"
 
 # ---------------------------------------------------------------------------
 printf '\n--- validate on the real ledger\n'
