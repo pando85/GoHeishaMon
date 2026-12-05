@@ -12,6 +12,7 @@ const std = @import("std");
 const c = @cImport({
     @cInclude("sys/socket.h");
     @cInclude("netinet/in.h");
+    @cInclude("netinet/tcp.h");
     @cInclude("sys/un.h");
     @cInclude("poll.h");
     @cInclude("fcntl.h");
@@ -642,6 +643,66 @@ pub fn recvSome(fd: Fd, buf: []u8, deadline_ms: u64) IoError!usize {
         if (n == 0) return error.Closed;
         return @intCast(n);
     }
+}
+
+/// One nonblocking read: `WouldBlock` when nothing is waiting, `Closed` at EOF. The
+/// HTTPS server uses it while a connection sits idle, so a silent client costs a
+/// poll slot rather than the whole accept loop.
+pub fn recvNow(fd: Fd, buf: []u8) IoError!usize {
+    while (true) {
+        const n = c.recv(fd, buf.ptr, buf.len, c.MSG_DONTWAIT);
+        if (n < 0) {
+            const e = errnoNow();
+            if (e == c.EINTR) continue;
+            if (e == c.EAGAIN or e == c.EWOULDBLOCK) return error.WouldBlock;
+            return error.Io;
+        }
+        if (n == 0) return error.Closed;
+        return @intCast(n);
+    }
+}
+
+pub const PollFd = c.struct_pollfd;
+pub const poll_in: c_short = c.POLLIN;
+pub const poll_err: c_short = c.POLLERR;
+pub const poll_hup: c_short = c.POLLHUP;
+pub const poll_nval: c_short = c.POLLNVAL;
+
+/// poll() over several descriptors. Returns the number ready, 0 on timeout, and 0 on
+/// EINTR as well: every caller re-polls in a loop, and a signal is not an error.
+pub fn pollMany(fds: []PollFd, timeout_ms: u64) usize {
+    const r = c.poll(fds.ptr, @intCast(fds.len), @intCast(@min(timeout_ms, 2_000_000_000)));
+    if (r <= 0) return 0;
+    return @intCast(r);
+}
+
+/// Accept one pending connection without waiting. The listener is nonblocking, so a
+/// client that reset between poll() and accept() cannot park the server in accept().
+pub fn acceptNow(fd: Fd) AcceptError!Fd {
+    while (true) {
+        const client = c.accept(fd, null, null);
+        if (client >= 0) return client;
+        const e = errnoNow();
+        if (e == c.EINTR) continue;
+        if (e == c.EAGAIN or e == c.EWOULDBLOCK) return error.WouldBlock;
+        // A connection aborted before accept is the client's problem, not the listener's.
+        if (e == c.ECONNABORTED) return error.WouldBlock;
+        return error.Io;
+    }
+}
+
+pub fn setNonblocking(fd: Fd) bool {
+    const flags: c_int = c.fcntl(fd, c.F_GETFL, @as(c_int, 0));
+    if (flags < 0) return false;
+    return c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) == 0;
+}
+
+/// Send each write as soon as it is made. The HTTPS server writes whole TLS records,
+/// and without this the short last segment of a response waits for the peer's
+/// delayed ACK (about 40 ms) on every reply over a kept-alive connection.
+pub fn setNoDelay(fd: Fd) void {
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
 }
 
 pub fn sendAll(fd: Fd, bytes: []const u8, deadline_ms: u64) IoError!void {

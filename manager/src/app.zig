@@ -25,7 +25,7 @@ else
     // records musl-eabi (soft float) versus gnu (hard float): a hard-float artifact faults on
     // this board rather than failing cleanly, so the two must never look interchangeable.
     @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag) ++ "-" ++
-    @tagName(builtin.target.abi) ++ "-" ++ builtin.target.cpu.model.name;
+        @tagName(builtin.target.abi) ++ "-" ++ builtin.target.cpu.model.name;
 pub const mbedtls_version_expected = options.mbedtls_version;
 
 /// Protocol/schema versions that become durable once written to flash.
@@ -93,23 +93,38 @@ pub const max_password_bytes = 128;
 /// Longest single header value we echo into logs or handlers.
 pub const max_header_value = 4096;
 
-/// Concurrent TLS sessions accepted at once. M2 serves one request per
-/// connection, sequentially; the extra slots exist only so the listen backlog
-/// is bounded and explicit.
-pub const max_connections = 1;
-pub const listen_backlog = 4;
+/// Connections held open at once. The server is still a single thread, but it
+/// multiplexes connections with poll(): a browser's idle keep-alive or speculative
+/// (preconnected) sockets no longer hold every other client in the backlog until
+/// they time out. A browser opens up to six per origin; two spare slots absorb a
+/// second tab. When every slot is taken, the oldest idle connection is closed to
+/// make room, which is what any HTTP/1.1 server does to a parked keep-alive socket.
+pub const max_connections = 8;
+pub const listen_backlog = 16;
 
 /// Timeouts, milliseconds, all on CLOCK_MONOTONIC. The board has no RTC, so
 /// wall-clock time is never used for deadlines.
 pub const connect_wait_ms = 30_000;
-pub const handshake_timeout_ms = 20_000;
-pub const read_timeout_ms = 15_000;
+/// From accept to a finished TLS handshake.
+pub const handshake_timeout_ms = 10_000;
+/// Between bytes of one request head, and for a request body.
+pub const read_timeout_ms = 10_000;
 pub const write_timeout_ms = 15_000;
-/// A keep-alive idle connection is closed after this. M2 closes after every
-/// response; the constant bounds the read loop instead.
+/// A connection with no request in progress (fresh after the handshake, or between
+/// keep-alive requests) is closed after this long. It costs a slot, nothing else:
+/// other connections are served while it waits.
+pub const keepalive_idle_ms = 15_000;
+/// Requests served on one connection before the server closes it.
+pub const max_requests_per_connection = 1000;
+/// Bound on reads for one request head.
 pub const max_read_rounds = 64;
-/// Hard cap on total service time for one request.
+/// Hard cap on total service time for one request, from its first byte.
 pub const request_deadline_ms = 30_000;
+/// TLS session-ID cache: entries and lifetime. A resumed handshake costs no
+/// public-key operation, which on this CPU is the difference between ~0.5 s and a
+/// few milliseconds per new connection.
+pub const tls_session_cache_entries = 16;
+pub const tls_session_cache_seconds = 3600;
 
 /// Maximum bytes read from a file the manager parses (state, identity, bundle).
 pub const max_state_file_bytes = 8 * 1024;
@@ -564,11 +579,6 @@ pub const default_reset_program = "/usr/bin/gh_factory_reset.sh";
 /// through the authenticated API response, never through a readable cookie.
 pub const session_cookie_name = "ghm_session";
 pub const csrf_header_name = "X-GHM-CSRF";
-
-/// Names the manager will answer for in the Host header, besides the configured
-/// hostname. DNS rebinding is blocked by requiring an exact match against
-/// {hostname, hostname.local, these names} or a literal IPv4 address.
-pub const default_host_aliases = [_][]const u8{ "goheishamon.local", "gh.local" };
 
 pub const Exit = struct {
     pub const ok: u8 = 0;

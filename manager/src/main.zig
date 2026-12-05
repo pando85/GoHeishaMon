@@ -826,10 +826,10 @@ fn cmdServe(a: Args) u8 {
         if (a.max_connections) |n| {
             if (served >= n) break;
         }
-        // One connection at a time; a timeout here just means "nobody called".
+        // One turn of the connection loop; returns how many connections ended.
         // The wait is a short slice rather than the full connection budget so that
         // SIGTERM stops the manager within a second instead of after a read timeout.
-        if (srv.serveOne(1_000)) |_| served += 1 else |_| {}
+        served += srv.step(1_000);
     }
     printLine("serve: stopped\n");
     return app.Exit.ok;

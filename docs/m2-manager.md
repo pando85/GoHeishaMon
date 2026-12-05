@@ -260,9 +260,24 @@ the same second).
 
 ## 6. HTTP surface
 
-One connection at a time (`--max-connections`, default 1, listen backlog 4),
-HTTP/1.1 with `Connection: close`, no keep-alive, no chunked request bodies,
-`Content-Length` required for methods with a body.
+Up to `app.max_connections` (8) connections multiplexed with `poll()` on one
+thread, listen backlog 16. The TLS handshake and the wait for a request head are
+nonblocking, so an idle, preconnected or deliberately slow client holds one slot,
+not the server; once a head is complete the body, handler and response run to
+completion, so handlers stay single-threaded. When every slot is taken, the
+connection idle the longest is closed to make room. HTTP/1.1 keep-alive (idle
+limit `keepalive_idle_ms`, 15 s), TLS 1.2 session-ID resumption from a small
+bounded cache (no session tickets), `TCP_NODELAY`. No pipelining (a pipelined
+request is answered and the connection closed), no chunked request bodies,
+`Content-Length` required for methods with a body. HEAD responses and `400`s
+close the connection. `--max-connections N` is a test aid: `serve` exits after N
+answered connections have ended.
+
+Why: with one connection at a time and `Connection: close`, every asset and API
+call paid a full ECDHE-ECDSA handshake in series, and any browser socket that was
+opened but not yet used (preconnect, a parallel asset fetch) stalled every other
+request for up to the 15-20 s read/handshake timeouts; with a backlog of 4, SYN
+retransmits added seconds more. On the device that compounded to minutes per page.
 
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
@@ -288,8 +303,13 @@ X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 Referrer-Policy: no-referrer
 Cache-Control: no-store
-Connection: close
 ```
+
+except `/static/*`, which carries `Cache-Control: no-cache` and an `ETag` (a
+SHA-256 prefix of the embedded bytes) and answers `If-None-Match` with an empty
+`304`. Cache-busting is automatic: changed asset bytes mean a changed tag, so no
+versioned URL is needed (a `?v=` suffix is harmless: the query is not part of the
+route).
 
 No external asset, no inline script, no CDN: `web/assets.zig` embeds the seven
 files at build time, so the device needs no network access to serve its own UI.
@@ -341,9 +361,14 @@ mis-accepted values on the MIPS build until it was caught at compile time.
 A request that carries a session cookie must pass three gates before any state
 changes (`src/api.zig`, `src/hostcheck.zig`):
 
-1. **Host** must be the configured hostname, one of `goheishamon.local` /
-   `gh.local`, or a literal IPv4 the socket is bound to. Anything else → `421`.
-   This is what makes DNS rebinding useless even before the Origin check.
+1. **Host** must be present and well-formed (bounded, no userinfo, path, escape
+   or control characters, valid port); a malformed one → `421`. Any name is
+   accepted: hostname pinning was removed so the console works under whatever
+   name or address the LAN, a VPN or a router's DNS gives the device. The DNS
+   rebinding defence it provided is traded away; what remains is the
+   SameSite=Strict HttpOnly cookie (bound to the name the operator logged in
+   on), the CSRF token, the Origin check below and the self-signed certificate
+   warning.
 2. **Origin**, when present, must match the Host *including the port*.
    `https://goheishamon.local` against `Host: goheishamon.local:18667` is a
    mismatch — this is what caught the integration suite's own tests when they
@@ -505,8 +530,8 @@ Two harness lessons are recorded in the scripts because they changed results:
   answers the *next* test's port and produced a run full of `handshake failed
   (-0x6800)` noise. Instances are stopped from `$WORK/pid.<tag>` files;
   `pkill -f` matches the suite's own command line and kills the suite.
-* `serve` accepts one connection at a time, so tests are sequential and leave
-  ≥0.4 s between logins (`login_min_interval_ms = 250`).
+* tests stay sequential and leave ≥0.4 s between logins
+  (`login_min_interval_ms = 250`).
 
 ## 11. Syscall audit for Linux 3.14
 
@@ -580,14 +605,14 @@ checked on a development host:
 
 ## 13. Known limitations, by design
 
-* `serve` handles one connection at a time. It is simple, bounded and hard to
-  starve the serial loop, which is the M2 requirement; a second browser tab
-  waits rather than being refused. A poll-with-accept loop is an M3 change.
+* `serve` multiplexes up to 8 connections but runs one request at a time: a
+  slow handler (an apply, a KDF) delays the others, a waiting socket does not.
 * No TLS session tickets, no renegotiation, no client certificates. Management
-  authentication is at the HTTP layer.
-* No HTTP body for `GET`, no compression, no keep-alive: the UI is 7 files and
-  the payloads are small; the simplification buys a request path with no
-  allocation at all (fixed static buffers, worst case ≈ 112 KiB per connection).
+  authentication is at the HTTP layer. Session-ID resumption only.
+* No HTTP body for `GET`, no compression, no pipelining: the UI is 7 files and
+  the payloads are small. Request buffers are fixed and static (16 KiB of head
+  per slot, one shared 64 KiB body buffer); Mbed TLS allocates its per-connection
+  record buffers (about 20 KiB each) from the libc heap.
 * Password change returns `reauth_required` and clears the cookie rather than
   keeping the operator signed in.
 * `overlay`/`flash` numbers are best-effort; if they cannot be read the page
