@@ -275,10 +275,13 @@ pub const max_notes_bytes = 200;
 pub const channel_stable = "stable";
 pub const channel_testing = "testing";
 
-/// Components. `app` is the heat-pump collector. `manager` and `base` are parsed,
-/// verified and then refused: their recovery path is not proven, and
-/// docs/device-management.md is explicit that an unproven component must not be
-/// advertised. The refusal is a distinct reason token so the UI can say why.
+/// Components. `app` is the heat-pump collector. `base` is the whole root image, written
+/// only to the inactive A/B slot by the console base update (docs/cz-taw1b-ab-base-update.md):
+/// the running slot is never touched and the trial gate reverts an unhealthy boot, which is
+/// the recovery that makes it installable. `manager` is parsed, verified and then refused: its
+/// recovery path is not proven, and docs/device-management.md is explicit that an unproven
+/// component must not be advertised. The refusal is a distinct reason token so the UI can say
+/// why.
 pub const component_app = "app";
 pub const component_manager = "manager";
 pub const component_base = "base";
@@ -294,6 +297,26 @@ pub const release_latest_manifest = "manifest-stable.json";
 pub const release_latest_signature = "manifest-stable.json.sig";
 pub const release_asset_app = "goheishamon-mips-linux-softfloat";
 pub const release_asset_manager = "goheishamon-manager-mips-linux-softfloat";
+/// The signed base image: the generic CZ-TAW1B rootfs squashfs, published with its own
+/// manifest and signature next to the app's. Only the console upload installs it; the device
+/// never fetches it.
+pub const release_asset_base = "goheishamon-base-cz-taw1b-rootfs.squashfs";
+pub const release_base_manifest = "manifest-base-stable.json";
+pub const release_base_signature = "manifest-base-stable.json.sig";
+/// One rootfs slot on the CZ-TAW1B (mtd5 or mtd8). The base squashfs plus the preseeded overlay
+/// tail gh_base_slot.sh appends must fit it, so the image itself is refused above the slot minus
+/// the three 64 KiB erase blocks the tail needs at least. Below 1 MiB it is not a root image.
+pub const base_slot_bytes = 6_619_136;
+pub const min_base_bytes = 1024 * 1024;
+pub const max_base_bytes = base_slot_bytes - 3 * 64 * 1024;
+/// Base update floors. The base counter is the replay defence for base images; the app floor
+/// is the app update-counter carried across a base switch, so a new slot cannot accept an app
+/// release older than one the device already ran. Each is read from the overlay copy and the
+/// read-only copy and the larger wins; both are strict decimal and a malformed one fails closed.
+pub const base_counter_file = "/etc/gh/base-counter";
+pub const base_counter_rom_file = "/rom/etc/gh/base-counter";
+pub const app_floor_file = "/etc/gh/app-counter-floor";
+pub const app_floor_rom_file = "/rom/etc/gh/app-counter-floor";
 /// Every host this manager will ever open an outbound connection to, and the only
 /// ones a redirect may name. `github.com` is the initial target (the stable asset
 /// path); the two `objects`/`release-assets` names are GitHub's signed CDN for

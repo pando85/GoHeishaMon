@@ -591,7 +591,7 @@ fn releaseInfoText(out: []u8) ?[]const u8 {
         @memcpy(hosts[hosts_len..][0..h.len], h);
         hosts_len += h.len;
     }
-    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n" ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n" ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n" ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n" ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n" ++ "anchor_extra={d}\n";
+    const fmt = "schema=ghm-release-info-v1\n" ++ "target={s}\n" ++ "component_allowed=app\n" ++ "channel_allowed=stable\n" ++ "release_prefix={s}\n" ++ "latest_manifest={s}\n" ++ "latest_signature={s}\n" ++ "asset_app={s}\n" ++ "asset_unproven={s}\n" ++ "hosts={s}\n" ++ "port={d}\n" ++ "max_manifest_bytes={d}\n" ++ "signature_bytes={d}\n" ++ "chunk_bytes={d}\n" ++ "anchor={s}\n" ++ "anchor_extra={d}\n" ++ "asset_base={s}\n" ++ "base_manifest={s}\n" ++ "base_signature={s}\n" ++ "base_model={s}\n" ++ "base_min_bytes={d}\n" ++ "base_max_bytes={d}\n";
     const text = std.fmt.bufPrint(out, fmt, .{
         app.target_id,
         app.release_path_prefix,
@@ -606,6 +606,12 @@ fn releaseInfoText(out: []u8) ?[]const u8 {
         app.upload_chunk_bytes,
         trust.keys[0].id(),
         trust.extraCount(),
+        app.release_asset_base,
+        app.release_base_manifest,
+        app.release_base_signature,
+        app.device_model,
+        app.min_base_bytes,
+        app.max_base_bytes,
     }) catch return null;
     return text;
 }
@@ -1374,7 +1380,9 @@ test "release-info states the identity a manifest is measured against" {
         try std.testing.expect(std.mem.indexOfScalar(u8, line, ' ') == null);
         lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 16), lines);
+    try std.testing.expectEqual(@as(usize, 22), lines);
+    try std.testing.expect(std.mem.indexOf(u8, text, "asset_base=" ++ app.release_asset_base ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "base_model=" ++ app.device_model ++ "\n") != null);
 
     // The values are the ones the update policy actually compares against, not copies.
     try std.testing.expect(std.mem.indexOf(u8, text, "target=" ++ app.target_id ++ "\n") != null);
