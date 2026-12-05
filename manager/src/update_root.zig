@@ -17,6 +17,7 @@ const sys = @import("sys.zig");
 const trial = @import("update_trial.zig");
 const tx = @import("update_transaction.zig");
 const verify = @import("update_verify.zig");
+const counter_floor = @import("counter_floor.zig");
 
 /// What `update-trial` and `update-restore` report to the shell script, and through it to the
 /// manager. Distinct codes because the answers are different: a busy device is somebody else's work
@@ -73,6 +74,9 @@ fn policy(base_buf: *[64]u8) manifest.Policy {
         .model = app.device_model,
         .base_version = std.mem.trim(u8, base_raw, " \r\n"),
         .manager_version = app.manager_version,
+        // The app counter carried into this slot by a base switch. Malformed is the highest
+        // possible floor: nothing installs until root's own files are readable again.
+        .known_counter = counter_floor.appFloor() catch std.math.maxInt(u64),
     };
 }
 

@@ -59,6 +59,7 @@ test {
     _ = @import("sshkey_api.zig");
     _ = @import("jffs2.zig");
     _ = @import("base_preseed.zig");
+    _ = @import("counter_floor.zig");
     _ = https;
     _ = settings;
     _ = config;
