@@ -801,6 +801,10 @@ let pollTimer = 0;
 let pollWanted = false;
 let uploading = false;
 let trialNoted = false;
+// One list for the whole "What is running" card, so the base rows share the grid (and its
+// label column) with the application rows; each loader replaces only its own part.
+let runRows = [];
+let baseRows = [];
 async function loadUpdate(d) {
 	if (!d) {
 		const r = await api('/api/update');
@@ -819,7 +823,7 @@ async function loadUpdate(d) {
 	const staging = phase === 'staging' || phase === 'staged';
 	const ph = UPDATE_PHASES[phase] || ['unk', phase];
 	setPill($('phase'), ph[0], ph[1]);
-	kv('run-kv', [
+	kv('run-kv', (runRows = [
 		['Application live', live ? d.pending_version + (phase === 'trial' ? ' (on trial)' : ' (being replaced)')
 			: d.known_good_factory ? 'factory application' : d.known_good_version],
 		['Known-good release', d.known_good_factory ? 'factory application' : d.known_good_version],
@@ -828,7 +832,7 @@ async function loadUpdate(d) {
 		['Decided at this boot', blank(d.reconcile) ? NA : d.reconcile + (blank(d.reconcile_reason) ? '' : ' (' + d.reconcile_reason + ')')],
 		['This device', d.model + ' / ' + d.target + ' / base ' + d.base_version, 'm'],
 		['Channel', d.channel],
-	]);
+	]).concat(baseRows));
 	show('cand-none', none);
 	show('cand-kv', !none);
 	kv('cand-kv', none ? [] : [
@@ -995,16 +999,16 @@ async function loadBase(d) {
 	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
 	show('legacy-row', s && s.other !== 'v2');
 	show('base-commit', trial);
-	kv('base-kv', [
+	kv('run-kv', runRows.concat(baseRows = [
 		['Base slot', s && s.booted + (trial ? ', on trial' : '')],
 		baseEnd && ['Reverts in', el('b')],
 		['Other slot', s && ({ v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other)],
 		['Base counter', s && s.base_counter],
-	]);
+	]));
 	tickBase();
 }
 function tickBase() {
-	const b = $('base-kv').querySelector('b');
+	const b = $('run-kv').querySelector('b');
 	if (b) b.textContent = mmss(secondsLeft(baseEnd - Date.now()));
 }
 async function installBase(d, consent) {

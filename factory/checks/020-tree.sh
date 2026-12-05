@@ -72,6 +72,13 @@ target=$(readlink etc/rc.d/S24goheishamon-buttons 2>/dev/null)
 [ ! -f etc/rc.d/S50uhttpd ] || { echo "S50uhttpd is still enabled at boot"; exit 1; }
 [ ! -f etc/uci-defaults/dropbear ] || { echo "uci-defaults/dropbear still present (would re-enable PasswordAuth)"; exit 1; }
 
+# --- /etc/crontabs exists and is empty ----------------------------------------
+# Stock S50cron lists it at boot and logs an error when it is missing; empty, it
+# starts no crond. No cron job ships in this image.
+[ -d etc/crontabs ] && [ ! -L etc/crontabs ] || { echo "etc/crontabs is not a directory (S50cron logs an ls error at boot)"; exit 1; }
+[ -z "$(ls -A etc/crontabs)" ] || { echo "etc/crontabs is not empty: no cron job ships in this image"; exit 1; }
+[ "$(stat -c %a etc/crontabs)" = 755 ] || { echo "etc/crontabs mode is $(stat -c %a etc/crontabs) (expected 755)"; exit 1; }
+
 # --- nextboot.sh is empty: the factory image does not import from USB --------
 size=$(wc -c < etc/gh/nextboot.sh)
 [ "$size" -eq 0 ] || { echo "etc/gh/nextboot.sh is $size bytes (must be empty)"; exit 1; }
@@ -241,4 +248,4 @@ else
 	exit 1
 fi
 
-echo "tree contract: canonical paths (including goheishamon-buttons, ghm_entropy_acquire, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"
+echo "tree contract: canonical paths (including goheishamon-buttons, ghm_entropy_acquire, fw_env.config), boot links (S23 manager, S24 buttons), single collector, vendor HTTP disabled, legacy check_buttons.sh removed, empty /etc/crontabs, recovery scripts byte-identical to HEAD, factory overlay byte-identical (including fw_env.config), init-script command targets resolve inside the image, all files root-owned"

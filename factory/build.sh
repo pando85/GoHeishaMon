@@ -477,6 +477,13 @@ stage() (
 	# v2 restores settings explicitly; merely booting v2 must not consume it.
 	rm -f "$STAGE/etc/rc.d/S09fw"
 
+	# -- /etc/crontabs: the stock image has it empty, and git does not keep an
+	# empty directory, so the export drops it. Stock S50cron then logs
+	# "ls: /etc/crontabs/: No such file or directory" at every boot. Restore it
+	# empty: cron's start_service still finds no table and starts no crond.
+	mkdir -p "$STAGE/etc/crontabs"
+	chmod 0755 "$STAGE/etc/crontabs"
+
 	# -- fw_env: immutable U-Boot environment config at the actual default path.
 	# The trial gate (S01) calls fw_setenv/fw_printenv, which always read from
 	# /etc/fw_env.config (no explicit config path option). Ship it in the squashfs

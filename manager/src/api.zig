@@ -274,6 +274,19 @@ fn staticAsset(scratch: *Scratch, req: *const http.Request, content_type: []cons
     return b.finish(body) catch return empty();
 }
 
+/// Browsers ask for /favicon.ico on every full page load. The console has no icon, and a
+/// `data:` one in the shell would trip `img-src 'self'` instead of the 404 it replaces: an
+/// empty 204 is the answer that costs no asset bytes, and a day of caching stops the request.
+fn noIcon(scratch: *Scratch) []const u8 {
+    var b = http.ResponseBuilder.start(&scratch.rsp, 204) catch return empty();
+    for (security_headers) |h| {
+        if (std.mem.eql(u8, h[0], "Cache-Control")) continue;
+        b.header(h[0], h[1]) catch return empty();
+    }
+    b.header("Cache-Control", "max-age=86400") catch return empty();
+    return b.finishHead(0) catch return empty();
+}
+
 const AssetTag = struct { ptr: ?[*]const u8 = null, len: usize = 0, text: [34]u8 = undefined };
 var asset_tags = [_]AssetTag{.{}} ** 4;
 
@@ -390,6 +403,7 @@ pub fn handle(
             return page(scratch, web.index_html, cookie, token);
         if (p(req.path, "/static/app.js")) return staticAsset(scratch, &req, "text/javascript; charset=utf-8", web.app_js);
         if (p(req.path, "/static/style.css")) return staticAsset(scratch, &req, "text/css; charset=utf-8", web.style_css);
+        if (p(req.path, "/favicon.ico")) return noIcon(scratch);
         if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
         if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
@@ -1552,6 +1566,21 @@ test "static assets revalidate with an ETag instead of being refetched" {
     try std.testing.expect(std.mem.indexOf(u8, css, tag) == null);
     const page_rsp = handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null);
     try std.testing.expect(std.mem.indexOf(u8, page_rsp, "Cache-Control: no-store") != null);
+}
+
+test "the favicon request gets an empty 204, not a 404 in the browser console" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    for ([_][]const u8{ "GET", "HEAD" }) |method| {
+        var req_buf: [96]u8 = undefined;
+        const req = try std.fmt.bufPrint(&req_buf, "{s} /favicon.ico HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", .{method});
+        const rsp = handle(&test_scratch, rt, req, "", 1, null);
+        try std.testing.expect(std.mem.startsWith(u8, rsp, "HTTP/1.1 204 No Content\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, rsp, "\r\n\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, rsp, "Content-Length") == null);
+        try std.testing.expect(std.mem.indexOf(u8, rsp, "Content-Security-Policy: default-src 'none'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rsp, "Cache-Control: max-age=86400\r\n") != null);
+    }
 }
 
 test "cross-origin mutation is refused" {
