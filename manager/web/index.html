@@ -103,8 +103,15 @@
 
 <section class="card">
 <div class="th"><h2>Root SSH</h2><span class="pill" id="acc-ssh"></span></div>
-<p>Not managed here: owner keys come only from the factory image (<code>FACTORY_SSH_KEYS_FILE</code>) or an overlay preseeded while you had root.</p>
-<p class="callout warn"><strong>Use an RSA key.</strong> Dropbear 2014.63 accepts only <code>ssh-rsa</code> and <code>ssh-dss</code>; Ed25519 and ECDSA keys are staged but never log in. Use <code>ssh-keygen -t rsa -b 3072</code>.</p>
+<dl class="kv" id="ssh-keys"></dl>
+<p class="callout warn" id="ssh-wait" hidden><strong>Press WPS once on the device to confirm.</strong> Hold it about 2 s, until the light flashes blue, then let go. <span class="m" id="ssh-fp"></span> · <span id="ssh-left"></span></p>
+<form id="ssh-form" class="inline" autocomplete="off" spellcheck="false">
+<label>Public key<input name="key" maxlength="1024" placeholder="ssh-rsa AAAA… you@host" required></label>
+<label>Administrator password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+<button type="submit">Add key</button>
+</form>
+<p class="msg" id="ssh-note"></p>
+<p class="help">RSA, 2048 bits or more: <code>ssh-keygen -t rsa -b 3072</code>. OpenSSH 8.8+ needs <code>-o PubkeyAcceptedAlgorithms=+ssh-rsa</code>.</p>
 </section>
 
 <section class="card">
@@ -117,9 +124,6 @@
 <button type="submit" class="danger-o">Rotate recovery credential</button>
 </form>
 <p class="msg" id="recovery-note"></p>
-<details><summary>How does recovery work?</summary>
-<p>It never starts on its own. Hold WPS for five seconds to open <code>GHM-RECOVERY-&lt;hostname&gt;</code> for ten minutes, isolated from other networks. Its passphrase is the recovery credential, exported only to USB.</p>
-</details>
 </section>
 
 <section class="card">

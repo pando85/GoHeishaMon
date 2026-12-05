@@ -433,6 +433,7 @@ async function helperOp(path, title, body, okText, done) {
 }
 async function loadAccess() {
   renderAccessStatus();
+  loadSsh();
   const r = await api('/api/recovery');
   if (r.status === 200) renderRecovery(r.data);
   else if (r.status !== 401) note('recovery-note', 'Recovery state unavailable: ' + errCode(r), 'bad');
@@ -448,6 +449,41 @@ function renderAccessStatus() {
   setPill($('acc-ssh'), s.sshd_listening ? 'ok' : s.sshd_running ? 'warn' : 'unk',
     s.sshd_listening ? 'Running, listening' : s.sshd_running ? 'Running, not listening' : 'Not running');
 }
+// Root SSH keys: the web only proposes; WPS on the device confirms (sshkeys.zig).
+let sshTimer = 0;
+let sshWas = '';
+async function loadSsh() {
+  const r = await api('/api/ssh-keys');
+  if (r.status === 200) renderSsh(r.data);
+  else if (r.status !== 401) note('ssh-note', 'Unavailable: ' + errCode(r), 'bad');
+}
+function renderSsh(d) {
+  kv('ssh-keys', d.keys.length ? [] : [['Keys', d.keys_readable ? '' : null]]);
+  for (const k of d.keys) {
+    const b = el('button', 'sm danger-o', 'Remove');
+    b.onclick = () => sshReq('remove', { fingerprint: k.fingerprint });
+    const dd = el('dd', 'm', k.fingerprint + ' ');
+    dd.append(b);
+    $('ssh-keys').append(el('dt', null, joinp([k.comment, k.alg + ' ' + k.bits])), dd);
+  }
+  const ok = d.state === 'confirmed';
+  show('ssh-wait', d.state === 'pending');
+  clearTimeout(sshTimer);
+  if (d.state === 'pending') {
+    setText('ssh-fp', d.op + ' ' + d.fingerprint);
+    setText('ssh-left', mmss(secondsLeft(d.remaining_ms)));
+    sshTimer = setTimeout(() => page === 'access' && loadSsh(), 1000);
+  } else if (sshWas === 'pending') note('ssh-note', ok ? 'Confirmed on the device.' : 'Not changed: ' + d.reason, ok ? 'ok' : 'bad');
+  sshWas = d.state;
+}
+async function sshReq(op, body) {
+  const f = $('ssh-form');
+  if (!(body.password = f.password.value)) return f.password.focus();
+  const r = await post('/api/ssh-keys/' + op, body);
+  f.password.value = '';
+  note('ssh-note', r.status === 202 ? '' : 'Refused: ' + errCode(r), 'bad');
+  if (r.status === 202) { f.reset(); renderSsh(r.data); }
+}
 function renderRecovery(d) {
   const on = !!d.ap_active;
   setPill($('ap-pill'), on ? 'warn' : 'unk', on ? 'On' : 'Off');
@@ -458,7 +494,7 @@ function renderRecovery(d) {
     ['Interface', on ? d.iface : NA, 'm'],
     ['Time left', on ? mmss(secondsLeft(d.remaining_ms)) : NA],
     ['Button witness', d.witnessed ? 'yes · ' + (d.gesture || 'gesture not named') + (d.boot_matches ? ', this boot' : ', older boot (ignored)')
-      : 'none · hold WPS for five seconds'],
+      : 'none'],
     ['Recovery credential', d.credential_present ? 'stored' : ''],
     ['Fingerprint', d.credential_present ? d.credential_fingerprint : NA, 'm'],
   ]);
@@ -1028,6 +1064,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('export-cert').addEventListener('click', () => location.assign('/api/cert'));
   on('ap-stop-form', 'submit', stopAp);
   on('cred-rotate-form', 'submit', rotateCredential);
+  on('ssh-form', 'submit', (ev, f) => sshReq('add', { key: f.key.value }));
   on('reset-form', 'submit', factoryReset);
   $('protocol').addEventListener('change', showStatic);
   on('network-form', 'submit', applyNetwork);

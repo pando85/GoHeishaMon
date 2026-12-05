@@ -59,6 +59,9 @@ const usage =
     \\  kdf-bench     measure PBKDF2 iterations for a target latency
     \\  release-info  print the release identity this build applies to updates
     \\  entropy-probe check the entropy source (exit 3 when unusable)
+    \\  sshkey-request, sshkey-report, sshkey-confirm --press-ms N
+    \\                root only: the physically confirmed SSH key change (the
+    \\                helper runs the first two, the button daemon the third)
     \\
     \\Common options:
     \\  --identity-dir DIR   (default /etc/gh/identity)
@@ -74,6 +77,8 @@ const usage =
     \\serve:        --bind ADDR --port N --log-path FILE [--log-tail FILE]
     \\              [--max-connections N]
     \\              [--collector-status-dir DIR] (default /var/run/goheishamon-status)
+    \\              [--sshkey-report PATH] (test override: a report there is
+    \\              believed only when this uid wrote it)
     \\              [--txn-window MS] (--txn-window is a test override only: no
     \\              request or API parameter can set the confirmation window)
     \\enroll:       --bundle PATH [--confirm-replace] [--kdf-iters N]
@@ -84,6 +89,7 @@ const usage =
     \\              [--settings-script PATH] [--ap-script PATH]
     \\              [--reset-script PATH] [--update-script PATH]
     \\              [--app-init-script PATH] [--log-path FILE] [--log-tail FILE]
+    \\              [--sshkey-program PATH]
     \\helper-call:  --op NAME [--socket PATH]
     \\kdf-bench:    --target-ms N
     \\release-info: (no options)
@@ -159,6 +165,10 @@ const Args = struct {
     update_report: []const u8 = "",
     update_status_path: []const u8 = "",
     update_counter_path: []const u8 = "",
+    /// v2.1.1: the program the helper runs for `ssh-key-request` / `ssh-key-report`
+    /// (packaged: this binary), and where serve reads the root-written report (test only).
+    sshkey_program: [:0]const u8 = "",
+    sshkey_report: []const u8 = "",
 };
 
 /// Startup-only release material, held in module scope so the slices handed to the runtime
@@ -308,6 +318,12 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
         } else if (eq(arg, "--app-init-script")) {
             a.app_init_script = it.next() orelse return error.Usage;
             if (a.app_init_script.len == 0 or a.app_init_script.len >= 512) return error.Usage;
+        } else if (eq(arg, "--sshkey-program")) {
+            a.sshkey_program = it.next() orelse return error.Usage;
+            if (a.sshkey_program.len == 0 or a.sshkey_program.len >= 512) return error.Usage;
+        } else if (eq(arg, "--sshkey-report")) {
+            a.sshkey_report = val(it) catch return error.Usage;
+            if (a.sshkey_report.len == 0 or a.sshkey_report.len >= 256) return error.Usage;
         } else if (eq(arg, "--help") or eq(arg, "-h")) {
             return error.Usage;
         } else {
@@ -423,6 +439,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         if (refuseNonRoot()) return app.Exit.config;
         return cmdUpdateStatus();
     }
+
+    // v2.1.1: the root side of a physically confirmed SSH key change (sshkeys.zig). Its own
+    // options, its own exit codes, no entropy, no state: it only moves one request file and,
+    // for `sshkey-confirm`, one key line.
+    if (std.mem.startsWith(u8, command, "sshkey-")) return @import("sshkeys.zig").cli(command, &it);
 
     const a = parseArgs(&it) catch {
         printLine(usage);
@@ -597,6 +618,7 @@ fn cmdHelper(a: Args) u8 {
     if (a.app_init_script.len > 0) policy.paths.app_init = a.app_init_script;
     policy.log_path = a.log_path;
     policy.log_tail_path = a.log_tail_path;
+    if (a.sshkey_program.len > 0) policy.paths.sshkey = a.sshkey_program;
     // The helper is started by the init system with explicit uids. Refusing to
     // start without any is the fail-closed default.
     if (a.allow_count == 0) {
@@ -660,6 +682,12 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .base_version_file = a.base_version_file,
         .app_version_file = a.app_version_file,
         .collector_dir = a.collector_dir,
+        // A report path other than the packaged one exists only for the host suites, which have
+        // no root: there the report is believed when this uid wrote it. On a device the flag is
+        // absent and only root's report (root:ghmmanager 0640) is believed.
+        .sshkey_report = if (a.sshkey_report.len > 0) a.sshkey_report else @import("sshkeys.zig").default_report_path,
+        .sshkey_report_uid = if (a.sshkey_report.len > 0) sys.uidSelf() else 0,
+        .sshkey_report_gid = if (a.sshkey_report.len > 0) sys.gidSelf() else app.manager_gid,
     };
 }
 
@@ -1280,6 +1308,13 @@ test "the release paths an operator selects reach the runtime" {
     try std.testing.expectEqualStrings(app.default_collector_status_dir, d.collector_dir);
     const cd = runtimeConfig(Args{ .collector_dir = "/tmp/opencode/ghm-collector-dir" });
     try std.testing.expectEqualStrings("/tmp/opencode/ghm-collector-dir", cd.collector_dir);
+    // The SSH key report: root's, at the packaged path, unless a suite points it elsewhere.
+    try std.testing.expectEqualStrings("/var/run/goheishamon-manager/sshkey-report", d.sshkey_report);
+    try std.testing.expectEqual(@as(u32, 0), d.sshkey_report_uid);
+    try std.testing.expectEqual(app.manager_gid, d.sshkey_report_gid);
+    const sk = runtimeConfig(Args{ .sshkey_report = "/tmp/opencode/ghm-sshkey-report" });
+    try std.testing.expectEqualStrings("/tmp/opencode/ghm-sshkey-report", sk.sshkey_report);
+    try std.testing.expectEqual(sys.uidSelf(), sk.sshkey_report_uid);
 
     // `--stage-dir` is optional and means "the state directory": one place may not silently
     // become two, because the storage gate measures the directory a candidate lands in.

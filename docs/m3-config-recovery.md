@@ -822,3 +822,117 @@ channel`, `fix: target the collector configuration the daemons actually read`,
 `fix: make the unvalidated firmware side switch non-operational`,
 `fix: stop first-boot provisioning from installing a stick's configuration`, and
 `fix: let the USB reader own only the mount it made`.
+
+---
+
+## 15. Root SSH keys, confirmed on the device (v2.1.1)
+
+R04 removed every way for the web console to put a key into
+`/etc/dropbear/authorized_keys`. v2.1.1 adds one back, but the web can only *propose*: the
+key file changes only after a person presses WPS on the device. Code:
+`manager/src/sshkeys.zig` (root side), `manager/src/sshkey_api.zig` (routes),
+`buttons/src/confirm.zig` (gesture).
+
+### 15.1 Flow
+
+1. **Access → Root SSH.** The owner pastes one public key and enters the current password.
+   Removal uses the same form: the password field plus a key's Remove button.
+2. **Manager (uid 423)** checks the session, the CSRF token and the password. The password
+   check counts against the login throttle, and requests that reach root are at least 3 s
+   apart (`429 slow-down`).
+   - It validates the key (rules in 15.2) and writes the line to `sshkey-candidate` in its
+     own `0700` state directory.
+   - It then asks the helper for `ssh-key-request`. The answer is `202` with the fingerprint.
+3. **Helper (root)** runs `goheishamon-manager sshkey-request` with a fixed argv and an empty
+   environment.
+   - It reads the candidate without following links. The file must be a single-link
+     regular file of uid 423, in a `0700` directory of uid 423, and is read with a size
+     bound.
+   - It applies the same rules again and rejects duplicates, a ninth key and removing the
+     last key.
+   - It writes **one** request, `/var/run/goheishamon-manager/sshkey-request` (root, `0600`,
+     in the `root:ghmmanager 0750` run directory). The request records monotonic
+     `created_ms` and `expires_ms = created_ms + 120 000` and replaces any older request.
+   - Root removes the candidate. The manager cannot read the request.
+4. **The console** polls `GET /api/ssh-keys`. The manager reads root's report
+   (`sshkey-report`, `root:ghmmanager 0640`; any other owner or mode is ignored) and
+   refreshes it through the helper's `ssh-key-report` at most once a second. That op also
+   drops an expired request.
+   - The page shows the fingerprint, a countdown and "Press WPS once on the device to
+     confirm".
+   - Neither the report nor any API answer carries key material. They give only the
+     algorithm, the size, a truncated comment and the SHA256 fingerprint.
+5. **Button daemon (root)** reads the request once per tick.
+   - While a request is pending and in date, the middle LED blinks blue on every other idle
+     tick and the confirm gesture is armed.
+   - The gesture is **WPS alone, held 2–4 ticks, then released**. A blue flash at tick 2
+     means "let go now".
+   - On release, the daemon runs `goheishamon-manager sshkey-confirm --press-ms <start of
+     the press>` and shows amber while it runs.
+6. **`sshkey-confirm`** takes the lock (`.sshkey.lock`) and re-reads the request. It accepts
+   the press only if `created_ms < press_ms < expires_ms`, `press_ms <= now`, and the
+   confirmation arrives within 10 s of expiry.
+   - It re-validates the key, re-reads the key file, and checks the directory and the file
+     against `/etc/init.d/dropbear`'s own gate: owner, mode, no symlink, one link, bounds.
+   - It writes the new file to a fresh sibling (`O_CREAT|O_EXCL|O_NOFOLLOW`), sets
+     `fchown`/`fchmod 0600`, runs `fsync`, renames it over the old file and fsyncs the
+     directory. Existing lines are kept byte for byte, and removal drops exactly one line.
+   - It closes the request (`confirmed`, or `refused` with a reason) and writes a
+     `LOG_AUTH` line that names the fingerprint and never the key.
+   - After the first key is added it runs `/etc/init.d/dropbear start`, so the gate decides
+     whether the server starts.
+   - LED: two green flashes on success, one 2 s red on any refusal or failure.
+
+`sshkey-confirm` is not a helper operation. No socket request reaches it. Only the root
+daemon that sees the GPIO runs it.
+
+### 15.2 What a key must be
+
+The device's Dropbear (2014.63) reads only `ssh-rsa` and `ssh-dss`. Every rule below is at
+least as strict as `/etc/init.d/dropbear`'s gate:
+
+- one line of at most 1024 bytes, with no control characters;
+- no `authorized_keys` options and no forced commands;
+- `ssh-rsa` only. `ssh-dss` is refused; `ssh-ed25519`, ECDSA and `sk-*` are refused as
+  unsupported;
+- a well-formed blob whose algorithm name matches the line;
+- RSA modulus ≥ 2048 bits. 3072 is recommended, and the UI says so;
+- at most 8 keys, no duplicates, and removing the last key is refused.
+
+OpenSSH 8.8 and newer disables `ssh-rsa` signatures by default. Clients need
+`-o PubkeyAcceptedAlgorithms=+ssh-rsa` (and `HostKeyAlgorithms=+ssh-rsa`) until Dropbear
+is replaced (`docs/dependency-audit.md`).
+
+### 15.3 Threat model
+
+| Attacker | What they can do | What stops the rest |
+| --- | --- | --- |
+| Network, no session | nothing: 401, as for every other route | sessions, CSRF |
+| Stolen session cookie, no password | nothing: every request re-checks the password | re-auth under the login throttle |
+| Owner's password (phished or guessed) | create one pending request; it expires after 120 s | nobody presses WPS: nothing changes |
+| Compromised manager process (uid 423) | create, replace or flood pending requests; lie in its own UI | root re-validates every candidate; a press is needed; it cannot read the request, write the report, or reach `sshkey-confirm` |
+| Attacker swaps the key while the owner is about to press | a new request replaces the old one, with a new fingerprint and a new window | the press must come after the *current* request was created; the console, the LED window and the audit line show the fingerprint being confirmed |
+| A press that was not meant as a confirmation | none: the gesture is armed only while a request is pending, and differs from every other gesture | WPS ≥ 5 ticks is still the (refused) AP gesture; combinations are their own gestures |
+| Local root | anything | out of scope |
+
+What remains:
+
+- **Social engineering.** The press confirms *whatever is pending*. An attacker who has the
+  password and can get the owner to press WPS within two minutes of their request has a key
+  installed. The fingerprint on the owner's own screen is the defence: compare it with
+  `ssh-keygen -lf key.pub` before pressing.
+- **Availability.** A compromised manager can keep replacing the pending request. That
+  blocks the owner from confirming their own key, but it cannot install anything.
+- **Audit.** The audit trail is syslog (`logread | grep sshkey`). It does not persist
+  across reboots.
+
+### 15.4 Hardware-gated
+
+These are proven on the host suites, not yet on a board:
+
+- the GPIO timing, including the 1 s quantisation of the press time;
+- the visibility of the blue pending blink;
+- that Dropbear 2014.63 accepts an appended key;
+- that the server starts after the first key;
+- the `LOG_AUTH` lines;
+- that the button daemon and the manager read the same `CLOCK_MONOTONIC`.

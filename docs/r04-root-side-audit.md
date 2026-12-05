@@ -24,7 +24,9 @@ Every file root touches on the manager's behalf is one of these:
 | `check_buttons.sh` | (root daemon, not the helper) | input events | `/tmp/gh-recovery-witness`, `/tmp/gh-recovery-witness.seq` |
 | `usb_recovery.sh` | (root, USB gesture) | the stick | `/tmp/gh-recovery-witness`, `/tmp/gh-recovery-witness.seq`, `/tmp/gh-usb-enroll.out` |
 | `gh_factory_reset.sh` | `factory-reset` | the witness, state files | truncates `/etc/dropbear/authorized_keys`, removes `/tmp/gh-*` |
-| `/etc/init.d/dropbear` | nothing any more: no helper verb names it | `/etc/dropbear/authorized_keys` | its pid files |
+| `/etc/init.d/dropbear` | no helper verb names it; `sshkey-confirm` runs `start` after a confirmed first key | `/etc/dropbear/authorized_keys` | its pid files |
+| `goheishamon-manager sshkey-request`, `sshkey-report` (v2.1.1) | `ssh-key-request`, `ssh-key-report` | `$STATE_DIR/sshkey-candidate` (no-follow, uid 423, single link, bounded), its own request | `/var/run/goheishamon-manager/sshkey-request` (root `0600`), `sshkey-report` (root:ghmmanager `0640`) |
+| `goheishamon-manager sshkey-confirm` (v2.1.1) | the root button daemon only, on the WPS confirm gesture; no helper verb | the request | `/etc/dropbear/authorized_keys` (temp + fsync + rename), the request, the report |
 
 `/tmp` is tmpfs and is world-writable: **uid 423 may create any name in it**, which is the whole
 problem. `/etc/gh/manager` is `0700` owned by uid 423: **the manager chooses every name inside
@@ -62,6 +64,10 @@ it, and whether that name is a file or a link.**
   (`0700`/`0600`) and are created by the factory build from `FACTORY_SSH_KEYS_FILE`, or by an
   owner who already had root. The manager cannot write, replace, or symlink over that name;
   `/etc/init.d/dropbear` refuses to start a daemon unless the file is already in that shape.
+  Since v2.1.1 the manager can *propose* one key change. Root re-validates it, and only
+  `sshkey-confirm`, run by the root button daemon after a WPS press inside the request's
+  120 s window, writes the file. No helper operation reaches that verb. The threat model is
+  in `docs/m3-config-recovery.md` §15.
 
 ## Fixed in this branch
 

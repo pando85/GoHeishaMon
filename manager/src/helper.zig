@@ -69,6 +69,13 @@ pub const Op = enum {
     // rotates to), redacts it with the same redactor the status page uses, and replaces
     // the fixed mirror path. A request still carries nothing but the name.
     log_tail,
+    // v2.1.1: the two halves of an SSH key request that the manager may start. `request` turns
+    // the manager's candidate file into the one pending request; `report` republishes what the
+    // console may show. Neither installs or removes anything: that is `sshkey-confirm`, which
+    // only the button daemon runs, after a person pressed WPS (sshkeys.zig). R04 still holds:
+    // nothing on this socket can put a key in place for root.
+    ssh_key_request,
+    ssh_key_report,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -88,6 +95,8 @@ pub const Op = enum {
             .update_restore => "update-restore",
             .update_status => "update-status",
             .log_tail => "log-tail",
+            .ssh_key_request => "ssh-key-request",
+            .ssh_key_report => "ssh-key-report",
         };
     }
 
@@ -140,6 +149,7 @@ pub const Paths = struct {
     ap: [*:0]const u8 = app.default_ap_program,
     reset: [*:0]const u8 = app.default_reset_program,
     update: [*:0]const u8 = app.default_update_program,
+    sshkey: [*:0]const u8 = app.default_sshkey_program,
 };
 
 /// Maximum argv slots: program, two arguments, NUL terminator. M3 needs no more
@@ -242,6 +252,16 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .label = "log-tail",
             .op = .log_tail,
             .native = true,
+        },
+        .ssh_key_request => Exec{
+            .argv = .{ paths.sshkey, "sshkey-request", null, null },
+            .label = "ssh-key-request",
+            .op = .ssh_key_request,
+        },
+        .ssh_key_report => Exec{
+            .argv = .{ paths.sshkey, "sshkey-report", null, null },
+            .label = "ssh-key-report",
+            .op = .ssh_key_report,
         },
     };
 }
@@ -625,14 +645,17 @@ test "the removed SSH verbs are refused as unknown operations" {
     }
 }
 
-test "no operation reaches the SSH server or the key file" {
-    // The names are gone from the enum, so there is nothing to plan for them. Asserted
-    // against the enum's own spellings rather than a hardcoded list of what should be
-    // absent: a new operation that names ssh, dropbear or authorized_keys trips here.
+test "no operation reaches the SSH server or writes the key file" {
+    // Asserted against the enum's own spellings rather than a list of what should be absent:
+    // a new operation that names ssh, dropbear or authorized_keys trips here unless it is one
+    // of the two request-side SSH key operations, and those run exactly the manager's
+    // `sshkey-request` / `sshkey-report` verbs. The verb that writes the key file,
+    // `sshkey-confirm`, is reachable from no operation: only the button daemon runs it.
     for (std.enums.values(Op)) |op| {
         const n = op.name();
+        const ssh_request_side = op == .ssh_key_request or op == .ssh_key_report;
         for ([_][]const u8{ "ssh", "dropbear", "key", "authorized" }) |bad| {
-            try std.testing.expect(std.mem.indexOf(u8, n, bad) == null);
+            if (!ssh_request_side) try std.testing.expect(std.mem.indexOf(u8, n, bad) == null);
         }
         if (plan(.{}, op)) |e| {
             if (e.native) {
@@ -644,8 +667,14 @@ test "no operation reaches the SSH server or the key file" {
             for ([_][]const u8{ "dropbear", "/bin/cp", "sshd" }) |bad| {
                 try std.testing.expect(std.mem.indexOf(u8, prog, bad) == null);
             }
+            const sub = if (e.argv[1]) |a| std.mem.sliceTo(a, 0) else "";
+            try std.testing.expect(std.mem.indexOf(u8, sub, "confirm") == null);
+            if (ssh_request_side) {
+                try std.testing.expectEqualStrings(app.default_sshkey_program, prog);
+                try std.testing.expectEqualStrings(if (op == .ssh_key_request) "sshkey-request" else "sshkey-report", sub);
+            }
             // Every surviving program is one of the packaged fixed-path constants, and
-            // every one of them is a script the manager cannot write.
+            // every one of them is a file the manager cannot write.
             const known = [_][]const u8{
                 app.default_app_init_script,
                 app.default_reboot_program,
@@ -653,6 +682,7 @@ test "no operation reaches the SSH server or the key file" {
                 app.default_ap_program,
                 app.default_reset_program,
                 app.default_update_program,
+                app.default_sshkey_program,
             };
             var found = false;
             for (known) |k| {

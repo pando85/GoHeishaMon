@@ -64,6 +64,18 @@ int ghm_same_regular_file(int a, int b) {
 
 /* Shared by MQTT upload and the signed update handoff. The basename is
  * always a fixed internal name, never a request-supplied path. */
+/* Mode, link count, owner and group of an open descriptor, for the SSH key verbs
+ * (sshkeys.zig), through the same MIPS-aware fstat as everything else here. */
+int ghm_fd_stat(int fd, uint32_t out[4]) {
+    struct ghm_fd_meta m;
+    if (fd_meta(fd, &m)) return -1;
+    out[0] = m.mode;
+    out[1] = m.links;
+    out[2] = m.owner;
+    out[3] = m.group;
+    return 0;
+}
+
 int ghm_open_private_input(const char *dir, const char *name, uid_t owner) {
     struct ghm_fd_meta s;
     int d = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

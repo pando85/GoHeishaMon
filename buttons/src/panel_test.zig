@@ -122,6 +122,56 @@ test "partial or interrupted combinations cannot turn into a different action" {
     try release(&g, null);
 }
 
+fn heldC(g: *p.Gesture, b: p.Buttons, ticks: usize, hints: usize, confirm: bool) !void {
+    var count: usize = 0;
+    for (0..ticks) |_| switch (g.tickWith(b, confirm)) {
+        .none => {},
+        .release_hint => count += 1,
+        .released => return error.ActionBeforeRelease,
+    };
+    try t.expectEqual(hints, count);
+}
+
+fn releaseC(g: *p.Gesture, action: ?p.Action, confirm: bool) !void {
+    try t.expectEqualDeep(if (action) |a| p.Event{ .released = a } else p.Event.none, g.tickWith(idle, confirm));
+    try t.expectEqualDeep(p.Event.none, g.tickWith(idle, confirm));
+}
+
+test "WPS 2-4 ticks confirms a pending SSH key request and nothing else" {
+    var g: p.Gesture = .{};
+    try releaseC(&g, null, true);
+    // Timing boundaries: one tick is a glitch, five is the AP gesture (still refused).
+    for (1..7) |ticks| {
+        const want: ?p.Action = if (ticks >= 2 and ticks <= 4) .ssh_confirm else if (ticks >= 5) .ap_unavailable else null;
+        try heldC(&g, wps, ticks, @as(usize, if (ticks >= 2) 1 else 0) + @as(usize, if (ticks >= 5) 1 else 0), true);
+        try releaseC(&g, want, true);
+    }
+    // Not pending: the same hold is inert, with no hint.
+    for (2..5) |ticks| {
+        try heldC(&g, wps, ticks, 0, false);
+        try releaseC(&g, null, false);
+    }
+    // A request that is no longer pending at release does not confirm.
+    try heldC(&g, wps, 3, 1, true);
+    try releaseC(&g, null, false);
+    // Any other button during the hold spoils it, and Reset keeps its own meaning.
+    try heldC(&g, wps, 2, 1, true);
+    try heldC(&g, usb, 1, 0, true);
+    try heldC(&g, wps, 1, 0, true);
+    try releaseC(&g, null, true);
+    try heldC(&g, check, 1, 0, true);
+    try heldC(&g, wps, 3, 0, true);
+    try releaseC(&g, null, true);
+    try heldC(&g, reset, 3, 0, true);
+    try releaseC(&g, .restart, true);
+    try heldC(&g, usb, 10, 1, true);
+    try releaseC(&g, .usb, true);
+    // Not armed since start-up: a hold already in progress does not count.
+    var fresh: p.Gesture = .{};
+    try heldC(&fresh, wps, 3, 0, true);
+    try releaseC(&fresh, null, true);
+}
+
 test "startup and invalid snapshots need a new all-released sample to arm" {
     var g: p.Gesture = .{};
     try held(&g, usb, 11, 0);

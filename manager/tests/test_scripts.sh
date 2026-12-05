@@ -4361,7 +4361,9 @@ case_packaged_ssh_boundary() {
     done
     # The browser half: no script on the device asks for a removed endpoint. This is the surface a
     # user actually clicks, and it has no test blocks to hide a live call inside.
-    for _word in api/keys api/ssh keys-note; do
+    # (v2.1.1's /api/ssh-keys only proposes a change that a WPS press confirms; the removed
+    # routes were /api/keys* and /api/ssh/*.)
+    for _word in api/keys api/ssh/ keys-note; do
         if grep -rqF -- "$_word" "$MGR/web"; then
             t_bad "the web still references $_word"
         else
@@ -4375,10 +4377,16 @@ case_packaged_ssh_boundary() {
     fi
     # The Zig half, without a build: no line of manager code that is not a comment may name the
     # SSH server's key file or its init script. Prose about the boundary is encouraged; a path in
-    # an expression is the thing R04 removes.
+    # an expression is the thing R04 removes. The one exception is sshkeys.zig (v2.1.1): its
+    # root-only `sshkey-confirm` verb, run by the button daemon after a WPS press and by no helper
+    # operation, writes the key file. There each path may appear once, as its packaged default.
     for _path in /etc/dropbear /etc/init.d/dropbear; do
-        _hits=$(grep -n -- "$_path" "$MGR/src"/*.zig 2>/dev/null | grep -vc ':[0-9]*:[[:space:]]*//')
-        t_eq "no code line in manager/src names $_path" 0 "$_hits"
+        _hits=$(grep -n -- "$_path" "$MGR/src"/*.zig 2>/dev/null | grep -v '/sshkeys\.zig:' |
+            grep -vc ':[0-9]*:[[:space:]]*//')
+        t_eq "no code line in manager/src outside sshkeys.zig names $_path" 0 "$_hits"
+        _hits=$(grep -n -- "$_path" "$MGR/src/sshkeys.zig" | grep -v ':[[:space:]]*//' |
+            grep -vc '^[0-9]*:pub const default_[a-z_]* = "')
+        t_eq "sshkeys.zig names $_path only as a packaged default" 0 "$_hits"
     done
     # And the helper broker that root runs is started with one uid on its allowlist: the manager's.
     _init="$ROOT/factory/overlay/etc/init.d/goheishamon-manager"

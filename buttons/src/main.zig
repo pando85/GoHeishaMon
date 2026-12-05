@@ -1,8 +1,11 @@
 //! Immutable CZ-TAW1B panel watcher, launched directly by S24 under procd.
 const std = @import("std");
 const panel = @import("panel.zig");
+const confirm = @import("confirm.zig");
 const libc = std.c;
 extern "c" fn ghm_same_file(a: [*:0]const u8, b: [*:0]const u8) c_int;
+extern "c" fn ghm_read_private(dir: [*:0]const u8, name: [*:0]const u8, buf: [*]u8, cap: c_int) c_int;
+extern "c" fn ghm_monotonic_ms() c_longlong;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var args = init.args.iterate();
@@ -26,10 +29,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     log("goheishamon-buttons: watching CZ-TAW1B panel\n");
     var gesture: panel.Gesture = .{};
     var gpio_buf: [4096]u8 = undefined;
+    var wps_since: ?u64 = null;
+    var blink = false;
     while (true) {
         const sample = if (readBounded("/sys/kernel/debug/gpio", &gpio_buf)) |bytes| panel.parseGpio(bytes) else panel.Snapshot{};
         board.setBottom(sample.cn_cnt orelse false);
-        switch (gesture.tick(sample.buttons)) {
+        // The press time sent with a confirmation is the first tick WPS was seen down.
+        const now = monotonicMs();
+        const wps_down = if (sample.buttons) |b| b.wps else false;
+        if (wps_down and wps_since == null) wps_since = now;
+        const press_ms = wps_since;
+        if (!wps_down) wps_since = null;
+        const pending = if (now) |n| keyRequestPending(n) else false;
+        board.press_ms = press_ms;
+        switch (gesture.tickWith(sample.buttons, pending)) {
             .none => {},
             .release_hint => {
                 board.setMiddle(panel.release_hint.color);
@@ -42,6 +55,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 switch (action) {
                     .ap_unavailable => log("goheishamon-buttons: recovery AP is disabled\n"),
                     .side_switch_unavailable => log("goheishamon-buttons: firmware-side switching is disabled\n"),
+                    .ssh_confirm => log("goheishamon-buttons: SSH key request confirmed on the panel\n"),
                     else => {},
                 }
                 perform(&board, action);
@@ -52,7 +66,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         if (sample.buttons == null or sample.buttons.?.idle()) {
             board.idle = if (collectorPresent("/var/run/goheishamon/collector.pid", "/usr/bin/goheishamon")) .white else .off;
-            board.setMiddle(board.idle);
+            // A key request waiting for the WPS confirm blinks the middle LED blue.
+            blink = pending and !blink;
+            board.setMiddle(if (blink) panel.pending_blink else board.idle);
         }
         pause(panel.tick_ms);
     }
@@ -63,6 +79,7 @@ fn selfTest() bool {
     const idle = panel.parseGpio(inputs ++ "gpio-0 (reset) in lo\n");
     const pressed = panel.parseGpio(inputs ++ "gpio-0 (reset) in hi\n");
     if (!(idle.buttons orelse return false).idle() or idle.cn_cnt != true) return false;
+    if (monotonicMs() == null or confirm.parse("") != null) return false;
     var gesture: panel.Gesture = .{};
     if (gesture.tick(idle.buttons) != .none or gesture.tick(pressed.buttons) != .none or
         gesture.tick(pressed.buttons) != .none) return false;
@@ -76,6 +93,7 @@ const Board = struct {
     middle: ?panel.Color = null,
     bottom: ?bool = null,
     idle: panel.Color = .off,
+    press_ms: ?u64 = null,
 
     fn init(self: *Board) void {
         // Export may return EBUSY for GPIOs already exported by board setup.
@@ -107,8 +125,8 @@ const Board = struct {
         self.bottom = if (writeNode("/sys/class/gpio/gpio3/direction", if (link) "low" else "high")) link else null;
     }
 
-    fn run(_: *Board, action: panel.Action) ?u8 {
-        return runAction(action);
+    fn run(self: *Board, action: panel.Action) ?u8 {
+        return runAction(action, self.press_ms);
     }
 
     fn wait(_: *Board, ms: u16) void {
@@ -118,7 +136,7 @@ const Board = struct {
 
 fn perform(board: anytype, action: panel.Action) void {
     const rc = switch (action) {
-        .restart, .usb => blk: {
+        .restart, .usb, .ssh_confirm => blk: {
             board.setMiddle(panel.working);
             break :blk board.run(action);
         },
@@ -134,13 +152,21 @@ fn log(text: []const u8) void {
     _ = libc.write(2, text.ptr, text.len);
 }
 
-fn runAction(action: panel.Action) ?u8 {
+fn runAction(action: panel.Action, press_ms: ?u64) ?u8 {
     const path: [:0]const u8 = switch (action) {
         .restart => "/etc/init.d/goheishamon",
         .usb => "/usr/bin/usb_recovery.sh",
+        .ssh_confirm => "/usr/bin/goheishamon-manager",
         else => return null,
     };
-    const argv = [_:null]?[*:0]const u8{ path, if (action == .restart) "restart" else null };
+    var press_buf: [24]u8 = undefined;
+    const argv = switch (action) {
+        .restart => [_:null]?[*:0]const u8{ path, "restart", null, null },
+        // The only caller of the key-file writer. It judges the press time against the
+        // request under its own lock; this process only reports when the press began.
+        .ssh_confirm => [_:null]?[*:0]const u8{ path, "sshkey-confirm", "--press-ms", confirm.pressArg(&press_buf, press_ms orelse return null) orelse return null },
+        else => [_:null]?[*:0]const u8{ path, null, null, null },
+    };
     const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
     // Fixed executable and arguments; no command string or network API.
     const pid = libc.fork();
@@ -170,6 +196,20 @@ fn pause(ms: u16) void {
     while (linux.errno(linux.nanosleep(&req, &rem)) == .INTR) {
         req = rem;
     }
+}
+
+fn monotonicMs() ?u64 {
+    const ms = ghm_monotonic_ms();
+    return if (ms < 0) null else @intCast(ms);
+}
+
+/// Whether a root SSH key request is pending now. The file is read only if it is root's own and
+/// private (file_identity.c); anything else, including a manager-planted file, is "no request".
+fn keyRequestPending(now: u64) bool {
+    var buf: [confirm.max_bytes]u8 = undefined;
+    const n = ghm_read_private(confirm.dir, confirm.name, &buf, buf.len);
+    if (n < 0) return false;
+    return confirm.armed(confirm.parse(buf[0..@intCast(n)]), now);
 }
 
 fn readBounded(path: [:0]const u8, buf: []u8) ?[]const u8 {
@@ -259,6 +299,12 @@ test "dispatch renders outcomes and never invokes the disabled actions" {
         .{ .action = .usb, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .ap_unavailable, .rc = 0, .calls = 0, .colors = &disabled, .times = &.{ 300, 2000, 300 } },
         .{ .action = .side_switch_unavailable, .rc = 0, .calls = 0, .colors = &disabled, .times = &.{ 300, 2000, 300 } },
+        // The SSH key confirm: amber while root works, green twice when the key file changed,
+        // one long red for any refusal (expired, press too early, unsafe file, last key).
+        .{ .action = .ssh_confirm, .rc = 0, .calls = 1, .colors = &success, .times = &.{ 0, 300, 300, 300, 300, 300 } },
+        .{ .action = .ssh_confirm, .rc = 1, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .ssh_confirm, .rc = 3, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .ssh_confirm, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
     }) |case| {
         var mock: Mock = .{ .rc = case.rc };
         perform(&mock, case.action);
@@ -268,6 +314,51 @@ test "dispatch renders outcomes and never invokes the disabled actions" {
     }
 }
 
+test "a key request is read only from a private file of this user, never through a link" {
+    const t = std.testing;
+    const base = "/tmp/opencode/ghm-buttons-confirm-test";
+    const file = base ++ "/" ++ confirm.name;
+    const link = base ++ "/link";
+    _ = libc.mkdir("/tmp/opencode", 0o755);
+    _ = libc.unlink(file);
+    _ = libc.unlink(link);
+    _ = libc.rmdir(base);
+    try t.expectEqual(@as(c_int, 0), libc.mkdir(base, 0o700));
+    defer {
+        _ = libc.unlink(file);
+        _ = libc.unlink(link);
+        _ = libc.rmdir(base);
+    }
+    var buf: [confirm.max_bytes]u8 = undefined;
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, confirm.name, &buf, buf.len));
+    const text = "ghm-sshkey-request v=1\nop=add\nstate=pending\nreason=none\ncreated_ms=10\nexpires_ms=120010\n";
+    const fd = libc.open(file, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(libc.mode_t, 0o600));
+    try t.expect(fd >= 0);
+    try t.expectEqual(@as(isize, text.len), libc.write(fd, text, text.len));
+    _ = libc.close(fd);
+    const n = ghm_read_private(base, confirm.name, &buf, buf.len);
+    try t.expectEqual(@as(c_int, text.len), n);
+    try t.expect(confirm.armed(confirm.parse(buf[0..@intCast(n)]), 60_000));
+    // Too large for the buffer: refused, not truncated.
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, confirm.name, &buf, 16));
+    // Readable by others, a second link, or reached through a symlink: no request.
+    try t.expectEqual(@as(c_int, 0), libc.chmod(file, 0o644));
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, confirm.name, &buf, buf.len));
+    try t.expectEqual(@as(c_int, 0), libc.chmod(file, 0o600));
+    try t.expectEqual(@as(c_int, 0), libc.link(file, link));
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, confirm.name, &buf, buf.len));
+    _ = libc.unlink(link);
+    try t.expectEqual(@as(c_int, 0), libc.symlink(file, link));
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, "link", &buf, buf.len));
+    // A directory others can write is not a place a private record can live.
+    try t.expectEqual(@as(c_int, 0), libc.chmod(base, 0o777));
+    try t.expectEqual(@as(c_int, -1), ghm_read_private(base, confirm.name, &buf, buf.len));
+    try t.expectEqual(@as(c_int, 0), libc.chmod(base, 0o700));
+    try t.expect(ghm_read_private(base, confirm.name, &buf, buf.len) > 0);
+    try t.expect(monotonicMs() != null);
+}
+
 test {
     _ = panel;
+    _ = confirm;
 }
