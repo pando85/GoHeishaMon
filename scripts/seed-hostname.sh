@@ -2,7 +2,7 @@
 # scripts/seed-hostname.sh — stage etc/config/system for the preseed overlay.
 #
 # Produces a narrowly scoped etc/config/system in the preseed staging directory.
-# The file is based on the factory image (OS/RootFS/etc/config/system) with ONLY
+# The file is based on the factory image (factory/overlay/etc/config/system) with ONLY
 # the hostname option replaced. All other settings (timezone, timeserver, etc.)
 # are preserved verbatim from the factory default.
 #
@@ -26,7 +26,7 @@
 set -e
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-FACTORY_SYSTEM="$SCRIPT_DIR/../OS/RootFS/etc/config/system"
+FACTORY_SYSTEM="$SCRIPT_DIR/../factory/overlay/etc/config/system"
 
 die() { printf 'seed-hostname: %s\n' "$1" >&2; exit 1; }
 

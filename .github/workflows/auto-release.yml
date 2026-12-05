@@ -250,7 +250,9 @@ jobs:
         run: |
           # Shipping profile (docs/runtime-profile.md): ReleaseSafe, stripped
           # by the build graph. The release daemon is the tested daemon.
+          # The collector reports the release version (--version, first log line).
           zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
+            -Dversion="$REL_VERSION" \
             -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
           file zig-out/bin/goheishamon-zig
 
@@ -320,6 +322,9 @@ jobs:
           FACTORY_OUT: /tmp/factory-out
           FACTORY_SCRATCH: /tmp/factory-scratch
           FACTORY_WORK: /tmp/factory-work
+          # The image carries the release version: manager -Dversion, collector -Dversion,
+          # /etc/gh/base-version and /etc/gh/app-version all come from this one string.
+          FACTORY_VERSION: ${{ env.REL_VERSION }}
         run: |
           set -eu
           mkdir -p "$FACTORY_OUT" "$FACTORY_SCRATCH" "$FACTORY_WORK"

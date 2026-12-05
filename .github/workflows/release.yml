@@ -117,10 +117,14 @@ jobs:
         env:
           MBEDTLS_SRC: ${{ env.MBEDTLS_WORK }}/mbedtls-${{ env.MBEDTLS_VER }}
           COREMQTT_SRC: ${{ env.MBEDTLS_WORK }}/coreMQTT-${{ env.COREMQTT_VER }}
+          REL_VERSION: ${{ inputs.version }}
         run: |
           [ -d "$MBEDTLS_SRC" ] || { echo "Mbed TLS source not found at $MBEDTLS_SRC"; exit 1; }
           [ -d "$COREMQTT_SRC" ] || { echo "coreMQTT source not found at $COREMQTT_SRC"; exit 1; }
+          # The collector reports the release version (--version, first log line): the same
+          # string the bundle's manifest and the manager build carry.
           zig build -Dtarget=mips-linux-musleabi -Dcpu=mips32r2 -Doptimize=ReleaseSafe \
+            -Dversion="$REL_VERSION" \
             -Dmbedtls-src="$MBEDTLS_SRC" -Dcoremqtt-src="$COREMQTT_SRC"
           file zig-out/bin/goheishamon-zig
           ls -lh zig-out/bin/goheishamon-zig

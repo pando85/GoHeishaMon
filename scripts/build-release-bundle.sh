@@ -276,6 +276,7 @@ printf '==> building the manager for mips-linux-musleabi / mips32r2 / ReleaseSaf
         -Dtarget=mips-linux-musleabi \
         -Dcpu=mips32r2 \
         -Doptimize=ReleaseSafe \
+        -Dversion="$version" \
         -Dmbedtls-dir="$mbedtls_dir"
 ) || die "zig build failed. If it says the Mbed TLS libraries were not built from this tree's
     config header, run: manager/scripts/build_mbedtls.sh all"
