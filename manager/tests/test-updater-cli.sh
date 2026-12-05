@@ -16,7 +16,7 @@ check_rc() {
 }
 help=$("$@" "$bin" --help)
 printf '%s\n' "$help" | grep -q '^usage: goheishamon-updater '
-for verb in update-trial update-trial-run update-restore update-status recover-collector-at-boot recover-manager-at-boot serve helper manager-trial base-trial; do
+for verb in update-trial update-trial-run update-restore update-status recover-collector-at-boot recover-manager-at-boot probe-manager-health serve helper manager-trial base-trial; do
     check_rc 5 "$@" "$bin" "$verb"
 done
 check_rc 2 "$@" "$bin"
