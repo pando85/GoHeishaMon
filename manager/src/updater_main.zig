@@ -6,7 +6,7 @@ const app = @import("app.zig");
 const sys = @import("sys.zig");
 const root = @import("update_root.zig");
 
-const usage = "usage: goheishamon-updater update-trial|update-restore|update-status|recover-collector-at-boot|recover-manager-at-boot\n";
+const usage = "usage: goheishamon-updater update-trial|update-restore|update-status|recover-collector-at-boot|recover-manager-at-boot|probe-manager-health\n";
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
     var it = init.args.iterate();
@@ -30,6 +30,16 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return if (root.recoverBoot()) app.Exit.ok else app.Exit.update;
     if (std.mem.eql(u8, verb, "recover-manager-at-boot"))
         return if (@import("manager_update_root.zig").recoverBoot()) app.Exit.ok else app.Exit.update;
+    // Read-only diagnostic: compile and exercise the real root probe before
+    // granting it authority to commit a manager update.
+    if (std.mem.eql(u8, verb, "probe-manager-health")) {
+        const health = @import("manager_update_health.zig");
+        var pin: health.Pin = .{};
+        if (!pin.capture()) return app.Exit.update;
+        const live = sys.openReadNoFollow("/usr/bin/goheishamon-manager") catch return app.Exit.update;
+        defer sys.closeFd(live);
+        return if (health.probation(live, &pin)) app.Exit.ok else app.Exit.update;
+    }
     if (std.mem.eql(u8, verb, "update-status")) {
         if (!root.statusTrial()) return app.Exit.update;
         var buf: [1024]u8 = undefined;
