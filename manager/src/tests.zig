@@ -130,7 +130,9 @@ test "the recovery steps describe the physical path this build actually has" {
 
 test "the console fits its size budget" {
     // Everything the browser loads lives in the manager binary on a 16 MiB flash and is sent
-    // over a slow board's TLS: the served assets together stay within 75,000 bytes.
+    // over a slow board's TLS: the served assets together stay within 75,000 bytes. They are
+    // measured as served: app.js and style.css after web/assets.zig drops their indentation,
+    // comment lines and the newlines a browser ignores.
     var total: usize = 0;
     for (web.all) |asset| total += asset.len;
     try std.testing.expect(total <= 75_000);
