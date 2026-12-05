@@ -10,8 +10,20 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | `generate-changelog.sh` | host or CI | no |
 | `render-release-notes.sh` | host or CI | no |
 | `prepare-legacy-config.py` | operator workstation, offline | reads a private 1.2.0 config backup |
+| `build-slot1-image.sh` | operator workstation, offline | reads the private preseed staging tree and a dropbear host key |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
 | `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
+
+## Device-bound slot-1 image
+
+`build-slot1-image.sh` builds the image flashed to slot 1 of a CZ-TAW1B by `cutover-flash.sh`:
+generic build and qualify first (its rootfs must equal the released asset), then the private build
+and qualify, kernel check, preseed overlay, full-slot assembly and a round-trip check of the preseed.
+It needs a clean checkout at the release tag, a private Zig cache and about 3 GB free under `--out`,
+and checks that up front. `--check-inputs` validates the arguments, the 8-file staging tree and the
+host key without building. Inputs, procedure and the flash cycle are in
+[docs/cz-taw1b-base-update.md](../docs/cz-taw1b-base-update.md);
+`scripts/test-build-slot1-image.sh` covers the argument and input validation (no build).
 
 ## Release flow
 
