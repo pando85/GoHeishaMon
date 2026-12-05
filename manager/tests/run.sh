@@ -298,11 +298,11 @@ CERT="$WORK/certs/goheishamon-device-cert.pem"
 [ -s "$CERT" ] || die "cert-export produced no file"
 has "cert-export: names the file" "$WORK/export.out" "goheishamon-device-cert.pem"
 if command -v openssl >/dev/null 2>&1; then
-    subj=$(openssl x509 -in "$CERT" -noout -subject 2>/dev/null)
-    case "$subj" in
-    *"CN=GoHeishaMon $DEV"*) ok "cert-export: subject carries the device id" ;;
-    *) bad "cert-export: unexpected subject ($subj)" ;;
-    esac
+    # The default name format differs between OpenSSL releases ("CN=v" on 3.2+,
+    # "CN = v" on 1.1.1-3.1, e.g. Ubuntu 24.04). RFC 2253 is the same everywhere,
+    # so the subject is compared whole: exactly this one CN, nothing else.
+    subj=$(openssl x509 -in "$CERT" -noout -subject -nameopt RFC2253 2>/dev/null)
+    check "cert-export: subject carries the device id" "subject=CN=GoHeishaMon $DEV" "$subj"
     openssl x509 -in "$CERT" -noout -ext subjectAltName >"$WORK/san" 2>/dev/null
     has "cert: SAN includes hostname.local" "$WORK/san" "goheishamon.local"
     notbefore=$(openssl x509 -in "$CERT" -noout -startdate | cut -d= -f2)
