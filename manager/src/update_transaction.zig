@@ -14,6 +14,8 @@ extern "c" fn ghm_open_private_input(dir: [*:0]const u8, name: [*:0]const u8, ow
 extern "c" fn ghm_open_update_directory(dir: [*:0]const u8, owner: u32, private: c_int) c_int;
 extern "c" fn ghm_open_update_record(dir: c_int, name: [*:0]const u8, owner: u32) c_int;
 extern "c" fn ghm_open_update_live(dir: c_int, name: [*:0]const u8, owner: u32) c_int;
+extern "c" fn ghm_open_update_factory_link(dir: c_int, name: [*:0]const u8, factory: [*:0]const u8, owner: u32) c_int;
+extern "c" fn ghm_make_update_factory_link(dir: c_int, name: [*:0]const u8, factory: [*:0]const u8, owner: u32) c_int;
 
 // Closed component set: no request-controlled path or file name.
 pub const Component = enum {
@@ -64,6 +66,9 @@ pub const Error = error{ UnsafeDirectory, Busy, Input, SignatureOrPolicy, Space,
 
 pub const Paths = struct {
     component: Component = .app,
+    /// Explicit opt-in; factory is a trusted absolute immutable path.
+    /// The collector retains its existing byte-copy recovery semantics.
+    factory_link: bool = false,
     root_dir: [:0]const u8,
     live_dir: [:0]const u8,
     stage_dir: [:0]const u8,
@@ -80,6 +85,8 @@ pub const Paths = struct {
 
 const Txn = struct {
     component: Component,
+    factory_link: bool,
+    factory: []const u8,
     root: sys.Fd,
     live: sys.Fd,
     owner: u32,
@@ -94,7 +101,7 @@ const Txn = struct {
         if (std.os.linux.flock(root, 2 | 4) != 0) return error.Busy;
         const live = ghm_open_update_directory(paths.live_dir, owner, 0);
         if (live < 0) return error.UnsafeDirectory;
-        return .{ .component = paths.component, .root = root, .live = live, .owner = owner, .counter_path = paths.counter_path };
+        return .{ .component = paths.component, .factory_link = paths.factory_link, .factory = paths.factory, .root = root, .live = live, .owner = owner, .counter_path = paths.counter_path };
     }
 
     fn close(self: Txn) void {
@@ -148,7 +155,12 @@ fn publishCounter(counter_path: []const u8, record: *const verify.Record) void {
 
 fn openLive(tx: Txn) ?sys.Fd {
     const fd = ghm_open_update_live(tx.live, tx.component.liveName(), tx.owner);
-    return if (fd < 0) null else fd;
+    if (fd >= 0) return fd;
+    if (!tx.factory_link or tx.component != .manager) return null;
+    const path = sys.pathZ(tx.factory);
+    if (!path.ok) return null;
+    const fallback = ghm_open_update_factory_link(tx.live, tx.component.liveName(), path.constPtr(), tx.owner);
+    return if (fallback < 0) null else fallback;
 }
 
 fn remove(dir: sys.Fd, name: [*:0]const u8) Error!void {
@@ -199,7 +211,7 @@ fn activateLocked(tx: Txn, paths: Paths, policy: manifest.Policy) Error!void {
     const reserve = app.update_flash_reserve_bytes + app.update_erase_reserve_blocks * app.default_erase_block_bytes;
     const root_space = sys.statfsSpace(paths.root_dir) orelse return error.Space;
     const live_space = sys.statfsSpace(paths.live_dir) orelse return error.Space;
-    const need = m.size + factory_size + reserve;
+    const need = m.size + (if (paths.factory_link and paths.component == .manager) @as(u64, 0) else factory_size) + reserve;
     if (root_space.free < need or live_space.free < need) return error.Space;
 
     const in = ghm_open_private_input(paths.stage_dir, paths.component.stageName(), paths.stage_uid);
@@ -357,7 +369,7 @@ pub fn inspect(paths: Paths) Evidence {
     const live_dir = ghm_open_update_directory(paths.live_dir, owner, 0);
     if (live_dir < 0) return .{ .state = .unknown };
     defer sys.closeFd(live_dir);
-    const tx = Txn{ .component = paths.component, .root = root, .live = live_dir, .owner = owner, .counter_path = paths.counter_path };
+    const tx = Txn{ .component = paths.component, .factory_link = paths.factory_link, .factory = paths.factory, .root = root, .live = live_dir, .owner = owner, .counter_path = paths.counter_path };
     const committed = tx.read(counter_name) catch return .{ .state = .unknown };
     const pending = tx.read(pending_name) catch return .{ .state = .unknown };
     const fd = openLive(tx) orelse return .{ .state = .unknown };
@@ -438,6 +450,15 @@ fn restoreLocked(tx: Txn, factory: []const u8) Error!void {
 }
 
 fn copyFactoryLocked(tx: Txn, factory: []const u8) Error!void {
+    if (tx.factory_link and tx.component == .manager) {
+        const path = sys.pathZ(factory);
+        if (!path.ok) return error.Input;
+        try remove(tx.live, tx.component.restoreName());
+        defer remove(tx.live, tx.component.restoreName()) catch {};
+        if (ghm_make_update_factory_link(tx.live, tx.component.restoreName(), path.constPtr(), tx.owner) != 0) return error.Input;
+        if (std.c.renameat(tx.live, tx.component.restoreName(), tx.live, tx.component.liveName()) != 0 or !sys.syncFd(tx.live)) return error.Io;
+        return;
+    }
     const in = sys.openRead(factory) catch return error.Input;
     defer sys.closeFd(in);
     const out = try create(tx.live, tx.component.restoreName());
