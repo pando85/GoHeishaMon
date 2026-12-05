@@ -11,6 +11,7 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | `render-release-notes.sh` | host or CI | no |
 | `prepare-legacy-config.py` | operator workstation, offline | reads a private 1.2.0 config backup |
 | `build-slot1-image.sh` | operator workstation, offline | reads the private preseed staging tree and a dropbear host key |
+| `cutover-run.sh` | operator workstation, talks to the device | reads the pinned known_hosts, the MQTT credentials file and runs a password command (never logged) |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
 | `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
 
@@ -24,6 +25,22 @@ and checks that up front. `--check-inputs` validates the arguments, the 8-file s
 host key without building. Inputs, procedure and the flash cycle are in
 [docs/cz-taw1b-base-update.md](../docs/cz-taw1b-base-update.md);
 `scripts/test-build-slot1-image.sh` covers the argument and input validation (no build).
+
+## Flash-cycle orchestrator
+
+`cutover-run.sh` runs gates G1 to G8 of the base-update runbook from the host: it prints each gate's
+exact commands and expected result, runs a read-only pre-check, stops for a typed gate id before every
+state-changing step (`--yes-through=Gn` pre-approves), and checks the result itself. It copies
+`cutover-boot-select.sh` and `cutover-flash.sh` to the device unchanged and compares their md5 before running
+them; any readback mismatch aborts. After the reboot into v2 it runs the acceptance checks inside the trial
+window with a countdown (side-1 cmdline, `state=trial`, collector version, broker ESTABLISHED, live MQTT via
+`mosquitto_sub -o FILE`, manager uid, TLS handshake) and refuses to commit if any is red or the 480 s commit
+deadline has passed. Enrolment pipes the output of `--password-cmd` into `ghm-enroll`. It records the TLS
+fingerprint before and after the proof reboot and writes a 0600 timestamped log under `--private-dir`.
+Inputs come from flags or a 0600 env file (`--env-file`); `--resume-from=Gn` and `--dry-run` are supported, and
+`--mode via-legacy` is the only mode (a direct v2 slot writer is reserved). It never writes known_hosts and uses
+the runbook's SSH options. See [docs/cz-taw1b-base-update.md](../docs/cz-taw1b-base-update.md), section 6.
+`scripts/test-cutover-run.sh` tests it against a simulated device with fake `ssh`/`scp` (no device needed).
 
 ## Release flow
 
