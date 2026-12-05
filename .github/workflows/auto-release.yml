@@ -16,10 +16,10 @@ name: Auto Release (signed)
 # explicit workflow_dispatch with allow_stable=true, which is a separate, gated
 # decision (enrollment/recovery/install qualification). See docs/cz-taw1b-v2-release.md.
 #
-# Owner decision 2026-12-04 (v2.0.0): stable/Latest publication plus the generic
-# factory kernel/rootfs as EXPERIMENTAL, unsigned install assets for the UNTESTED
-# direct stock USB fresh-install attempt (factory_assets=true). The release notes
-# must carry the untested-path warning and the request to report results.
+# Owner decisions: 2026-12-04 allowed stable/Latest publication (v2.0.0). 2026-12-05 made
+# the generic factory kernel/rootfs, unsigned and vendor-named, part of every release
+# (factory_assets defaults to true): it is THE stock -> v2 install path. The release notes
+# say it is not yet confirmed on hardware and ask for results.
 #
 # Base releases: when the version's ledger entry carries a base_counter (auto-tag's
 # base_image=true), the factory rootfs is built with that base counter and the release's app
@@ -78,15 +78,15 @@ on:
         type: boolean
         default: false
       factory_assets:
-        description: 'Include the experimental factory install pair (owner-gated; untested stock USB path)'
+        description: 'Include the factory install pair (stock -> v2 over USB; default on, every release)'
         required: false
         type: boolean
-        default: false
+        default: true
 
 env:
   # Outside the repo workspace: factory/build.sh's preflight refuses a dirty
   # working tree, and an untracked mbedtls-work/ inside the checkout would
-  # fail the experimental factory-asset build in the release job.
+  # fail the factory-asset build in the release job.
   MBEDTLS_WORK: /tmp/ghm-mbedtls-work
 
 # Default: read-only. The signing/publishing job overrides to contents: write.
@@ -160,12 +160,12 @@ jobs:
           print('::error::version ' + sys.argv[1] + ' not found in counter ledger', file=sys.stderr)
           sys.exit(1)
           " "$version")
-            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"; factory_assets="false"
+            channel="stable"; prerelease="true"; allow_stable="false"; notes=""; notes_file=""; pack="true"; factory_assets="true"
           else
             version="$IN_VERSION"; counter="$IN_COUNTER"
             channel="${IN_CHANNEL:-stable}"; prerelease="${IN_PRERELEASE:-true}"
             allow_stable="${IN_ALLOW_STABLE:-false}"; notes="$IN_NOTES"; notes_file="$IN_NOTES_FILE"; pack="${IN_PACK:-true}"
-            factory_assets="${IN_FACTORY_ASSETS:-false}"
+            factory_assets="${IN_FACTORY_ASSETS:-true}"
             # For dispatch path: verify the counter matches the ledger.
             sh scripts/allocate-counter.sh validate
             ledger_counter=$(python3 -c "
@@ -320,13 +320,12 @@ jobs:
           print("published-signature anchor verification: OK")
           PYEOF
 
-      # Experimental install assets (owner-gated via factory_assets): the generic
-      # factory kernel + rootfs under the historical vendor filenames, for the
-      # UNTESTED direct stock USB fresh-install attempt. Unsigned; SHA256SUMS
-      # covers transfer integrity; the release notes carry the warning and the
-      # request to report results. The qualification gate already proved this
+      # Install assets (factory_assets, default true): the generic factory kernel +
+      # rootfs under the historical vendor filenames, the stock -> v2 USB install.
+      # Unsigned; SHA256SUMS covers transfer integrity; the release notes say it is
+      # not yet confirmed on hardware and ask for results. The qualification gate already proved this
       # exact commit's factory build reproducible (two byte-identical builds).
-      - name: Build factory images (experimental install assets, signed base image)
+      - name: Build factory images (install assets, signed base image)
         if: ${{ env.REL_FACTORY_ASSETS == 'true' || env.REL_BASE_COUNTER != '' }}
         env:
           FACTORY_OUT: /tmp/factory-out
@@ -407,7 +406,7 @@ jobs:
           manifest=$(get manifest)
           rm -f "$manifest.sig.REQUIRED"
           # Regenerate checksums to cover exactly the published, signed assets
-          # (plus the experimental factory pair when enabled).
+          # (plus the factory pair when enabled).
           artifact=$(get artifact); signature=$(get signature)
           latest_manifest=$(get latest_manifest); latest_signature=$(get latest_signature)
           extra=""

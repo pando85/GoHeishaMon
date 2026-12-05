@@ -18,7 +18,7 @@
 #
 # The artifacts directory must contain the files listed in publish-map.txt plus
 # SHA256SUMS, sbom.json, buildinfo, release-info, publish-map.txt, and every
-# name given to --extra-assets (space-free filenames, e.g. the experimental
+# name given to --extra-assets (space-free filenames, e.g. the
 # factory install pair). Extra assets join the immutability comparison.
 #
 # --stable marks the release non-prerelease and Latest (owner-gated decision);
@@ -71,7 +71,7 @@ signature=$(get_map signature)
 # Build the list of files to publish.
 files="$artifact $manifest $signature SHA256SUMS sbom.json buildinfo release-info publish-map.txt"
 
-# Extra assets (e.g. the experimental factory install pair) join the upload and
+# Extra assets (e.g. the factory install pair) join the upload and
 # the immutability comparison. Names must be space-free and stay inside the
 # artifacts directory.
 for f in $extra_assets; do

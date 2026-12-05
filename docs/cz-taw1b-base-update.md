@@ -18,6 +18,10 @@ There are three paths:
   gate, with one extra hop through the 1.2.0 side. A device whose base predates
   `gh_base_slot.sh` needs this path **once** to get the writer.
 
+A stock device does not use this runbook to get v2: it installs the factory image (see the
+[README](../README.md#install-from-the-factory-image-stock--v2)). The 1.2.0 path here is for
+devices that already run GoHeishaMon 1.2.0.
+
 ## 0. Direct from v2
 
 Check that the device has the writer: `ssh root@<device> gh_base_slot.sh status`. If the

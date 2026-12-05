@@ -58,10 +58,11 @@ signing process (never argv/file/log) and that `sign-release-ci.sh` **always** c
 the pinned device anchor fatally — a wrong-but-valid key can never leave CI. Automatic
 tag releases are published as **prerelease** (not `Latest`) by default; promoting to
 stable/Latest is a separate gated dispatch (`prerelease=false` + `allow_stable=true`).
-Owner decision 2026-12-04: v2.0.0 was published stable/Latest with `factory_assets=true`,
-which adds the generic factory kernel/rootfs (vendor-named pair) as **experimental,
-unsigned** install assets for the untested direct stock USB attempt; the release notes
-carry the warning and a request to report results.
+Owner decision 2026-12-04: v2.0.0 was published stable/Latest. Owner decision 2026-12-05:
+`factory_assets` defaults to true, so every release adds the generic factory kernel/rootfs
+(vendor-named pair) as **unsigned** install assets: the stock -> v2 USB install. A device
+already on 1.2.0 migrates instead. The release notes say the direct install is not yet
+confirmed on hardware and ask for results.
 
 ```
 build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Release -> operator uploads via the manager
@@ -90,15 +91,15 @@ logs the decision.
    (GitHub blocks recursive workflow triggers), auto-tag **explicitly dispatches** auto-release
    with the counter allocated from `release-counters.json` (unique, strictly increasing),
    `channel=stable`, the `prerelease`/`allow_stable`/`factory_assets` inputs (defaults
-   `true`/`false`/`false`), and `notes_file=docs/releases/v<ver>.md`.
+   `true`/`false`/`true`), and `notes_file=docs/releases/v<ver>.md`.
 
 ```sh
 gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-rc2 \
   -f summary="One line on what changed for users."
-# stable/Latest with the experimental factory install pair (owner-gated):
+# stable/Latest (owner-gated); the factory install pair is included by default:
 gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0 \
   -f summary="One line on what changed for users." \
-  -f prerelease=false -f allow_stable=true -f factory_assets=true
+  -f prerelease=false -f allow_stable=true
 ```
 
 ### Provisioning the CI signing secret (owner)

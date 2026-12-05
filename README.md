@@ -14,20 +14,19 @@ All MQTT topics stay compatible with the [HeishaMon project](https://github.com/
 
 | You have | Do this |
 | --- | --- |
-| **Stock Panasonic firmware** on a CZ-TAW1B | [Install from the factory image](#install-from-the-factory-image-stock--v2) (experimental), or install 1.2.0 over USB and [migrate](#migrate-from-120-to-v2-one-time-flash). |
-| **GoHeishaMon 1.2.0** on a CZ-TAW1B | [Migrate to v2](#migrate-from-120-to-v2-one-time-flash) over SSH, with an automatic-revert trial boot. |
-| **GoHeishaMon v2** | [Update a device already on v2](#update-a-device-already-on-v2): an app upload, or a reflash when the release notes say so. |
+| **Stock Panasonic firmware** on a CZ-TAW1B | [Install from the factory image](#install-from-the-factory-image-stock--v2) over USB. |
+| **GoHeishaMon 1.2.0** on a CZ-TAW1B | [Migrate to v2](#migrate-from-120-to-v2-one-time-flash) over SSH, with an automatic-revert trial boot. This is only for devices already on 1.2.0. |
+| **GoHeishaMon v2** | [Update a device already on v2](#update-a-device-already-on-v2) in the console's **Update** page, for both app and base updates. |
 | **Other hardware** (Raspberry Pi, router, …) | Use the [1.2.0 Go collector](https://github.com/pando85/GoHeishaMon/releases/tag/1.2.0) with a serial interface: see [alternative hardware](#alternative-hardware). |
 
 Design, gates and qualification status: [release plan](docs/cz-taw1b-v2-release.md).
 
 ## Install from the factory image (stock → v2)
 
-> **Experimental, untested on hardware.** The image has no auto-revert trial gate.
-> Keep your vendor firmware files and [report the result in an issue](https://github.com/pando85/GoHeishaMon/issues).
-> Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md). The qualified
-> route is 1.2.0 over USB (see the [1.2.0 README](https://github.com/pando85/GoHeishaMon/blob/1.2.0/README.md#install-instructions);
-> set up Wi-Fi first, [see below](#wifi-configuration-stock-firmware)), then the [migration](#migrate-from-120-to-v2-one-time-flash).
+This is the install path for a stock CZ-TAW1B. Note: the direct USB install has not yet been
+confirmed on hardware, and the first install has no automatic-revert trial. Keep your vendor
+firmware files and [report the result in an issue](https://github.com/pando85/GoHeishaMon/issues).
+Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
 
 1. From the [latest release](https://github.com/pando85/GoHeishaMon/releases/latest) download
    `openwrt-ar71xx-generic-cus531-16M-kernel.bin`,
@@ -57,35 +56,32 @@ Design, gates and qualification status: [release plan](docs/cz-taw1b-v2-release.
 
 ## Update a device already on v2
 
-Every release's notes have a **How to update** table that says which case applies.
+Every release's notes have a **How to update** table. Open `https://<device>:8443/` and go to
+**Update**. App and base updates are both done there (base updates since v2.2.0). Download the
+files the notes list, check them with `sha256sum --strict --check --ignore-missing SHA256SUMS`,
+and upload them.
 
-**App-only release** (the notes say no reflash is needed). Settings, credentials and the device
-identity stay in place.
+**App update** (`goheishamon-mips-linux-softfloat`, `manifest-stable.json` and its `.sig`). Press
+**Approve and activate**. Settings, credentials and the device identity stay in place. The device
+verifies the signature, model and a strictly increasing release counter before it writes anything.
+The new collector is kept only if it proves healthy; otherwise the immutable factory collector
+comes back, with no network needed. **Restore factory application** does the same on demand.
 
-1. Download `manifest-stable.json`, `manifest-stable.json.sig`, `goheishamon-mips-linux-softfloat`
-   and `SHA256SUMS` from the release, then run `sha256sum --strict --check --ignore-missing SHA256SUMS`.
-2. Open `https://<device>:8443/`, go to **Updates**, upload the three files and press **Approve and activate**.
+**Base update** (`goheishamon-base-cz-taw1b-rootfs.squashfs`, `manifest-base-stable.json` and its
+`.sig`). The device writes its inactive slot and restarts into it on trial, with the same
+certificate and password, and shows a countdown. Press **Commit this base** before it ends, or it
+goes back to the previous slot by itself. On a device migrated from 1.2.0, the first time you
+also tick the box that lets it replace the old 1.2.0 system in the other slot. A device whose
+base predates v2.2.0 needs one SSH or reflash step first. Details:
+[base update](docs/cz-taw1b-ab-base-update.md) and
+[runbook](docs/cz-taw1b-base-update.md#0a-console-base-update).
 
-The device verifies the signature, model and a strictly increasing release counter before it
-writes anything. The new collector is kept only if it proves healthy; otherwise the immutable
-factory collector comes back, with no network needed. **Restore factory application** does the
-same on demand. The device does not fetch from GitHub itself.
-
-**Base-image release with a console upload** (the notes list `goheishamon-base-cz-taw1b-rootfs.squashfs`):
-on a device whose base already came from such a release, download that file,
-`manifest-base-stable.json` and its `.sig`, check `SHA256SUMS`, and upload the three in **Updates**.
-The device verifies them, writes its inactive slot, restarts into it on trial (same certificate,
-same password) and shows a countdown: press **Commit this base** before it ends, or it goes back
-to the previous slot by itself. The first time, tick the box that lets it replace the old 1.2.0
-system in the other slot. Steps: [console base update](docs/cz-taw1b-base-update.md#0a-console-base-update).
-
-**Base-image release** (the notes say a reflash is needed, or the device predates the console
-upload): follow [updating the base image](docs/cz-taw1b-base-update.md). The image is built from the tag with your
-private settings (restored from your preseed, not from a backup), flashed from the 1.2.0 side with
-an automatic-revert trial boot. The device must be **enrolled again**, and its **HTTPS certificate
-changes**, so the browser has to trust the new one.
+The device does not fetch from GitHub itself.
 
 ## Migrate from 1.2.0 to v2 (one-time flash)
+
+For devices **already running GoHeishaMon 1.2.0**. A stock device uses the
+[factory image](#install-from-the-factory-image-stock--v2) instead.
 
 A forward-only, gated procedure over owner SSH, qualified end-to-end on a production CZ-TAW1B. The
 1.2.0 side is never overwritten. Every trial boot **automatically reverts to 1.2.0** when the trial
