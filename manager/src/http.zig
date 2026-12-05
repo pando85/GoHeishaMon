@@ -477,11 +477,15 @@ pub const ResponseBuilder = struct {
     }
 
     /// Close the head with an explicit body length (use with `sendBody` later,
-    /// for HEAD requests).
+    /// for HEAD requests). A 204 has no body and, per RFC 9110 §8.6, no Content-Length.
     pub fn finishHead(self: *ResponseBuilder, body_len: usize) ResponseError![]const u8 {
         if (self.headers_done) return error.ResponseTooLarge;
+        if (self.status == 204 and body_len != 0) return error.ResponseTooLarge;
         const room = self.buf[self.used..];
-        const line = std.fmt.bufPrint(room, "Content-Length: {d}\r\n\r\n", .{body_len}) catch
+        const line = (if (self.status == 204)
+            std.fmt.bufPrint(room, "\r\n", .{})
+        else
+            std.fmt.bufPrint(room, "Content-Length: {d}\r\n\r\n", .{body_len})) catch
             return error.ResponseTooLarge;
         self.used += line.len;
         self.headers_done = true;
@@ -640,4 +644,11 @@ test "response builder refuses injection and overflow" {
 
     var r3 = try ResponseBuilder.start(&buf2, 200);
     try std.testing.expectError(error.ResponseTooLarge, r3.finish("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+
+    // A 204 ends at its blank line: no Content-Length, and no body to carry.
+    var r4 = try ResponseBuilder.start(&buf, 204);
+    try r4.header("X", "y");
+    try std.testing.expectEqualStrings("HTTP/1.1 204 No Content\r\nX: y\r\n\r\n", try r4.finish(""));
+    var r5 = try ResponseBuilder.start(&buf, 204);
+    try std.testing.expectError(error.ResponseTooLarge, r5.finish("x"));
 }
