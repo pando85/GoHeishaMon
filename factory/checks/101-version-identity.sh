@@ -28,7 +28,7 @@ for f in etc/gh/base-version etc/gh/app-version; do
 	got=$(cat "$f")
 	[ "$got" = "$want" ] || fail "$f says '$got', manifest.env says '$want'"
 	# world-readable: the manager reads it unprivileged
-	mode=$(unsquashfs -ll "$OUT/rootfs-squashfs.bin" "$f" | awk 'NR>2 && /squashfs-root\// {print $1; exit}')
+	mode=$(unsquashfs -ll "$OUT/rootfs-squashfs.bin" "$f" | awk -v p="squashfs-root/$f" '$NF == p { print $1 }')
 	case "$mode" in
 		-rw-r--r--) ;;
 		*) fail "$f has mode '$mode' (the unprivileged manager must be able to read it)" ;;
