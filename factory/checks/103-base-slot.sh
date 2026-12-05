@@ -67,7 +67,7 @@ SQ_BLOCKS=$(( (SQ_SIZE + BLOCK - 1) / BLOCK ))
 rm -rf "$WB"
 mkdir -p "$WB/bin" "$WB/dev" "$WB/proc" "$WB/env" "$WB/run" "$WB/rom/etc" "$WB/etc"
 TRACE=$WB/trace
-GHM_FAKE_UID=0 GHM_MTD_CORRUPT= GHM_PRINTENV_LIE=
+GHM_FAKE_UID=0 GHM_MTD_CORRUPT='' GHM_PRINTENV_LIE=''
 FIX=$WB/live
 
 # The image's BusyBox applets, run under qemu, stand in for the host's.

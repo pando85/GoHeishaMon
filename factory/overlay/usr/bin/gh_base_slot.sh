@@ -153,6 +153,7 @@ resolve_slots() {
 # spans (bytes_used, little-endian at offset 40, rounded up), or nothing.
 squashfs_blocks() {
 	[ "$(head -c 4 "$1" 2>/dev/null)" = "hsqs" ] || return 0
+	# shellcheck disable=SC2046 # eight decimal byte values, split on purpose
 	set -- $(dd if="$1" bs=1 skip=40 count=8 2>/dev/null | hexdump -v -e '1/1 "%u "')
 	[ "$#" -eq 8 ] || return 0
 	[ "$5$6$7$8" = 0000 ] || return 0
@@ -327,6 +328,7 @@ cmd_select() {
 	resolve_slots
 	[ -f "$VERIFIED_FILE" ] && [ ! -L "$VERIFIED_FILE" ] ||
 		die "no write was verified in this boot; run write first"
+	# shellcheck disable=SC2046 # three root-written fields, split on purpose
 	set -- $(head -c 256 "$VERIFIED_FILE")
 	[ "$#" -eq 3 ] && [ "$1" = "slot$OTHER" ] && [ "$2" = "$TARGET_DEV" ] && is_sha256 "$3" ||
 		die "the verified write was not for slot $OTHER ($TARGET_DEV)"
