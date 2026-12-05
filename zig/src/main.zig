@@ -200,6 +200,9 @@ fn run(path: []const u8) RunError!void {
             .cfg_hash = progress.digest(state.config_text[0..state.config_len]),
             .cfg_len = state.config_len,
             .unknown_keys = state.parsed.undecoded_len,
+            .group_read = state.launch.group_read,
+            .settings = &state.parsed.config,
+            .config_path = path,
         }, state.d.nowMs(), .{ .ptr = undefined, .write = writeLog });
     }
 
@@ -237,6 +240,29 @@ fn signalCounters(d: *daemon.Daemon) progress.Counters {
         .frames = s.data_frames + s.optional_frames,
         .pump_online = d.lp.online,
         .entropy_open = d.gate_was_ready,
+        .mqtt_online = d.online,
+        .broker = brokerState(d.sess.state, state.brk.stage),
+        .last_frame_ms = if (d.lp.has_frame) d.lp.last_frame_ms else 0,
+        .last_publish_ms = d.sess.stats.last_publish_ms,
+        .readings = if (d.lp.has_frame) progress.readingsFromFrame(&d.lp.last_frame) else null,
+    };
+}
+
+/// One word for where the broker connection is: the session's own state, and while it
+/// is connecting, which step of the transport it is on.
+fn brokerState(sess: secure.mqtt.SessionState, stage: broker_mod.Stage) progress.Broker {
+    return switch (sess) {
+        .closed => .closed,
+        .online => .online,
+        .backoff => .backoff,
+        .stopping => .stopping,
+        .connecting => switch (stage) {
+            .resolving => .resolving,
+            .entropy => .entropy,
+            .handshake => .handshake,
+            .failed => .failed,
+            .idle, .connect, .ready => .connecting,
+        },
     };
 }
 

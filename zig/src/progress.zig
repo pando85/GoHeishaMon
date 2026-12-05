@@ -37,6 +37,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const loop = @import("loop.zig");
+const frame_mod = @import("frame.zig");
+const topics_mod = @import("topics.zig");
+const config_mod = @import("config.zig");
 
 const linux = std.os.linux;
 const posix = std.posix;
@@ -115,7 +118,80 @@ pub const Counters = struct {
     frames: u64 = 0,
     pump_online: bool = false,
     entropy_open: bool = false,
+    /// The MQTT session is up (CONNACK and SUBACK seen). Diagnostic, like
+    /// `pump_online`: readiness never depends on the broker.
+    mqtt_online: bool = false,
+    broker: Broker = .closed,
+    /// Monotonic sample of the last whole data frame from the heat pump, and of the
+    /// last PUBLISH handed to the broker in full. 0 means "not yet".
+    last_frame_ms: i64 = 0,
+    last_publish_ms: i64 = 0,
+    /// Decoded from the last data frame; null until there is one.
+    readings: ?Readings = null,
 };
+
+/// Where the broker connection is, as one short token. An enum rather than text so
+/// the record can only ever carry one of these words.
+pub const Broker = enum {
+    closed,
+    resolving,
+    entropy,
+    connecting,
+    handshake,
+    online,
+    backoff,
+    failed,
+    stopping,
+};
+
+/// A handful of values from the last data frame, as integers in the units the
+/// telemetry topics use (°C, Hz, an operating-mode code). Null when the decoder said
+/// "no value" (`-1` for the mode, anything but 0/1 for the two flags).
+pub const Readings = struct {
+    outdoor: ?i32 = null,
+    inlet: ?i32 = null,
+    outlet: ?i32 = null,
+    outlet_target: ?i32 = null,
+    dhw: ?i32 = null,
+    dhw_target: ?i32 = null,
+    compressor_hz: ?i32 = null,
+    op_mode: ?i32 = null,
+    hp_on: ?i32 = null,
+    defrost: ?i32 = null,
+};
+
+/// Decodes `Readings` from a 203-byte data frame through the same topic table the
+/// MQTT telemetry uses, so the console and the broker can never disagree about what a
+/// byte means. Null for a frame of the wrong length.
+pub fn readingsFromFrame(data: []const u8) ?Readings {
+    if (data.len != frame_mod.DATA_MESSAGE_LENGTH) return null;
+    const flag = struct {
+        fn f(v: ?i32) ?i32 {
+            const x = v orelse return null;
+            return if (x == 0 or x == 1) x else null;
+        }
+    }.f;
+    const mode = decodeInt(4, data);
+    return .{
+        .outdoor = decodeInt(14, data),
+        .inlet = decodeInt(5, data),
+        .outlet = decodeInt(6, data),
+        .outlet_target = decodeInt(7, data),
+        .dhw = decodeInt(10, data),
+        .dhw_target = decodeInt(9, data),
+        .compressor_hz = decodeInt(8, data),
+        .op_mode = if (mode) |m| (if (m >= 0 and m <= 10) m else null) else null,
+        .hp_on = flag(decodeInt(0, data)),
+        .defrost = flag(decodeInt(26, data)),
+    };
+}
+
+fn decodeInt(comptime index: usize, data: []const u8) ?i32 {
+    comptime std.debug.assert(topics_mod.AllTopics[index].index == index);
+    var out: [32]u8 = undefined;
+    const text = topics_mod.decodeTopic(&topics_mod.AllTopics[index], data, &out);
+    return std.fmt.parseInt(i32, text, 10) catch null;
+}
 
 /// One snapshot, ready to render.
 pub const Snapshot = struct {
@@ -140,16 +216,21 @@ fn bit(b: bool) u8 {
 /// router, `encoding/json` can read it in Go, and neither needs a schema. Null when it
 /// would not fit, which the caller treats as a failed emission — a buffer is never
 /// handed out half-written.
+///
+/// The health fields after `unknown_keys` were added in place without a version bump
+/// (readers skip what they do not know). Readings are integers or `null`, never a
+/// sentinel number, so a reader cannot mistake "no frame yet" for 0 °C.
 pub fn render(s: Snapshot, buf: []u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{{" ++
+    const head = std.fmt.bufPrint(buf, "{{" ++
         "\"v\":{d},\"seq\":{d},\"nonce\":\"{s}\"," ++
         "\"pid\":{d},\"uid\":{d},\"boot_id\":\"{s}\",\"start_ticks\":{d}," ++
         "\"mono_ms\":{d},\"interval_ms\":{d},\"stale_ms\":{d}," ++
         "\"steps\":{d},\"last_step_ms\":{d},\"up_ms\":{d}," ++
         "\"polls\":{d},\"sent\":{d},\"frames\":{d}," ++
         "\"pump_online\":{d},\"entropy_open\":{d}," ++
-        "\"cfg_hash\":\"{x:0>16}\",\"cfg_len\":{d},\"unknown_keys\":{d}" ++
-        "}}\n", .{
+        "\"cfg_hash\":\"{x:0>16}\",\"cfg_len\":{d},\"unknown_keys\":{d}," ++
+        "\"mqtt_online\":{d},\"broker\":\"{s}\"," ++
+        "\"last_frame_ms\":{d},\"last_publish_ms\":{d}", .{
         VERSION,
         s.seq,
         s.nonce,
@@ -171,7 +252,34 @@ pub fn render(s: Snapshot, buf: []u8) ?[]const u8 {
         s.cfg_hash,
         s.cfg_len,
         s.unknown_keys,
-    }) catch null;
+        bit(s.c.mqtt_online),
+        @tagName(s.c.broker),
+        s.c.last_frame_ms,
+        s.c.last_publish_ms,
+    }) catch return null;
+    var n = head.len;
+    const r = s.c.readings orelse Readings{};
+    const fields = [_]struct { []const u8, ?i32 }{
+        .{ "t_outdoor", r.outdoor },
+        .{ "t_inlet", r.inlet },
+        .{ "t_outlet", r.outlet },
+        .{ "t_outlet_target", r.outlet_target },
+        .{ "t_dhw", r.dhw },
+        .{ "t_dhw_target", r.dhw_target },
+        .{ "compressor_hz", r.compressor_hz },
+        .{ "op_mode", r.op_mode },
+        .{ "hp_on", r.hp_on },
+        .{ "defrost", r.defrost },
+    };
+    for (fields) |f| {
+        const w = if (f[1]) |v|
+            std.fmt.bufPrint(buf[n..], ",\"{s}\":{d}", .{ f[0], v })
+        else
+            std.fmt.bufPrint(buf[n..], ",\"{s}\":null", .{f[0]});
+        n += (w catch return null).len;
+    }
+    const tail = std.fmt.bufPrint(buf[n..], "}}\n", .{}) catch return null;
+    return buf[0 .. n + tail.len];
 }
 
 /// Reads one integer field out of a rendered snapshot: the whole reader, for the tests
@@ -225,6 +333,126 @@ pub fn digest(data: []const u8) u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Settings view
+// ---------------------------------------------------------------------------
+
+/// Name of the settings view inside the record's directory.
+pub const SETTINGS_NAME = "settings.json";
+/// Room for every option at its longest unescaped value, plus the frame around them.
+/// An option set that does not fit is not published at all (never cut short).
+pub const SETTINGS_MAX: usize = 8 * 1024;
+
+/// One configuration option as the settings view shows it. `safe` is an allowlist:
+/// only an option marked safe here ever has its value written out. Everything else
+/// — the broker login and password today, and anything added later that nobody
+/// looked at — is published as `null`, so the value never leaves this process.
+pub const SettingSpec = struct { key: []const u8, field: []const u8, safe: bool };
+
+pub const setting_specs = [_]SettingSpec{
+    .{ .key = "Device", .field = "device", .safe = true },
+    .{ .key = "Readonly", .field = "readonly", .safe = true },
+    .{ .key = "EnableCommand", .field = "enable_command", .safe = true },
+    .{ .key = "LogLevel", .field = "log_level", .safe = true },
+    .{ .key = "ReadInterval", .field = "read_interval", .safe = true },
+    .{ .key = "ForceRefreshTime", .field = "force_refresh_time", .safe = true },
+    .{ .key = "SleepAfterCommand", .field = "sleep_after_command", .safe = true },
+    .{ .key = "MqttServer", .field = "mqtt_server", .safe = true },
+    .{ .key = "MqttPort", .field = "mqtt_port", .safe = true },
+    .{ .key = "MqttLogin", .field = "mqtt_login", .safe = false },
+    .{ .key = "MqttPass", .field = "mqtt_pass", .safe = false },
+    .{ .key = "MqttClientID", .field = "mqtt_client_id", .safe = true },
+    .{ .key = "MqttKeepalive", .field = "mqtt_keepalive", .safe = true },
+    .{ .key = "MqttUseTLS", .field = "mqtt_use_tls", .safe = true },
+    .{ .key = "MqttTLSInsecure", .field = "mqtt_tls_insecure", .safe = true },
+    // File names, not file contents: the key material stays in its own file.
+    .{ .key = "MqttCaCertFile", .field = "mqtt_ca_cert_file", .safe = true },
+    .{ .key = "MqttClientCertFile", .field = "mqtt_client_cert_file", .safe = true },
+    .{ .key = "MqttClientKeyFile", .field = "mqtt_client_key_file", .safe = true },
+    .{ .key = "Mqtt_topic_base", .field = "mqtt_topic_base", .safe = true },
+    .{ .key = "Mqtt_set_base", .field = "mqtt_set_base", .safe = true },
+    .{ .key = "HAAutoDiscover", .field = "ha_auto_discover", .safe = true },
+    .{ .key = "Aquarea2mqttCompatible", .field = "aquarea2mqtt_compatible", .safe = true },
+    .{ .key = "Aquarea2mqttPumpID", .field = "aquarea2mqtt_pump_id", .safe = true },
+};
+
+/// The settings view: the parsed configuration this process runs on, one item per
+/// option, with every value not on the allowlist replaced by `null`. Identity first,
+/// so `belongsTo` finds it within the first `MAX_TEXT` bytes:
+///
+///   {"v":1,"pid":…,"start_ticks":…,"boot_id":"…","path":"…","items":[{"k":"Device","v":"/dev/ttyUSB0"},…,{"k":"MqttPass","v":null}]}
+///
+/// Null when it does not fit `buf`.
+pub fn settingsJson(cfg: *const config_mod.Config, id: Identity, config_path: []const u8, buf: []u8) ?[]const u8 {
+    var o = Out{ .buf = buf };
+    o.print("{{\"v\":{d},\"pid\":{d},\"start_ticks\":{d},\"boot_id\":\"{s}\",\"path\":", .{
+        VERSION, id.pid, id.start_ticks, id.bootId(),
+    });
+    o.str(config_path);
+    o.raw(",\"items\":[");
+    inline for (setting_specs, 0..) |sp, i| {
+        if (i > 0) o.raw(",");
+        o.print("{{\"k\":\"{s}\",\"v\":", .{sp.key});
+        if (!sp.safe) {
+            o.raw("null");
+        } else {
+            const v = @field(cfg.*, sp.field);
+            switch (@TypeOf(v)) {
+                bool => o.raw(if (v) "\"true\"" else "\"false\""),
+                i64 => o.print("\"{d}\"", .{v}),
+                config_mod.Str => o.str(v.slice()),
+                else => @compileError("settings view: unhandled option type for " ++ sp.field),
+            }
+        }
+        o.raw("}");
+    }
+    o.raw("]}\n");
+    return if (o.failed) null else buf[0..o.n];
+}
+
+/// Append-only writer over a fixed buffer; a write that does not fit marks it failed.
+const Out = struct {
+    buf: []u8,
+    n: usize = 0,
+    failed: bool = false,
+
+    fn raw(self: *Out, s: []const u8) void {
+        if (self.failed) return;
+        if (self.n + s.len > self.buf.len) {
+            self.failed = true;
+            return;
+        }
+        @memcpy(self.buf[self.n..][0..s.len], s);
+        self.n += s.len;
+    }
+
+    fn print(self: *Out, comptime fmt: []const u8, args: anytype) void {
+        if (self.failed) return;
+        const w = std.fmt.bufPrint(self.buf[self.n..], fmt, args) catch {
+            self.failed = true;
+            return;
+        };
+        self.n += w.len;
+    }
+
+    /// A JSON string. Text that is not UTF-8 has its high bytes replaced with `?`, so
+    /// a strict reader never rejects the whole view over one odd value.
+    fn str(self: *Out, s: []const u8) void {
+        const utf8 = std.unicode.utf8ValidateSlice(s);
+        self.raw("\"");
+        for (s) |ch| {
+            switch (ch) {
+                '"' => self.raw("\\\""),
+                '\\' => self.raw("\\\\"),
+                0...0x1f, 0x7f => self.print("\\u{x:0>4}", .{ch}),
+                0x80...0xff => if (utf8) self.raw(&.{ch}) else self.raw("?"),
+                else => self.raw(&.{ch}),
+            }
+        }
+        self.raw("\"");
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Launch options
 // ---------------------------------------------------------------------------
 
@@ -235,10 +463,14 @@ pub const flag_file = "--progress-file";
 pub const flag_socket = "--progress-socket";
 pub const flag_interval = "--progress-interval";
 pub const flag_nonce = "--progress-nonce";
+/// Takes no value, on purpose: an older binary skips an unknown flag, but it would
+/// read the value of an unknown `--flag value` pair as its configuration path.
+pub const flag_group_read = "--progress-group-read";
 pub const env_file = "GHM_PROGRESS_FILE";
 pub const env_socket = "GHM_PROGRESS_SOCKET";
 pub const env_interval = "GHM_PROGRESS_INTERVAL_MS";
 pub const env_nonce = "GHM_PROGRESS_NONCE";
+pub const env_group_read = "GHM_PROGRESS_GROUP_READ";
 
 /// What the command line and the environment asked for. Absent means no signal: the
 /// default is inert, and it stays inert for every caller that predates this file.
@@ -253,6 +485,8 @@ pub const Launch = struct {
     /// Supervisor-chosen token echoed in every record. With one, a leftover file from
     /// an earlier activation is recognisable without consulting `/proc`.
     nonce: []const u8 = "",
+    /// Share the file record with the directory's group (see `Options.group_read`).
+    group_read: bool = false,
     /// Set when an option was present but unusable: the caller logs it and runs with
     /// the fallback, because a typo in a supervision option is no reason to stop
     /// polling a heat pump.
@@ -286,6 +520,11 @@ pub fn parseArgs(args: []const []const u8) Launch {
         const eq = std.mem.indexOfScalar(u8, arg, '=');
         const name = if (eq) |n| arg[0..n] else arg;
         const inline_value = if (eq) |n| arg[n + 1 ..] else null;
+
+        if (eq == null and std.mem.eql(u8, name, flag_group_read)) {
+            out.group_read = true;
+            continue;
+        }
 
         const which: ?Pending = if (std.mem.eql(u8, name, flag_file))
             .file
@@ -377,6 +616,9 @@ pub fn fromEnviron(block: []const u8, l: *Launch) void {
     }
     if (l.nonce.len == 0) {
         if (environValue(block, env_nonce)) |v| setNonce(l, v);
+    }
+    if (!l.group_read) {
+        if (environValue(block, env_group_read)) |v| l.group_read = std.mem.eql(u8, v, "1");
     }
 }
 
@@ -654,6 +896,18 @@ pub const Options = struct {
     cfg_hash: u64 = 0,
     cfg_len: usize = 0,
     unknown_keys: usize = 0,
+    /// Publish the file record for the directory's group to read, as the console
+    /// manager does. The directory must already exist, owned by this uid, at exactly
+    /// 02750 — set-group-ID, so every file created in it takes the directory's group,
+    /// the only way an unprivileged writer can hand a file to a group it is not in.
+    /// It is never created here (the writer cannot choose its group), and records are
+    /// 0640. Without this flag nothing changes: 0700 directory, 0600 records.
+    group_read: bool = false,
+    /// In group-read mode only: the configuration this process runs on, published once
+    /// as `settings.json` beside the record with every credential-like value withheld
+    /// (`settingsJson`). `config_path` is echoed so a reader can say which file it was.
+    settings: ?*const config_mod.Config = null,
+    config_path: []const u8 = "",
 };
 
 /// Where log lines go: the same shape the daemon already uses, so `main` hands over
@@ -711,6 +965,12 @@ pub const Writer = struct {
     reason: Reason = .none,
     failures: u32 = 0,
     closed: bool = false,
+    /// `Options.group_read`: directory 02750 (never created here), records 0640.
+    group_read: bool = false,
+
+    fn fileMode(self: *const Writer) u32 {
+        return if (self.group_read) 0o640 else 0o600;
+    }
 
     // The three names live in fixed buffers with an explicit terminator, because
     // nothing here may hold a slice into a structure it is about to copy.
@@ -750,7 +1010,7 @@ pub const Writer = struct {
         self.dir_len = copy(&self.dir_buf, dir);
         self.base_len = copy(&self.base_buf, base);
 
-        self.dirfd = openDir(self.dirSlice(), log) orelse {
+        self.dirfd = openDir(self.dirSlice(), self.group_read, log) orelse {
             self.reason = .dir;
             return false;
         };
@@ -795,8 +1055,9 @@ pub const Writer = struct {
     /// Verifies the directory is owned by the intended writer and has private permissions.
     /// A preexisting directory with world-readable mode or a different owner is a claim
     /// no supervisor can trust.
-    fn openDir(dir: [:0]const u8, log: Log) ?i32 {
+    fn openDir(dir: [:0]const u8, group_read: bool, log: Log) ?i32 {
         const uid = linux.getuid();
+        const want: u32 = if (group_read) 0o2750 else 0o700;
 
         // Try to open an existing directory first.
         if (tryDir(dir)) |fd| {
@@ -807,11 +1068,18 @@ pub const Writer = struct {
                 return null;
             }
             // Verify ownership and mode.
-            if (!verifyDirMode(fd, uid, log)) {
+            if (!verifyDirMode(fd, uid, want, log)) {
                 _ = linux.close(fd);
                 return null;
             }
             return fd;
+        }
+
+        // A shared directory carries a group this process is not in, so only whoever
+        // starts it (root, in the init script) can make one.
+        if (group_read) {
+            log.at(.err, "signal: {s} is missing; a group-read directory is never created here", .{dir});
+            return null;
         }
 
         // Directory does not exist. Verify the parent is volatile before creating.
@@ -855,7 +1123,7 @@ pub const Writer = struct {
             log.at(.err, "signal: {s} is not on tmpfs or ramfs after creation", .{dir});
             return null;
         }
-        if (!verifyDirMode(fd, uid, log)) {
+        if (!verifyDirMode(fd, uid, want, log)) {
             _ = linux.close(fd);
             return null;
         }
@@ -874,12 +1142,13 @@ pub const Writer = struct {
         }, 0) catch null;
     }
 
-    /// Verifies the directory is owned by `uid` and has mode 0700. A directory with
-    /// world-readable permissions or a different owner is a claim no supervisor can trust.
+    /// Verifies the directory is owned by `uid` and has exactly mode `want` (0700, or
+    /// 02750 in group-read mode). A directory with world-readable permissions or a
+    /// different owner is a claim no supervisor can trust.
     ///
     /// Uses `fstat` on the already-open descriptor — a syscall that has existed since the
     /// first Linux kernel, so it works on the device's 3.14 kernel where `statx` does not.
-    fn verifyDirMode(dirfd: i32, uid: u32, log: Log) bool {
+    fn verifyDirMode(dirfd: i32, uid: u32, want: u32, log: Log) bool {
         const meta = fdMeta(dirfd) orelse {
             log.at(.err, "signal: cannot stat directory", .{});
             return false;
@@ -889,8 +1158,8 @@ pub const Writer = struct {
             return false;
         }
         const mode = meta.perm();
-        if (mode != 0o700) {
-            log.at(.err, "signal: directory mode is {o}, not 0700", .{mode});
+        if (mode != want) {
+            log.at(.err, "signal: directory mode is {o}, not {o}", .{ mode, want });
             return false;
         }
         return true;
@@ -929,7 +1198,7 @@ pub const Writer = struct {
             if (!self.closed) _ = linux.close(handle);
         }
 
-        if (linux.errno(linux.fchmod(handle, 0o600)) != .SUCCESS) {
+        if (linux.errno(linux.fchmod(handle, self.fileMode())) != .SUCCESS) {
             self.reason = .write;
             return error.ModeFailed;
         }
@@ -1163,6 +1432,9 @@ pub const Signal = struct {
     /// writes, and a failure cannot become a retry loop.
     next_ms: i64 = 0,
     published: bool = false,
+    /// `settings.json` beside the record, group-read mode only. Written once.
+    sw: Writer = .{},
+    settings_published: bool = false,
 
     /// Prepares to emit. Null when neither location can be opened — always with a line
     /// saying why, because a signal that quietly never starts is the failure this whole
@@ -1174,6 +1446,7 @@ pub const Signal = struct {
 
         // At least one destination must be configured.
         if (!has_file and !has_socket) return null;
+        s.w.group_read = opts.group_read;
 
         // Open the file writer if configured. Failure is not fatal if socket is also configured.
         if (has_file) {
@@ -1227,7 +1500,33 @@ pub const Signal = struct {
         log.at(.info, "signal: file={s} socket={s} every {d}ms, stale after {d}ms", .{
             file_desc, sock_desc, s.interval_ms, staleMs(s.interval_ms),
         });
+        if (opts.group_read and s.w.dirfd >= 0) {
+            if (opts.settings) |cfg| s.publishSettings(cfg, opts.config_path, log);
+        }
         return s;
+    }
+
+    /// The settings view, once, beside the record. Failure costs only the view: the
+    /// record and the socket go on regardless.
+    fn publishSettings(self: *Signal, cfg: *const config_mod.Config, config_path: []const u8, log: Log) void {
+        if (std.mem.eql(u8, self.w.baseSlice(), SETTINGS_NAME)) return;
+        var path_buf: [MAX_PATH + 1]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.w.dirSlice(), SETTINGS_NAME }) catch return;
+        self.sw.group_read = true;
+        if (!self.sw.open(path, log)) return;
+        self.sw.removeStale();
+        const S = struct {
+            var buf: [SETTINGS_MAX]u8 = undefined;
+        };
+        const text = settingsJson(cfg, self.id, config_path, &S.buf) orelse {
+            log.at(.err, "signal: settings view exceeds {d} bytes, not published", .{SETTINGS_MAX});
+            return;
+        };
+        self.sw.publish(text) catch {
+            log.at(.err, "signal: settings write failed ({s})", .{reasonText(self.sw.reason)});
+            return;
+        };
+        self.settings_published = true;
     }
 
     /// Whether a record is due: enough completed steps, a step count that moved, and
@@ -1322,6 +1621,9 @@ pub const Signal = struct {
             }
             log.at(.info, "signal: removed after {d} record(s)", .{self.seq});
         }
+        if (self.settings_published and self.sw.dirfd >= 0) {
+            self.sw.removeOwned(self.id.pid, self.id.start_ticks);
+        }
         self.close();
     }
 
@@ -1329,6 +1631,10 @@ pub const Signal = struct {
         if (self.w.dirfd >= 0) {
             _ = linux.close(self.w.dirfd);
             self.w.dirfd = -1;
+        }
+        if (self.sw.dirfd >= 0) {
+            _ = linux.close(self.sw.dirfd);
+            self.sw.dirfd = -1;
         }
         if (self.dgram) |*dg| {
             dg.close();
@@ -1511,6 +1817,199 @@ test "render never produces a partial record" {
     var short: [64]u8 = undefined;
     try std.testing.expect(render(s, &short) == null);
     try std.testing.expect(full.len > 0);
+    // Cut anywhere inside the readings tail: still nothing rather than half a record.
+    var cut: [MAX_TEXT]u8 = undefined;
+    var len: usize = full.len - 1;
+    while (len > full.len - 120) : (len -= 7) {
+        try std.testing.expect(render(s, cut[0..len]) == null);
+    }
+}
+
+test "the health fields render, read back, and are valid JSON" {
+    var buf: [MAX_TEXT]u8 = undefined;
+    const with = Snapshot{
+        .mono_ms = 50_000,
+        .c = .{
+            .steps = 9,
+            .mqtt_online = true,
+            .broker = .online,
+            .last_frame_ms = 49_000,
+            .last_publish_ms = 49_500,
+            .readings = .{ .outdoor = -7, .inlet = 30, .outlet = 35, .outlet_target = 36, .dhw = 48, .dhw_target = 50, .compressor_hz = 42, .op_mode = 4, .hp_on = 1, .defrost = 0 },
+        },
+    };
+    const text = render(with, &buf) orelse return error.RenderFailed;
+    try std.testing.expectEqual(@as(i64, 1), intField(text, "mqtt_online").?);
+    try std.testing.expectEqualStrings("online", textField(text, "broker").?);
+    try std.testing.expectEqual(@as(i64, 49_000), intField(text, "last_frame_ms").?);
+    try std.testing.expectEqual(@as(i64, 49_500), intField(text, "last_publish_ms").?);
+    try std.testing.expectEqual(@as(i64, -7), intField(text, "t_outdoor").?);
+    try std.testing.expectEqual(@as(i64, 35), intField(text, "t_outlet").?);
+    try std.testing.expectEqual(@as(i64, 36), intField(text, "t_outlet_target").?);
+    try std.testing.expectEqual(@as(i64, 42), intField(text, "compressor_hz").?);
+    try std.testing.expectEqual(@as(i64, 4), intField(text, "op_mode").?);
+    try std.testing.expectEqual(@as(i64, 0), intField(text, "defrost").?);
+    // The original fields are untouched by the additions.
+    try std.testing.expectEqual(VERSION, intField(text, "v").?);
+    try std.testing.expectEqual(@as(i64, 9), intField(text, "steps").?);
+
+    var arena_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), text, .{});
+    try std.testing.expectEqual(@as(i64, 30), v.object.get("t_inlet").?.integer);
+
+    // No frame yet: every reading is null, never a number that could pass for one.
+    const without = Snapshot{ .c = .{ .steps = 2 } };
+    const bare = render(without, &buf) orelse return error.RenderFailed;
+    for ([_][]const u8{ "t_outdoor", "t_inlet", "t_outlet", "t_outlet_target", "t_dhw", "t_dhw_target", "compressor_hz", "op_mode", "hp_on", "defrost" }) |name| {
+        var key: [32]u8 = undefined;
+        const want = try std.fmt.bufPrint(&key, "\"{s}\":null", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, bare, want) != null);
+        try std.testing.expect(intField(bare, name) == null);
+    }
+    try std.testing.expectEqualStrings("closed", textField(bare, "broker").?);
+    fba.reset();
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), bare, .{});
+}
+
+test "the largest possible record still fits one datagram and one write" {
+    // Every counter at its type's maximum, the longest nonce and broker word, and the
+    // readings at the far ends of what their decoders can produce.
+    var id = Identity{ .pid = std.math.maxInt(i32), .uid = std.math.maxInt(u32), .start_ticks = std.math.maxInt(u64) };
+    @memset(id.boot_id[0..36], 'f');
+    id.boot_id_len = 36;
+    const m64 = std.math.maxInt(u64);
+    const i64m = std.math.maxInt(i64);
+    const s = Snapshot{
+        .seq = i64m,
+        .nonce = "n" ** MAX_NONCE,
+        .mono_ms = i64m,
+        .interval_ms = MAX_INTERVAL_MS,
+        .c = .{
+            .steps = m64,
+            .last_step_ms = std.math.minInt(i64),
+            .up_ms = std.math.minInt(i64),
+            .polls = m64,
+            .sent = m64,
+            .frames = m64,
+            .pump_online = true,
+            .entropy_open = true,
+            .mqtt_online = true,
+            .broker = .connecting,
+            .last_frame_ms = std.math.minInt(i64),
+            .last_publish_ms = std.math.minInt(i64),
+            .readings = .{ .outdoor = -128, .inlet = -128, .outlet = -128, .outlet_target = -128, .dhw = -128, .dhw_target = -128, .compressor_hz = 254, .op_mode = 10, .hp_on = 1, .defrost = 1 },
+        },
+        .id = id,
+        .cfg_hash = m64,
+        .cfg_len = std.math.maxInt(usize),
+        .unknown_keys = std.math.maxInt(usize),
+    };
+    var buf: [MAX_TEXT]u8 = undefined;
+    const text = render(s, &buf) orelse return error.RecordTooLarge;
+    try std.testing.expect(text.len <= MAX_TEXT);
+}
+
+/// A data frame with the bytes the readings come from set to known values.
+fn testFrame() [frame_mod.DATA_MESSAGE_LENGTH]u8 {
+    var f = [_]u8{0} ** frame_mod.DATA_MESSAGE_LENGTH;
+    f[142] = 128 - 7; // Outside_Temp
+    f[143] = 128 + 30; // Main_Inlet_Temp
+    f[144] = 128 + 35; // Main_Outlet_Temp
+    f[153] = 128 + 36; // Main_Target_Temp
+    f[141] = 128 + 48; // DHW_Temp
+    f[42] = 128 + 50; // DHW_Target_Temp
+    f[166] = 1 + 42; // Compressor_Freq
+    f[6] = 34; // Operating_Mode_State: Heat+DHW
+    f[4] = 2; // Heatpump_State: on
+    f[111] = 1 << 2; // Defrosting_State: off
+    return f;
+}
+
+test "readings come from the frame through the telemetry decoders" {
+    var f = testFrame();
+    const r = readingsFromFrame(&f) orelse return error.NoReadings;
+    try std.testing.expectEqual(@as(?i32, -7), r.outdoor);
+    try std.testing.expectEqual(@as(?i32, 30), r.inlet);
+    try std.testing.expectEqual(@as(?i32, 35), r.outlet);
+    try std.testing.expectEqual(@as(?i32, 36), r.outlet_target);
+    try std.testing.expectEqual(@as(?i32, 48), r.dhw);
+    try std.testing.expectEqual(@as(?i32, 50), r.dhw_target);
+    try std.testing.expectEqual(@as(?i32, 42), r.compressor_hz);
+    try std.testing.expectEqual(@as(?i32, 4), r.op_mode);
+    try std.testing.expectEqual(@as(?i32, 1), r.hp_on);
+    try std.testing.expectEqual(@as(?i32, 0), r.defrost);
+
+    // What the decoders call "no value" is null here, not a number.
+    f[6] = 0; // no such mode: getOpMode says -1
+    f[4] = 0; // (0 & 3) - 1 wraps to 255
+    f[111] = 0;
+    const none = readingsFromFrame(&f) orelse return error.NoReadings;
+    try std.testing.expect(none.op_mode == null);
+    try std.testing.expect(none.hp_on == null);
+    try std.testing.expect(none.defrost == null);
+    // A short frame is not a frame.
+    try std.testing.expect(readingsFromFrame(f[0..100]) == null);
+}
+
+fn testConfig() config_mod.Config {
+    var c = config_mod.Config{};
+    c.device = config_mod.Str.fromSlice("/dev/ttyUSB0") catch unreachable;
+    c.mqtt_server = config_mod.Str.fromSlice("broker.lan") catch unreachable;
+    c.mqtt_port = config_mod.Str.fromSlice("8883") catch unreachable;
+    c.mqtt_login = config_mod.Str.fromSlice("LOGIN-SENTINEL-alice") catch unreachable;
+    c.mqtt_pass = config_mod.Str.fromSlice("PASS-SENTINEL-hunter2") catch unreachable;
+    c.mqtt_topic_base = config_mod.Str.fromSlice("panasonic_heat_pump/\"main\"\\x\n") catch unreachable;
+    c.mqtt_use_tls = true;
+    c.mqtt_keepalive = 60;
+    return c;
+}
+
+test "every config option has a settings-view decision, and only once" {
+    const fields = std.meta.fields(config_mod.Config);
+    try std.testing.expectEqual(fields.len, setting_specs.len);
+    inline for (fields) |f| {
+        var seen: usize = 0;
+        for (setting_specs) |sp| {
+            if (std.mem.eql(u8, sp.field, f.name)) seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), seen);
+    }
+}
+
+test "the settings view withholds credentials and is valid JSON" {
+    const c = testConfig();
+    var id = Identity{ .pid = 1753, .uid = 422, .start_ticks = 999 };
+    @memcpy(id.boot_id[0..4], "abcd");
+    id.boot_id_len = 4;
+    var buf: [SETTINGS_MAX]u8 = undefined;
+    const text = settingsJson(&c, id, "/etc/config/\"goheishamon\".toml", &buf) orelse return error.TooLarge;
+    // The two credential values never reach the text, in any form.
+    try std.testing.expect(std.mem.indexOf(u8, text, "SENTINEL") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "hunter2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "alice") == null);
+    try std.testing.expect(belongsTo(text, 1753, 999));
+
+    const Item = struct { k: []const u8, v: ?[]const u8 = null };
+    const View = struct { v: i64, pid: i64, start_ticks: u64, boot_id: []const u8, path: []const u8, items: []const Item };
+    var arena_buf: [32 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
+    const view = try std.json.parseFromSliceLeaky(View, fba.allocator(), text, .{});
+    try std.testing.expectEqualStrings("/etc/config/\"goheishamon\".toml", view.path);
+    try std.testing.expectEqual(setting_specs.len, view.items.len);
+    for (view.items, setting_specs) |it, sp| {
+        try std.testing.expectEqualStrings(sp.key, it.k);
+        if (!sp.safe) try std.testing.expect(it.v == null);
+    }
+    for (view.items) |it| {
+        if (std.mem.eql(u8, it.k, "Device")) try std.testing.expectEqualStrings("/dev/ttyUSB0", it.v.?);
+        if (std.mem.eql(u8, it.k, "MqttUseTLS")) try std.testing.expectEqualStrings("true", it.v.?);
+        if (std.mem.eql(u8, it.k, "MqttKeepalive")) try std.testing.expectEqualStrings("60", it.v.?);
+        if (std.mem.eql(u8, it.k, "Mqtt_topic_base")) try std.testing.expectEqualStrings("panasonic_heat_pump/\"main\"\\x\n", it.v.?);
+    }
+    // Too small a buffer: nothing, not a truncated view.
+    var small: [200]u8 = undefined;
+    try std.testing.expect(settingsJson(&c, id, "/x", &small) == null);
 }
 
 test "intField and textField read only what they name" {
@@ -2390,4 +2889,115 @@ fn receiveDatagram(fd: i32, buf: []u8) ?[]const u8 {
 
     const len: usize = @intCast(recv_rc);
     return buf[0..len];
+}
+
+/// Test helper: the permission bits of a regular file, read without following a link.
+fn fileModeAt(path: []const u8) ?u32 {
+    var z: [MAX_PATH + 1:0]u8 = undefined;
+    if (path.len > MAX_PATH) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const fd = posix.openat(posix.AT.FDCWD, z[0..path.len :0], .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    }, 0) catch return null;
+    defer _ = linux.close(fd);
+    const meta = fdMeta(fd) orelse return null;
+    if (!meta.isReg()) return null;
+    return meta.perm();
+}
+
+test "parseArgs and the environment turn on group read, and only as a bare flag" {
+    var l = parseArgs(&.{ "--progress-file", "/run/s/health.json", "--progress-group-read", "/etc/c.toml" });
+    try std.testing.expect(l.group_read);
+    // The flag takes no value: the argument after it is still the configuration path.
+    try std.testing.expectEqualStrings("/etc/c.toml", l.config_path.?);
+    try std.testing.expectEqualStrings("/run/s/health.json", l.signal_path);
+
+    l = parseArgs(&.{ "/etc/c.toml", "--progress-group-read=1" });
+    try std.testing.expect(!l.group_read);
+    l = parseArgs(&.{"/etc/c.toml"});
+    try std.testing.expect(!l.group_read);
+
+    fromEnviron("GHM_PROGRESS_GROUP_READ=1\x00", &l);
+    try std.testing.expect(l.group_read);
+    var l2 = parseArgs(&.{"/etc/c.toml"});
+    fromEnviron("GHM_PROGRESS_GROUP_READ=yes\x00", &l2);
+    try std.testing.expect(!l2.group_read);
+}
+
+test "group read: a setgid 02750 directory gets 0640 records and a settings view" {
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/health.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    var sfile: [256:0]u8 = undefined;
+    const settings_text = std.fmt.bufPrintZ(&sfile, "{s}/" ++ SETTINGS_NAME, .{dir_text}) catch
+        return error.SkipZigTest;
+    defer {
+        _ = linux.unlinkat(posix.AT.FDCWD, file_text, 0);
+        _ = linux.unlinkat(posix.AT.FDCWD, settings_text, 0);
+        _ = linux.rmdir(dir_text);
+    }
+    // What the init script makes: setgid, group may read and enter, nobody else.
+    if (linux.errno(linux.chmod(dir_text, 0o2750)) != .SUCCESS) return error.SkipZigTest;
+
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [SETTINGS_MAX + 16]u8 = undefined;
+    const cfg = testConfig();
+    var sig = Signal.begin(.{
+        .path = file_text,
+        .interval_ms = 500,
+        .group_read = true,
+        .settings = &cfg,
+        .config_path = "/etc/config/goheishamon.toml",
+    }, 1_000, lines) orelse return error.NotStarted;
+
+    // The settings view is there at once, before the first loop step.
+    const view = readFileAt(settings_text, &readbuf) orelse return error.NoSettings;
+    try std.testing.expect(std.mem.indexOf(u8, view, "SENTINEL") == null);
+    try std.testing.expect(belongsTo(view, sig.id.pid, sig.id.start_ticks));
+    try std.testing.expectEqual(@as(u32, 0o640), fileModeAt(settings_text).?);
+
+    sig.service(1_000, .{ .steps = 2, .mqtt_online = true, .broker = .online }, lines);
+    const rec = readFileAt(file_text, &readbuf) orelse return error.NotPublished;
+    try std.testing.expectEqualStrings("online", textField(rec, "broker").?);
+    try std.testing.expectEqual(@as(u32, 0o640), fileModeAt(file_text).?);
+
+    // Both go with the process.
+    sig.finish(lines);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+    try std.testing.expect(readFileAt(settings_text, &readbuf) == null);
+}
+
+test "group read refuses a private directory, and never creates one" {
+    var vol_buf: [256]u8 = undefined;
+    const dir_text = findVolatileTestDir(&vol_buf) orelse return error.SkipZigTest;
+    var file: [256:0]u8 = undefined;
+    const file_text = std.fmt.bufPrintZ(&file, "{s}/health.json", .{dir_text}) catch
+        return error.SkipZigTest;
+    defer _ = linux.rmdir(dir_text);
+    _ = linux.chmod(dir_text, 0o700);
+    const lines = Log{ .ptr = undefined, .write = discard };
+    var readbuf: [MAX_TEXT + 16]u8 = undefined;
+
+    // 0700 is the private mode; in group mode it is the wrong one.
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 500, .group_read = true }, 0, lines) == null);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
+
+    // A missing directory is left missing: only root can give it the manager's group.
+    var sub: [256:0]u8 = undefined;
+    const sub_dir = std.fmt.bufPrintZ(&sub, "{s}/absent", .{dir_text}) catch return error.SkipZigTest;
+    var sub_file: [256:0]u8 = undefined;
+    const sub_text = std.fmt.bufPrintZ(&sub_file, "{s}/health.json", .{sub_dir}) catch return error.SkipZigTest;
+    try std.testing.expect(Signal.begin(.{ .path = sub_text, .interval_ms = 500, .group_read = true }, 0, lines) == null);
+    try std.testing.expect(linux.errno(linux.rmdir(sub_dir)) == .NOENT);
+
+    // And the other way round: the private writer does not accept a shared directory,
+    // so an older collector, or one started without the flag, falls back to its socket.
+    _ = linux.chmod(dir_text, 0o2750);
+    try std.testing.expect(Signal.begin(.{ .path = file_text, .interval_ms = 500 }, 0, lines) == null);
+    try std.testing.expect(readFileAt(file_text, &readbuf) == null);
 }

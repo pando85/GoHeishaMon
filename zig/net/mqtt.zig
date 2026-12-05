@@ -177,6 +177,8 @@ pub const Stats = struct {
     coalesced: u64 = 0,
     /// Packets handed to the transport in full.
     sent: u64 = 0,
+    /// Monotonic time the last PUBLISH was handed to the transport in full; 0 if none.
+    last_publish_ms: i64 = 0,
     received: u64 = 0,
     pings: u64 = 0,
     resends: u64 = 0,
@@ -823,6 +825,7 @@ pub const Session = struct {
             .publish => {
                 const i = slot orelse return;
                 self.stats.sent += 1;
+                self.stats.last_publish_ms = now_ms;
                 if (self.outbox[i].qos == .at_most_once) {
                     self.outbox[i] = .{};
                 } else {
