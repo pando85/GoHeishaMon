@@ -1,12 +1,23 @@
-//! Strict Host / Origin validation.
+//! Host / Origin validation.
 //!
-//! This is the DNS-rebinding defence required by docs/device-management.md:
-//! the manager accepts only names it knows it is addressed by, or a literal
-//! IPv4 address (LAN and VPN clients often have no DNS). Any attacker-chosen
-//! hostname is rejected, so a rebinding attempt cannot reach a mutation.
+//! Host: the manager answers on any name it is reached by. It used to accept only
+//! its configured hostname, two mDNS aliases and IPv4 literals (a DNS-rebinding
+//! defence), but devices are reached by whatever address the LAN, a VPN or a
+//! router's DNS hands out, and refusing every name not configured on the device
+//! made the console unreachable or slow to reach in exactly those setups. The owner
+//! chose access over that defence. What a rebinding page could still do is limited
+//! by the rest of the stack: the session cookie is SameSite=Strict and HttpOnly and
+//! is only ever set for the name the operator logged in on, every mutation needs the
+//! X-GHM-CSRF token from that session, and the certificate is self-signed, so a
+//! browser warns before it talks to the device under any name.
 //!
-//! If an Origin header is present it must be exactly the same https origin as
-//! the validated Host, with the default port normalised away.
+//! The Host value must still be well-formed: present, bounded, no userinfo, path,
+//! escape or control characters, and a valid port if one is given. It is echoed
+//! into same-origin checks, so it has to be a plain authority.
+//!
+//! If an Origin header is present it must be exactly the same https origin as the
+//! request's own Host, with the default port normalised away. That check does not
+//! depend on any configured name.
 
 const std = @import("std");
 const app = @import("app.zig");
@@ -17,38 +28,21 @@ pub const Verdict = enum {
     host_missing,
     host_too_long,
     host_invalid,
-    host_not_allowed,
     origin_invalid,
     origin_not_allowed,
 };
 
 pub const Policy = struct {
-    /// Primary hostname from configuration (no trailing dot, lowercase).
-    hostname: []const u8,
-    /// Additional exact names, e.g. the mDNS name.
-    aliases: []const []const u8 = &app.default_host_aliases,
-
-    pub fn checkHost(self: Policy, host: []const u8) Verdict {
+    pub fn checkHost(host: []const u8) Verdict {
         if (host.len == 0) return .host_missing;
         if (host.len > app.max_host_bytes) return .host_too_long;
         for (host) |ch| {
-            if (ch == '@' or ch == '/' or ch == '\\' or ch == ' ' or ch == '%') return .host_invalid;
+            if (ch <= ' ' or ch >= 0x7f) return .host_invalid;
+            if (ch == '@' or ch == '/' or ch == '\\' or ch == '%' or ch == '?' or ch == '#') return .host_invalid;
         }
         const name = sys.stripPort(host) orelse return .host_invalid;
         if (name.len == 0) return .host_invalid;
-
-        if (sys.isIpv4Literal(host)) return .ok;
-
-        if (equalsIgnoreCase(name, self.hostname)) return .ok;
-        for (self.aliases) |a| {
-            if (equalsIgnoreCase(name, a)) return .ok;
-        }
-        // <hostname>.local is always allowed for the configured hostname so a
-        // single setting covers mDNS use.
-        var buf: [256]u8 = undefined;
-        const suffixed = std.fmt.bufPrint(&buf, "{s}.local", .{self.hostname}) catch return .host_invalid;
-        if (equalsIgnoreCase(name, suffixed)) return .ok;
-        return .host_not_allowed;
+        return .ok;
     }
 
     /// `origin` is the raw Origin header value; `host` the validated Host value.
@@ -107,30 +101,27 @@ fn equalsIgnoreCase(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-const policy = Policy{ .hostname = "goheishamon" };
-
-test "allowed hosts" {
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("goheishamon"));
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("goheishamon:8443"));
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("GoHeishaMon.Local"));
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("gh.local"));
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("192.168.1.50"));
-    try std.testing.expectEqual(Verdict.ok, policy.checkHost("192.168.1.50:8443"));
+test "any well-formed host is accepted" {
+    const ok = [_][]const u8{
+        "goheishamon",         "goheishamon:8443",  "GoHeishaMon.Local",
+        "gh.local",            "192.168.1.50",      "192.168.1.50:8443",
+        "attacker.example",    "heatpump.lan:8443", "999.1.1.1",
+        "my-router.fritz.box",
+    };
+    for (ok) |h| try std.testing.expectEqual(Verdict.ok, Policy.checkHost(h));
 }
 
-test "rejected hosts" {
-    try std.testing.expectEqual(Verdict.host_missing, policy.checkHost(""));
-    try std.testing.expectEqual(Verdict.host_not_allowed, policy.checkHost("attacker.example"));
-    try std.testing.expectEqual(Verdict.host_not_allowed, policy.checkHost("goheishamon.attacker.example"));
-    try std.testing.expectEqual(Verdict.host_not_allowed, policy.checkHost("evil-goheishamon.local"));
-    try std.testing.expectEqual(Verdict.host_invalid, policy.checkHost("goheishamon@evil.example"));
-    try std.testing.expectEqual(Verdict.host_invalid, policy.checkHost("goheishamon/evil"));
-    try std.testing.expectEqual(Verdict.host_invalid, policy.checkHost(":8443"));
-    // 999.1.1.1 is not a literal, and must not slip through as a name.
-    try std.testing.expectEqual(Verdict.host_not_allowed, policy.checkHost("999.1.1.1"));
+test "malformed hosts are still refused" {
+    try std.testing.expectEqual(Verdict.host_missing, Policy.checkHost(""));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost("goheishamon@evil.example"));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost("goheishamon/evil"));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost("a b"));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost("a%2f"));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost("a\tb"));
+    try std.testing.expectEqual(Verdict.host_invalid, Policy.checkHost(":8443"));
     var long: [app.max_host_bytes + 1]u8 = undefined;
     @memset(&long, 'a');
-    try std.testing.expectEqual(Verdict.host_too_long, policy.checkHost(&long));
+    try std.testing.expectEqual(Verdict.host_too_long, Policy.checkHost(&long));
 }
 
 test "origin must be same-origin https" {

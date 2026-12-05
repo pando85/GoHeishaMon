@@ -1,9 +1,17 @@
 //! HTTPS server: Mbed TLS over Zig-managed TCP sockets.
 //!
-//! One connection at a time, one request per connection, everything bounded:
-//! fixed buffers, monotonic deadlines, no keep-alive, no allocation on the
-//! request path. This loop is where the manager's own CPU/memory/connection
-//! limits live (docs/device-management.md), so it cannot starve the serial loop.
+//! One thread, several connections. Connections are multiplexed with poll(): the
+//! TLS handshake and the wait for a request head are nonblocking, so a browser's
+//! idle keep-alive socket, a speculative preconnect or a silent client occupies a
+//! slot, not the server. Once a request head is complete, the rest of that request
+//! (body, handler, response) runs to completion before anything else is served,
+//! which keeps the handlers single-threaded exactly as before.
+//!
+//! HTTP/1.1 keep-alive is supported, so a page load costs one TLS handshake rather
+//! than one per asset and API call, and the TLS session-ID cache makes a reconnect
+//! an abbreviated handshake. Everything stays bounded: a fixed number of slots,
+//! fixed buffers, monotonic deadlines for every phase, no allocation on the request
+//! path beyond the TLS contexts Mbed TLS allocates per connection.
 
 const std = @import("std");
 const c = @import("mbedtls.zig").c;
@@ -20,10 +28,23 @@ pub const Error = error{ ConfigFailed, BindFailed, NoIdentity, Io };
 const Bio = struct {
     fd: sys.Fd,
     deadline_ms: u64,
+    /// While a connection waits for its peer (handshake, request head), reads never
+    /// block: an empty socket is MBEDTLS_ERR_SSL_WANT_READ and the slot goes back
+    /// to poll(). While a request body is read, reads wait up to `deadline_ms`.
+    blocking: bool = false,
 };
 
 fn bio_recv(ctx: ?*anyopaque, buf: [*c]u8, len: usize) callconv(.c) c_int {
     const b: *Bio = @ptrCast(@alignCast(ctx orelse return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR));
+    if (!b.blocking) {
+        const n = sys.recvNow(b.fd, buf[0..len]) catch |e| return switch (e) {
+            error.WouldBlock => c.MBEDTLS_ERR_SSL_WANT_READ,
+            // A reset is an end of stream like any other for a server: no log line
+            // for every browser that drops a parked keep-alive socket.
+            error.Closed, error.Io => 0,
+        };
+        return @intCast(n);
+    }
     const n = sys.recvSome(b.fd, buf[0..len], b.deadline_ms) catch |e| {
         return if (e == error.Closed) 0 else c.MBEDTLS_ERR_SSL_TIMEOUT;
     };
@@ -36,32 +57,63 @@ fn bio_send(ctx: ?*anyopaque, buf: [*c]const u8, len: usize) callconv(.c) c_int 
     return @intCast(len);
 }
 
+const Phase = enum {
+    free,
+    /// TCP accepted, TLS handshake not finished.
+    handshake,
+    /// TLS up, no byte of the next request yet (fresh, or between keep-alive requests).
+    waiting,
+    /// Part of a request head has arrived.
+    reading,
+};
+
+const Conn = struct {
+    fd: sys.Fd = sys.invalid_fd,
+    phase: Phase = .free,
+    ssl: c.mbedtls_ssl_context = undefined,
+    bio: Bio = .{ .fd = sys.invalid_fd, .deadline_ms = 0 },
+    /// Where this connection arrived, from the kernel (the confirmation gate's input).
+    local_ip: ?[4]u8 = null,
+    /// When the current phase gives up.
+    deadline_ms: u64 = 0,
+    /// Absolute cap for the request in progress, from its first byte.
+    request_deadline_ms: u64 = 0,
+    /// Last activity, for choosing which connection to give up when every slot is taken.
+    last_ms: u64 = 0,
+    served: usize = 0,
+    rounds: usize = 0,
+    head_len: usize = 0,
+    head: [app.max_head_bytes]u8 = undefined,
+};
+
 pub const Server = struct {
     conf: c.mbedtls_ssl_config,
+    cache: c.mbedtls_ssl_cache_context,
     material: identity.Material,
     listen_fd: sys.Fd,
     port: u16,
     rt: *runtime.Runtime,
     running: bool = true,
-    /// Absolute CLOCK_MONOTONIC deadline for the connection being served. Every
-    /// per-phase timeout is clamped to it, so no client can keep a connection
-    /// open by trickling bytes slower than any single read timeout.
-    deadline_ms: u64 = 0,
 
-    /// Static buffers: one connection at a time, sizes are the documented limits.
-    head: [app.max_head_bytes]u8 = undefined,
+    conns: [app.max_connections]Conn,
+    /// One request body at a time: bodies are read to completion synchronously.
     body: [app.max_body_bytes]u8 = undefined,
     scratch: api.Scratch = .{},
 
     pub fn start(rt: *runtime.Runtime, address: []const u8, port: u16) !*Server {
         const self = &instance;
-        self.* = .{
-            .conf = undefined,
-            .material = undefined,
-            .listen_fd = -1,
-            .port = 0,
-            .rt = rt,
-        };
+        // Field by field: the struct is large and lives in static storage, and a
+        // whole-struct literal is not something to build on the stack first.
+        self.listen_fd = sys.invalid_fd;
+        self.port = 0;
+        self.rt = rt;
+        self.running = true;
+        self.scratch = .{};
+        for (&self.conns) |*cn| {
+            cn.fd = sys.invalid_fd;
+            cn.phase = .free;
+            cn.head_len = 0;
+        }
 
         c.mbedtls_ssl_config_init(&self.conf);
         if (c.mbedtls_ssl_config_defaults(
@@ -72,22 +124,36 @@ pub const Server = struct {
         ) != 0) return error.ConfigFailed;
         c.mbedtls_ssl_conf_min_tls_version(&self.conf, c.MBEDTLS_SSL_VERSION_TLS1_2);
         c.mbedtls_ssl_conf_max_tls_version(&self.conf, c.MBEDTLS_SSL_VERSION_TLS1_2);
+        // The DRBG was seeded once at startup (entropy.init); a handshake draws from it
+        // and never touches /dev/random.
         c.mbedtls_ssl_conf_rng(&self.conf, entropy.drbgRandom, entropy.drbgCtx());
 
         self.material = identity.load(rt.cfg.identity_dir) catch return error.NoIdentity;
         if (c.mbedtls_ssl_conf_own_cert(&self.conf, &self.material.cert, &self.material.key) != 0) {
             return error.ConfigFailed;
         }
-        // Browsers present no certificate in M2; session tickets and renegotiation
-        // are not compiled into this configuration at all.
+        // Browsers present no certificate. Renegotiation and session tickets are not
+        // compiled in; session-ID resumption is, through a small bounded cache.
         c.mbedtls_ssl_conf_authmode(&self.conf, c.MBEDTLS_SSL_VERIFY_NONE);
+        self.initCache();
 
         const bound = sys.listenTcp(address, port, app.listen_backlog);
         if (bound.fd < 0) return error.BindFailed;
+        if (!sys.setNonblocking(bound.fd)) {
+            sys.closeFd(bound.fd);
+            return error.BindFailed;
+        }
         self.listen_fd = bound.fd;
         self.port = bound.port;
         self.running = true;
         return self;
+    }
+
+    fn initCache(self: *Server) void {
+        c.mbedtls_ssl_cache_init(&self.cache);
+        c.mbedtls_ssl_cache_set_max_entries(&self.cache, app.tls_session_cache_entries);
+        c.mbedtls_ssl_cache_set_timeout(&self.cache, app.tls_session_cache_seconds);
+        c.mbedtls_ssl_conf_session_cache(&self.conf, &self.cache, c.mbedtls_ssl_cache_get, c.mbedtls_ssl_cache_set);
     }
 
     pub fn stop(self: *Server) void {
@@ -95,15 +161,10 @@ pub const Server = struct {
     }
 
     pub fn run(self: *Server) void {
-        while (self.running) {
-            self.serveOne(self.nextWait()) catch |e| switch (e) {
-                error.WouldBlock => {},
-                else => sys.logMsg("server", "connection error"),
-            };
-        }
+        while (self.running) _ = self.step(self.nextWait());
     }
 
-    /// How long to wait for the next connection. An idle device waits the full
+    /// How long to wait when nothing happens. An idle device waits the full
     /// connect_wait_ms; a device in a confirmation window wakes up every tick,
     /// because the window's deadline is a fact about time and not about traffic:
     /// nobody is going to knock, the whole point is that the operator's new path
@@ -163,6 +224,11 @@ pub const Server = struct {
             sys.logMsg("tls", "certificate unchanged");
             return;
         }
+        // Nothing may be mid-handshake on the material about to change, and no cached
+        // session may resume onto the old certificate: drop both.
+        self.closeAll();
+        c.mbedtls_ssl_cache_free(&self.cache);
+        self.initCache();
         // In place: the SSL config holds pointers into these two structs, so a
         // reload has to change their contents rather than swap objects out.
         identity.reload(&self.material, self.rt.cfg.identity_dir) catch |e| {
@@ -176,155 +242,363 @@ pub const Server = struct {
         sys.logMsg("tls", "certificate re-issued for the current hostname");
     }
 
-    /// Accept and fully handle one connection. Exposed separately so tests can
-    /// drive an exact number of connections.
-    pub fn serveOne(self: *Server, wait_ms: u64) !void {
+    /// One turn of the loop: time-driven work, then wait up to `wait_ms` for traffic
+    /// and serve whatever is ready. Returns how many answered connections ended
+    /// during the turn, so a caller (and the tests) can stop after an exact number.
+    pub fn step(self: *Server, wait_ms: u64) usize {
         // First the time-driven work, whether or not anyone knocked. A confirmation window
         // that elapses, a download that is due for its next chunk and a probation sample that
         // is due are all facts about time: on a device nobody is talking to, an update that
         // only advances while the console is open is not an update path, and a change that is
         // only reverted when someone reconnects is not a safety net.
         self.tick();
-        const fd = sys.accept(self.listen_fd, wait_ms) catch return error.WouldBlock;
-        defer sys.closeFd(fd);
-        // And again after the connection was set up: the wait itself can have been long
-        // enough for a deadline to pass, and the answer to "is a restore due?" must not depend
-        // on when a client shows up.
-        self.tick();
+
+        var ended: usize = 0;
+        var now = sys.monotonicMs();
+        var wait = wait_ms;
+        var pfds: [app.max_connections + 1]sys.PollFd = undefined;
+        var owner: [app.max_connections + 1]?*Conn = undefined;
+        var n: usize = 0;
+
+        pfds[0] = .{ .fd = self.listen_fd, .events = sys.poll_in, .revents = 0 };
+        owner[0] = null;
+        n = 1;
+        for (&self.conns) |*cn| {
+            if (cn.phase == .free) continue;
+            if (now >= cn.deadline_ms) {
+                ended += self.close(cn);
+                continue;
+            }
+            wait = @min(wait, cn.deadline_ms - now);
+            pfds[n] = .{ .fd = cn.fd, .events = sys.poll_in, .revents = 0 };
+            owner[n] = cn;
+            n += 1;
+        }
+
+        if (sys.pollMany(pfds[0..n], wait) == 0) return ended;
+
+        // Connections already accepted first, then new ones.
+        const ready_mask = sys.poll_in | sys.poll_err | sys.poll_hup | sys.poll_nval;
+        for (pfds[1..n], owner[1..n]) |pfd, o| {
+            if (pfd.revents & ready_mask == 0) continue;
+            const cn = o orelse continue;
+            if (cn.phase == .free) continue;
+            ended += self.drive(cn);
+        }
+        if (pfds[0].revents & sys.poll_in != 0) {
+            now = sys.monotonicMs();
+            ended += self.acceptPending(now);
+        }
+        return ended;
+    }
+
+    /// Accept every connection waiting in the backlog that a slot can be found for.
+    fn acceptPending(self: *Server, now: u64) usize {
+        var ended: usize = 0;
+        var accepted: usize = 0;
+        while (accepted < app.max_connections) : (accepted += 1) {
+            // Accept first so a spurious wakeup never costs an existing connection.
+            const fd = sys.acceptNow(self.listen_fd) catch return ended;
+            const slot = self.freeSlot() orelse blk: {
+                // Every slot is taken. Give up the connection that has been quiet the
+                // longest, preferring one with no request in progress: a parked
+                // keep-alive socket is what HTTP/1.1 servers close first, and a
+                // browser that finds it closed simply opens another.
+                const evict = self.victim() orelse {
+                    sys.closeFd(fd);
+                    return ended;
+                };
+                ended += self.close(evict);
+                break :blk evict;
+            };
+            _ = self.open(slot, fd, now);
+        }
+        return ended;
+    }
+
+    fn freeSlot(self: *Server) ?*Conn {
+        for (&self.conns) |*cn| {
+            if (cn.phase == .free) return cn;
+        }
+        return null;
+    }
+
+    fn victim(self: *Server) ?*Conn {
+        for ([_]Phase{ .waiting, .handshake, .reading }) |ph| {
+            var best: ?*Conn = null;
+            for (&self.conns) |*cn| {
+                if (cn.phase != ph) continue;
+                if (best == null or cn.last_ms < best.?.last_ms) best = cn;
+            }
+            if (best) |b| return b;
+        }
+        return null;
+    }
+
+    /// Set up TLS on a freshly accepted socket. False when the connection could not
+    /// be set up and was closed on the spot.
+    fn open(self: *Server, cn: *Conn, fd: sys.Fd, now: u64) bool {
+        // Nonblocking: sends wait in poll() under a deadline instead of in send().
+        _ = sys.setNonblocking(fd);
+        sys.setNoDelay(fd);
+        cn.fd = fd;
         // Where this connection arrived at, from the kernel. This is the only way
         // the confirmation gate can learn anything about the operator's path: the
         // request's own Host header is attacker-chosen.
-        const local_ip = sys.localIpv4(fd);
-        self.serveConn(fd, local_ip);
+        cn.local_ip = sys.localIpv4(fd);
+        cn.deadline_ms = now +% app.handshake_timeout_ms;
+        cn.request_deadline_ms = cn.deadline_ms;
+        cn.last_ms = now;
+        cn.served = 0;
+        cn.rounds = 0;
+        cn.head_len = 0;
+        cn.bio = .{ .fd = fd, .deadline_ms = cn.deadline_ms, .blocking = false };
+        c.mbedtls_ssl_init(&cn.ssl);
+        if (c.mbedtls_ssl_setup(&cn.ssl, &self.conf) != 0) {
+            sys.logMsg("server", "ssl_setup failed");
+            c.mbedtls_ssl_free(&cn.ssl);
+            sys.closeFd(fd);
+            cn.fd = sys.invalid_fd;
+            return false;
+        }
+        c.mbedtls_ssl_set_bio(&cn.ssl, &cn.bio, bio_send, bio_recv, null);
+        cn.phase = .handshake;
+        return true;
     }
 
-    pub fn serveConn(self: *Server, fd: sys.Fd, local_ip: ?[4]u8) void {
-        const t0 = sys.monotonicMs();
-        self.deadline_ms = t0 +% app.request_deadline_ms;
-        var ssl = c.mbedtls_ssl_context{};
-        c.mbedtls_ssl_init(&ssl);
-        defer c.mbedtls_ssl_free(&ssl);
-
-        if (c.mbedtls_ssl_setup(&ssl, &self.conf) != 0) {
-            sys.logMsg("server", "ssl_setup failed");
-            return;
+    /// Close a connection. Returns 1 when it had been answered at least once: that is
+    /// what `serve --max-connections N` counts, so a probe that gives up mid-handshake
+    /// does not use up a test's budget.
+    fn close(self: *Server, cn: *Conn) usize {
+        _ = self;
+        if (cn.phase == .free) return 0;
+        const counted: usize = if (cn.served > 0) 1 else 0;
+        if (cn.phase != .handshake) {
+            // Best effort and short: a peer that stopped reading does not get to hold
+            // the loop on its way out.
+            cn.bio.blocking = false;
+            cn.bio.deadline_ms = sys.monotonicMs() +% 200;
+            _ = c.mbedtls_ssl_close_notify(&cn.ssl);
         }
-        var bio = Bio{ .fd = fd, .deadline_ms = t0 +% app.handshake_timeout_ms };
-        c.mbedtls_ssl_set_bio(&ssl, &bio, bio_send, bio_recv, null);
+        c.mbedtls_ssl_free(&cn.ssl);
+        sys.closeFd(cn.fd);
+        cn.fd = sys.invalid_fd;
+        cn.phase = .free;
+        cn.head_len = 0;
+        cn.served = 0;
+        return counted;
+    }
 
-        var guard: usize = 0;
-        while (guard < 64) : (guard += 1) {
-            const r = c.mbedtls_ssl_handshake(&ssl);
-            if (r == 0) break;
-            if (r == c.MBEDTLS_ERR_SSL_WANT_READ or r == c.MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-            sys.logCode("server", "handshake failed", r);
-            return;
-        } else return;
+    fn closeAll(self: *Server) void {
+        for (&self.conns) |*cn| _ = self.close(cn);
+    }
 
-        bio.deadline_ms = @min(sys.monotonicMs() +% app.read_timeout_ms, self.deadline_ms);
-
-        var head_len: usize = 0;
-        var rounds: usize = 0;
-        var content_length: usize = 0;
-        var head_done = false;
-        while (!head_done) {
-            if (rounds >= app.max_read_rounds) return;
-            if (sys.monotonicMs() > self.deadline_ms) return;
-            rounds += 1;
-            if (head_len >= self.head.len) {
-                self.send(&ssl, oversizedResponse());
-                return;
+    /// Advance one connection as far as its peer's bytes allow. Returns 1 when the
+    /// connection ended after having been answered (see `close`).
+    fn drive(self: *Server, cn: *Conn) usize {
+        const now = sys.monotonicMs();
+        cn.last_ms = now;
+        if (cn.phase == .handshake) {
+            cn.bio.deadline_ms = cn.deadline_ms;
+            var guard: usize = 0;
+            while (true) : (guard += 1) {
+                if (guard >= 64) {
+                    return self.close(cn);
+                }
+                const r = c.mbedtls_ssl_handshake(&cn.ssl);
+                if (r == 0) break;
+                if (r == c.MBEDTLS_ERR_SSL_WANT_READ) return 0;
+                if (r == c.MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                sys.logCode("server", "handshake failed", r);
+                return self.close(cn);
             }
-            const r = c.mbedtls_ssl_read(&ssl, self.head[head_len..].ptr, self.head.len - head_len);
-            if (r == c.MBEDTLS_ERR_SSL_WANT_READ) continue;
-            if (r == 0 or r == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY or r == c.MBEDTLS_ERR_SSL_CONN_EOF) return;
+            const done = sys.monotonicMs();
+            cn.phase = .waiting;
+            cn.deadline_ms = done +% app.keepalive_idle_ms;
+            cn.last_ms = done;
+        }
+        return self.readHead(cn);
+    }
+
+    /// Read whatever part of a request head has arrived; serve the request once the
+    /// head is complete.
+    fn readHead(self: *Server, cn: *Conn) usize {
+        while (true) {
+            if (cn.head_len >= cn.head.len) {
+                return self.sendFinal(cn, oversizedResponse());
+            }
+            // Writes during a read are alerts; keep them short.
+            cn.bio.deadline_ms = sys.monotonicMs() +% app.write_timeout_ms;
+            const r = c.mbedtls_ssl_read(&cn.ssl, cn.head[cn.head_len..].ptr, cn.head.len - cn.head_len);
+            if (r == c.MBEDTLS_ERR_SSL_WANT_READ) return 0;
+            if (r == c.MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            if (r == 0 or r == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY or r == c.MBEDTLS_ERR_SSL_CONN_EOF) {
+                return self.close(cn);
+            }
             if (r < 0) {
                 sys.logCode("server", "read failed", r);
-                return;
+                return self.close(cn);
             }
-            head_len += @intCast(r);
-            if (head_len > app.max_head_bytes) {
-                self.send(&ssl, oversizedResponse());
-                return;
+            const now = sys.monotonicMs();
+            if (cn.phase == .waiting) {
+                cn.phase = .reading;
+                cn.rounds = 0;
+                cn.request_deadline_ms = now +% app.request_deadline_ms;
             }
-            if (content_length == 0) {
-                switch (api.findContentLength(self.head[0..head_len])) {
-                    .ok => |cl| content_length = cl,
-                    .too_large => {
-                        self.send(&ssl, entityTooLargeResponse());
-                        return;
-                    },
-                    .invalid => {
-                        self.send(&ssl, badRequestResponse());
-                        return;
-                    },
-                    .absent => {},
-                }
+            cn.rounds += 1;
+            cn.head_len += @intCast(r);
+            cn.deadline_ms = @min(now +% app.read_timeout_ms, cn.request_deadline_ms);
+            if (http.headComplete(cn.head[0..cn.head_len])) return self.serveRequest(cn);
+            if (cn.rounds >= app.max_read_rounds) {
+                return self.close(cn);
             }
-            if (!http.headComplete(self.head[0..head_len])) continue;
-            head_done = true;
         }
+    }
+
+    /// A complete head is in `cn.head`: read the body, run the handler, send the
+    /// response, and either park the connection for its next request or close it.
+    fn serveRequest(self: *Server, cn: *Conn) usize {
+        const head_len = cn.head_len;
+        const content_length: usize = switch (api.findContentLength(cn.head[0..head_len])) {
+            .ok => |cl| cl,
+            .absent => 0,
+            .too_large => {
+                return self.sendFinal(cn, entityTooLargeResponse());
+            },
+            .invalid => {
+                return self.sendFinal(cn, badRequestResponse());
+            },
+        };
+        const sep = std.mem.indexOf(u8, cn.head[0..head_len], "\r\n\r\n") orelse {
+            return self.close(cn);
+        };
 
         // A client that writes the head and the body together delivers both in one
         // TLS record, so the bytes after the terminator are already the beginning of
         // the body. Ignoring them would make every small POST wait for data that is
         // never coming and then hang up: browsers do exactly this.
+        var keep = true;
         var body_len: usize = 0;
-        const sep = std.mem.indexOf(u8, self.head[0..head_len], "\r\n\r\n") orelse return;
         const already = head_len - (sep + 4);
-        if (already > 0 and content_length > 0) {
-            const keep = @min(already, content_length);
-            @memcpy(self.body[0..keep], self.head[sep + 4 ..][0..keep]);
-            body_len = keep;
+        if (already > 0) {
+            const keepn = @min(already, content_length);
+            @memcpy(self.body[0..keepn], cn.head[sep + 4 ..][0..keepn]);
+            body_len = keepn;
+            // Bytes past this request's body are a pipelined request. Not supported:
+            // answer this one and close, which is always a correct HTTP/1.1 reply.
+            if (already > content_length) keep = false;
         }
-        while (body_len < content_length) {
-            if (rounds >= app.max_read_rounds * 4) return;
-            if (sys.monotonicMs() > self.deadline_ms) return;
-            rounds += 1;
-            if (body_len >= self.body.len) return;
-            const r = c.mbedtls_ssl_read(&ssl, self.body[body_len..].ptr, self.body.len - body_len);
-            if (r == c.MBEDTLS_ERR_SSL_WANT_READ) continue;
-            if (r <= 0) return;
-            body_len += @intCast(r);
+        if (body_len < content_length) {
+            cn.bio.blocking = true;
+            cn.bio.deadline_ms = @min(sys.monotonicMs() +% app.read_timeout_ms, cn.request_deadline_ms);
+            var rounds: usize = 0;
+            while (body_len < content_length) {
+                if (rounds >= app.max_read_rounds * 4 or sys.monotonicMs() > cn.request_deadline_ms or
+                    body_len >= self.body.len)
+                {
+                    return self.close(cn);
+                }
+                rounds += 1;
+                const r = c.mbedtls_ssl_read(&cn.ssl, self.body[body_len..].ptr, self.body.len - body_len);
+                if (r == c.MBEDTLS_ERR_SSL_WANT_READ) continue;
+                if (r <= 0) {
+                    return self.close(cn);
+                }
+                body_len += @intCast(r);
+            }
+            cn.bio.blocking = false;
+            if (body_len > content_length) {
+                body_len = content_length;
+                keep = false;
+            }
         }
+
+        const head = cn.head[0..head_len];
+        if (!clientKeepsAlive(head[0..sep])) keep = false;
 
         // Serialize with local enrollment: a CLI import/recovery holds the same lock,
         // so the API never reads a half-written credential or races a ownership change.
-        const lock_fd = sys.enrollTryLock(self.rt.cfg.state_dir);
-        if (lock_fd == null) {
-            self.send(&ssl, api.busy(&self.scratch));
-            _ = c.mbedtls_ssl_close_notify(&ssl);
-            return;
+        var response: []const u8 = undefined;
+        if (sys.enrollTryLock(self.rt.cfg.state_dir)) |lock_fd| {
+            defer sys.enrollUnlock(lock_fd);
+            response = if (self.rt.refresh())
+                api.handle(&self.scratch, self.rt, head, self.body[0..body_len], sys.monotonicMs(), cn.local_ip)
+            else
+                api.busy(&self.scratch);
+        } else {
+            response = api.busy(&self.scratch);
         }
-        defer sys.enrollUnlock(lock_fd.?);
-        const response = if (self.rt.refresh())
-            api.handle(&self.scratch, self.rt, self.head[0..head_len], self.body[0..body_len], sys.monotonicMs(), local_ip)
-        else
-            api.busy(&self.scratch);
-        self.send(&ssl, response);
-        _ = c.mbedtls_ssl_close_notify(&ssl);
+        // A response that could not be built is sent as nothing, and the socket closed:
+        // that is the existing contract for an overflowed response. A HEAD reply
+        // declares a length it does not send, and a request the parser refused may not
+        // have been framed the way the client thinks: close after both.
+        if (response.len == 0 or self.scratch.head_only or statusOf(response) == 400) keep = false;
+
+        cn.bio.deadline_ms = @min(sys.monotonicMs() +% app.write_timeout_ms, cn.request_deadline_ms +% app.write_timeout_ms);
+        if (!sendResponse(&cn.ssl, response, cn.bio.deadline_ms)) keep = false;
+
+        cn.served += 1;
+        if (cn.served >= app.max_requests_per_connection) keep = false;
+        // Decrypted bytes still buffered in Mbed TLS would never wake poll(): they are
+        // a pipelined request, and pipelining is answered by closing.
+        if (c.mbedtls_ssl_get_bytes_avail(&cn.ssl) > 0) keep = false;
+        if (!keep) {
+            return self.close(cn);
+        }
+        const now = sys.monotonicMs();
+        cn.phase = .waiting;
+        cn.head_len = 0;
+        cn.rounds = 0;
+        cn.last_ms = now;
+        cn.deadline_ms = now +% app.keepalive_idle_ms;
+        return 0;
     }
 
-    fn send(self: *Server, ssl: *c.mbedtls_ssl_context, response: []const u8) void {
-        const deadline = @min(sys.monotonicMs() +% app.write_timeout_ms, self.deadline_ms);
-        var sent: usize = 0;
-        var spins: usize = 0;
-        while (sent < response.len) {
-            const r = c.mbedtls_ssl_write(ssl, response[sent..].ptr, response.len - sent);
-            if (r == c.MBEDTLS_ERR_SSL_WANT_WRITE) {
-                spins += 1;
-                if (spins > 1024) return;
-                continue;
-            }
-            if (r <= 0) {
-                sys.logCode("server", "write failed", r);
-                return;
-            }
-            sent += @intCast(r);
-            if (sys.monotonicMs() > deadline) return;
-        }
+    /// Send a fixed refusal and close. Counts as an answered connection.
+    fn sendFinal(self: *Server, cn: *Conn, response: []const u8) usize {
+        cn.bio.blocking = false;
+        cn.bio.deadline_ms = sys.monotonicMs() +% app.write_timeout_ms;
+        _ = sendResponse(&cn.ssl, response, cn.bio.deadline_ms);
+        cn.served += 1;
+        return self.close(cn);
     }
 };
+
+fn sendResponse(ssl: *c.mbedtls_ssl_context, response: []const u8, deadline: u64) bool {
+    var sent: usize = 0;
+    var spins: usize = 0;
+    while (sent < response.len) {
+        const r = c.mbedtls_ssl_write(ssl, response[sent..].ptr, response.len - sent);
+        if (r == c.MBEDTLS_ERR_SSL_WANT_WRITE) {
+            spins += 1;
+            if (spins > 1024) return false;
+            continue;
+        }
+        if (r <= 0) {
+            sys.logCode("server", "write failed", r);
+            return false;
+        }
+        sent += @intCast(r);
+        if (sent < response.len and sys.monotonicMs() > deadline) return false;
+    }
+    return true;
+}
+
+/// HTTP/1.1 is persistent unless the client says `Connection: close`. (HTTP/1.0 is
+/// refused by the parser with a 400, which closes anyway.)
+fn clientKeepsAlive(head: []const u8) bool {
+    const v = http.headerValue(head, "connection") orelse return true;
+    var it = std.mem.tokenizeAny(u8, v, ", \t");
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, "close")) return false;
+    }
+    return true;
+}
+
+fn statusOf(response: []const u8) u16 {
+    if (response.len < 12 or !std.mem.startsWith(u8, response, "HTTP/1.1 ")) return 0;
+    return std.fmt.parseInt(u16, response[9..12], 10) catch 0;
+}
 
 var instance: Server = undefined;
 
@@ -341,4 +615,14 @@ fn badRequestResponse() []const u8 {
 fn entityTooLargeResponse() []const u8 {
     return "HTTP/1.1 413 Content Too Large\r\n" ++
         "Content-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
+}
+
+test "keep-alive follows the client's Connection header" {
+    try std.testing.expect(clientKeepsAlive("GET / HTTP/1.1\r\nHost: a"));
+    try std.testing.expect(clientKeepsAlive("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive"));
+    try std.testing.expect(!clientKeepsAlive("GET / HTTP/1.1\r\nHost: a\r\nConnection: close"));
+    try std.testing.expect(!clientKeepsAlive("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, Close"));
+    try std.testing.expectEqual(@as(u16, 200), statusOf("HTTP/1.1 200 OK\r\n"));
+    try std.testing.expectEqual(@as(u16, 400), statusOf("HTTP/1.1 400 Bad Request\r\n"));
+    try std.testing.expectEqual(@as(u16, 0), statusOf(""));
 }

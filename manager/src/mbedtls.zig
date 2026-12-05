@@ -22,6 +22,7 @@ pub const c = @cImport({
     // 3.x declares the certificate writer here (there is no x509write_crt.h).
     @cInclude("mbedtls/x509_crt.h");
     @cInclude("mbedtls/ssl.h");
+    @cInclude("mbedtls/ssl_cache.h");
 });
 
 /// The version this source tree was written and tested against. Checked at

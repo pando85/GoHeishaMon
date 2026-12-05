@@ -202,7 +202,6 @@ const security_headers = [_][2][]const u8{
     .{ "Referrer-Policy", "no-referrer" },
     .{ "X-Frame-Options", "DENY" },
     .{ "Content-Security-Policy", csp },
-    .{ "Connection", "close" },
 };
 
 fn respond(
@@ -237,6 +236,67 @@ fn respond(
     }
     if (scratch.head_only) return b.finishHead(body.len) catch return empty();
     return b.finish(body) catch return empty();
+}
+
+/// A static asset (/static/*). Unlike every other response it may be cached, so a
+/// browser does not fetch app.js and style.css again over TLS on every navigation:
+///
+///   Cache-Control: no-cache   store it, but ask before each reuse
+///   ETag: "<sha-256 prefix of the bytes>"
+///
+/// A browser that already holds the current bytes sends If-None-Match and gets an
+/// empty 304. Cache-busting is automatic: the tag is a hash of the embedded bytes,
+/// so a firmware with a changed asset has a different tag and the next request
+/// fetches it. Asset URLs need no version suffix (one is harmless: the query string
+/// is not part of the route).
+fn staticAsset(scratch: *Scratch, req: *const http.Request, content_type: []const u8, body: []const u8) []const u8 {
+    const tag = assetTag(body);
+    const fresh = if (req.header("if-none-match")) |v| etagMatches(v, tag) else false;
+    var b = http.ResponseBuilder.start(&scratch.rsp, if (fresh) 304 else 200) catch return empty();
+    for (security_headers) |h| {
+        if (std.mem.eql(u8, h[0], "Cache-Control")) continue;
+        b.header(h[0], h[1]) catch return empty();
+    }
+    b.header("Cache-Control", "no-cache") catch return empty();
+    b.header("ETag", tag) catch return empty();
+    b.header("Content-Type", content_type) catch return empty();
+    // A 304 carries no body; its Content-Length is the one a 200 would have had.
+    if (fresh or scratch.head_only) return b.finishHead(body.len) catch return empty();
+    return b.finish(body) catch return empty();
+}
+
+const AssetTag = struct { ptr: ?[*]const u8 = null, len: usize = 0, text: [34]u8 = undefined };
+var asset_tags = [_]AssetTag{.{}} ** 4;
+
+/// The quoted entity tag of an embedded asset, hashed once per process.
+fn assetTag(body: []const u8) []const u8 {
+    for (&asset_tags) |*t| {
+        if (t.ptr == body.ptr and t.len == body.len) return &t.text;
+    }
+    for (&asset_tags) |*t| {
+        if (t.ptr != null) continue;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest[0..16].*, .lower);
+        t.text[0] = '"';
+        @memcpy(t.text[1..33], &hex);
+        t.text[33] = '"';
+        t.ptr = body.ptr;
+        t.len = body.len;
+        return &t.text;
+    }
+    return "\"0\""; // never reached with the assets this binary embeds
+}
+
+/// If-None-Match is a list of tags, possibly weak (W/), or `*`.
+fn etagMatches(header: []const u8, tag: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, header, ", \t");
+    while (it.next()) |raw| {
+        if (std.mem.eql(u8, raw, "*")) return true;
+        const t = if (std.mem.startsWith(u8, raw, "W/")) raw[2..] else raw;
+        if (std.mem.eql(u8, t, tag)) return true;
+    }
+    return false;
 }
 
 /// A response that cannot be built must still not leak anything: the socket is
@@ -291,10 +351,10 @@ pub fn handle(
     scratch.form_dropped = 0;
     scratch.form_key = 0;
 
-    // Strict Host: no wildcards, no suffix matching.
-    const policy = hostcheck.Policy{ .hostname = rt.cfg.hostname };
+    // Any well-formed Host: the device answers on whatever name or address it is
+    // reached by (src/hostcheck.zig says why). Origin is still checked against it.
     const host = req.host() orelse return err(scratch, 400, "missing-host");
-    if (policy.checkHost(host) != .ok) return err(scratch, 421, "host-not-allowed");
+    if (hostcheck.Policy.checkHost(host) != .ok) return err(scratch, 421, "host-not-allowed");
 
     if (req.method == .options) return err(scratch, 405, "method-not-allowed");
     if (req.method == .post) {
@@ -320,8 +380,8 @@ pub fn handle(
         if (p(req.path, "/network")) return page(scratch, web.network_html, cookie, token);
         if (p(req.path, "/mqtt")) return page(scratch, web.mqtt_html, cookie, token);
         if (p(req.path, "/update")) return page(scratch, web.update_html, cookie, token);
-        if (p(req.path, "/static/app.js")) return respond(scratch, 200, "text/javascript; charset=utf-8", web.app_js, .none, "", null);
-        if (p(req.path, "/static/style.css")) return respond(scratch, 200, "text/css; charset=utf-8", web.style_css, .none, "", null);
+        if (p(req.path, "/static/app.js")) return staticAsset(scratch, &req, "text/javascript; charset=utf-8", web.app_js);
+        if (p(req.path, "/static/style.css")) return staticAsset(scratch, &req, "text/css; charset=utf-8", web.style_css);
         if (p(req.path, "/api/session")) return apiSession(scratch, rt, auth_idx, cookie, token);
         if (p(req.path, "/api/status")) return apiStatus(scratch, rt, auth_idx);
         if (p(req.path, "/api/cert")) return apiCert(scratch, rt, auth_idx);
@@ -1286,13 +1346,44 @@ test "pages are static, safe-headed and never echo the target" {
     try std.testing.expect(std.mem.indexOf(u8, r404, "x HTTP") == null);
 }
 
-test "foreign or absent Host is refused before anything else" {
+test "any well-formed Host is served; absent or malformed Host is refused first" {
     if (!sessionsReady()) return;
     const rt = setup("goheishamon");
-    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", "", 1, null), " 421 ") != null);
+    // No hostname pinning: a name the device was not configured with is served.
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: heatpump.lan\r\n\r\n", "", 1, null), " 200 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\n\r\n", "", 1, null), " 400 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null), " 200 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: evil.example/evil\r\n\r\n", "", 1, null), " 421 ") != null);
+}
+
+test "static assets revalidate with an ETag instead of being refetched" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const first = handle(&test_scratch, rt, "GET /static/app.js HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, first, " 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "Cache-Control: no-cache\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "no-store") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "Connection:") == null);
+    const at = std.mem.indexOf(u8, first, "ETag: ").? + "ETag: ".len;
+    const end = std.mem.indexOfScalarPos(u8, first, at, '\r').?;
+    var tag_buf: [64]u8 = undefined;
+    const tag = tag_buf[0 .. end - at];
+    @memcpy(tag, first[at..end]);
+    try std.testing.expectEqual(@as(usize, 34), tag.len);
+
+    var req_buf: [256]u8 = undefined;
+    const again = try std.fmt.bufPrint(&req_buf, "GET /static/app.js HTTP/1.1\r\nHost: 10.0.0.5\r\nIf-None-Match: W/{s}\r\n\r\n", .{tag});
+    const second = handle(&test_scratch, rt, again, "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, second, " 304 ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, second, "\r\n\r\n"));
+
+    const stale = handle(&test_scratch, rt, "GET /static/app.js HTTP/1.1\r\nHost: 10.0.0.5\r\nIf-None-Match: \"0\"\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, stale, " 200 ") != null);
+    // Other assets get their own tag; pages and the API stay no-store.
+    const css = handle(&test_scratch, rt, "GET /static/style.css HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, css, tag) == null);
+    const page_rsp = handle(&test_scratch, rt, "GET / HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n", "", 1, null);
+    try std.testing.expect(std.mem.indexOf(u8, page_rsp, "Cache-Control: no-store") != null);
 }
 
 test "cross-origin mutation is refused" {

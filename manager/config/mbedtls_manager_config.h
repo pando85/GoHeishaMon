@@ -86,6 +86,12 @@
 #define MBEDTLS_OID_C
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+/* Fast modular reduction for the NIST curves (upstream default, missing from the spike
+ * config). Without it every P-256 operation in a handshake -- ECDHE keygen, ECDHE shared
+ * secret, ECDSA signature -- goes through the generic bignum reduction, which on the
+ * 24Kc made one full handshake cost about half a second of CPU. Same curve, same
+ * constant-time code paths; only the reduction step changes. */
+#define MBEDTLS_ECP_NIST_OPTIM
 #define MBEDTLS_ECDH_C
 #define MBEDTLS_ECDSA_C
 #define MBEDTLS_RSA_C
@@ -115,6 +121,11 @@
 #define MBEDTLS_SSL_TLS_C
 #define MBEDTLS_SSL_CLI_C
 #define MBEDTLS_SSL_SRV_C /* added: manager is an HTTPS server */
+/* Server-side TLS 1.2 session-ID cache: a browser that reconnects resumes with an
+ * abbreviated handshake (no ECDHE, no ECDSA signature) instead of paying for a full
+ * one. Bounded by server.zig (entries and lifetime); no session tickets, so no
+ * long-lived ticket key exists. */
+#define MBEDTLS_SSL_CACHE_C
 #define MBEDTLS_SSL_PROTO_TLS1_2
 #define MBEDTLS_SSL_ALPN
 #define MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
@@ -131,8 +142,8 @@
 
  * The sending limit stays at 4096: mbedtls splits a larger write across records by itself,
  * the manager's own responses are small, and nothing about a peer's choice of record size is
- * affected by it. The cost of the asymmetry is 12 KiB of static buffer, once, because
- * app.max_connections is 1 and the client uses a single context. */
+ * affected by it. The cost is about 20 KiB of heap per live TLS context: at most
+ * app.max_connections (8) server connections plus the single client context. */
 #define MBEDTLS_SSL_IN_CONTENT_LEN 16384
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
 

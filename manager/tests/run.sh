@@ -478,15 +478,19 @@ has "http: 404 body is JSON" "$WORK/h1" "no-such-endpoint"
 rc=$(p "$WORK/h2" --path /nope)
 check "http: unknown page is 404" 404 "$(status_of "$WORK/h2")"
 has "http: page 404 says no-such-page" "$WORK/h2" "no-such-page"
-rc=$(p "$WORK/h3" --header 'Host: evil.example' --path /status)
-check "http: foreign Host is 421" 421 "$(status_of "$WORK/h3")"
-has "http: 421 explains itself" "$WORK/h3" "host-not-allowed"
+# No hostname pinning: the device answers on any name it is reached by, so a name
+# it was never configured with is served. Only a malformed Host is refused.
+rc=$(p "$WORK/h3" --header 'Host: heatpump.lan' --path /status)
+check "http: an unconfigured Host name is served" 200 "$(status_of "$WORK/h3")"
+rc=$(p "$WORK/h3b" --header 'Host: evil.example/x' --path /status)
+check "http: a malformed Host is 421" 421 "$(status_of "$WORK/h3b")"
+has "http: 421 explains itself" "$WORK/h3b" "host-not-allowed"
 rc=$(p "$WORK/h4" --header 'Host: 127.0.0.1' --path /status)
 check "http: a literal IPv4 Host is allowed" 200 "$(status_of "$WORK/h4")"
 rc=$(p "$WORK/h4b" --header 'Host: goheishamon' --path /status)
 check "http: the bare hostname is allowed" 200 "$(status_of "$WORK/h4b")"
 rc=$(p "$WORK/h4c" --header 'Host: sub.goheishamon.local' --path /status)
-check "http: a subdomain of the device name is not allowed" 421 "$(status_of "$WORK/h4c")"
+check "http: a subdomain of the device name is served" 200 "$(status_of "$WORK/h4c")"
 
 printf 'HEAD /status HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n' >"$WORK/raw_head"
 rc=$(p "$WORK/h5" --raw "$WORK/raw_head")
@@ -1839,13 +1843,13 @@ PORT=$PORT_SAVE
 # 9b. a slow unauthenticated connection cannot delay rollback indefinitely (R16)
 # ---------------------------------------------------------------------------
 #
-# The server handles one connection at a time. A client that completes TCP and
-# then trickles a partial TLS record holds the accept loop until the absolute
-# handshake deadline (app.handshake_timeout_ms, 20 s) - bounded, not forever.
-# The confirmation window keeps running on the monotonic clock; once the slow
-# connection is dropped, the next tick restores the unconfirmed candidate.
-# This proves the bound end to end: apply, attack, observe restored/timeout
-# within handshake deadline + window + tick slack, with no browser involved.
+# Connections are multiplexed: a client that completes TCP and then trickles a
+# partial TLS record occupies one connection slot until its handshake deadline
+# (app.handshake_timeout_ms), but not the server. Other clients are answered
+# while it is connected, and the confirmation window keeps running on the
+# monotonic clock, so the unconfirmed candidate is restored on time. This proves
+# both end to end: apply, attack, get answers during the attack, observe
+# restored/timeout within window + tick slack, with no browser involved.
 
 stop_serve "$PORT8"
 start_txn_serve "$PORT8" "$ID8" "$ST8" "$WORK/manager8.log" 8000
@@ -1871,34 +1875,36 @@ s.sendall(b"\x16\x03\x01\x00\x40\x01")
 time.sleep(45)
 SLOWCLIENT
 SLOW_PID=$!
-# Wait until the server is provably held: a short probe must time out while
-# the attacker occupies the single connection slot. Without this the probe
-# below could race ahead of the python client and prove nothing.
-SLOW_HELD=0
+sleep 0.5
+# The attacker is connected; a short probe must still be answered promptly.
+rc=$(p "$WORK/s.during" --path /api/session --timeout-ms 3000)
+check "slow: another client is answered while the attacker is connected" 0 "$rc"
+if kill -0 "$SLOW_PID" 2>/dev/null; then
+    ok "slow: the attacker was still connected during that answer"
+else
+    bad "slow: the slow client exited early; the check above proves nothing"
+fi
+# Poll until the window elapses: the restore must not wait for the attacker.
 i=0
-while [ "$i" -lt 30 ]; do
-    if ! "$PROBE" --host 127.0.0.1 --port "$PORT8" --path /api/session --timeout-ms 700 >/dev/null 2>&1; then
-        SLOW_HELD=1
-        break
-    fi
-    sleep 0.2
+while [ "$i" -lt 60 ]; do
+    rc=$(p "$WORK/s.after" --path /api/txn --header "Cookie: ghm_session=$CKS" --timeout-ms 3000)
+    grep -q '"phase":"restored"' "$WORK/s.after" 2>/dev/null && break
+    sleep 0.5
     i=$((i + 1))
 done
-check "slow: the attacker holds the connection slot" 1 "$SLOW_HELD"
-# The probe queues behind the slow connection; its own deadline outlasts the
-# server's handshake bound, so the first answer it gets is the post-attack one.
-rc=$(p "$WORK/s.after" --path /api/txn --header "Cookie: ghm_session=$CKS" --timeout-ms 30000)
 SLOW_T1=$(date +%s)
 kill "$SLOW_PID" 2>/dev/null
 wait "$SLOW_PID" 2>/dev/null
-check "slow: the manager answers once the deadline drops the attacker" 0 "$rc"
+check "slow: the manager answers during the attack" 0 "$rc"
 has "slow: the unconfirmed candidate was restored" "$WORK/s.after" '"phase":"restored"'
 has "slow: and the outcome is the window timeout" "$WORK/s.after" '"outcome":"timeout"'
 SLOW_ELAPSED=$((SLOW_T1 - SLOW_T0))
-if [ "$SLOW_ELAPSED" -le 28 ]; then
-    ok "slow: rollback landed within the bounded delay (${SLOW_ELAPSED}s <= 28s)"
+# 8 s window + 1 s tick + probe/scheduling slack; the attacker's handshake
+# deadline no longer adds to it.
+if [ "$SLOW_ELAPSED" -le 14 ]; then
+    ok "slow: rollback landed within the window bound (${SLOW_ELAPSED}s <= 14s)"
 else
-    bad "slow: rollback took ${SLOW_ELAPSED}s, beyond the handshake bound"
+    bad "slow: rollback took ${SLOW_ELAPSED}s, beyond the window bound"
 fi
 hasnt "slow: the attacked candidate was never committed" "$ST8/known-network" 'ghm-slow-attack'
 stop_serve "$PORT8"
