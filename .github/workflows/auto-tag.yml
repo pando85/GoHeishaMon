@@ -2,7 +2,9 @@ name: Auto Tag
 
 # Automates the release-preparation steps that were previously manual:
 # generate the changelog from git history, record it in CHANGELOG.md and
-# docs/releases/v<version>.md, commit that to main, then create and push the
+# docs/releases/v<version>.md (the latter rendered by
+# scripts/render-release-notes.sh from the required one-line `summary` input,
+# the commit history and the reflash decision), commit that to main, then create and push the
 # v<version> tag. Pushing the tag triggers auto-release.yml (build -> sign in CI
 # -> publish). Releases default to prerelease while the v2 device gates are open;
 # stable/Latest publication and the experimental factory install assets are
@@ -19,6 +21,19 @@ on:
         description: 'Release version to tag, e.g. 2.0.0-rc2 (no leading v)'
         required: true
         type: string
+      summary:
+        description: 'One-line release summary (required, max 200 characters, single line)'
+        required: true
+        type: string
+      reflash:
+        description: 'Does this release need a base-image reflash? auto = detect from changed paths'
+        required: false
+        type: choice
+        options:
+          - auto
+          - 'yes'
+          - 'no'
+        default: auto
       since:
         description: 'Base ref for the changelog (default: most recent tag)'
         required: false
@@ -57,6 +72,7 @@ jobs:
       - name: Validate version and allocate counter
         env:
           VERSION: ${{ inputs.version }}
+          SUMMARY: ${{ inputs.summary }}
           IN_PRERELEASE: ${{ inputs.prerelease }}
           IN_ALLOW_STABLE: ${{ inputs.allow_stable }}
           IN_FACTORY_ASSETS: ${{ inputs.factory_assets }}
@@ -65,6 +81,8 @@ jobs:
           case "$VERSION" in
             *[!0-9A-Za-z.-]*|'') echo "::error::invalid version '$VERSION'"; exit 1 ;;
           esac
+          # Fail before anything is committed: summary must be 1-200 chars, one line.
+          sh scripts/render-release-notes.sh --validate-summary --summary "$SUMMARY"
           prerelease="${IN_PRERELEASE:-true}"
           allow_stable="${IN_ALLOW_STABLE:-false}"
           factory_assets="${IN_FACTORY_ASSETS:-false}"
@@ -102,6 +120,8 @@ jobs:
       - name: Generate and commit changelog, notes and ledger
         env:
           SINCE: ${{ inputs.since }}
+          SUMMARY: ${{ inputs.summary }}
+          REFLASH: ${{ inputs.reflash }}
         run: |
           set -eu
           git config user.name "github-actions[bot]"
@@ -122,12 +142,14 @@ jobs:
             fi
             sh scripts/allocate-counter.sh validate
             counter=$(sh scripts/allocate-counter.sh next)
-            args="--version $REL_VERSION"
-            [ -n "$SINCE" ] && args="$args --since $SINCE"
-            # shellcheck disable=SC2086
-            sh scripts/generate-changelog.sh $args > /tmp/section.md
-            since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "the beginning")
-            echo "changelog base: $since (attempt $attempt, counter $counter)"
+            # Base ref for the change list and the reflash detection: the
+            # dispatch input, else the most recent tag.
+            since="$SINCE"
+            [ -n "$since" ] || since=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)
+            echo "changelog base: ${since:-the beginning} (attempt $attempt, counter $counter)"
+            # CHANGELOG.md section: heading, summary, What's new/Fixes/Other lists.
+            sh scripts/generate-changelog.sh --version "$REL_VERSION" --summary "$SUMMARY" \
+              ${since:+--since "$since"} > /tmp/section.md
             # Prepend the new section before the first existing "## " heading.
             awk -v sf=/tmp/section.md '
               !done && /^## / { while ((getline l < sf) > 0) print l; print ""; done=1 }
@@ -136,52 +158,18 @@ jobs:
             ' CHANGELOG.md > CHANGELOG.new
             mv CHANGELOG.new CHANGELOG.md
             # Release notes file used by auto-release as the GitHub Release body.
+            # The reflash decision is logged to stderr (visible in this job log).
             mkdir -p docs/releases
-            {
-              printf '# GoHeishaMon %s\n\n' "$REL_VERSION"
-              printf 'Signed in CI (channel: stable).\n\n'
-              if [ "$REL_PRERELEASE" = true ]; then
-                printf 'Experimental prerelease while the v2 device gates are open; not promoted\n'
-                printf 'to Latest (1.2.0 remains the stable release).\n\n'
-              else
-                printf 'Stable release for the CZ-TAW1B (owner decision 2026-12-04). The firmware\n'
-                printf 'source is identical to the build qualified by the production cutover on\n'
-                printf '2026-12-04 (gated trial boot, acceptance checks, commit, proof reboot).\n\n'
-              fi
-              if [ "$REL_FACTORY_ASSETS" = true ]; then
-                printf 'Assets: the signed collector app bundle (update for devices already running\n'
-                printf 'v2) plus EXPERIMENTAL, unsigned factory images under the historical vendor\n'
-                printf 'filenames for a direct stock USB fresh-install attempt:\n'
-                printf '`openwrt-ar71xx-generic-cus531-16M-kernel.bin` and\n'
-                printf '`openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin`.\n\n'
-                printf '**The direct stock USB installation path is UNTESTED.** Stock updater\n'
-                printf 'acceptance, slot preservation and independent recovery have not been\n'
-                printf 'verified on hardware, and the generic image has no trial-gate rollback.\n'
-                printf 'Keep the vendor firmware files for recovery before attempting it. If you\n'
-                printf 'complete a stock USB installation — successfully or not — please report\n'
-                printf 'your results (hardware revision, stock firmware version, outcome) in a\n'
-                printf 'GitHub issue: https://github.com/pando85/GoHeishaMon/issues\n'
-                printf 'The qualified fresh-install route remains stock -> 1.2.0 USB -> gated SSH\n'
-                printf 'migration (docs/cz-taw1b-legacy-migration.md).\n\n'
-              fi
-              printf 'Delivery of app updates: signed app-bundle upload through the management\n'
-              printf 'console. Direct GitHub download stays disabled until trusted time and a CA\n'
-              printf 'bundle are qualified on the device (R07).\n\n'
-              printf '## Open device gates\n\n'
-              printf 'Evidenced by the production cutover: trial-gate hardware revert\n'
-              printf 'rehearsal, procd supervision, cold-boot entropy timing, identity\n'
-              printf 'persistence, live firewall/interface posture, trusted browser access\n'
-              printf 'on the LAN, and SSH console enrollment. Still open\n'
-              printf '(docs/v2-production-review.md, docs/cz-taw1b-cutover.md,\n'
-              printf 'docs/cz-taw1b-stock-install.md):\n\n'
-              printf '%s\n' '- JFFS2 power-cut durability of the OTA transaction (no spare board).'
-              printf '%s\n' '- Physical USB enrollment/re-enrollment gestures and LEDs on the board.'
-              printf '%s\n' '- Stock/vendor USB installation acceptance and independent recovery (UNTESTED; reports requested).'
-              printf '%s\n' '- 168-hour read-only production soak (running since the cutover).'
-              printf '%s\n\n' '- Real writable-overlay capacity for signed app OTA with rollback on the unit.'
-              printf '## Changes since %s\n\n' "$since"
-              tail -n +3 /tmp/section.md
-            } > "docs/releases/v$REL_VERSION.md"
+            sh scripts/render-release-notes.sh \
+              --version "$REL_VERSION" \
+              ${since:+--since "$since"} \
+              --summary "$SUMMARY" \
+              --prerelease "$REL_PRERELEASE" \
+              --factory-assets "$REL_FACTORY_ASSETS" \
+              --reflash "$REFLASH" \
+              --counter "$counter" \
+              --repo "$GITHUB_REPOSITORY" \
+              > "docs/releases/v$REL_VERSION.md"
             # The ledger entry is committed atomically with the changelog.
             sh scripts/allocate-counter.sh add "$REL_VERSION" "$counter"
             # Run the same ledger suite as the release gate against the

@@ -8,6 +8,7 @@ Host-side tooling for the GoHeishaMon release pipeline (M4: signed OTA updates).
 | --- | --- | --- |
 | `build-release-bundle.sh` | host or CI | no |
 | `generate-changelog.sh` | host or CI | no |
+| `render-release-notes.sh` | host or CI | no |
 | `prepare-legacy-config.py` | operator workstation, offline | reads a private 1.2.0 config backup |
 | `sign-release.sh` | owner's machine only | yes (pass store) |
 | `sign-release-ci.sh` | CI only | yes (repo secret `GHM_RELEASE_SIGNING_KEY`) |
@@ -39,13 +40,22 @@ build bundle (CI) -> sign in CI (secret) -> verify anchor -> publish GitHub Rele
 
 ### Automatic tagging and changelog
 
-`.github/workflows/auto-tag.yml` (manual dispatch, input `version`, optional `since`)
-automates release preparation:
+`.github/workflows/auto-tag.yml` (manual dispatch, inputs `version`, `summary`, optional
+`reflash` and `since`) automates release preparation. `summary` is required: one line, at
+most 200 characters; the run fails before committing anything otherwise. `reflash`
+(`auto`/`yes`/`no`, default `auto`) controls the "needs a reflash" wording of the update
+guidance; `auto` checks whether `manager/`, `buttons/`, `factory/`, `OS/` or
+`scripts/cutover-*` changed since the previous tag (unknown previous tag counts as yes) and
+logs the decision.
 
-1. `generate-changelog.sh --version <ver>` builds a `## <ver>` section from the non-merge
-   commits since the last tag (conventional-commit prefixes stripped, matching `CHANGELOG.md`).
-2. The section is prepended to `CHANGELOG.md`, and `docs/releases/v<ver>.md` is written as the
-   GitHub Release body. Both are committed to `main` by `github-actions[bot]`.
+1. `generate-changelog.sh --version <ver> --summary <text>` builds a `## v<ver> — <date>`
+   section (summary, then What's new / Fixes / Other changes) from the non-merge commits
+   since the last tag, via `render-release-notes.sh --lists-only`.
+2. The section is prepended to `CHANGELOG.md`, and `render-release-notes.sh` writes
+   `docs/releases/v<ver>.md` (summary, change lists, how-to-update table, downloads, the
+   bullets of `docs/releases/known-limitations.md`) as the GitHub Release body. Both are
+   committed to `main` by `github-actions[bot]`. Edit `known-limitations.md` to change what
+   every release says; `scripts/test-render-release-notes.sh` covers the renderer.
 3. An annotated `v<ver>` tag is created and pushed.
 4. Because a tag pushed with `GITHUB_TOKEN` does **not** fire `auto-release.yml`'s `on:push:tags`
    (GitHub blocks recursive workflow triggers), auto-tag **explicitly dispatches** auto-release
@@ -54,9 +64,11 @@ automates release preparation:
    `true`/`false`/`false`), and `notes_file=docs/releases/v<ver>.md`.
 
 ```sh
-gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-rc2
+gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0-rc2 \
+  -f summary="One line on what changed for users."
 # stable/Latest with the experimental factory install pair (owner-gated):
 gh workflow run auto-tag.yml -R pando85/GoHeishaMon --ref main -f version=2.0.0 \
+  -f summary="One line on what changed for users." \
   -f prerelease=false -f allow_stable=true -f factory_assets=true
 ```
 
