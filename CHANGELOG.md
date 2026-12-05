@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.2.0 — 2026-12-05
+
+Base updates straight from v2: the console installs a signed base image into the other slot and keeps the certificate, enrolment and settings; a one-command flash cycle for the last reflash via 1.2.0.
+
+## What's new
+- Cutover-run.sh orchestrator for the flash cycle gates G1-G8, with simulated-device tests (#79)
+- A/B base update from v2 (inactive-slot writer, on-device preseed, other-slot trial revert) (#80)
+- Console OTA of a signed base image (upload, root install into the other slot, trial, commit) (#81)
+
+## Fixes
+- Link the base-update runbook from the reflash row of the update table (#78)
+
+## Other changes
+- Base-update runbook, slot-1 build script, shorter README install and update flow (#77)
+
 ## v2.1.2 — 2026-12-05
 
 Fixes from verifying v2.1.1 on hardware: a lost-password recovery that works, an MQTT form that keeps the broker login, and an instant identity command.
