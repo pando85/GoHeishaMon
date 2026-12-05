@@ -340,7 +340,9 @@ def main():
     add("off_model", document(**dict(base, models="cz-not-this-board")))
     add("other_channel", document(**dict(base, channel="testing")))
     add("manager_component", document(**dict(base, component="manager")))
-    add("base_component", document(**dict(base, component="base")))
+    # A base image has its own size bounds (1 MiB and up), checked at parse: give it a base-sized
+    # artifact so the refusal comes from /api/update's policy and not from the size.
+    add("base_component", document(**dict(base, component="base", size=1024 * 1024)))
     add("unknown_component", document(**dict(base, component="kernel")))
     add("old_counter", old)
     add("too_big", document(**dict(base, size=999_999_999)))
