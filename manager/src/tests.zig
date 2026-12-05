@@ -53,6 +53,7 @@ test {
     _ = @import("update_progress.zig");
     _ = @import("mqtt_material.zig");
     _ = @import("update_supervisor.zig");
+    _ = @import("manager_update_health.zig");
     _ = https;
     _ = settings;
     _ = config;
