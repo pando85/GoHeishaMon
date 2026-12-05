@@ -302,9 +302,31 @@ pub const ServeError = error{BindFailed};
 
 /// Serve requests. `stop_after` bounds the number of handled connections, which
 /// is what the integration test uses; production passes null and runs forever.
+///
+/// After bind, the socket's group is the helper process' egid (ghmsock, from
+/// `start-stop-daemon -c root:ghmsock`). The unprivileged manager (serve,
+/// ghmmanager:ghmmanager) must connect to this socket, and on the target device
+/// BusyBox 1.19.4's start-stop-daemon does NOT call initgroups() — verified on
+/// the real MIPS/Linux-3.14 hardware: /proc/<pid>/status Groups: is empty for
+/// serve. So serve has no supplementary groups and cannot reach a ghmsock-group
+/// socket or traverse a ghmsock-group directory. The fix: chown the socket's
+/// group to the manager's primary gid after bind, so serve connects via its own
+/// primary group with no reliance on supplementary groups. The helper runs as
+/// root and can chown; the init script creates the socket directory with the
+/// manager's group for the same reason.
 pub fn serve(socket_path: []const u8, policy: Policy, stop_after: ?usize) ServeError!usize {
     const fd = sys.listenUnix(socket_path, 4) catch return error.BindFailed;
     defer sys.closeFd(fd);
+    // The socket's group after bind is the helper's egid (ghmsock). Change it to
+    // the manager's primary gid so serve can connect without supplementary groups.
+    // Only attempt this when running as root (the production case); in tests the
+    // helper runs as the current user and chown would fail.
+    if (sys.uidSelf() == 0) {
+        if (!sys.chownGroup(socket_path, app.manager_gid)) {
+            sys.logMsg("helper", "socket-chown-failed");
+            return error.BindFailed;
+        }
+    }
     sys.logMsg("helper", "listening");
     var handled: usize = 0;
     while (stop_after == null or handled < stop_after.?) {

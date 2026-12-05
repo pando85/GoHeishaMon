@@ -56,8 +56,8 @@ the service from starting, rather than silently falling back to a weaker posture
 | Service | uid:gid | Supplementary | Runs as | Why |
 | --- | --- | --- | --- | --- |
 | Collector (`goheishamon`) | 422:422 | none | `goheishamon:goheishamon` | Reads config, talks serial+MQTT; no filesystem writes beyond its PID file |
-| Manager helper | 0 + egid 421 | none (initgroups rebuilds from /etc/group) | `root:ghmsock` via SSD | Runs privileged scripts (settings, reset, AP); gated by SO_PEERCRED on the Unix socket |
-| Manager serve | 423:423 | ghmsock (421) | `ghmmanager:ghmmanager` via `goheishamon-manager-start` | Network-facing HTTPS; reads identity and state, talks to helper over the socket. Started through the wrapper so the identity is in place before it binds |
+| Manager helper | 0 + egid 421 | none (initgroups NOT called on target; verified v2.0.0) | `root:ghmsock` via SSD | Runs privileged scripts (settings, reset, AP); gated by SO_PEERCRED on the Unix socket. Socket chowned to ghmmanager after bind |
+| Manager serve | 423:423 | none (initgroups NOT called on target; verified v2.0.0) | `ghmmanager:ghmmanager` via `goheishamon-manager-start` | Network-facing HTTPS; reads identity and state, talks to helper over the socket. Reaches socket via primary gid (ghmmanager). Started through the wrapper so the identity is in place before it binds |
 | Button handler | 0 | n/a | root | GPIO, USB mount delegation; physical recovery path that must work when nothing else does |
 
 ### Filesystem ownership
@@ -161,15 +161,23 @@ enforced twice rather than asserted once.
 ### Helper socket
 
 The helper binds its Unix socket at `/var/run/goheishamon-manager/helper.sock`. The
-directory is created 0750 root:ghmsock by the init script before the helper
+directory is created 0750 root:ghmmanager by the init script before the helper
 starts. The helper runs via `start-stop-daemon -c root:ghmsock`, so its egid at
 bind() time is ghmsock. `manager/src/sys.zig`'s `listenUnix()` chmods the socket
-0660 but never chowns it, so the socket inode's group is the binding process'
-egid: root:ghmsock 0660. Reachability requires membership in ghmsock — `serve`
-has it (factory.env: `ghmsock:x:421:ghmmanager`), the collector (422, no
-supplementary groups) does not.
+0660, and then `manager/src/helper.zig`'s `serve()` chowns the socket's group to
+`app.manager_gid` (423, ghmmanager) before accepting connections. The result is
+root:ghmmanager 0660 on the socket, reachable by `serve` via its primary group.
 
-SO_PEERCRED is the real check: `--allow-uid 423` only, so even a ghmsock member
+Why the primary group and not supplementary groups: on the target device
+(MIPS/Linux-3.14, BusyBox 1.19.4), `start-stop-daemon` does NOT call
+`initgroups()`. Verified on the live hardware at v2.0.0: `/proc/<pid>/status
+Groups:` is empty for both `serve` and the collector. `/etc/group` lists
+`ghmsock:x:421:ghmmanager`, but that membership never reaches the running
+process. The socket and directory are therefore owned by ghmmanager so `serve`
+reaches them through its primary gid alone. The collector (422, no supplementary
+groups, primary gid 422) has no access.
+
+SO_PEERCRED is the real check: `--allow-uid 423` only, so even a ghmmanager user
 running as a different uid is refused. `--require-exe` pins the peer to the same
 binary.
 
@@ -379,17 +387,19 @@ that was broken. A check nobody has seen fail is not evidence.
    the two agree. That the platform reaches those links at all is a board question,
    listed under integration blockers.
 
-3. **The helper socket permission model is designed but not board-validated.**
-   The socket lives under /var/run/goheishamon-manager (tmpfs), owned root:ghmsock
-   0660. The helper runs with euid 0 and egid ghmsock, so the socket's
-   group is ghmsock (manager/src/sys.zig chmods 0660 without chown).
-   The manager (serve) runs as ghmmanager, member of ghmsock, and can
-   reach the socket. The collector (goheishamon uid 422) has no
-   supplementary groups and cannot. Check 090 proves the init script registers
-   exactly those drops and that the staged identities and group membership match
-   what the launcher expects. What it cannot show is the kernel side: that
-   start-stop-daemon's initgroups, setgid and setuid behave as designed under the
-   3.14 kernel, and that the socket's group lands as predicted.
+3. **The helper socket permission model is board-validated.**
+   The socket lives under /var/run/goheishamon-manager (tmpfs). The init script
+   creates the directory root:ghmmanager 0750. The helper runs with euid 0 and
+   egid ghmsock; after bind, `helper.zig serve()` chowns the socket's group to
+   ghmmanager (app.manager_gid) and `sys.zig` chmods 0660. The result is
+   root:ghmmanager 0660, reachable by serve via its primary gid. The collector
+   (goheishamon uid 422) has no supplementary groups and cannot reach it.
+   Check 090 proves the init script registers exactly those drops and that the
+   staged identities match what the launcher expects. At v2.0.0 on the real
+   hardware, BusyBox 1.19.4 start-stop-daemon was confirmed NOT to call
+   initgroups(): /proc/<pid>/status Groups: is empty for both serve and the
+   collector. The fix (chown after bind + directory owned by ghmmanager)
+   removes the dependency on supplementary groups entirely.
 
 4. **The wrapper's identity step is proven against a stub.** Check 090 runs
    `goheishamon-manager-start` with a scripted stand-in for `device_identity.sh`,
@@ -434,9 +444,11 @@ about whether the designed behavior matches the hardware's actual behavior.
 
 1. **Startup.** The init scripts drop privileges via start-stop-daemon -c
    (procd's `user` parameter is a no-op in this image). The board must
-   confirm that initgroups, setgid, and setuid work as designed under the
-   3.14 kernel, and that the helper socket's group ownership (inherited
-   from the helper's egid at bind time) lands correctly.
+   confirm that setgid and setuid work as designed under the 3.14 kernel.
+   At v2.0.0, initgroups() was confirmed NOT to be called by BusyBox
+   start-stop-daemon on the real hardware. The helper socket's group is set
+   explicitly by `helper.zig serve()` (chown after bind), not inherited from
+   the process' egid.
 
 2. **Identity is created by the reader.** The init script makes the two private
    leaves with the manager's ownership and the startup wrapper generates the
@@ -444,11 +456,12 @@ about whether the designed behavior matches the hardware's actual behavior.
    boot is the only chance to get this right: the board must confirm that
    `mkdir`/`chown`/`chmod` land as expected on the actual JFFS2 overlay, that
    `start-stop-daemon -c ghmmanager:ghmmanager` really drops to uid 423 with
-   ghmsock in the supplementary set (procd's `user` parameter is a no-op in this
-   image, so the drop is the only thing standing between serve and root), and that
-   `device_identity.sh` succeeds writing into a 0700 directory it already owns.
-   Check 090 proves the scripts' logic; the kernel and filesystem behaviour under
-   it is a board measurement.
+   gid 423 (on the target, initgroups() is NOT called: supplementary groups are
+   empty, verified v2.0.0; the helper socket is reachable via the primary gid
+   because the init script and helper.zig set its group to ghmmanager
+   explicitly), and that `device_identity.sh` succeeds writing into a 0700
+   directory it already owns. Check 090 proves the scripts' logic; the kernel
+   and filesystem behaviour under it is a board measurement.
 
 3. **Zig readiness.** The daemon logs "entropy gate open" under qemu-user,
    but the board must confirm that /dev/urandom provides sufficient

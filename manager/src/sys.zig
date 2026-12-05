@@ -832,6 +832,16 @@ pub fn listenUnix(path: []const u8, backlog: u32) BindError!Fd {
     return fd;
 }
 
+/// Change the group of an existing path without altering its owner. The uid
+/// argument is passed as -1 (no change); only the gid is set. Returns true on
+/// success, false if the chown syscall failed. The caller must have permission
+/// (root on Linux, or the file owner with appropriate capabilities).
+pub fn chownGroup(path: []const u8, gid: u32) bool {
+    const pz = pathZ(path);
+    if (!pz.ok) return false;
+    return c.chown(pz.constPtr(), @as(c_uint, @bitCast(@as(c_int, -1))), gid) == 0;
+}
+
 pub const AcceptError = error{ WouldBlock, Io };
 
 pub fn accept(fd: Fd, timeout_ms: u64) AcceptError!Fd {

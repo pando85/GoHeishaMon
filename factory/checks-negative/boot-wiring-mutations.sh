@@ -273,8 +273,44 @@ case_run "init: recursive chown sweep reintroduced" \
 	rm -f "$SOCK" "$HELPER_PID" "$SERVE_PID"'
 
 case_run "group: manager removed from ghmsock" \
-	"cannot reach the helper socket" etc/group \
+	"is not listed in $SOCK_GROUP" etc/group \
 	"ghmsock:x:$SOCK_GID:$MGR_USER" "ghmsock:x:$SOCK_GID:"
+
+# --- the socket directory's group ----------------------------------------------
+# start-stop-daemon on the target does not call initgroups(), so serve reaches the
+# helper socket through its primary group only. The directory has to be created
+# and verified with the manager's group; going back to ghmsock leaves serve unable
+# to traverse it (every settings apply fails as helper-unreachable).
+case_run "init: socket directory created as ghmsock" \
+	"root-side path does not behave" etc/init.d/goheishamon-manager \
+	'ensure_leaf_dir "$SOCK_DIR" "root:$MGR_GROUP"' 'ensure_leaf_dir "$SOCK_DIR" "root:$SOCK_GROUP"'
+
+case_run "init: socket directory verified as ghmsock" \
+	"root-side path does not behave" etc/init.d/goheishamon-manager \
+	'verify_dir_owner_mode "$SOCK_DIR" 0 "$MGR_GID"' 'verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID"'
+
+# Both halves reverted together pass the script's own preflight, so only 090's own
+# owner assertions (the chown it was asked for, the gid it ends up with) stand
+# between this and a shipped regression.
+fresh
+if mutate etc/init.d/goheishamon-manager \
+	'ensure_leaf_dir "$SOCK_DIR" "root:$MGR_GROUP"' 'ensure_leaf_dir "$SOCK_DIR" "root:$SOCK_GROUP"' &&
+	mutate etc/init.d/goheishamon-manager \
+		'verify_dir_owner_mode "$SOCK_DIR" 0 "$MGR_GID"' 'verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID"' &&
+	# mutate() compares against the pristine file, which the first edit already
+	# changed, so the second one is confirmed by its own text.
+	grep -qF 'verify_dir_owner_mode "$SOCK_DIR" 0 "$SOCK_GID"' "$N/rootfs/etc/init.d/goheishamon-manager"; then
+	_out=$(run_check)
+	if printf '%s' "$_out" | grep -qE "socket directory (was not created as root:|has gid)"; then
+		verdict ok "init: socket directory back to ghmsock" "caught"
+	else
+		verdict FAIL "init: socket directory back to ghmsock" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+		fails=$((fails + 1))
+	fi
+else
+	verdict skip "init: socket directory back to ghmsock" "mutation did not match the init script"
+	skips=$((skips + 1))
+fi
 
 fresh
 baseline "baseline (after)"
