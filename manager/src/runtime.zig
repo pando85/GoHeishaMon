@@ -89,6 +89,11 @@ pub const Runtime = struct {
         /// without a trustworthy clock certificate validation is meaningless: the GitHub path
         /// stays off and only the manual upload path runs.
         clock_ok: bool = false,
+        /// The collector's health and settings records (src/collector.zig): where they are,
+        /// and the owner and group a record must carry to be believed. Read only.
+        collector_dir: []const u8 = app.default_collector_status_dir,
+        collector_uid: u32 = app.collector_uid,
+        collector_gid: u32 = app.manager_gid,
     };
 
     cfg: Config,

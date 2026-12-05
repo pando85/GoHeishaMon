@@ -145,6 +145,7 @@ start_serve() { # start_serve PORT ID DIR LOG: backgrounded instance
     require_free "$1"
     start "s$1" "$MANAGER" serve --bind 127.0.0.1 --port "$1" \
         --identity-dir "$2" --state-dir "$3" --log-path "$4" \
+        --collector-status-dir "$WORK/no-collector-status" \
         --hostname goheishamon --kdf-iters 2000
 }
 
@@ -614,6 +615,17 @@ has "status: uptime" "$WORK/a6" "uptime_sec"
 has "status: memory" "$WORK/a6" "mem_available_kb"
 has "status: flash" "$WORK/a6" "overlay_free_bytes"
 hasnt "status: no null device id" "$WORK/a6" "\"device_id\":\"\""
+# No collector status directory on this host: the member is present and null, not absent.
+has "status: collector member, null without a status directory" "$WORK/a6" '"collector":null'
+
+# The collector's settings view: closed without a session, read only with one.
+rc=$(p "$WORK/c1" --path /api/config)
+check "config view: 401 without a session" 401 "$(status_of "$WORK/c1")"
+rc=$(p "$WORK/c2" --path /api/config --header "Cookie: ghm_session=$CK2")
+check "config view: 200 once authenticated" 200 "$(status_of "$WORK/c2")"
+has "config view: no view published says missing" "$WORK/c2" '"source":"missing"'
+has "config view: names the collector's configuration path" "$WORK/c2" '"path":"/etc/config/goheishamon.toml"'
+has "config view: an empty item list" "$WORK/c2" '"items":[]'
 
 # Redaction has to hold on the wire, not only in unit tests.
 has "redact: the benign log line came through" "$WORK/a6" "$MARK"

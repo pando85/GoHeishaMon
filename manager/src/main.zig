@@ -72,6 +72,7 @@ const usage =
     \\  --kdf-iters N        PBKDF2 iterations (default from calibration)
     \\
     \\serve:        --bind ADDR --port N --log-path FILE [--max-connections N]
+    \\              [--collector-status-dir DIR] (default /var/run/goheishamon-status)
     \\              [--txn-window MS] (--txn-window is a test override only: no
     \\              request or API parameter can set the confirmation window)
     \\enroll:       --bundle PATH [--confirm-replace] [--kdf-iters N]
@@ -148,6 +149,7 @@ const Args = struct {
     model_file: []const u8 = app.default_model_file,
     base_version_file: []const u8 = app.default_base_version_file,
     app_version_file: []const u8 = app.default_app_version_file,
+    collector_dir: []const u8 = app.default_collector_status_dir,
     ca_file: []const u8 = "",
     clock_ok: bool = false,
     release_port: u16 = app.release_port,
@@ -261,6 +263,9 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
             a.base_version_file = val(it) catch return error.Usage;
         } else if (eq(arg, "--app-version-file")) {
             a.app_version_file = val(it) catch return error.Usage;
+        } else if (eq(arg, "--collector-status-dir")) {
+            a.collector_dir = val(it) catch return error.Usage;
+            if (a.collector_dir.len == 0 or a.collector_dir.len >= 256) return error.Usage;
         } else if (eq(arg, "--release-ca")) {
             a.ca_file = val(it) catch return error.Usage;
             if (a.ca_file.len >= 512) return error.Usage;
@@ -643,6 +648,7 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .model_file = a.model_file,
         .base_version_file = a.base_version_file,
         .app_version_file = a.app_version_file,
+        .collector_dir = a.collector_dir,
     };
 }
 
@@ -1260,6 +1266,9 @@ test "the release paths an operator selects reach the runtime" {
     try std.testing.expectEqualStrings(app.default_state_dir, d.stage_dir);
     try std.testing.expectEqual(@as(?u64, null), d.stage_limit_bytes);
     try std.testing.expect(!d.clock_ok);
+    try std.testing.expectEqualStrings(app.default_collector_status_dir, d.collector_dir);
+    const cd = runtimeConfig(Args{ .collector_dir = "/tmp/opencode/ghm-collector-dir" });
+    try std.testing.expectEqualStrings("/tmp/opencode/ghm-collector-dir", cd.collector_dir);
 
     // `--stage-dir` is optional and means "the state directory": one place may not silently
     // become two, because the storage gate measures the directory a candidate lands in.

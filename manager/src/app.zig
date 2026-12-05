@@ -558,6 +558,12 @@ pub const baseline_max_age_ms = 30 * 1000;
 pub const manager_uid: u32 = 423;
 pub const manager_gid: u32 = 423;
 
+/// The collector's account (`GHM_UID` in factory/factory.env) and the directory its init
+/// script makes `goheishamon:ghmmanager` 02750 for the records the manager may read
+/// (src/collector.zig). A record there is believed only if this uid owns it.
+pub const collector_uid: u32 = 422;
+pub const default_collector_status_dir = "/var/run/goheishamon-status";
+
 /// W4 (R11): the enrollment transaction's own durable records, in the state directory
 /// at 0600 under the manager uid.
 ///
