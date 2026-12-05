@@ -78,6 +78,36 @@ One JSON object per line, terminated by `\n`. Maximum 1024 bytes. All fields are
 | `cfg_len` | int | Configuration file size in bytes |
 | `unknown_keys` | int | Number of unrecognized config keys (warned, not fatal) |
 
+### Health fields (v1, appended)
+
+Collectors that carry the health view append these after `unknown_keys`. The
+version stays `1`: they are additions, every earlier field keeps its name, type
+and position, and a reader must ignore fields it does not know (the update
+trial's probation parses with `ignore_unknown_fields` and is tested against the
+extended record, `manager/src/update_progress.zig`). A reader must also accept a
+record without them, which is what an older collector writes. The worst case
+still fits the 1024-byte record (`zig/src/progress.zig`, "the largest possible
+record still fits one datagram and one write").
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `mqtt_online` | int | 1 if the MQTT session is up, 0 otherwise |
+| `broker` | string | Broker stage: `closed`, `resolving`, `entropy`, `connecting`, `handshake`, `online`, `backoff`, `failed`, `stopping` |
+| `last_frame_ms` | int | `mono_ms` of the last heat-pump data frame; 0 = none yet |
+| `last_publish_ms` | int | `mono_ms` of the last complete MQTT publish; 0 = none yet |
+| `t_outdoor`, `t_inlet`, `t_outlet`, `t_outlet_target`, `t_dhw`, `t_dhw_target` | int or null | °C from the last frame, through the same decoders as the telemetry topics |
+| `compressor_hz` | int or null | Compressor frequency from the last frame |
+| `op_mode` | int or null | Operating-mode code (0 Heat … 10 Auto+DHW); null when the decoder says "no value" |
+| `hp_on`, `defrost` | int or null | 1/0 from the last frame; null for anything else |
+
+The readings are `null` until the first frame. Example (the tail of a record):
+
+```json
+"unknown_keys":0,"mqtt_online":1,"broker":"online","last_frame_ms":49000,"last_publish_ms":49500,
+"t_outdoor":-7,"t_inlet":30,"t_outlet":35,"t_outlet_target":36,"t_dhw":48,"t_dhw_target":50,
+"compressor_hz":42,"op_mode":4,"hp_on":1,"defrost":0}
+```
+
 ### Freshness Rule
 
 A record is **fresh** if:
@@ -216,6 +246,8 @@ goheishamon-zig /etc/goheishamon.toml
 | `--progress-file PATH` | `GHM_PROGRESS_FILE` | (none) | Record location. Absent = no signal. The directory must be on a volatile filesystem (`fstatfs`) and, if it exists, owned by the writer with mode 0700. |
 | `--progress-interval MS` | `GHM_PROGRESS_INTERVAL_MS` | 250 | Write interval, floored at 250ms. Only applies once the target is accepted; a nonvolatile target is refused regardless of this value. |
 | `--progress-nonce TEXT` | `GHM_PROGRESS_NONCE` | (empty) | Correlation token (max 48 bytes). |
+| `--progress-socket PATH` | `GHM_PROGRESS_SOCKET` | (none) | Also send each record as one datagram to this socket (the update trial's probation reader). |
+| `--progress-group-read` | `GHM_PROGRESS_GROUP_READ=1` | off | A bare flag, no value. The record directory must already exist as a setgid 02750 directory owned by the writer; records are 0640 and inherit its group, and `settings.json` is published beside the record. See [Group-read mode](#group-read-mode-the-managers-view). |
 
 ### Behavior
 
@@ -226,6 +258,44 @@ goheishamon-zig /etc/goheishamon.toml
 - **A path that is not ours**: The record itself, or the record directory, being a symlink is refused (`lstat`-style check via `statx(AT_SYMLINK_NOFOLLOW)` and `O_NOFOLLOW`). A link that was not made by this daemon is not replaced, not followed, and not unlinked — not at start, not at a clean stop. Intermediate aliases are fine: `/var/run/ghm/record.json` works when `/var/run` is a symlink to a tmpfs `/run`.
 - **SIGTERM**: Daemon removes the record (if it owns it) and exits cleanly.
 - **SIGKILL**: Record remains but ages out. Identity verification fails (process is gone).
+
+### Group-read mode: the manager's view
+
+The manager (uid 423, `ghmmanager`) shows the collector's health and settings,
+but it has no supplementary groups, the collector (uid 422) has none either, and
+the collector's TOML is `root:goheishamon 0640` because it holds the broker
+password. Group-read mode is the one exception to "the record is private", and it
+is made by root, not by either daemon:
+
+- `/etc/init.d/goheishamon` (`prepare_status_dir`) makes
+  `/var/run/goheishamon-status` `goheishamon:ghmmanager` **02750** before every
+  start, replacing anything at that name that is not a directory (a planted
+  symlink is removed, never followed).
+- The collector runs with
+  `--progress-file /var/run/goheishamon-status/health.json --progress-group-read`
+  next to its existing `--progress-socket`. In this mode it refuses a directory
+  that is missing, not 02750, or not its own, and never creates one; the setgid
+  bit gives every file the `ghmmanager` group, and the collector writes them 0640
+  with the same write-temp-then-rename as before.
+- Once at start it writes `settings.json` (≤ 8 KiB, 0640): its identity and the
+  options it loaded. `MqttLogin` and `MqttPass` are written as `null`: every
+  option has an explicit show/withhold decision in `setting_specs`, tested to
+  cover each config field exactly once.
+
+```json
+{"v":1,"pid":1753,"start_ticks":999,"boot_id":"…","path":"/etc/config/goheishamon.toml","items":[
+ {"k":"Device","v":"/dev/ttyUSB0"},{"k":"MqttServer","v":"broker.lan"},{"k":"MqttPort","v":"8883"},
+ {"k":"MqttLogin","v":null},{"k":"MqttPass","v":null},{"k":"MqttUseTLS","v":"true"}, …]}
+```
+
+- On a clean stop both files are removed.
+
+The manager only reads (`manager/src/collector.zig`): no write, no create, no
+unlink. Root never reads the directory. Nothing in it gates an update, a login or
+a write; the update trial keeps its own socket and its own checks. An older
+collector binary skips the unknown bare flag (it takes no value, so the config
+path is not swallowed), refuses the 02750 directory because it wants 0700, and
+keeps feeding the socket: the manager then reports `missing`, which is true.
 
 ## Packaging Requirements
 
@@ -420,7 +490,7 @@ convenience for a contract relaxation.
 
 ## Future Work
 
-- **Manager reader**: A separate service that reads the record and exposes it via MQTT or HTTP (out of scope for this branch)
+- **Manager reader**: done for display: group-read mode above, read by `manager/src/collector.zig` and shown in `/api/status` and `/api/config` (docs/m2-manager.md §6, §9). It is not a readiness gate.
 - **Factory service**: A provisioning tool that writes the initial configuration and verifies readiness (out of scope)
 - **OTA integration**: The manager reader can check the record before marking an update successful
 - **Executable digest**: The supervisor should hash the binary and compare it against a known-good value
