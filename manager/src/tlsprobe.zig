@@ -217,14 +217,19 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         // MBEDTLS_ERR_X509_CERT_VERIFY_FAILED means the pin/hostname/clock check
         // the test is asserting on. The X509 flag word says which one, so it is
         // reported: "verification failed" alone is not evidence of anything.
-        if (r == c.MBEDTLS_ERR_X509_CERT_VERIFY_FAILED or
-            (r & 0x007f) == (c.MBEDTLS_ERR_X509_CERT_VERIFY_FAILED & 0x007f))
-        {
+        // These are the only two codes Mbed TLS uses to reject a peer certificate
+        // (primary and secondary checks). Anything else - the server closing the
+        // socket (SSL_CONN_EOF), a fatal alert - is a handshake failure and must not
+        // be reported as a certificate finding; its code is printed instead.
+        if (r == c.MBEDTLS_ERR_X509_CERT_VERIFY_FAILED or r == c.MBEDTLS_ERR_SSL_BAD_CERTIFICATE) {
             var fbuf: [192]u8 = undefined;
             const msg = describeFlags(&fbuf, c.mbedtls_ssl_get_verify_result(&ssl));
             return fail(Exit.verify, msg);
         }
-        return fail(Exit.handshake, "handshake refused");
+        var hbuf: [64]u8 = undefined;
+        const code: u32 = @intCast(-r);
+        const hmsg = std.fmt.bufPrint(&hbuf, "handshake refused (-0x{x:0>4})", .{code}) catch "handshake refused";
+        return fail(Exit.handshake, hmsg);
     }
 
     const version = c.mbedtls_ssl_get_version_number(&ssl);
