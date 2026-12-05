@@ -353,6 +353,20 @@ jobs:
           grep -Eq '^[0-9]+ checks passed, 0 failed, 0 skipped$' /tmp/update-suite.log \
             || { echo "::error::signed update suite had failures or skips"; exit 1; }
 
+      # Black-box suite against running manager instances (TLS, auth, sessions,
+      # settings transactions and their confirmation windows). It starts no
+      # collector process, so the isolation guard above is unaffected; it runs
+      # last and alone like the rest of this job, and stops every instance it
+      # started on exit. Ports are picked free at random by the suite itself.
+      - name: Manager integration suite (HTTPS, auth, transactions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MANAGER_BIN=manager/zig-out/bin
+          sh manager/tests/run.sh | tee /tmp/integration-suite.log
+          grep -Eq '^[0-9]+ checks: [0-9]+ passed, 0 failed, 0 skipped$' /tmp/integration-suite.log \
+            || { echo "::error::manager integration suite had failures or skips"; exit 1; }
+
   # --------------------------------------------------------------------------
   # Factory: build + qualify
   # --------------------------------------------------------------------------
