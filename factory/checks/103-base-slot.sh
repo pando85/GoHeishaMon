@@ -10,10 +10,12 @@
 #
 # Executed here:
 #   1. Shipped 0700 and byte-identical to the repository (020 holds the hash).
-#   2. Refusals that write nothing: non-root, trial not committed, unknown
-#      booted slot, wrong SHA-256, padded squashfs, target mounted, an
-#      unfinished enrolment, and a legacy (unrecorded) other slot without
-#      --replace-legacy-slot.
+#   2. Refusals that write nothing: non-root, trial not committed (including an
+#      absent trial-state on a cutover image), unknown booted slot, wrong
+#      SHA-256, padded squashfs, target mounted, an unfinished enrolment, a
+#      legacy (unrecorded) other slot without --replace-legacy-slot, and a
+#      malformed --base-counter. A factory install (no trial-state, no
+#      captured env) counts as committed.
 #   3. A squashfs write from slot 1 goes to the partition named rootfs2 and
 #      nothing else; the slot reads back as squashfs, 0xff, a JFFS2 preseed
 #      byte-identical to mkfs.jffs2 over the carried tree, 0xff; the preseed
@@ -27,6 +29,8 @@
 #      booted slot back when the readback lies.
 #   6. From slot 2 the target is rootfs1; an --image write is written verbatim.
 #   7. A write that does not read back is reported, not recorded, not selectable.
+#   8. A file changed after its SHA-256 was checked is caught by the prefix
+#      hash of the flash, even though the full readback matches.
 set -eu
 cd "$QSCRATCH/rootfs"
 
@@ -65,9 +69,9 @@ PAD=$(( (SQ_SIZE + BLOCK - 1) / BLOCK * BLOCK - SQ_SIZE ))
 SQ_BLOCKS=$(( (SQ_SIZE + BLOCK - 1) / BLOCK ))
 
 rm -rf "$WB"
-mkdir -p "$WB/bin" "$WB/dev" "$WB/proc" "$WB/env" "$WB/run" "$WB/rom/etc" "$WB/etc"
+mkdir -p "$WB/bin" "$WB/dev" "$WB/proc" "$WB/env" "$WB/run" "$WB/rom/etc/gh" "$WB/etc"
 TRACE=$WB/trace
-GHM_FAKE_UID=0 GHM_MTD_CORRUPT='' GHM_PRINTENV_LIE=''
+GHM_FAKE_UID=0 GHM_MTD_CORRUPT='' GHM_PRINTENV_LIE='' GHM_SWAP=''
 FIX=$WB/live
 
 # The image's BusyBox applets, run under qemu, stand in for the host's.
@@ -117,9 +121,12 @@ EOF
 printf '#!/bin/sh\nprintf "reboot\\n" >>"%s"\n' "$TRACE" >"$WB/bin/reboot"
 
 # The manager: the image's own binary, against the fixture tree instead of /.
+# GHM_SWAP=FILE changes FILE while the preseed is built: after the writer
+# checked its SHA-256 and before it streams it (section 8).
 cat >"$WB/bin/manager" <<EOF
 #!/bin/sh
 printf 'manager:%s\n' "\$*" >>"$TRACE"
+[ -n "\${GHM_SWAP:-}" ] && printf 'Q' | dd of="\$GHM_SWAP" bs=1 seek=100000 conv=notrunc 2>/dev/null
 exec "$QEMU" -L "$R" "$R/usr/bin/goheishamon-manager" "\$@" --root "$FIX" --time $T
 EOF
 chmod 0755 "$WB/bin"/*
@@ -199,11 +206,13 @@ run() {
 	GHM_FAKE_UID="${GHM_FAKE_UID:-0}" \
 	GHM_MTD_CORRUPT="${GHM_MTD_CORRUPT:-}" \
 	GHM_PRINTENV_LIE="${GHM_PRINTENV_LIE:-}" \
+	GHM_SWAP="${GHM_SWAP:-}" \
 	GH_PROC_CMDLINE="$WB/proc/cmdline" \
 	GH_PROC_MTD="$WB/proc/mtd" \
 	GH_PROC_MOUNTS="$WB/proc/mounts" \
 	GH_MTD_DEV_DIR="$WB/dev" \
 	GH_TRIAL_STATE_DIR="$FIX/etc/gh" \
+	GH_TRIAL_ROM_DIR="$WB/rom/etc/gh" \
 	GH_BASE_SLOT_RUN_DIR="$WB/run/gh-base-slot" \
 	GH_MANAGER="$WB/bin/manager" \
 	GH_FLASH_LOCK="$WB/run/flash.lock" \
@@ -237,7 +246,30 @@ refused "non-root" "not root" -- write --squashfs "$SQ" "$SQ_SHA"
 GHM_FAKE_UID=0
 printf 'trial' >"$FIX/etc/gh/trial-state"
 refused "uncommitted" "not committed" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+# Absent trial-state on a cutover image (captured env in /rom): armed, refused.
+rm -f "$FIX/etc/gh/trial-state"
+printf 'bootcmd=x\nbootargs=y\n' >"$WB/rom/etc/gh/trial-revert-env"
+refused "absent state, captured env" "not committed" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+run status || { echo "status failed"; cat "$WB/out"; exit 1; }
+grep -qx 'trial: NOT committed (writes refused)' "$WB/out" || { echo "status: absent state with a captured env is not uncommitted"; cat "$WB/out"; exit 1; }
+# A link is never absent.
+rm -f "$WB/rom/etc/gh/trial-revert-env"
+ln -s committed "$FIX/etc/gh/trial-state"
+refused "trial-state link" "not committed" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+rm -f "$FIX/etc/gh/trial-state"
+# Never armed (factory install): committed.
+run status || { echo "status failed"; cat "$WB/out"; exit 1; }
+grep -qx 'trial: committed' "$WB/out" || { echo "status: a factory install is not committed"; cat "$WB/out"; exit 1; }
 printf 'committed' >"$FIX/etc/gh/trial-state"
+for bad in 01 -1 1x '' 1234567890123456789; do
+	if run write --squashfs "$SQ" "$SQ_SHA" --base-counter "$bad" --replace-legacy-slot; then echo "--base-counter '$bad' accepted"; exit 1; fi
+	grep -q '^usage' "$WB/out" || { echo "--base-counter '$bad' was not a usage error"; cat "$WB/out"; exit 1; }
+	wrote_nothing "--base-counter '$bad' wrote"
+done
+slot_image "$SQ" "$WB/full.img"
+if run write --image "$WB/full.img" "$(sha256sum "$WB/full.img" | cut -d' ' -f1)" --base-counter 5 --replace-legacy-slot; then
+	echo "--base-counter with --image accepted"; exit 1; fi
+wrote_nothing "--base-counter with --image wrote"
 printf 'console=ttyS0 root=/dev/sda\n' >"$WB/proc/cmdline"
 refused "unknown slot" "booted slot unknown" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
 boot_on 1
@@ -255,16 +287,18 @@ rm -f "$FIX/etc/gh/manager/enroll-journal"
 refused "select without a write" "no write was verified" -- select-other
 
 # --- 3: a squashfs write from slot 1 ------------------------------------------
+# From a factory install (no trial-state, no captured env), with the console's
+# base counter.
 live_tree
+rm -f "$FIX/etc/gh/trial-state"
 boot_on 1
 cp "$WB/dev/mtd2" "$WB/mtd2.before"
-run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot --trial-window 900 || {
+run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot --trial-window 900 --base-counter 5 || {
 	echo "the write from slot 1 failed"; cat "$WB/out"; exit 1; }
 [ "$(grep -c '^mtd:' "$TRACE")" = 1 ] && grep -qx 'mtd:- rootfs2' "$TRACE" || {
 	echo "the write did not go to rootfs2 alone: $(grep '^mtd:' "$TRACE" | tr '\n' ' ')"; exit 1; }
 cmp -s "$WB/dev/mtd2" "$WB/mtd2.before" || { echo "the booted slot changed"; exit 1; }
-grep -qx "manager:base-preseed --squashfs-bytes $SQ_SIZE --out $WB/run/gh-base-slot/tail.[0-9]* --trial-window 900" "$TRACE" 2>/dev/null ||
-	grep -q "^manager:base-preseed --squashfs-bytes $SQ_SIZE --out $WB/run/gh-base-slot/tail\.[0-9]* --trial-window 900\$" "$TRACE" || {
+grep -q "^manager:base-preseed --squashfs-bytes $SQ_SIZE --out $WB/run/gh-base-slot/tail\.[0-9]* --trial-window 900 --base-counter 5\$" "$TRACE" || {
 	echo "the preseed builder was not called as expected: $(grep '^manager:' "$TRACE")"; exit 1; }
 ls "$WB/run/gh-base-slot"/tail.* >/dev/null 2>&1 && { echo "the tail file was left in /tmp"; exit 1; }
 [ "$(wc -c < "$WB/dev/mtd4")" = "$PART" ] || { echo "the slot is not $PART bytes"; exit 1; }
@@ -275,7 +309,8 @@ head -c "$SQ_SIZE" "$WB/dev/mtd4" | cmp -s - "$SQ" || { echo "the slot does not 
 # The preseed against mkfs.jffs2 over the same tree, owners and modes from a device table.
 grep '^gh-base-slot: preseed: carry ' "$WB/out" | sed 's/^gh-base-slot: preseed: carry //' >"$WB/carried"
 for p in etc/gh/identity/https-key.pem etc/gh/identity/device-id etc/gh/manager/state etc/dropbear/dropbear_rsa_host_key \
-	etc/dropbear/authorized_keys etc/gh/trial-state etc/gh/trial-window etc/gh/base-slots; do
+	etc/dropbear/authorized_keys etc/gh/trial-state etc/gh/trial-window etc/gh/base-slots \
+	etc/gh/base-counter etc/gh/app-counter-floor; do
 	grep -q "^$p " "$WB/carried" || { echo "$p was not carried"; exit 1; }
 done
 for p in etc/gh/manager/entropy-seed etc/gh/manager/update-counter etc/shadow; do
@@ -288,6 +323,8 @@ while read -r p _; do
 	case $p in
 		etc/gh/trial-state) printf 'trial\n' >"$S/$p" ;;
 		etc/gh/trial-window) printf '900\n' >"$S/$p" ;;
+		etc/gh/base-counter) printf '5\n' >"$S/$p" ;;
+		etc/gh/app-counter-floor) printf '0\n' >"$S/$p" ;;
 		etc/gh/base-slots) grep '^slot1 ' "$FIX/etc/gh/base-slots" >"$S/$p" ;;
 		*) cp "$FIX/$p" "$S/$p" ;;
 	esac
@@ -303,6 +340,7 @@ find "$S" -exec touch -h -d @$T {} +
 			etc/config/*) m=644 u=0 g=0 ;;
 			etc/gh/mqtt-tls/*) m=640 u=0 g=422 ;;
 			etc/gh/identity/*|etc/gh/manager/*) m=600 u=423 g=423 ;;
+			etc/gh/base-counter|etc/gh/app-counter-floor) m=644 u=0 g=0 ;;
 			*) m=600 u=0 g=0 ;;
 		esac
 		printf '/%s f %s %s %s - - - - -\n' "$p" "$m" "$u" "$g"
@@ -376,5 +414,19 @@ fi
 grep -q 'do NOT select it' "$WB/out" || { echo "a corrupted write was not reported as unusable"; cat "$WB/out"; exit 1; }
 grep -q '^slot2 ' "$FIX/etc/gh/base-slots" && { echo "a corrupted write was recorded as v2"; exit 1; }
 refused "select after a failed write" "no write was verified" -- select-other
+GHM_MTD_CORRUPT=
 
-echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable"
+# --- 8: the file changes between its hash check and the write ----------------------
+live_tree
+boot_on 1
+cp "$SQ" "$WB/swap.sq"
+GHM_SWAP=$WB/swap.sq
+if run write --squashfs "$WB/swap.sq" "$SQ_SHA" --replace-legacy-slot; then
+	echo "a file changed after its hash check was written as verified"; exit 1
+fi
+GHM_SWAP=
+grep -q 'the file changed during the write' "$WB/out" || { echo "a swapped file was not caught by the prefix hash"; cat "$WB/out"; exit 1; }
+grep -q '^slot2 ' "$FIX/etc/gh/base-slots" && { echo "a swapped file was recorded as v2"; exit 1; }
+refused "select after a swapped file" "no write was verified" -- select-other
+
+echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable; a factory install counts as committed, an absent state on a cutover image does not; --base-counter reaches the preseed and is carried; a file changed after its hash check is caught by the flash prefix hash"

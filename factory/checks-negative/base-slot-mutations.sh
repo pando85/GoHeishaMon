@@ -117,6 +117,14 @@ case_run "booted rootfs written" "a write reached the booted rootfs" \
 	'| mtd write - "$TARGET_NAME"' '| mtd write - rootfs'
 drop_run "trial window not passed to the preseed" "preseed builder was not called as expected" \
 	'set -- "$@" --trial-window'
+drop_run "base counter not passed to the preseed" "preseed builder was not called as expected" \
+	'set -- "$@" --base-counter'
+case_run "absent state committed on a cutover image" "absent state, captured env: accepted" \
+	'[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] && [ -f "$FW_ENV_CANONICAL" ]' 'true'
+case_run "factory install not committed" "a factory install is not committed" \
+	'if [ ! -e "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ]; then' 'if false; then'
+case_run "flash prefix not hashed against the caller's sha" "changed after its hash check was written as verified" \
+	'[ "$_pre" = "$_want" ] ||' 'true ||'
 case_run "readback not checked" "corrupted write was reported as verified" \
 	'[ "$_read" = "$_expect" ] ||' 'true ||'
 drop_run "written slot not recorded" "still needed the flag\|slot record for slot 2 is wrong" \

@@ -250,6 +250,31 @@ case_run "gate: other slot geometry rule removed" \
 	"13f" "$GATE" \
 	'[ "$_size" = "00650000" ] && [ "$_erase" = "00010000" ]' '[ -n "$_size" ]'
 
+# --- never armed (factory install) ---------------------------------------------
+pair_run "gate: factory install armed" \
+	"13i" "$GATE" 'no trial was ever armed'
+
+case_run "gate: never-armed without /rom visible" \
+	"13j" "$GATE" \
+	'[ -f "$FW_ENV_CANONICAL" ]; then' 'true; then'
+
+# Absent trial-state on a cutover image (the captured env present) must arm.
+case_run "gate: captured env ignored for never-armed" \
+	"bootcmd not written\|reboot not called\|13a" "$GATE" \
+	'[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] &&' 'true &&'
+
+# --- the countdown --------------------------------------------------------------
+drop_run "gate: countdown not published" \
+	"did not publish its countdown" "$GATE" '^publish_status$'
+
+case_run "gate: countdown left after disarm" \
+	"left its countdown behind" "$GATE" \
+	'rm -f "$GATE_STATUS_FILE" 2>/dev/null' ':'
+
+case_run "gate: countdown written through a link" \
+	"through a planted link" "$GATE" \
+	'> "$_tmp" ) 2>/dev/null; then' '> "$GATE_STATUS_FILE" ) 2>/dev/null; then'
+
 # --- the poll loop and the write path -----------------------------------------
 # Never waits for the window: it reverts on the first boot after the update,
 # which would undo a trial the operator has not had time to look at.

@@ -12,7 +12,18 @@
 #
 # State machine:
 #   /etc/gh/trial-state contains exactly "committed" -> exit 0 (disarmed).
-#   Anything else (missing, unreadable, wrong content) -> ARMED.
+#   /etc/gh/trial-state absent AND no captured /rom/etc/gh/trial-revert-env AND
+#     /rom is visible -> exit 0 (never armed: a factory install). Every armed
+#     trial is created with trial-state present: the cutover preseed and
+#     base-preseed both write "trial", and a cutover image also carries the
+#     captured env in /rom. Only a blank overlay on a generic image has neither.
+#   Anything else (present but not "committed", unreadable, a symlink, or absent
+#     on a cutover image) -> ARMED.
+#
+# While armed it publishes ${GH_TRIAL_GATE_STATUS:-/tmp/gh-trial-gate.status},
+# one line "armed DEADLINE_UPTIME_S WINDOW_S REVERT_VALID", for the console's
+# countdown (goheishamon-manager base-status reads it as root). It is removed
+# when the trial disarms. Nothing reads it back into this script.
 #
 # Armed behavior:
 #   1. Read window from /etc/gh/trial-window (default 1800, validate 60..86400).
@@ -31,6 +42,8 @@
 TRIAL_STATE_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-state"
 TRIAL_WINDOW_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-window"
 TRIAL_REVERT_ENV_FILE="${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env"
+GATE_STATUS_FILE="${GH_TRIAL_GATE_STATUS:-/tmp/gh-trial-gate.status}"
+PROC_UPTIME="${GH_PROC_UPTIME:-/proc/uptime}"
 
 DEFAULT_WINDOW=1800
 MIN_WINDOW=60
@@ -405,7 +418,21 @@ read_state() {
 
 # If already committed, disarm and exit.
 if read_state; then
+	rm -f "$GATE_STATUS_FILE" 2>/dev/null
 	log "disarmed: trial-state is committed"
+	exit 0
+fi
+
+# Never armed: a factory install boots a generic image with a blank overlay. No
+# trial was ever started, so there is nothing to revert, and reverting would
+# take a device that nobody can commit (no SSH key, no trial) back to whatever
+# the other slot holds. /rom must be visible (the canonical fw_env.config is in
+# it), or the absence of the captured env would prove nothing.
+if [ ! -e "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ] &&
+	[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] &&
+	[ -f "$FW_ENV_CANONICAL" ]; then
+	rm -f "$GATE_STATUS_FILE" 2>/dev/null
+	log "disarmed: no trial was ever armed (no trial-state, no captured revert env: factory install)"
 	exit 0
 fi
 
@@ -453,6 +480,27 @@ fi
 MAX_POLLS=$((WINDOW / POLL_INTERVAL))
 [ "$MAX_POLLS" -lt 1 ] && MAX_POLLS=1
 _poll=0
+
+# The countdown the console shows. Best effort: a failure here changes nothing
+# about the trial. Written with noclobber to a fresh name and renamed, so a
+# file or link someone else left in /tmp is never followed. The deadline is
+# fixed the first time, so a later republish does not restart the countdown.
+GATE_DEADLINE=""
+publish_status() {
+	if [ -z "$GATE_DEADLINE" ]; then
+		_up=$(head -c 32 "$PROC_UPTIME" 2>/dev/null)
+		_up=${_up%%.*}
+		case "$_up" in ''|*[!0-9]*) return 0 ;; esac
+		GATE_DEADLINE=$((_up + MAX_POLLS * POLL_INTERVAL))
+	fi
+	_tmp="$GATE_STATUS_FILE.$$"
+	rm -f "$_tmp" 2>/dev/null
+	if ( set -C; umask 022; printf 'armed %s %s %s\n' "$GATE_DEADLINE" "$WINDOW" "$REVERT_VALID" > "$_tmp" ) 2>/dev/null; then
+		mv -f "$_tmp" "$GATE_STATUS_FILE" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+	fi
+	return 0
+}
+publish_status
 
 # --- fw_setenv paired write via -s - -----------------------------------------
 # Use fw_setenv -s - for atomic paired write of both bootcmd and bootargs.
@@ -641,6 +689,7 @@ while [ "$_poll" -lt "$MAX_POLLS" ]; do
 
 	# Check state.
 	if read_state; then
+		rm -f "$GATE_STATUS_FILE" 2>/dev/null
 		log "disarmed at poll $_poll/$MAX_POLLS: trial-state is committed"
 		exit 0
 	fi
@@ -650,6 +699,7 @@ while [ "$_poll" -lt "$MAX_POLLS" ]; do
 		if resolve_revert_target; then
 			REVERT_VALID=1
 			log "revert env now valid after re-check: $REVERT_TARGET"
+			publish_status
 		fi
 	fi
 done
