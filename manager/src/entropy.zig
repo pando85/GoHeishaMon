@@ -262,7 +262,7 @@ fn collectSeed(budget_ms: u64) Error!void {
     }
 }
 
-fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
+pub fn initWithBudget(min_bits: u64, budget_ms: u64) Error!void {
     pre_seed_len = 0;
     pre_seed_pos = 0;
     defer {
