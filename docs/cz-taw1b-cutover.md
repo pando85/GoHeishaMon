@@ -11,6 +11,9 @@ v2, then select 2.0.0 as the normal boot side. Independent recovery is for a
 failed trial or an unusable device, not a supported downgrade after acceptance.
 Recovery from a failed collector or settings update stays within v2.
 
+To update the base image of a device that already runs v2 (a release whose notes say it
+needs a reflash), follow the [base-update runbook](cz-taw1b-base-update.md).
+
 ## 1. Freeze the candidate
 
 Record the source commit, toolchain/dependency digests, kernel and SquashFS hashes and

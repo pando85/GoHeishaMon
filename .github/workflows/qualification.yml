@@ -400,6 +400,11 @@ jobs:
           MKFS_JFFS2=$(command -v mkfs.jffs2) JFFS2DUMP=$(command -v jffs2dump) \
             sh scripts/test-preseed-overlay.sh
 
+      - name: Slot-1 image builder input checks
+        run: |
+          shellcheck -S warning scripts/build-slot1-image.sh scripts/test-build-slot1-image.sh
+          bash scripts/test-build-slot1-image.sh
+
       - name: Resolve pinned dependency versions
         run: |
           set -eu
