@@ -18,6 +18,8 @@
 #
 # v2 gesture table (no AP, no fwupdate):
 #   Reset short          → /etc/init.d/goheishamon restart
+#   WPS 2-4 s, released  → goheishamon-manager sshkey-confirm, only while an SSH key
+#                          change is pending (v2.1.1); inert otherwise
 #   WPS long             → refused (no action, no witness)
 #   WPS+Reset long       → /usr/bin/usb_recovery.sh (USB recovery)
 #   All three long       → refused (no fwupdate action)

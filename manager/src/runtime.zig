@@ -99,6 +99,11 @@ pub const Runtime = struct {
         collector_dir: []const u8 = app.default_collector_status_dir,
         collector_uid: u32 = app.collector_uid,
         collector_gid: u32 = app.manager_gid,
+        /// v2.1.1: root's SSH key report (sshkeys.zig), and the owner and group it must carry
+        /// to be believed. Read only: the manager never writes the request or the key file.
+        sshkey_report: []const u8 = "/var/run/goheishamon-manager/sshkey-report",
+        sshkey_report_uid: u32 = 0,
+        sshkey_report_gid: u32 = app.manager_gid,
     };
 
     cfg: Config,
@@ -550,6 +555,34 @@ pub const Runtime = struct {
         const ok = kdf.verify(password, v);
         sys.logMsg("auth", if (ok) "second confirmation ok" else "second confirmation failed");
         return ok;
+    }
+
+    pub const Reauth = union(enum) { ok, wrong, locked_ms: u64, wait_ms: u64 };
+
+    /// Second confirmation that *is* throttled, for the SSH key requests (sshkey_api.zig):
+    /// the same counter, back-off and lockout as login, persisted the same way. A stolen
+    /// session that guesses the password here is slowed and locked exactly as an anonymous
+    /// guesser at the login form is, and the lockout it earns locks the login form too.
+    pub fn reauth(self: *Runtime, password: []const u8, now: u64) Reauth {
+        switch (self.throttle.check(now)) {
+            .locked_ms => |ms| return .{ .locked_ms = ms },
+            .wait_ms => |ms| return .{ .wait_ms = ms },
+            .allow => {},
+        }
+        if (self.verifyPassword(password)) {
+            self.throttle.onSuccess(now);
+            if (self.st.failed_attempts != 0 or self.st.locked) {
+                self.st.failed_attempts = 0;
+                self.st.locked = false;
+                self.persist() catch {};
+            }
+            return .ok;
+        }
+        self.throttle.onFailure(now);
+        self.st.failed_attempts = self.throttle.failures;
+        self.st.locked = self.throttle.locked_until_ms > now;
+        self.persist() catch {};
+        return .wrong;
     }
 
     pub fn logout(self: *Runtime, index: ?usize) void {

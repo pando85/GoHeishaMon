@@ -55,6 +55,8 @@ test {
     _ = @import("mqtt_material.zig");
     _ = @import("update_supervisor.zig");
     _ = @import("collector.zig");
+    _ = @import("sshkeys.zig");
+    _ = @import("sshkey_api.zig");
     _ = https;
     _ = settings;
     _ = config;

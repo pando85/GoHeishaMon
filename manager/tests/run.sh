@@ -994,10 +994,12 @@ done
 # the device produces when the manager is doing its job: one approval per operation and the exact
 # argv of each (log-tail has none: it runs no program). It is also where the claim that R04 did not merely rename the authority gets tested — a
 # compromised manager holding this socket still cannot get root to touch the SSH server, because
-# none of these commands ever names it.
+# none of these commands ever names it. The two v2.1.1 key operations only *propose* a change and
+# republish the fingerprint report; the verb that writes the key file (sshkey-confirm) is run by
+# the button watcher on a WPS press and is not reachable from here (checked below).
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
 restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
-log-tail'
+log-tail ssh-key-request ssh-key-report'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -1019,7 +1021,14 @@ _programs=$(LC_ALL=C sed -n 's/^helper: exec \([^ ]*\).*$/\1/p' "$WORK/ops.log" 
     sort -u | tr '\n' ' ')
 check "boundary: what root runs is exactly the packaged set of programs" \
     "/etc/init.d/goheishamon /sbin/reboot /usr/bin/gh_factory_reset.sh \
-/usr/bin/gh_recovery_ap.sh /usr/bin/gh_settings.sh /usr/bin/gh_update.sh " "$_programs"
+/usr/bin/gh_recovery_ap.sh /usr/bin/gh_settings.sh /usr/bin/gh_update.sh /usr/bin/goheishamon-manager " "$_programs"
+if grep -qF -- "sshkey-confirm" "$WORK/ops.log"; then
+    bad "boundary: an approved command line confirms an SSH key"
+else
+    ok "boundary: no approved command line confirms an SSH key (only the button watcher does)"
+fi
+"$MANAGER" helper-call --socket "$WORK/ops.sock" --op ssh-key-confirm >"$WORK/ops.out" 2>&1
+check "boundary: ssh-key-confirm is not an operation at all" 2 "$?"
 _args=$(LC_ALL=C sed -n 's/^helper: exec [^ ]* \([^ ]*\).*$/\1/p' "$WORK/ops.log" |
     sort -u | tr '\n' ' ')
 case " $_args " in
@@ -2858,6 +2867,219 @@ else
     ok "journal: the begun journal was cleaned without touching live state"
 fi
 
+# --- v2.1.1: root SSH keys, proposed on the web and confirmed on the device ----
+# The real helper (not dry-run) runs the root verbs through a wrapper that points them at
+# directories this script owns. Nothing here can reach `sshkey-confirm` over HTTP: the suite
+# plays the button daemon itself, with explicit press and clock times.
+
+SK_ID="$WORK/sk.id"
+SK_ST="$WORK/sk.st"
+SK_RUN="$WORK/sk.run"
+SK_KD="$WORK/sk.keys"
+SK_SOCK="$WORK/sk.sock"
+SK_WRAP="$WORK/sk-wrap"
+PORT_SK=$((PORT + 21))
+# The state leaf is 0700 on the device too: root reads a candidate only from such a directory.
+mkdir -p "$SK_ID"
+mkdir -m 700 "$SK_ST" "$SK_RUN" "$SK_KD"
+printf '%s\n' "$DEV" >"$SK_ID/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW1" --keys 1 --seed 41 >"$WORK/sk.bundle"
+"$MANAGER" enroll --identity-dir "$SK_ID" --state-dir "$SK_ST" --bundle "$WORK/sk.bundle" \
+    --kdf-iters 2000 >"$WORK/sk.en.out" 2>&1
+check "sshkey: enrolled for the key tests" 0 "$?"
+
+# sk_rsa BITS SEED COMMENT: a well-formed ssh-rsa line of that size (not a usable key).
+sk_rsa() {
+    "$PY" - "$@" <<'PYEOF'
+import base64, struct, sys
+bits, seed, comment = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+s = lambda b: struct.pack(">I", len(b)) + b
+n = bytes([0, 0xC3]) + bytes([0xA5]) * (bits // 8 - 2) + bytes([seed & 0xFF])
+sys.stdout.write("ssh-rsa " + base64.b64encode(s(b"ssh-rsa") + s(b"\x01\x00\x01") + s(n)).decode() + " " + comment)
+PYEOF
+}
+# sk_fp LINE: the OpenSSH SHA256 fingerprint of a key line.
+sk_fp() {
+    "$PY" - "$1" <<'PYEOF'
+import base64, hashlib, sys
+blob = base64.b64decode(sys.argv[1].split()[1])
+sys.stdout.write("SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="))
+PYEOF
+}
+SK_K1=$(sk_rsa 3072 1 first@lab)
+SK_K2=$(sk_rsa 2048 2 second@lab)
+SK_FP1=$(sk_fp "$SK_K1")
+SK_FP2=$(sk_fp "$SK_K2")
+printf '%s\n' "$SK_K1" >"$SK_KD/authorized_keys"
+chmod 600 "$SK_KD/authorized_keys"
+SK_D0=$(digest_of "$SK_KD/authorized_keys")
+
+cat >"$SK_WRAP" <<WRAPEOF
+#!/bin/sh
+verb=\$1
+shift
+exec "$MANAGER" "\$verb" --dir "$SK_RUN" --keys "$SK_KD/authorized_keys" \\
+    --candidate-dir "$SK_ST" --candidate-uid "$UID_SELF" --group "$(id -g)" \\
+    --dropbear-init none "\$@"
+WRAPEOF
+chmod 700 "$SK_WRAP"
+# sk_confirm PRESS_MS [NOW_MS]: what the button daemon runs after the gesture.
+sk_confirm() {
+    if [ -n "${2:-}" ]; then
+        "$SK_WRAP" sshkey-confirm --press-ms "$1" --now-ms "$2" >>"$WORK/sk.audit" 2>&1
+    else
+        "$SK_WRAP" sshkey-confirm --press-ms "$1" >>"$WORK/sk.audit" 2>&1
+    fi
+}
+sk_created() { sed -n 's/^created_ms=//p' "$SK_RUN/sshkey-request" 2>/dev/null; }
+sk_state() { sed -n 's/^state=//p' "$SK_RUN/sshkey-request" 2>/dev/null; }
+
+start_to skh "$WORK/sk.helper.log" "$MANAGER" helper --socket "$SK_SOCK" \
+    --allow-uid "$UID_SELF" --sshkey-program "$SK_WRAP"
+sleep 0.4
+if [ -S "$SK_SOCK" ]; then ok "sshkey: the helper is listening"; else bad "sshkey: no helper socket"; fi
+require_free "$PORT_SK"
+start "s$PORT_SK" "$MANAGER" serve --bind 127.0.0.1 --port "$PORT_SK" \
+    --identity-dir "$SK_ID" --state-dir "$SK_ST" --log-path "$WORK/manager-sk.log" \
+    --collector-status-dir "$WORK/no-collector-status" --socket "$SK_SOCK" \
+    --sshkey-report "$SK_RUN/sshkey-report" --hostname goheishamon --kdf-iters 2000
+wait_ready "$PORT_SK" || die "the ssh-key instance never became ready"
+PORT_SAVE_SK=$PORT
+PORT=$PORT_SK
+
+rc=$(p "$WORK/sk0" --path /api/ssh-keys)
+check "sshkey: an unauthenticated read is 401" 401 "$(status_of "$WORK/sk0")"
+mkform "$WORK/sk.add1" key="$SK_K2" password="$PW1"
+rc=$(p "$WORK/sk0b" --method POST --path /api/ssh-keys/add --body "$WORK/sk.add1")
+check "sshkey: an unauthenticated add is 401" 401 "$(status_of "$WORK/sk0b")"
+sleep 0.4
+rc=$(p "$WORK/sk1" --method POST --path /api/login --body "$WORK/pw1.body")
+check "sshkey: signed in" 200 "$(status_of "$WORK/sk1")"
+CKS=$(cookie_of "$WORK/sk1")
+CSS=$(csrf_of "$WORK/sk1")
+skp() { # skp OUT PATH [BODY]: an authenticated GET, or a POST with the CSRF token
+    if [ -n "${3:-}" ]; then
+        p "$1" --method POST --path "$2" --header "Cookie: ghm_session=$CKS" \
+            --header "X-GHM-CSRF: $CSS" --body "$3"
+    else
+        p "$1" --path "$2" --header "Cookie: ghm_session=$CKS"
+    fi
+}
+
+rc=$(skp "$WORK/sk2" /api/ssh-keys)
+check "sshkey: the list is readable once signed in" 200 "$(status_of "$WORK/sk2")"
+has "sshkey: it shows the installed key by fingerprint" "$WORK/sk2" "\"fingerprint\":\"$SK_FP1\""
+has "sshkey: with its comment" "$WORK/sk2" '"comment":"first@lab"'
+has "sshkey: and its size" "$WORK/sk2" '"bits":3072'
+hasnt "sshkey: never the key material" "$WORK/sk2" "$(printf '%s' "$SK_K1" | cut -d' ' -f2 | cut -c1-40)"
+has "sshkey: nothing is pending" "$WORK/sk2" '"state":"none"'
+check "sshkey: the report root wrote is not world-readable" 640 "$(mode_of "$SK_RUN/sshkey-report")"
+
+rc=$(p "$WORK/sk3" --method POST --path /api/ssh-keys/add --header "Cookie: ghm_session=$CKS" --body "$WORK/sk.add1")
+check "sshkey: an add without the CSRF token is 403" 403 "$(status_of "$WORK/sk3")"
+for _case in \
+    "dsa-refused|ssh-dss AAAAB3NzaC1kc3MAAACBAP8= old" \
+    "rsa-too-small|$(sk_rsa 1024 3 tiny)" \
+    "options-not-allowed|command=\"/bin/sh\" $SK_K2" \
+    "unsupported-algorithm|ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhmGhm ed"; do
+    _why=${_case%%|*}
+    mkform "$WORK/sk.bad" key="${_case#*|}" password="$PW1"
+    rc=$(skp "$WORK/sk4" /api/ssh-keys/add "$WORK/sk.bad")
+    check "sshkey: refused before the password: $_why" 400 "$(status_of "$WORK/sk4")"
+    has "sshkey: and says why: $_why" "$WORK/sk4" "\"$_why\""
+done
+mkform "$WORK/sk.wrong" key="$SK_K2" password='Not-The-Owner-Pass-1'
+rc=$(skp "$WORK/sk5" /api/ssh-keys/add "$WORK/sk.wrong")
+check "sshkey: a wrong password is 403" 403 "$(status_of "$WORK/sk5")"
+if [ -e "$SK_RUN/sshkey-request" ]; then
+    bad "sshkey: a refused add reached root"
+else
+    ok "sshkey: nothing reached root before the password"
+fi
+sleep 3
+
+rc=$(skp "$WORK/sk6" /api/ssh-keys/add "$WORK/sk.add1")
+check "sshkey: a valid add is accepted as a request" 202 "$(status_of "$WORK/sk6")"
+has "sshkey: it waits for the device" "$WORK/sk6" '"state":"pending"'
+has "sshkey: and names the key being proposed" "$WORK/sk6" "\"fingerprint\":\"$SK_FP2\""
+has "sshkey: and the next step" "$WORK/sk6" 'press-wps-once-on-the-device'
+check "sshkey: the request is root's private file" 600 "$(mode_of "$SK_RUN/sshkey-request")"
+check "sshkey: the key file is untouched until the press" "$SK_D0" "$(digest_of "$SK_KD/authorized_keys")"
+if [ -e "$SK_ST/sshkey-candidate" ]; then
+    bad "sshkey: the candidate was left behind"
+else
+    ok "sshkey: the manager's candidate is gone"
+fi
+SK_C=$(sk_created)
+sk_confirm "$SK_C"
+check "sshkey: a press from before the request does not confirm" 1 "$?"
+check "sshkey: and closes it" refused "$(sk_state)"
+check "sshkey: the key file is still untouched" "$SK_D0" "$(digest_of "$SK_KD/authorized_keys")"
+sk_confirm "$((SK_C + 1000))"
+check "sshkey: a closed request cannot be confirmed later" 1 "$?"
+
+sleep 3
+rc=$(skp "$WORK/sk7" /api/ssh-keys/add "$WORK/sk.add1")
+check "sshkey: a new request" 202 "$(status_of "$WORK/sk7")"
+SK_C=$(sk_created)
+sk_confirm "$((SK_C + 121000))" "$((SK_C + 121500))"
+check "sshkey: a press after the window does not confirm" 1 "$?"
+check "sshkey: and the request is expired" expired "$(sk_state)"
+check "sshkey: the key file is still untouched after expiry" "$SK_D0" "$(digest_of "$SK_KD/authorized_keys")"
+
+sleep 3
+rc=$(skp "$WORK/sk8" /api/ssh-keys/add "$WORK/sk.add1")
+check "sshkey: requested again" 202 "$(status_of "$WORK/sk8")"
+SK_C=$(sk_created)
+sk_confirm "$((SK_C + 1))"
+check "sshkey: a press inside the window installs the key" 0 "$?"
+check "sshkey: the request is closed as confirmed" confirmed "$(sk_state)"
+check "sshkey: the existing key is still the first line" "$SK_K1" "$(sed -n 1p "$SK_KD/authorized_keys")"
+check "sshkey: the new key is the second" "$SK_K2" "$(sed -n 2p "$SK_KD/authorized_keys")"
+check "sshkey: nothing else was written" 2 "$(wc -l <"$SK_KD/authorized_keys" | tr -d ' ')"
+check "sshkey: the key file stays 0600" 600 "$(mode_of "$SK_KD/authorized_keys")"
+sk_confirm "$((SK_C + 2))"
+check "sshkey: a second press does nothing" 1 "$?"
+sleep 1.2
+rc=$(skp "$WORK/sk9" /api/ssh-keys)
+has "sshkey: the list shows the new key" "$WORK/sk9" "\"fingerprint\":\"$SK_FP2\""
+has "sshkey: and that it was confirmed" "$WORK/sk9" '"state":"confirmed"'
+
+sleep 3
+rc=$(skp "$WORK/sk10" /api/ssh-keys/add "$WORK/sk.add1")
+check "sshkey: a duplicate is refused by root" 409 "$(status_of "$WORK/sk10")"
+has "sshkey: as a duplicate" "$WORK/sk10" '"duplicate"'
+
+sleep 3
+mkform "$WORK/sk.rm1" fingerprint="$SK_FP1" password="$PW1"
+rc=$(skp "$WORK/sk11" /api/ssh-keys/remove "$WORK/sk.rm1")
+check "sshkey: a removal is a request too" 202 "$(status_of "$WORK/sk11")"
+check "sshkey: nothing removed before the press" 2 "$(wc -l <"$SK_KD/authorized_keys" | tr -d ' ')"
+SK_C=$(sk_created)
+sk_confirm "$((SK_C + 1))"
+check "sshkey: the press removes it" 0 "$?"
+check "sshkey: and only it" "$SK_K2" "$(cat "$SK_KD/authorized_keys")"
+
+sleep 3
+mkform "$WORK/sk.rm2" fingerprint="$SK_FP2" password="$PW1"
+rc=$(skp "$WORK/sk12" /api/ssh-keys/remove "$WORK/sk.rm2")
+check "sshkey: removing the last key is refused" 409 "$(status_of "$WORK/sk12")"
+has "sshkey: as the last key" "$WORK/sk12" '"last-key"'
+sk_confirm "$(($(sk_created) + 1))"
+check "sshkey: and no press can make it happen" 1 "$?"
+check "sshkey: the last key is still there" "$SK_K2" "$(cat "$SK_KD/authorized_keys")"
+
+rc=$(skp "$WORK/sk13" /api/ssh/keys)
+check "sshkey: R04 still holds for /api/ssh/*" 404 "$(status_of "$WORK/sk13")"
+rc=$(skp "$WORK/sk14" /api/ssh-keys/confirm "$WORK/sk.add1")
+check "sshkey: there is no HTTP route to confirm" 404 "$(status_of "$WORK/sk14")"
+hasnt "sshkey: the audit trail never carries key material" "$WORK/sk.audit" \
+    "$(printf '%s' "$SK_K2" | cut -d' ' -f2 | cut -c1-40)"
+has "sshkey: but does carry the fingerprint" "$WORK/sk.audit" "$SK_FP2"
+
+PORT=$PORT_SAVE_SK
+stop_serve "$PORT_SK"
+stop_pid "$(sed -n 1p "$WORK/pid.skh")"
 
 printf '\n%d checks: %d passed, %d failed, %d skipped\n' "$((pass + fail))" "$pass" "$fail" "$skip"
 if [ "$fail" -gt 0 ]; then

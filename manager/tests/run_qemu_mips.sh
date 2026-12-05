@@ -417,8 +417,8 @@ else
     # a fixed `/bin/cp` of the manager's key file onto the SSH server's. What the target binary
     # can show is that the verbs are gone from the operation table rather than refused inside it:
     # those wire names, and that program path, appeared nowhere else in the program, so their
-    # absence is the removal. (The dropbear paths do still appear here and must: they are prose in
-    # the Access page, which is embedded and now tells the owner to change the file themselves.)
+    # absence is the removal. (The dropbear paths do still appear here and must: since v2.1.1 the
+    # root-only `sshkey-confirm` verb writes the key file after a WPS press; no helper op names it.)
     for _word in install-ssh-keys start-ssh stop-ssh /bin/cp; do
         if grep -qF -- "$_word" "$TARGET"; then
             bad "the MIPS binary still carries $_word"
@@ -441,6 +441,62 @@ fi
 for tag in h h2; do
     [ -f "$WORK/pid.$tag" ] && kill "$(sed -n '1p' "$WORK/pid.$tag")" 2>/dev/null
 done
+
+# --------------------------------------------------------------------------
+# 4b. v2.1.1: a root SSH key change, proposed and then confirmed, on the target build
+# --------------------------------------------------------------------------
+# run.sh drives the whole flow through the web. This proves the MIPS binary's file handling
+# (no-follow opens, fchown/fchmod, fsync, renameat) under the target ABI, and the strace keeps it
+# inside what Linux 3.14 offers.
+SKR="$WORK/sk-run"
+SKC="$WORK/sk-cand"
+SKK="$WORK/sk-keys"
+mkdir -m 700 "$SKR" "$SKC" "$SKK"
+SK_KEY=$("$PY" -c '
+import base64, struct
+s = lambda b: struct.pack(">I", len(b)) + b
+n = bytes([0, 0xC3]) + bytes([0xA5]) * 382 + b"\x07"
+print("ssh-rsa " + base64.b64encode(s(b"ssh-rsa") + s(b"\x01\x00\x01") + s(n)).decode() + " mips@lab")
+')
+printf 'add %s\n' "$SK_KEY" >"$SKC/sshkey-candidate"
+chmod 600 "$SKC/sshkey-candidate"
+sk_mips() { # sk_mips [-strace] VERB ARGS...: the target binary on scratch paths
+    _pre=
+    if [ "$1" = -strace ]; then _pre=-strace; shift; fi
+    _v=$1
+    shift
+    # shellcheck disable=SC2086  # $RUN and $_pre are empty or one word
+    $RUN $_pre "$TARGET" "$_v" --dir "$SKR" --keys "$SKK/authorized_keys" --candidate-dir "$SKC" \
+        --candidate-uid "$(id -u)" --group "$(id -g)" --dropbear-init none "$@"
+}
+sk_mips sshkey-request >>"$LOG" 2>&1
+check "sshkey: the target build records a pending request" 0 "$?"
+check "sshkey: the request is private" 600 "$(stat -c %a "$SKR/sshkey-request" 2>/dev/null)"
+sk_mips sshkey-report >>"$LOG" 2>&1
+check "sshkey: the target build publishes a report" 0 "$?"
+check "sshkey: the report is group-readable only" 640 "$(stat -c %a "$SKR/sshkey-report" 2>/dev/null)"
+has "sshkey: the report says pending" "$SKR/sshkey-report" "state=pending"
+SK_CREATED=$(sed -n 's/^created_ms=//p' "$SKR/sshkey-request")
+if [ -n "$RUN" ]; then
+    sk_mips -strace sshkey-confirm --press-ms "$((SK_CREATED + 1))" >>"$LOG" 2>"$WORK/sk-strace.log"
+else
+    sk_mips sshkey-confirm --press-ms "$((SK_CREATED + 1))" >>"$LOG" 2>&1
+fi
+check "sshkey: a press inside the window confirms on the target build" 0 "$?"
+check "sshkey: the key file holds exactly the key" "$SK_KEY" "$(cat "$SKK/authorized_keys" 2>/dev/null)"
+check "sshkey: the key file is 0600" 600 "$(stat -c %a "$SKK/authorized_keys" 2>/dev/null)"
+sk_mips sshkey-confirm --press-ms "$((SK_CREATED + 2))" >>"$LOG" 2>&1
+check "sshkey: a second press finds nothing pending" 1 "$?"
+if [ -n "$RUN" ]; then
+    for bad_syscall in renameat2 openat2 statx getrandom; do
+        if grep -qE "(^|[ =])$bad_syscall" "$WORK/sk-strace.log" 2>/dev/null; then
+            bad "sshkey: confirm called $bad_syscall (Linux 3.14 may not have it)"
+        else
+            ok "sshkey: confirm makes no $bad_syscall call"
+        fi
+    done
+    has "sshkey: confirm publishes by rename" "$WORK/sk-strace.log" "rename"
+fi
 
 # --------------------------------------------------------------------------
 # 5. syscall audit: nothing a Linux 3.14 kernel lacks

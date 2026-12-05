@@ -5,9 +5,10 @@ config dropbear
 #	option BannerFile   '/etc/banner'
 	# R04: forwarded from the factory build, and the posture /etc/init.d/dropbear checks
 	# line by line before it will start the daemon at all. Owner root keys are a build input
-	# (`FACTORY_SSH_KEYS_FILE`) or an overlay the owner preseeded: no request that arrives on
-	# port 8443 can add, replace, install or remove what is in this file, and the web console
-	# has no SSH control of any kind. Without a valid root-owned key file the service stays
+	# (`FACTORY_SSH_KEYS_FILE`), an overlay the owner preseeded, or (v2.1.1) a key proposed in
+	# the web console and confirmed by a WPS press on the device: a request on port 8443 can
+	# only propose, and root changes this file only after the root button daemon sees that
+	# press (docs/m3-config-recovery.md). Without a valid root-owned key file the service stays
 	# stopped, so a device built without owner keys has no root SSH to reach.
 	option GatewayPorts 'off'
 	option TCPForwarding 'off'

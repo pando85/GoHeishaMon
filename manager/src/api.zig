@@ -36,6 +36,7 @@ const manifest = @import("manifest.zig");
 const trust = @import("trust.zig");
 const livenet = @import("livenet.zig");
 const collector = @import("collector.zig");
+const sshkey_api = @import("sshkey_api.zig");
 
 pub const Scratch = struct {
     rsp: [app.max_api_response_bytes]u8 = undefined,
@@ -113,12 +114,12 @@ fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
 // JSON writer (fixed buffer, escapes everything it is handed)
 // ---------------------------------------------------------------------------
 
-const Json = struct {
+pub const Json = struct {
     buf: []u8,
     n: usize = 0,
     failed: bool = false,
 
-    fn raw(self: *Json, s: []const u8) void {
+    pub fn raw(self: *Json, s: []const u8) void {
         if (self.failed) return;
         if (self.n + s.len > self.buf.len) {
             self.failed = true;
@@ -128,7 +129,7 @@ const Json = struct {
         self.n += s.len;
     }
 
-    fn str(self: *Json, s: []const u8) void {
+    pub fn str(self: *Json, s: []const u8) void {
         self.raw("\"");
         for (s) |ch| {
             switch (ch) {
@@ -150,7 +151,7 @@ const Json = struct {
         self.raw("\"");
     }
 
-    fn key(self: *Json, k: []const u8) void {
+    pub fn key(self: *Json, k: []const u8) void {
         // The separator belongs between members, not after an opening brace or
         // bracket. This writer keeps no nesting stack on purpose (it is a fixed
         // buffer with no allocator), so the last byte written is what says whether
@@ -165,22 +166,22 @@ const Json = struct {
         self.raw("\":");
     }
 
-    fn keyStr(self: *Json, k: []const u8, v: []const u8) void {
+    pub fn keyStr(self: *Json, k: []const u8, v: []const u8) void {
         self.key(k);
         self.str(v);
     }
 
-    fn keyOptStr(self: *Json, k: []const u8, v: ?[]const u8) void {
+    pub fn keyOptStr(self: *Json, k: []const u8, v: ?[]const u8) void {
         self.key(k);
         if (v) |s| self.str(s) else self.raw("null");
     }
 
-    fn keyBool(self: *Json, k: []const u8, v: bool) void {
+    pub fn keyBool(self: *Json, k: []const u8, v: bool) void {
         self.key(k);
         self.raw(if (v) "true" else "false");
     }
 
-    fn keyNum(self: *Json, k: []const u8, v: ?u64) void {
+    pub fn keyNum(self: *Json, k: []const u8, v: ?u64) void {
         self.key(k);
         if (v) |x| {
             var b: [24]u8 = undefined;
@@ -312,7 +313,7 @@ fn empty() []const u8 {
     return &[_]u8{};
 }
 
-fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token: []const u8) []const u8 {
+pub fn json(scratch: *Scratch, code: u16, j: *const Json, cookie: CookieState, token: []const u8) []const u8 {
     if (j.failed) return respond(scratch, 507, "application/json", "{\"error\":\"response-too-large\"}", .none, "", null);
     return respond(scratch, code, "application/json", scratch.body[0..j.n], cookie, token, null);
 }
@@ -323,7 +324,7 @@ pub fn busy(scratch: *Scratch) []const u8 {
     return err(scratch, 503, "enrollment-busy");
 }
 
-fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
+pub fn err(scratch: *Scratch, code: u16, msg: []const u8) []const u8 {
     var j = Json{ .buf = &scratch.body };
     // An error is an object like every other response. Without the braces the body is
     // not JSON, and a client that parses the body to read the code falls back to the
@@ -405,6 +406,8 @@ pub fn handle(
         // and it refuses a state the machine does not have instead of answering with an empty
         // 200 that a page would render as "up to date".
         if (p(req.path, "/api/update")) return apiUpdate(scratch, rt, auth_idx, now);
+        // v2.1.1: root SSH keys as fingerprints, and the state of the one pending request.
+        if (p(req.path, "/api/ssh-keys")) return sshkey_api.get(scratch, rt, auth_idx, now);
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
 
@@ -457,6 +460,10 @@ pub fn handle(
     if (p(req.path, "/api/update/approve")) return apiUpdateApprove(scratch, rt, now);
     if (p(req.path, "/api/update/discard")) return apiUpdateDiscard(scratch, rt, now);
     if (p(req.path, "/api/update/restore")) return apiUpdateRestore(scratch, rt, now);
+    // v2.1.1: these do not change the key file either. Each asks root to hold ONE proposal that
+    // a person must confirm on the device with the WPS button within 120 s (sshkey_api.zig).
+    if (p(req.path, "/api/ssh-keys/add")) return sshkey_api.request(scratch, rt, &req, .add, now);
+    if (p(req.path, "/api/ssh-keys/remove")) return sshkey_api.request(scratch, rt, &req, .remove, now);
     return err(scratch, 404, "no-such-endpoint");
 }
 
@@ -491,7 +498,7 @@ fn decodeForm(scratch: *Scratch, req: *const http.Request) ?[]const http.QueryFi
     return scratch.form;
 }
 
-fn formValue(scratch: *Scratch, req: *const http.Request, want: []const u8) ?[]const u8 {
+pub fn formValue(scratch: *Scratch, req: *const http.Request, want: []const u8) ?[]const u8 {
     const fields = decodeForm(scratch, req) orelse return null;
     for (fields) |f| {
         if (std.mem.eql(u8, f.name, want)) return f.value;
@@ -939,7 +946,7 @@ fn apiLogin(
     }
 }
 
-fn retryAfter(scratch: *Scratch, code: u16, msg: []const u8, ms: u64) []const u8 {
+pub fn retryAfter(scratch: *Scratch, code: u16, msg: []const u8, ms: u64) []const u8 {
     var secs_buf: [24]u8 = undefined;
     const secs = std.fmt.bufPrint(&secs_buf, "{d}", .{(ms + 999) / 1000}) catch return err(scratch, 500, "response-error");
     var j = Json{ .buf = &scratch.body };

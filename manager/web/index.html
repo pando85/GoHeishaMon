@@ -1,131 +1,135 @@
 <!doctype html>
-<html lang="en">
+<html lang=en>
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<meta name=color-scheme content="light dark">
 <title>GoHeishaMon</title>
-<link rel="stylesheet" href="/static/style.css">
-<script src="/static/app.js" defer></script>
+<link rel=stylesheet href=/static/style.css>
+<script src=/static/app.js defer></script>
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
-<header class="top">
-<div class="bar">
-<a class="brand" href="/status" data-nav><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5c3 3.6 6.5 7.3 6.5 11.3a6.5 6.5 0 0 1-13 0C5.5 9.8 9 6.1 12 2.5z"/><path class="w" d="M9 15.2c.8.9 1.8 1.3 3 1.3s2.2-.4 3-1.3"/></svg><span>GoHeishaMon</span></a>
-<span class="ver" id="version"></span><span class="grow"></span>
-<select id="theme" aria-label="Theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
-<button type="button" class="ghost sm" id="logout" hidden>Sign out</button>
+<a class=skip href="#main">Skip to content</a>
+<header class=top>
+<div class=bar>
+<a class=brand href=/status data-nav><svg viewBox="0 0 24 24" aria-hidden=true><path d="M12 2.5c3 3.6 6.5 7.3 6.5 11.3a6.5 6.5 0 0 1-13 0C5.5 9.8 9 6.1 12 2.5z"/><path class=w d="M9 15.2c.8.9 1.8 1.3 3 1.3s2.2-.4 3-1.3"/></svg><span>GoHeishaMon</span></a>
+<span class=ver id="version"></span><span class=grow></span>
+<select id="theme" aria-label=Theme><option value="">Auto</option><option value=light>Light</option><option value=dark>Dark</option></select>
+<button type=button class="ghost sm" id="logout" hidden>Sign out</button>
 </div>
-<nav id="nav" aria-label="Sections" hidden>
-<a href="/status" data-nav data-p="status">Overview</a>
-<a href="/config" data-nav data-p="config">Collector</a>
-<a href="/access" data-nav data-p="access">Access</a>
-<a href="/network" data-nav data-p="network">Network</a>
-<a href="/mqtt" data-nav data-p="mqtt">MQTT</a>
-<a href="/update" data-nav data-p="update">Update</a>
+<nav id="nav" aria-label=Sections hidden>
+<a href=/status data-nav data-p=status>Overview</a>
+<a href=/config data-nav data-p=config>Collector</a>
+<a href=/access data-nav data-p=access>Access</a>
+<a href=/network data-nav data-p=network>Network</a>
+<a href=/mqtt data-nav data-p=mqtt>MQTT</a>
+<a href=/update data-nav data-p=update>Update</a>
 </nav>
 </header>
-<main id="main" tabindex="-1">
+<main id="main" tabindex=-1>
 
-<div id="boot" class="auth"><div class="card auth-card">
-<div class="loader" aria-hidden="true"></div>
-<p id="boot-msg" role="status">Connecting to the device…</p>
-<button type="button" id="boot-retry" hidden>Try again</button>
+<div id="boot" class=auth><div class="card auth-card">
+<div class=loader aria-hidden=true></div>
+<p id="boot-msg" role=status>Connecting to the device…</p>
+<button type=button id="boot-retry" hidden>Try again</button>
 </div></div>
 
-<section id="login" class="auth" aria-labelledby="h-login" hidden><div class="card auth-card">
+<section id="login" class=auth aria-labelledby=h-login hidden><div class="card auth-card">
 <h1 id="h-login">Sign in</h1>
-<p class="callout" id="session-note" hidden></p>
-<form id="login-form" autocomplete="off">
-<label for="login-pw">Administrator password</label>
-<input id="login-pw" name="password" type="password" autocomplete="current-password" maxlength="128" required>
-<button type="submit" class="primary block">Sign in</button>
+<p class=callout id="session-note" hidden></p>
+<form id="login-form" autocomplete=off>
+<label for=login-pw>Administrator password</label>
+<input id="login-pw" name=password type=password autocomplete=current-password maxlength=128 required>
+<button type=submit class="primary block">Sign in</button>
 </form>
-<p class="msg" id="login-note"></p>
+<p class=msg id="login-note"></p>
 </div></section>
 
-<section data-page="status" aria-labelledby="h-status" hidden>
-<div class="head"><h1 id="h-status" tabindex="-1">Overview</h1><span class="muted sm" id="st-age"></span><button type="button" class="sm" id="refresh">Refresh</button></div>
-<p class="msg" id="st-note"></p>
+<section data-page="status" aria-labelledby=h-status hidden>
+<div class=head><h1 id="h-status" tabindex=-1>Overview</h1><span class="muted sm" id="st-age"></span><button type=button class=sm id="refresh">Refresh</button></div>
+<p class=msg id="st-note"></p>
 <div id="st-alerts"></div>
-<section class="card">
-<div class="th"><h2>Heat pump</h2><span class="pill" id="hp-pill"></span></div>
-<div class="stats" id="hp"></div>
-<p class="msg" id="hp-note"></p>
+<section class=card>
+<div class=th><h2>Heat pump</h2><span class=pill id="hp-pill"></span></div>
+<div class=stats id="hp"></div>
+<p class=msg id="hp-note"></p>
 </section>
-<div class="tiles" id="tiles"></div>
-<div class="cols">
-<section class="card">
+<div class=tiles id="tiles"></div>
+<div class=cols>
+<section class=card>
 <h2>Device</h2>
-<dl class="kv" id="st-device"></dl>
+<dl class=kv id="st-device"></dl>
 </section>
-<section class="card">
+<section class=card>
 <h2>Controls</h2>
-<div class="row"><button type="button" id="restart-app">Restart collector</button><button type="button" class="danger-o" id="reboot">Reboot device</button></div>
-<p class="msg" id="ops-note"></p>
+<div class=row><button type=button id="restart-app">Restart collector</button><button type=button class=danger-o id="reboot">Reboot device</button></div>
+<p class=msg id="ops-note"></p>
 </section>
 </div>
-<section class="card">
-<div class="head"><h2>Log</h2><span class="muted sm" id="log-count"></span><input type="search" id="log-filter" class="sm" placeholder="Filter lines" aria-label="Filter log lines" spellcheck="false"></div>
-<ol id="log" class="log" tabindex="0" aria-label="Recent log lines, newest last"></ol>
-<p class="help" id="log-note">Redacted on the device before it is sent.</p>
+<section class=card>
+<div class=head><h2>Log</h2><span class="muted sm" id="log-count"></span><input type=search id="log-filter" class=sm placeholder="Filter lines" aria-label="Filter log lines" spellcheck=false></div>
+<ol id="log" class=log tabindex=0 aria-label="Recent log lines, newest last"></ol>
+<p class=help id="log-note">Redacted on the device before it is sent.</p>
 </section>
 </section>
 
-<section data-page="config" aria-labelledby="h-config" hidden>
-<div class="head"><h1 id="h-config" tabindex="-1">Collector settings</h1><input type="search" id="cfg-filter" class="sm" placeholder="Filter settings" aria-label="Filter settings" spellcheck="false"></div>
-<p class="help" id="cfg-path"></p>
+<section data-page="config" aria-labelledby=h-config hidden>
+<div class=head><h1 id="h-config" tabindex=-1>Collector settings</h1><input type=search id="cfg-filter" class=sm placeholder="Filter settings" aria-label="Filter settings" spellcheck=false></div>
+<p class=help id="cfg-path"></p>
 <div id="cfg"></div>
 </section>
 
-<section data-page="access" aria-labelledby="h-access" hidden>
-<div class="head"><h1 id="h-access" tabindex="-1">Access</h1></div>
-<div class="cols">
-<section class="card">
+<section data-page="access" aria-labelledby=h-access hidden>
+<div class=head><h1 id="h-access" tabindex=-1>Access</h1></div>
+<div class=cols>
+<section class=card>
 <h2>Administrator password</h2>
-<form id="password-form" autocomplete="off">
-<label>Current password<input name="current_password" type="password" autocomplete="current-password" maxlength="128" required></label>
-<label>New password<input name="new_password" type="password" autocomplete="new-password" maxlength="128" minlength="12" required></label>
-<label>Repeat new password<input name="confirm_password" type="password" autocomplete="new-password" maxlength="128" required></label>
-<button type="submit" class="primary">Change password</button>
+<form id="password-form" autocomplete=off>
+<label>Current password<input name=current_password type=password autocomplete=current-password maxlength=128 required></label>
+<label>New password<input name=new_password type=password autocomplete=new-password maxlength=128 minlength=12 required></label>
+<label>Repeat new password<input name=confirm_password type=password autocomplete=new-password maxlength=128 required></label>
+<button type=submit class=primary>Change password</button>
 </form>
-<p class="help">At least 12 characters, not your device ID. Signs every session out.</p>
-<p class="msg" id="password-note"></p>
+<p class=help>At least 12 characters, not your device ID. Signs every session out.</p>
+<p class=msg id="password-note"></p>
 </section>
-<section class="card">
+<section class=card>
 <h2>HTTPS certificate</h2>
-<p class="help">Self-signed for this device: check the fingerprint, then trust it on your computer.</p>
-<dl class="kv"><dt>SHA-256</dt><dd class="m" id="acc-cert"></dd></dl>
-<button type="button" id="export-cert">Download certificate</button>
+<p class=help>Self-signed for this device: check the fingerprint, then trust it on your computer.</p>
+<dl class=kv><dt>SHA-256</dt><dd class=m id="acc-cert"></dd></dl>
+<button type=button id="export-cert">Download certificate</button>
 </section>
 </div>
 
-<section class="card">
-<div class="th"><h2>Root SSH</h2><span class="pill" id="acc-ssh"></span></div>
-<p>Not managed here: owner keys come only from the factory image (<code>FACTORY_SSH_KEYS_FILE</code>) or an overlay preseeded while you had root.</p>
-<p class="callout warn"><strong>Use an RSA key.</strong> Dropbear 2014.63 accepts only <code>ssh-rsa</code> and <code>ssh-dss</code>; Ed25519 and ECDSA keys are staged but never log in. Use <code>ssh-keygen -t rsa -b 3072</code>.</p>
-</section>
-
-<section class="card">
-<div class="th"><h2>Recovery access point</h2><span class="pill" id="ap-pill"></span></div>
-<dl class="kv" id="ap-kv"></dl>
-<div class="row"><form id="ap-stop-form"><button type="submit">Turn the access point off</button></form></div>
-<form id="cred-rotate-form" class="inline" autocomplete="off">
-<input name="confirm" type="hidden" value="ROTATE">
-<label>Administrator password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-<button type="submit" class="danger-o">Rotate recovery credential</button>
+<section class=card>
+<div class=th><h2>Root SSH</h2><span class=pill id="acc-ssh"></span></div>
+<dl class=kv id="ssh-keys"></dl>
+<p class="callout warn" id="ssh-wait" hidden><strong>Press WPS once on the device to confirm.</strong> Hold it about 2 s, until the light flashes blue, then let go. <span class=m id="ssh-fp"></span> · <span id="ssh-left"></span></p>
+<form id="ssh-form" class=inline autocomplete=off spellcheck=false>
+<label>Public key<input name=key maxlength=1024 placeholder="ssh-rsa AAAA… you@host" required></label>
+<label>Administrator password<input name=password type=password autocomplete=current-password maxlength=128 required></label>
+<button type=submit>Add key</button>
 </form>
-<p class="msg" id="recovery-note"></p>
-<details><summary>How does recovery work?</summary>
-<p>It never starts on its own. Hold WPS for five seconds to open <code>GHM-RECOVERY-&lt;hostname&gt;</code> for ten minutes, isolated from other networks. Its passphrase is the recovery credential, exported only to USB.</p>
-</details>
+<p class=msg id="ssh-note"></p>
+<p class=help>RSA, 2048 bits or more: <code>ssh-keygen -t rsa -b 3072</code>. OpenSSH 8.8+ needs <code>-o PubkeyAcceptedAlgorithms=+ssh-rsa</code>.</p>
 </section>
 
-<section class="card">
+<section class=card>
+<div class=th><h2>Recovery access point</h2><span class=pill id="ap-pill"></span></div>
+<dl class=kv id="ap-kv"></dl>
+<div class=row><form id="ap-stop-form"><button type=submit>Turn the access point off</button></form></div>
+<form id="cred-rotate-form" class=inline autocomplete=off>
+<input name=confirm type=hidden value=ROTATE>
+<label>Administrator password<input name=password type=password autocomplete=current-password maxlength=128 required></label>
+<button type=submit class=danger-o>Rotate recovery credential</button>
+</form>
+<p class=msg id="recovery-note"></p>
+</section>
+
+<section class=card>
 <h2>Recovery steps</h2>
 <details><summary>Show the procedure</summary>
-<ol class="steps">
+<ol class=steps>
 <li>SSH with an owner RSA key: <code>ssh root@&lt;device&gt;</code>.</li>
 <li>Lost the web password: run <code>ghm-enroll --confirm-replace</code> there.</li>
 <li>Lost both: hold WPS for five seconds, then <code>goheishamon-manager re-enroll --bundle /mnt/usb/ghm-bundle.txt --witness /tmp/gh-recovery-witness --export /mnt/usb</code> with a <code>v=2</code>, <code>intent=re-enrol</code> bundle for this device.</li>
@@ -137,163 +141,163 @@
 <section class="card danger-zone">
 <h2>Factory reset</h2>
 <p>Destroys every password, session, credential and uploaded certificate. The application and stock partition stay: the device returns to “needs enrollment”, not to vendor firmware.</p>
-<form id="reset-form" class="inline" autocomplete="off" spellcheck="false">
-<label><span>Type <code>ERASE</code> to confirm</span><input name="confirm" id="reset-confirm" maxlength="16" required></label>
-<label>Administrator password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-<button type="submit" class="danger">Reset the device</button>
+<form id="reset-form" class=inline autocomplete=off spellcheck=false>
+<label><span>Type <code>ERASE</code> to confirm</span><input name=confirm id="reset-confirm" maxlength=16 required></label>
+<label>Administrator password<input name=password type=password autocomplete=current-password maxlength=128 required></label>
+<button type=submit class=danger>Reset the device</button>
 </form>
-<p class="msg" id="reset-note"></p>
+<p class=msg id="reset-note"></p>
 </section>
 </section>
 
-<section data-page="network" aria-labelledby="h-network" hidden>
-<div class="head"><h1 id="h-network" tabindex="-1">Network</h1></div>
+<section data-page="network" aria-labelledby=h-network hidden>
+<div class=head><h1 id="h-network" tabindex=-1>Network</h1></div>
 
 <section class="card attn" id="pending-card" hidden>
-<div class="th"><h2>Change waiting for confirmation</h2><span class="count" id="pending-remaining"></span></div>
+<div class=th><h2>Change waiting for confirmation</h2><span class=count id="pending-remaining"></span></div>
 <p>To keep it, open <a id="pending-url" href="#">the new address</a>, sign in there and confirm. Otherwise the previous configuration returns when the countdown ends or on reboot.</p>
-<p class="help">Transaction <code id="pending-id"></code>; confirm it from a new session.</p>
-<div class="row">
-<form id="confirm-form"><input type="hidden" name="kind" value="network"><input type="hidden" name="id" id="confirm-id" value=""><button type="submit" class="primary">Confirm: keep this configuration</button></form>
-<form id="revert-network-form"><input type="hidden" name="kind" value="network"><button type="submit">Revert now</button></form>
+<p class=help>Transaction <code id="pending-id"></code>; confirm it from a new session.</p>
+<div class=row>
+<form id="confirm-form"><input type=hidden name=kind value=network><input type=hidden name=id id="confirm-id" value=""><button type=submit class=primary>Confirm: keep this configuration</button></form>
+<form id="revert-network-form"><input type=hidden name=kind value=network><button type=submit>Revert now</button></form>
 </div>
-<p class="msg" id="pending-note"></p>
+<p class=msg id="pending-note"></p>
 </section>
 
-<div class="cols">
-<section class="card">
+<div class=cols>
+<section class=card>
 <h2>Live on the device</h2>
-<dl class="kv" id="net-live"></dl>
-<p class="help" id="net-live-note"></p>
+<dl class=kv id="net-live"></dl>
+<p class=help id="net-live-note"></p>
 </section>
-<section class="card">
+<section class=card>
 <h2>Stored configuration</h2>
-<p class="callout" id="net-unmanaged" hidden><strong>Not managed by this page yet.</strong> The device runs its provisioned configuration; a first one has to be set up locally, because a change here needs a verified rollback.</p>
-<dl class="kv" id="net-stored"></dl>
-<div id="net-txn-box" hidden><h3>Last change</h3><dl class="kv" id="net-txn"></dl></div>
+<p class=callout id="net-unmanaged" hidden><strong>Not managed by this page yet.</strong> The device runs its provisioned configuration; a first one has to be set up locally, because a change here needs a verified rollback.</p>
+<dl class=kv id="net-stored"></dl>
+<div id="net-txn-box" hidden><h3>Last change</h3><dl class=kv id="net-txn"></dl></div>
 </section>
 </div>
 
-<section class="card">
+<section class=card>
 <h2>Change network settings</h2>
-<form id="network-form" autocomplete="off" spellcheck="false">
-<div class="fields">
-<label>Addressing<select name="protocol" id="protocol"><option value="dhcp">DHCP (recommended)</option><option value="static">Static address</option></select></label>
-<label>Device hostname<input name="hostname" id="hostname" maxlength="63" placeholder="e.g. heatpump"></label>
+<form id="network-form" autocomplete=off spellcheck=false>
+<div class=fields>
+<label>Addressing<select name=protocol id="protocol"><option value=dhcp>DHCP (recommended)</option><option value=static>Static address</option></select></label>
+<label>Device hostname<input name=hostname id="hostname" maxlength=63 placeholder="e.g. heatpump"></label>
 </div>
-<div class="fields" id="static-fields" hidden>
-<label>IP address<input name="ip" id="ip" maxlength="15" inputmode="decimal" placeholder="192.168.1.50"></label>
-<label>Netmask<input name="netmask" id="netmask" maxlength="15" inputmode="decimal" placeholder="255.255.255.0"></label>
-<label>Gateway <span class="opt">optional</span><input name="gateway" id="gateway" maxlength="15" inputmode="decimal" placeholder="192.168.1.1"></label>
-<label>DNS <span class="opt">optional</span><input name="dns" id="dns" maxlength="15" inputmode="decimal" placeholder="192.168.1.1"></label>
+<div class=fields id="static-fields" hidden>
+<label>IP address<input name=ip id="ip" maxlength=15 inputmode=decimal placeholder=192.168.1.50></label>
+<label>Netmask<input name=netmask id="netmask" maxlength=15 inputmode=decimal placeholder=255.255.255.0></label>
+<label>Gateway <span class=opt>optional</span><input name=gateway id="gateway" maxlength=15 inputmode=decimal placeholder=192.168.1.1></label>
+<label>DNS <span class=opt>optional</span><input name=dns id="dns" maxlength=15 inputmode=decimal placeholder=192.168.1.1></label>
 </div>
-<div class="fields">
-<label>Wi-Fi network (SSID)<input name="ssid" id="ssid" maxlength="32" placeholder="empty keeps the stored one"></label>
-<label>Wi-Fi passphrase (WPA2)<input name="psk" id="psk" type="password" maxlength="63" autocomplete="new-password" placeholder="empty keeps the stored one"></label>
+<div class=fields>
+<label>Wi-Fi network (SSID)<input name=ssid id="ssid" maxlength=32 placeholder="empty keeps the stored one"></label>
+<label>Wi-Fi passphrase (WPA2)<input name=psk id="psk" type=password maxlength=63 autocomplete=new-password placeholder="empty keeps the stored one"></label>
 </div>
-<label class="check"><input type="checkbox" id="wifi-remove"> Remove Wi-Fi; management stays on the wired interface</label>
+<label class=check><input type=checkbox id="wifi-remove"> Remove Wi-Fi; management stays on the wired interface</label>
 <p class="callout warn" id="network-warning">After a change, reconnect at the new address and confirm in time, or it is undone.</p>
-<button type="submit" class="primary">Apply and start the confirmation window</button>
+<button type=submit class=primary>Apply and start the confirmation window</button>
 </form>
-<p class="msg" id="network-note"></p>
+<p class=msg id="network-note"></p>
 </section>
 </section>
 
-<section data-page="mqtt" aria-labelledby="h-mqtt" hidden>
-<div class="head"><h1 id="h-mqtt" tabindex="-1">MQTT</h1></div>
-<div class="cols">
-<section class="card">
+<section data-page="mqtt" aria-labelledby=h-mqtt hidden>
+<div class=head><h1 id="h-mqtt" tabindex=-1>MQTT</h1></div>
+<div class=cols>
+<section class=card>
 <h2>What the collector uses</h2>
-<p class="help">Read-only, from its settings file. Credentials show only as set or not.</p>
-<dl class="kv" id="mq-live"></dl>
+<p class=help>Read-only, from its settings file. Credentials show only as set or not.</p>
+<dl class=kv id="mq-live"></dl>
 <h3>Managed by this console</h3>
-<dl class="kv" id="mq-kv"></dl>
-<div id="mq-txn-box" hidden><h3>Last change</h3><dl class="kv" id="mq-txn"></dl></div>
-<form id="revert-mqtt-form" class="row"><input type="hidden" name="kind" value="mqtt"><button type="submit">Revert to the previous MQTT configuration</button></form>
-<p class="msg" id="revert-note"></p>
+<dl class=kv id="mq-kv"></dl>
+<div id="mq-txn-box" hidden><h3>Last change</h3><dl class=kv id="mq-txn"></dl></div>
+<form id="revert-mqtt-form" class=row><input type=hidden name=kind value=mqtt><button type=submit>Revert to the previous MQTT configuration</button></form>
+<p class=msg id="revert-note"></p>
 </section>
-<section class="card">
+<section class=card>
 <h2>Change MQTT settings</h2>
-<form id="mqtt-form" autocomplete="off" spellcheck="false">
-<label>Broker host<input name="host" id="host" maxlength="253" placeholder="192.168.1.9 or mqtt.example.org"></label>
+<form id="mqtt-form" autocomplete=off spellcheck=false>
+<label>Broker host<input name=host id="host" maxlength=253 placeholder="192.168.1.9 or mqtt.example.org"></label>
 <div class="fields f3">
-<label>Port<input name="port" id="port" type="number" min="1" max="65535" placeholder="1883"></label>
-<label>Keepalive (s)<input name="keepalive" id="keepalive" type="number" min="10" max="3600" placeholder="60"></label>
-<label>Client id<input name="client_id" id="client_id" maxlength="64"></label>
+<label>Port<input name=port id="port" type=number min=1 max=65535 placeholder=1883></label>
+<label>Keepalive (s)<input name=keepalive id="keepalive" type=number min=10 max=3600 placeholder=60></label>
+<label>Client id<input name=client_id id="client_id" maxlength=64></label>
 </div>
-<label>Topic base (published state)<input name="topic_base" id="topic_base" maxlength="128" placeholder="panasonic_heat_pump/main"></label>
-<label>Command topic base (used only when writes are allowed)<input name="set_base" id="set_base" maxlength="128" placeholder="panasonic_heat_pump/commands"></label>
-<div class="fields">
-<label>Username<input name="username" id="username" maxlength="128"></label>
-<label>Password<input name="password" id="password" type="password" maxlength="256" autocomplete="new-password" placeholder="empty keeps the stored one"></label>
+<label>Topic base (published state)<input name=topic_base id="topic_base" maxlength=128 placeholder=panasonic_heat_pump/main></label>
+<label>Command topic base (used only when writes are allowed)<input name=set_base id="set_base" maxlength=128 placeholder=panasonic_heat_pump/commands></label>
+<div class=fields>
+<label>Username<input name=username id="username" maxlength=128></label>
+<label>Password<input name=password id="password" type=password maxlength=256 autocomplete=new-password placeholder="empty keeps the stored one"></label>
 </div>
-<label class="check"><input name="tls" id="tls" type="checkbox" value="true"> Use TLS</label>
-<label class="check"><input name="readonly" id="readonly" type="checkbox" value="true" checked> Read-only: never publish commands to the heat pump</label>
+<label class=check><input name=tls id="tls" type=checkbox value=true> Use TLS</label>
+<label class=check><input name=readonly id="readonly" type=checkbox value=true checked> Read-only: never publish commands to the heat pump</label>
 <fieldset>
 <legend>Certificates (PEM, up to 16 KiB each)</legend>
-<label>CA certificate<input type="file" id="ca-file" accept=".pem,.crt,.cer,text/plain"></label>
-<label class="check"><input type="checkbox" id="ca-remove"> Remove the stored CA (refused while TLS is on)</label>
-<label>Client certificate<input type="file" id="cert-file" accept=".pem,.crt,.cer,text/plain"></label>
-<label>Client key, unencrypted<input type="file" id="key-file" accept=".pem,.key,text/plain"></label>
-<label class="check"><input type="checkbox" id="cert-remove"> Remove the client certificate and key</label>
-<p class="msg" id="pem-note"></p>
+<label>CA certificate<input type=file id="ca-file" accept=".pem,.crt,.cer,text/plain"></label>
+<label class=check><input type=checkbox id="ca-remove"> Remove the stored CA (refused while TLS is on)</label>
+<label>Client certificate<input type=file id="cert-file" accept=".pem,.crt,.cer,text/plain"></label>
+<label>Client key, unencrypted<input type=file id="key-file" accept=".pem,.key,text/plain"></label>
+<label class=check><input type=checkbox id="cert-remove"> Remove the client certificate and key</label>
+<p class=msg id="pem-note"></p>
 </fieldset>
-<button type="submit" class="primary">Apply MQTT settings</button>
+<button type=submit class=primary>Apply MQTT settings</button>
 </form>
-<p class="msg" id="mqtt-note"></p>
+<p class=msg id="mqtt-note"></p>
 </section>
 </div>
 </section>
 
-<section data-page="update" aria-labelledby="h-update" hidden>
-<div class="head"><h1 id="h-update" tabindex="-1">Update</h1></div>
-<p class="msg" id="update-note"></p>
-<div class="cols">
-<section class="card">
-<div class="th"><h2>What is running</h2><span class="pill" id="phase"></span></div>
-<dl class="kv" id="run-kv"></dl>
+<section data-page="update" aria-labelledby=h-update hidden>
+<div class=head><h1 id="h-update" tabindex=-1>Update</h1></div>
+<p class=msg id="update-note"></p>
+<div class=cols>
+<section class=card>
+<div class=th><h2>What is running</h2><span class=pill id="phase"></span></div>
+<dl class=kv id="run-kv"></dl>
 </section>
-<section class="card">
+<section class=card>
 <h2>Candidate</h2>
-<p class="empty" id="cand-none" hidden>No candidate. Upload a signed bundle or check the release channel.</p>
-<dl class="kv" id="cand-kv"></dl>
-<dl class="kv" id="detail-row" hidden></dl>
-<progress id="trial-progress" max="100" value="0" hidden></progress>
-<div class="row"><button type="button" class="primary" id="approve" disabled>Approve and activate</button><button type="button" id="discard" disabled>Discard candidate</button></div>
-<p class="help">Nothing runs until approved, and is kept only if it proves healthy.</p>
+<p class=empty id="cand-none" hidden>No candidate. Upload a signed bundle or check the release channel.</p>
+<dl class=kv id="cand-kv"></dl>
+<dl class=kv id="detail-row" hidden></dl>
+<progress id="trial-progress" max=100 value=0 hidden></progress>
+<div class=row><button type=button class=primary id="approve" disabled>Approve and activate</button><button type=button id="discard" disabled>Discard candidate</button></div>
+<p class=help>Nothing runs until approved, and is kept only if it proves healthy.</p>
 </section>
 </div>
-<div class="cols">
-<section class="card">
+<div class=cols>
+<section class=card>
 <h2>Upload a signed bundle</h2>
 <form id="upload-form">
-<label>Manifest <span class="opt">manifest-stable.json</span><input type="file" id="manifest-file" accept=".json,application/json" required></label>
-<label>Signature <span class="opt">.sig, 64 bytes</span><input type="file" id="signature-file" accept="application/octet-stream,.sig" required></label>
-<label>Artifact <span class="opt">named in the manifest</span><input type="file" id="artifact-file" required></label>
-<progress id="upload-progress" max="100" value="0" hidden></progress>
-<button type="submit" class="primary">Upload to device</button>
+<label>Manifest <span class=opt>manifest-stable.json</span><input type=file id="manifest-file" accept=".json,application/json" required></label>
+<label>Signature <span class=opt>.sig, 64 bytes</span><input type=file id="signature-file" accept="application/octet-stream,.sig" required></label>
+<label>Artifact <span class=opt>named in the manifest</span><input type=file id="artifact-file" required></label>
+<progress id="upload-progress" max=100 value=0 hidden></progress>
+<button type=submit class=primary>Upload to device</button>
 </form>
-<p class="help">Stage space: <span id="free"></span></p>
+<p class=help>Stage space: <span id="free"></span></p>
 </section>
-<section class="card">
+<section class=card>
 <h2>Release channel</h2>
 <p id="github-state"></p>
-<button type="button" id="check" disabled>Check GitHub releases</button>
-<p class="help">Needs a trusted clock and CA bundle, set on the manager's command line.</p>
+<button type=button id="check" disabled>Check GitHub releases</button>
+<p class=help>Needs a trusted clock and CA bundle, set on the manager's command line.</p>
 <hr>
 <h2>Put the known-good application back</h2>
-<p class="help">Copies the factory application over the live one and restarts it.</p>
-<form id="restore-form"><button type="submit" class="danger-o">Restore factory application</button></form>
-<p class="msg" id="restore-note"></p>
+<p class=help>Copies the factory application over the live one and restarts it.</p>
+<form id="restore-form"><button type=submit class=danger-o>Restore factory application</button></form>
+<p class=msg id="restore-note"></p>
 </section>
 </div>
 </section>
 
 </main>
-<dialog id="dlg" aria-labelledby="dlg-t" aria-describedby="dlg-b"><form method="dialog">
+<dialog id="dlg" aria-labelledby=dlg-t aria-describedby=dlg-b><form method=dialog>
 <h2 id="dlg-t"></h2>
 <p id="dlg-b"></p>
-<div class="row end"><button value="cancel">Cancel</button><button value="ok" id="dlg-ok" class="danger">Confirm</button></div>
+<div class="row end"><button value=cancel>Cancel</button><button value=ok id="dlg-ok" class=danger>Confirm</button></div>
 </form></dialog>
 </body>
 </html>

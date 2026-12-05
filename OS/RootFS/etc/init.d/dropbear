@@ -9,7 +9,11 @@
 # `cp /etc/gh/manager/authorized_keys /etc/dropbear/authorized_keys`, and `/api/ssh/start`
 # asked for `/etc/init.d/dropbear start`. Both the endpoints and the helper operations are
 # gone (manager/src/api.zig, manager/src/helper.zig), so nothing reachable from a browser or
-# from a session on port 8443 can authorise a root login. What remains here is the other
+# from a session on port 8443 can authorise a root login on its own. Since v2.1.1 the web
+# console may *propose* a key (`sshkey-request`), but root re-validates it and writes the key
+# file only after a WPS press seen by the root button daemon (`sshkey-confirm`, which no
+# helper operation can reach; manager/src/sshkeys.zig). That path writes the file in the
+# shape checked below and then runs `start` here, so the gate still decides. What remains here is the other
 # half of that boundary: root access has to be impossible to *establish* through the
 # network-facing process, and that means this script must not start a server whose key file
 # the manager had a hand in. It therefore refuses to start unless

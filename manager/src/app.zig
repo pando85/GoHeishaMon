@@ -608,6 +608,10 @@ pub const enroll_handout_reserve_bytes = 8 * 1024;
 pub const default_settings_program = "/usr/bin/gh_settings.sh";
 pub const default_ap_program = "/usr/bin/gh_recovery_ap.sh";
 pub const default_reset_program = "/usr/bin/gh_factory_reset.sh";
+/// v2.1.1: the root side of the SSH key request is the manager binary's own `sshkey-*` verbs
+/// (sshkeys.zig). The helper reaches `sshkey-request` and `sshkey-report` only; the verb that
+/// writes the key file, `sshkey-confirm`, is run by the button daemon and by nothing else.
+pub const default_sshkey_program = "/usr/bin/goheishamon-manager";
 
 /// Session cookie and CSRF transport names. The CSRF token is delivered only
 /// through the authenticated API response, never through a readable cookie.

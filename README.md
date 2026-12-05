@@ -176,7 +176,12 @@ If you attempt it:
   `--confirm-replace` to replace an existing one); see
   [management access](docs/cz-taw1b-management-access.md).
 - **SSH:** key-only, no shared default password. The legacy `goheishamon`
-  password does not exist in v2.
+  password does not exist in v2. Since v2.1.1, **Access → Root SSH** adds or
+  removes a root key (`ssh-rsa`, ≥ 2048 bits; 3072 recommended). Each change
+  waits for a WPS press on the device (below). Dropbear 2014.63 only speaks
+  `ssh-rsa`, so OpenSSH 8.8+ clients need
+  `-o PubkeyAcceptedAlgorithms=+ssh-rsa`. Threat model:
+  [m3-config-recovery §15](docs/m3-config-recovery.md#15-root-ssh-keys-confirmed-on-the-device-v211).
 - **Cold boot:** MQTT telemetry within ~1 min. HTTPS starts at once from the
   persisted entropy seed; only the very first boot (or one after a factory reset)
   waits for a kernel-entropy seed, about a minute or two. Identity and certificate
@@ -206,11 +211,13 @@ collector. A brief **blue flash** on a recognized hold means *release now*.
 | --- | --- |
 | Reset only (2–4 ticks) | Collector restart request (two green blinks acknowledge the command). |
 | WPS + Reset ≥ 10 ticks | USB bundle validation/import (enrollment, re-enrollment). |
+| WPS only 2–4 ticks, while a root SSH key change is pending | Confirms that change (v2.1.1). Inert otherwise. |
 | WPS only ≥ 5 ticks | Recovery AP: unavailable in this build (long red pulse). |
 | All three ≥ 10 ticks | Firmware side switch: disabled (long red pulse). |
 
 Middle LED: steady amber while working → 2 green blinks success, 3 amber blinks
-nothing applied, 1 long red pulse refusal/failure. Outside gestures, white means
+nothing applied, 1 long red pulse refusal/failure. While an SSH key change
+waits for its press, the middle LED blinks blue. Outside gestures, white means
 the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
 
 ## Legacy Go firmware reference (1.x only)
