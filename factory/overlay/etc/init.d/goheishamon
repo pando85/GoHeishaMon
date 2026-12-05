@@ -21,10 +21,30 @@ CONF=/etc/config/goheishamon.toml
 RUN_DIR=/var/run/goheishamon
 PID_FILE=$RUN_DIR/collector.pid
 OTA_DIR=/var/run/goheishamon-ota
+# The collector's health record and settings view, for the manager to read.
+# goheishamon:ghmmanager 2750: the collector writes, the setgid bit gives every
+# file the manager's group, and the collector makes them 0640. The manager only
+# reads here and root never reads here, so nothing in it is trusted upward.
+STATUS_DIR=/var/run/goheishamon-status
+STATUS_OWNER=goheishamon:ghmmanager
 
 # The drop target (factory/factory.env): uid/gid 422/422, login shell
 # /bin/false, no supplementary groups in /etc/group.
 RUN_AS=goheishamon:goheishamon
+
+# The collector cannot make STATUS_DIR itself: it is not in ghmmanager, and
+# /var/run is root's. Anything other than a real directory at the name goes
+# first. A failure here only costs the manager its view; the collector still
+# starts, and its file writer refuses a directory without exactly mode 2750.
+prepare_status_dir() {
+	if [ -L "$STATUS_DIR" ] || { [ -e "$STATUS_DIR" ] && [ ! -d "$STATUS_DIR" ]; }; then
+		rm -f "$STATUS_DIR"
+	fi
+	mkdir -p "$STATUS_DIR" &&
+		chown "$STATUS_OWNER" "$STATUS_DIR" &&
+		chmod 2750 "$STATUS_DIR" ||
+		logger -t goheishamon "status directory $STATUS_DIR unavailable; health view disabled"
+}
 
 boot() {
 	# Never register an uncommitted executable after a power cut. Runtime
@@ -75,10 +95,15 @@ start_service() {
 
 	mkdir -p "$RUN_DIR"
 	chmod 0750 "$RUN_DIR"
+	prepare_status_dir
 
+	# --progress-group-read takes no value: a collector that predates it skips
+	# the unknown flag without taking "$CONF" for its argument, and refuses the
+	# 2750 directory, keeping only the socket the update trial reads.
 	procd_set_param command /sbin/start-stop-daemon -S \
 		-c "$RUN_AS" -p "$PID_FILE" -m -x "$DAO" -- \
-		--progress-socket "$OTA_DIR/progress.sock" --progress-interval 500 "$CONF"
+		--progress-socket "$OTA_DIR/progress.sock" --progress-interval 500 \
+		--progress-file "$STATUS_DIR/health.json" --progress-group-read "$CONF"
 	# No GODEBUG=asyncpreemptoff=1: that worked around the Go runtime's SIGURG
 	# preemption on this 3.14 kernel; the Zig daemon has no runtime to preempt.
 	procd_set_param respawn ${respawn_threshold:-600} ${respawn_timeout:-10} ${respawn_retry:-40}
