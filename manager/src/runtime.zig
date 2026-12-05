@@ -75,7 +75,8 @@ pub const Runtime = struct {
         /// Where the board says what it is, and which base it runs. Both feed manifest
         /// policy; both are files the manager reads rather than values a request can set.
         model_file: []const u8 = app.default_model_file,
-        base_version_file: []const u8 = "/etc/gh/base-version",
+        base_version_file: []const u8 = app.default_base_version_file,
+        app_version_file: []const u8 = app.default_app_version_file,
         /// `--release-ca`: the PEM bundle used to verify the release host. Without it the
         /// download path is refused outright, because an unverified TLS peer proves nothing
         /// about who signed the bytes.
@@ -1753,3 +1754,57 @@ pub const Runtime = struct {
 // the comment" only ever existed to make a web delete do what the clicked row said; with no
 // web delete there is nothing left to match, and a helper that no caller uses would invite a
 // caller that authorises something.
+
+var model_test_rt: Runtime = undefined;
+
+// The audit's failure: /tmp/sysinfo/model says "Qualcomm Atheros CUS531 reference board", the
+// manager used that as the device model, and every release manifest (which names cz-taw1b, as
+// root's own policy does) failed with model-mismatch. The manager-side check is exercised here
+// end to end: the engine the runtime builds from the board's files, its policy, and a release
+// document naming only cz-taw1b.
+test "a cz-taw1b manifest passes the manager-side policy on a board that calls itself something else" {
+    var pb: [96]u8 = undefined;
+    var bb: [96]u8 = undefined;
+    const model_path = std.fmt.bufPrint(&pb, "/tmp/opencode/ghm-rt-model-{d}", .{sys.pidSelf()}) catch return;
+    const base_path = std.fmt.bufPrint(&bb, "/tmp/opencode/ghm-rt-base-{d}", .{sys.pidSelf()}) catch return;
+    sys.writePrivateFile(model_path, "Qualcomm Atheros CUS531 reference board\n") catch return error.SkipZigTest;
+    defer _ = sys.remove(model_path);
+    sys.writePrivateFile(base_path, "2.0.0\n") catch return error.SkipZigTest;
+    defer _ = sys.remove(base_path);
+
+    model_test_rt = Runtime.init(.{
+        .state_dir = "/tmp/ghm-runtime-model-nonexistent",
+        .identity_dir = "/tmp/ghm-runtime-model-nonexistent",
+        .model_file = model_path,
+        .base_version_file = base_path,
+    });
+    const e = model_test_rt.updater();
+    try std.testing.expectEqualStrings(app.device_model, e.model);
+    try std.testing.expectEqualStrings("2.0.0", e.base_version);
+    const policy = update.policyOf(e);
+
+    // The release shape the tooling publishes: models "cz-taw1b", this build's own target.
+    const head =
+        "{\"ghm_release\":1,\"channel\":\"stable\",\"component\":\"app\",\"version\":\"2.0.3\",\"counter\":200300," ++
+        "\"target\":\"";
+    const tail =
+        "\",\"models\":\"cz-taw1b\",\"min_base\":\"none\",\"min_manager\":\"none\"," ++
+        "\"artifact\":\"goheishamon-mips-linux-softfloat\",\"size\":1687460," ++
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"," ++
+        "\"notes\":\"n\",\"issued\":\"2026-12-01T09:30:00Z\",\"key\":\"ghm-release-2026-a\"}";
+    var buf: [1024]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ head, app.target_id, tail }) catch return error.TestUnexpectedResult;
+    const m = switch (manifest.parse(text)) {
+        .ok => |m| m,
+        .bad => |r| {
+            std.debug.print("manifest refused: {s}\n", .{r.name()});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(manifest.Reason.ok, manifest.check(&m, &policy).reason());
+
+    // The behaviour this replaces: the board string as the model is refused.
+    var old = policy;
+    old.model = "Qualcomm Atheros CUS531 reference board";
+    try std.testing.expectEqual(manifest.Reason.model_mismatch, manifest.check(&m, &old).reason());
+}

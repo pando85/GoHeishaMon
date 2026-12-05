@@ -34,6 +34,7 @@ const web = @import("web_assets");
 const update = @import("update.zig");
 const manifest = @import("manifest.zig");
 const trust = @import("trust.zig");
+const livenet = @import("livenet.zig");
 
 pub const Scratch = struct {
     rsp: [app.max_api_response_bytes]u8 = undefined,
@@ -166,6 +167,11 @@ const Json = struct {
     fn keyStr(self: *Json, k: []const u8, v: []const u8) void {
         self.key(k);
         self.str(v);
+    }
+
+    fn keyOptStr(self: *Json, k: []const u8, v: ?[]const u8) void {
+        self.key(k);
+        if (v) |s| self.str(s) else self.raw("null");
     }
 
     fn keyBool(self: *Json, k: []const u8, v: bool) void {
@@ -459,7 +465,12 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     // R04: no key-file source. `/etc/dropbear/authorized_keys` is root-owned 0600 in a
     // 0700 root directory, this uid cannot see it, and reporting the manager's own list in
     // its place was the misreporting this removal ends.
-    const src = status.Sources{ .log_path = rt.cfg.log_path };
+    const src = status.Sources{
+        .log_path = rt.cfg.log_path,
+        .base_version_file = rt.cfg.base_version_file,
+        .app_version_file = rt.cfg.app_version_file,
+        .model_file = rt.cfg.model_file,
+    };
     const snap = status.collect(&scratch.status_scratch, src, rt.cfg.identity_dir, rt.enrolled());
 
     var j = Json{ .buf = &scratch.body };
@@ -468,6 +479,21 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     j.keyStr("manager_version", app.manager_version);
     j.keyStr("base_version", clamp(snap.base_version));
     j.keyStr("model", clamp(snap.model));
+    j.keyStr("board", clamp(snap.board));
+    // The running collector: the version of a committed update when there is one (the manager's
+    // own known-good record follows every commit and rollback), else what the image shipped.
+    const known = rt.updater().known;
+    if (!known.factory and known.versionText().len > 0)
+        j.keyStr("app_version", clamp(known.versionText()))
+    else if (snap.app_version) |v|
+        j.keyStr("app_version", clamp(v))
+    else {
+        j.key("app_version");
+        j.raw("null");
+    }
+    // The same assertion the GitHub update path is gated on (`--release-clock`): there is no RTC
+    // and no time service, so "synced" means the operator vouched for the clock, nothing more.
+    j.keyBool("clock_synced", rt.cfg.clock_ok);
     // The OTA summary belongs on the page an operator already reads: a device with a candidate
     // waiting for approval, or one that rolled itself back overnight, should be obvious before
     // anyone navigates to the update page.
@@ -487,7 +513,8 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     j.keyNum("entropy_bits", snap.entropy_bits);
     const dropped: u64 = @intCast(snap.log_dropped);
     j.keyNum("log_lines_dropped", dropped);
-    j.keyStr("log", clamp(snap.log_lines));
+    j.keyStr("log_source", snap.log_source.name());
+    j.keyStr("log", clampTail(snap.log_lines));
     var fp: [64]u8 = .{0} ** 64;
     if (identity.fingerprint(rt.cfg.identity_dir, &fp)) |f|
         j.keyStr("cert_sha256", f)
@@ -729,6 +756,54 @@ fn clamp(s: []const u8) []const u8 {
     return s[0..app.max_log_response_bytes];
 }
 
+/// A log is read from its end: what an operator needs is what just happened, so an over-long
+/// tail keeps the LAST `max_log_response_bytes`, starting at a line boundary (and never inside a
+/// UTF-8 sequence) so the first line shown is a whole one.
+fn clampTail(s: []const u8) []const u8 {
+    const max = app.max_log_response_bytes;
+    if (s.len <= max) return s;
+    var start = s.len - max;
+    if (s[start - 1] != '\n') {
+        if (std.mem.indexOfScalarPos(u8, s, start, '\n')) |nl| {
+            start = nl + 1;
+        } else {
+            // One line longer than the whole budget: keep its end, on a character boundary.
+            while (start < s.len and (s[start] & 0xC0) == 0x80) start += 1;
+        }
+    }
+    return s[start..];
+}
+
+test "log clamp keeps the last bytes, cut at a line boundary" {
+    const max = app.max_log_response_bytes;
+    var buf: [max * 2]u8 = undefined;
+    // Lines "L<n>\n" of varying length, so the cut falls mid-line.
+    var n: usize = 0;
+    var i: usize = 0;
+    while (n < buf.len - 20) : (i += 1) {
+        const w = std.fmt.bufPrint(buf[n..], "L{d}-{s}\n", .{ i, "xxxxxxxxxxxxxxx"[0 .. i % 15] }) catch break;
+        n += w.len;
+    }
+    const text = buf[0..n];
+    const out = clampTail(text);
+    try std.testing.expect(out.len <= max);
+    try std.testing.expect(out.len > max - 40); // only a partial first line was dropped
+    try std.testing.expect(text[text.len - 1] == '\n' and out[out.len - 1] == '\n'); // the newest line survives
+    try std.testing.expectEqual(@intFromPtr(text.ptr) + text.len, @intFromPtr(out.ptr) + out.len);
+    // The first retained line is whole: it follows a newline in the original.
+    const off = @intFromPtr(out.ptr) - @intFromPtr(text.ptr);
+    try std.testing.expect(text[off - 1] == '\n');
+    // Short input is untouched, and an exactly-full one too.
+    try std.testing.expectEqualStrings("a\nb\n", clampTail("a\nb\n"));
+    try std.testing.expectEqual(max, clampTail(buf[0..max]).len);
+    // A single line longer than the budget keeps its end rather than being refused.
+    @memset(buf[0..], 'z');
+    try std.testing.expectEqual(max, clampTail(buf[0 .. max + 10]).len);
+    // The cut never starts on a UTF-8 continuation byte.
+    @memset(buf[0..], 0xA9); // "©" is C2 A9: all-continuation bytes
+    try std.testing.expect(clampTail(buf[0 .. max + 3]).len == 0);
+}
+
 fn apiCert(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const u8 {
     if (auth_idx == null) return err(scratch, 401, "unauthenticated");
     var pbuf: [512]u8 = undefined;
@@ -937,12 +1012,47 @@ fn apiNetwork(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u6
         j.key("effective");
         j.raw("null");
     }
+    liveJson(&j);
     // An empty object would be a lie about the record: no transaction, no key.
     j.key("txn");
     txnJson(&j, v.txn, e.boot, now);
     pendingJson(rt, &j, now);
     j.raw("}");
     return json(scratch, 200, &j, .none, "");
+}
+
+/// `live`: what the kernel says the network is right now (src/livenet.zig), read on every
+/// request without privilege. null when the device has no interface to describe.
+fn liveJson(j: *Json) void {
+    var live: livenet.Live = .{};
+    j.key("live");
+    if (!livenet.collect(.{}, &live)) {
+        j.raw("null");
+        return;
+    }
+    var ab: [16]u8 = undefined;
+    j.raw("{");
+    j.keyStr("interface", live.interfaceText());
+    j.keyStr("kind", @tagName(live.kind));
+    j.keyOptStr("ssid", live.ssidText());
+    j.keyOptStr("address", if (live.address) |a| sys.formatIpv4(&ab, a) else null);
+    j.keyNum("prefix", if (live.prefix) |pl| @as(?u64, pl) else null);
+    var gb: [16]u8 = undefined;
+    j.keyOptStr("gateway", if (live.gateway) |g| sys.formatIpv4(&gb, g) else null);
+    j.key("dns");
+    j.raw("[");
+    var i: usize = 0;
+    while (i < live.dns_count) : (i += 1) {
+        if (i > 0) j.raw(",");
+        j.str(live.dnsText(i));
+    }
+    j.raw("]");
+    j.keyOptStr("hostname", live.hostnameText());
+    j.key("carrier");
+    j.raw(if (live.carrier) |c| (if (c) "true" else "false") else "null");
+    j.keyOptStr("operstate", live.operstateText());
+    j.keyOptStr("link_quality", live.qualityText());
+    j.raw("}");
 }
 
 fn apiMqtt(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u64) []const u8 {
@@ -1534,6 +1644,54 @@ test "the settings views are valid JSON and never carry a secret" {
         // None of these views may name a secret, present or otherwise.
         try std.testing.expect(std.mem.indexOf(u8, text, "PRIVATE") == null);
     }
+}
+
+// The data contract the console is built against: new members of /api/status and /api/network.
+// Names and JSON types are asserted, not just that the document parses.
+test "status and network carry the board, app version, log source, clock and live network" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const tok = rt.store.authenticate(0, 1_000, rt.st.generation) orelse return;
+    const st_req = std.fmt.bufPrint(
+        &test_head,
+        "GET /api/status HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+        .{ app.session_cookie_name, tok[0..] },
+    ) catch return error.TestUnexpectedResult;
+    const st = rspBody(handle(&test_scratch, rt, st_req, "", 1_001, null));
+    try std.testing.expect(isJson(st));
+    // The compiled-in model id, never the board's own string.
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"model\":\"cz-taw1b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"board\":\"") != null);
+    // No app-version file and no committed update in this harness: null, not "unknown".
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"app_version\":null") != null or
+        std.mem.indexOf(u8, st, "\"app_version\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"clock_synced\":false") != null);
+    const ls_ok = std.mem.indexOf(u8, st, "\"log_source\":\"ok\"") != null;
+    const ls_missing = std.mem.indexOf(u8, st, "\"log_source\":\"missing\"") != null;
+    const ls_unread = std.mem.indexOf(u8, st, "\"log_source\":\"unreadable\"") != null;
+    try std.testing.expect(ls_ok or ls_missing or ls_unread);
+
+    rt.cfg.clock_ok = true;
+    const st2 = rspBody(handle(&test_scratch, rt, st_req, "", 1_002, null));
+    try std.testing.expect(std.mem.indexOf(u8, st2, "\"clock_synced\":true") != null);
+
+    const net_req = std.fmt.bufPrint(
+        &test_head,
+        "GET /api/network HTTP/1.1\r\nHost: goheishamon\r\nCookie: {s}={s}\r\n\r\n",
+        .{ app.session_cookie_name, tok[0..] },
+    ) catch return error.TestUnexpectedResult;
+    const net = rspBody(handle(&test_scratch, rt, net_req, "", 1_003, null));
+    try std.testing.expect(isJson(net));
+    // `live` is an object or null (a sandbox with no interface), and the existing members stay.
+    try std.testing.expect(std.mem.indexOf(u8, net, "\"live\":{") != null or
+        std.mem.indexOf(u8, net, "\"live\":null") != null);
+    if (std.mem.indexOf(u8, net, "\"live\":{") != null) {
+        for ([_][]const u8{ "\"interface\":\"", "\"kind\":\"", "\"ssid\":", "\"address\":", "\"prefix\":", "\"gateway\":", "\"dns\":[", "\"hostname\":", "\"carrier\":", "\"operstate\":", "\"link_quality\":" }) |k| {
+            try std.testing.expect(std.mem.indexOf(u8, net, k) != null);
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, net, "\"effective\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, net, "\"configured\":") != null);
 }
 
 // The field names the console reads are part of the interface. A member written as `"\"csrf\""`

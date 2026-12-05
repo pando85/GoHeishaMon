@@ -28,6 +28,7 @@ const http = @import("http.zig");
 const redact = @import("redact.zig");
 const identity = @import("identity.zig");
 const status = @import("status.zig");
+const livenet = @import("livenet.zig");
 const runtime = @import("runtime.zig");
 const api = @import("api.zig");
 const helper = @import("helper.zig");
@@ -63,6 +64,7 @@ test {
     _ = redact;
     _ = identity;
     _ = status;
+    _ = livenet;
     _ = runtime;
     _ = api;
     _ = helper;

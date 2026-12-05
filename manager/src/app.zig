@@ -384,7 +384,23 @@ pub const update_txn_file_name = "update-txn";
 /// against a directory the test suite owns.
 pub const default_app_live_path = "/usr/bin/goheishamon";
 pub const default_app_factory_path = "/rom/usr/bin/goheishamon";
+/// The board's own description of itself ("Qualcomm Atheros CUS531 reference board"). This is
+/// reported as `board` and nothing else: it is the vendor's string, not an identity.
 pub const default_model_file = "/tmp/sysinfo/model";
+/// The model id this firmware is built for, compared against a release manifest's `models`.
+/// One compiled-in value that the manager's own check and root's check both use, because the two
+/// sides used to derive it separately (the board string here, a literal there) and could not
+/// agree: every manual upload failed with `model-mismatch`.
+pub const device_model = "cz-taw1b";
+/// The version of the read-only base image, written by the factory build into the squashfs.
+/// Both the manager (for /api/status and the manifest policy) and root (for the activation
+/// policy) read this one path. It is read from /rom so that nothing on the writable overlay can
+/// make the base look newer than the image the device actually booted.
+pub const default_base_version_file = "/rom/etc/gh/base-version";
+/// The version of the running collector as shipped in the image. The factory build writes it;
+/// when an update commits, the manager prefers the committed record's version (see
+/// api.zig's status handler), so this file only has to be right for the image as flashed.
+pub const default_app_version_file = "/etc/gh/app-version";
 pub const default_update_program = "/usr/bin/gh_update.sh";
 /// What the update script reports back, in the same allowlisted shape as the other
 /// root scripts (/tmp/gh-op-report): never a path or a value from a request.
