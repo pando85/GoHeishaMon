@@ -33,12 +33,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // Read-only diagnostic: compile and exercise the real root probe before
     // granting it authority to commit a manager update.
     if (std.mem.eql(u8, verb, "probe-manager-health")) {
-        const health = @import("manager_update_health.zig");
-        var pin: health.Pin = .{};
-        if (!pin.capture()) return app.Exit.update;
-        const live = sys.openReadNoFollow("/usr/bin/goheishamon-manager") catch return app.Exit.update;
-        defer sys.closeFd(live);
-        return if (health.probation(live, &pin)) app.Exit.ok else app.Exit.update;
+        // Reuse TLS code in the immutable factory manager, never the active
+        // overlay executable. Avoid a second TLS stack in the tiny SquashFS.
+        const argv = [_:null]?[*:0]const u8{ "/rom/usr/bin/goheishamon-manager", "probe-manager-health", null };
+        const status = sys.runFixed(&argv, 80_000) orelse return app.Exit.update;
+        return if (sys.exitOk(status)) app.Exit.ok else app.Exit.update;
     }
     if (std.mem.eql(u8, verb, "update-status")) {
         if (!root.statusTrial()) return app.Exit.update;
