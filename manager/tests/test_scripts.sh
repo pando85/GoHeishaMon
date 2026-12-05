@@ -4380,10 +4380,19 @@ case_packaged_ssh_boundary() {
     # an expression is the thing R04 removes. The one exception is sshkeys.zig (v2.1.1): its
     # root-only `sshkey-confirm` verb, run by the button daemon after a WPS press and by no helper
     # operation, writes the key file. There each path may appear once, as its packaged default.
+    # base_preseed.zig (the root-only `base-preseed` verb) reads the key file and the host key to
+    # carry them into the inactive slot; it names them only as root-relative entries of its carry
+    # table ("etc/dropbear/..."), never as an absolute path, so an absolute one may appear only
+    # in its unit tests' scratch fixtures, after the first `test` block.
+    _first_test=$(grep -n '^test "' "$MGR/src/base_preseed.zig" | head -1 | cut -d: -f1)
     for _path in /etc/dropbear /etc/init.d/dropbear; do
-        _hits=$(grep -n -- "$_path" "$MGR/src"/*.zig 2>/dev/null | grep -v '/sshkeys\.zig:' |
+        _hits=$(grep -n -- "$_path" "$MGR/src"/*.zig 2>/dev/null |
+            grep -v '/sshkeys\.zig:' | grep -v '/base_preseed\.zig:' |
             grep -vc ':[0-9]*:[[:space:]]*//')
-        t_eq "no code line in manager/src outside sshkeys.zig names $_path" 0 "$_hits"
+        t_eq "no code line in manager/src outside sshkeys.zig and base_preseed.zig names $_path" 0 "$_hits"
+        _hits=$(grep -n -- "$_path" "$MGR/src/base_preseed.zig" | grep -v ':[[:space:]]*//' |
+            awk -F: -v t="${_first_test:-999999}" '$1 < t' | grep -c .)
+        t_eq "base_preseed.zig names $_path only in its unit-test fixtures" 0 "$_hits"
         _hits=$(grep -n -- "$_path" "$MGR/src/sshkeys.zig" | grep -v ':[[:space:]]*//' |
             grep -vc '^[0-9]*:pub const default_[a-z_]* = "')
         t_eq "sshkeys.zig names $_path only as a packaged default" 0 "$_hits"
