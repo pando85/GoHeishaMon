@@ -11,16 +11,29 @@ collector, S23 manager, S24 buttons).
 
 On every v2 boot, the gate reads a trial marker from the overlay. If the marker
 is absent, unreadable, or not "committed", the gate is **armed**. While armed,
-a bounded timer runs; on expiry the gate restores the exact `bootcmd`/`bootargs`
-captured from the device in Phase A via `fw_setenv` and reboots into 1.2.0.
+a bounded timer runs; on expiry the gate writes the revert target's
+`bootcmd`/`bootargs` with `fw_setenv` and reboots into the **other slot**.
+
+The revert target (`resolve_revert_target`):
+
+- The booted slot comes from the rootfs pair on `/proc/cmdline`
+  (`6464k(rootfs),6464k(rootfs2)` is slot 1, `6464k(rootfs1),6464k(rootfs)` is slot 2).
+- A captured env (`/etc/gh/trial-revert-env`, the 1.2.0 cutover) that names the
+  other slot is used as captured.
+- A captured env that names the booted slot is ignored: it would boot the trial again.
+- Without a captured env (an [A/B base update](cz-taw1b-ab-base-update.md) from
+  v2), the target is the canonical env of the other slot, but only if that
+  partition exists by name, has the slot geometry and starts with a squashfs
+  superblock.
 
 ## Fail-safe direction
 
-The fail-safe direction is always **revert to 1.2.0**. Every ambiguity, missing
-file, invalid env, or power loss mid-trial leaves the gate armed on the next
-boot. The gate never writes invalid env to u-boot: if the revert env file is
-missing or fails validation, the gate logs loudly and keeps polling without
-writing anything.
+The fail-safe direction is **revert to the other slot**: 1.2.0 after the cutover,
+the previous v2 slot after an A/B update. Every ambiguity, missing file, invalid
+env, or power loss mid-trial leaves the gate armed on the next boot. The gate
+never writes invalid env to u-boot: if a present revert env fails validation, if
+the booted slot is unknown, or if the other slot does not look bootable, the gate
+logs loudly and keeps polling without writing anything.
 
 ## Commit via SSH
 

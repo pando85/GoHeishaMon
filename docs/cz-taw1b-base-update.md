@@ -1,11 +1,47 @@
 # CZ-TAW1B: updating the base image on a device that already runs v2
 
-Use this when a release changes the base image and an app upload is not enough. It is the
-repeatable form of the 1.2.0 → v2 flash in the [legacy migration guide](cz-taw1b-legacy-migration.md):
-same scripts, same trial gate, with one extra hop through the 1.2.0 side, because v2 never
-writes its own slot. Everything private lives in `$PRIVATE`, a 0700 directory outside any git
-tree. This repository holds no hostnames, addresses, keys or credentials; `<device>` and
-`<device-ip>` are placeholders.
+Use this when a release changes the base image and an app upload is not enough. Everything
+private lives in `$PRIVATE`, a 0700 directory outside any git tree. This repository holds no
+hostnames, addresses, keys or credentials; `<device>` and `<device-ip>` are placeholders.
+
+There are two paths:
+
+- **Direct from v2 (the default, once the device has it).** v2 writes the new base into its
+  inactive slot with `gh_base_slot.sh`, carries its own config, keys, certificate and
+  enrolment, and boots it under the trial gate. The previous v2 slot is the revert target. No
+  1.2.0 detour, no new certificate, no re-enrolment. See [section 0](#0-direct-from-v2) and the
+  design in [cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md).
+- **Via 1.2.0 (the bootstrap).** Sections 1 to 9. It is the repeatable form of the 1.2.0 → v2
+  flash in the [legacy migration guide](cz-taw1b-legacy-migration.md): same scripts, same trial
+  gate, with one extra hop through the 1.2.0 side. A device whose base predates
+  `gh_base_slot.sh` needs this path **once** to get the writer.
+
+## 0. Direct from v2
+
+Check that the device has the writer: `ssh root@<device> gh_base_slot.sh status`. If the
+command is missing, use the 1.2.0 path below once.
+
+1. Verify the release on the host (section 3) and note the sha256 of `rootfs-squashfs.bin`.
+   The release kernel must be the one on the device (`b15af965…`, unchanged since v2.0);
+   this path never writes a kernel.
+2. Make sure the running slot is committed and no enrolment is half done.
+3. Copy and write:
+
+   ```sh
+   scp openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin root@<device>:/tmp/base.sq
+   ssh root@<device> gh_base_slot.sh write --squashfs /tmp/base.sq <sha256> --trial-window 600
+   ```
+
+   The first time from slot 1, the other slot still holds 1.2.0 and the write refuses. Read
+   [what is lost](cz-taw1b-ab-base-update.md#33-replacing-120-the-first-direct-update), then
+   add `--replace-legacy-slot`. Expect `OK: slot N written and read back`.
+4. `ssh root@<device> gh_base_slot.sh select-other`. Expect `OK: slot N selected`.
+5. `ssh root@<device> rm /tmp/base.sq; ssh root@<device> reboot`.
+6. Acceptance as in G6 (SSH, version, broker, telemetry from another host, the **same**
+   certificate fingerprint). Then `ssh root@<device> gh_trial_commit.sh` before the window
+   ends. Without a commit the gate reverts to the previous slot on its own.
+
+`scripts/cutover-run.sh --mode direct` is reserved for this path and not wired yet.
 
 ## 1. Do you need a reflash?
 
@@ -16,7 +52,9 @@ changes since the previous tag touch `manager/`, `buttons/`, `factory/`, `OS/` o
 upload `manifest-stable.json`, its `.sig` and the artifact in **Console → Updates**; no reflash,
 settings kept (see the [README](../README.md#update-a-device-already-on-v2)). A
 reflash is the only way to change the manager, the button watcher, system scripts, the kernel
-or the immutable fallback collector; there is no over-the-air base update.
+or the immutable fallback collector; there is no over-the-air base update. On a device that
+has `gh_base_slot.sh`, the reflash is [section 0](#0-direct-from-v2); the kernel still
+cannot change.
 
 ## 2. Prerequisites
 
@@ -348,22 +386,27 @@ boots of 45–90 s each without v2 telemetry, 1.2.0 reports in between, and the 
 more (plan for about 10 minutes of gaps). A **new TLS identity and a re-enrolment on every reflash**, and
 a new browser trust step. About 30 minutes of attended work.
 
-**Next steps, ranked.** None is tracked in an issue today (item 2 is done).
+The costs above are for the 1.2.0 path. The direct path ([section 0](#0-direct-from-v2)) has one
+reboot plus the proof reboot, keeps the certificate and enrolment, and needs no browser re-trust.
 
-1. **Carry the manager identity and enrolment across a reflash.** Remove the new-certificate and re-enrol steps
-   (G7 and the browser re-trust). Trade-off: the private TLS key and the password verifier would sit in the
-   preseed, so that file becomes as sensitive as the device itself and must be captured from a live device
-   with the same care as the staging tree; a stale capture would also resurrect a revoked credential.
+**Next steps, ranked.** None is tracked in an issue today (items 1 to 3 are done).
+
+1. **Carry the manager identity and enrolment across a reflash** (done for the direct path:
+   `goheishamon-manager base-preseed` copies them on the device, so they never leave it; see
+   [cz-taw1b-ab-base-update.md](cz-taw1b-ab-base-update.md#34-what-is-carried-and-what-is-not)).
+   The 1.2.0 path still mints a new identity. Staging them on the host remains possible with
+   `gh_base_slot.sh write --image`; the trade-off is that the host image becomes as sensitive as the
+   device, and a stale capture would resurrect a revoked credential.
 2. **One orchestrator script** (done: `scripts/cutover-run.sh`, see section 6). It runs G1 to G8 with the acceptance
    checks above, prints each command and the expected result, and stops for a typed confirmation before every
    state-changing gate. It removes transcription errors and shortens the window; it does not change what can fail.
    `scripts/test-cutover-run.sh` exercises it against a simulated device (happy path, readback and md5
    mismatches, a broker that never connects, the deadline passing, resume, dry run, no password in argv or the log).
-3. **Write the inactive slot directly from v2**, so 1.2.0 is no longer the flashing side. This removes two reboots and the
-   1.2.0 telemetry detour. What is lost: the flashing side today is a separate, proven OS that is
-   untouched while slot 1 is rewritten; flashing from v2 means the writer is part of the thing it
-   replaces, and `cutover-flash.sh` would have to learn the v2 slot layout and a new rollback story (the trial gate's revert
-   target is 1.2.0).
+3. **Write the inactive slot directly from v2** (done: `gh_base_slot.sh`, section 0). This removes two reboots and the
+   1.2.0 telemetry detour. What is lost: the flashing side used to be a separate, proven OS that was
+   untouched while slot 1 was rewritten; now the writer is part of the thing it replaces. The trial
+   gate's revert target is the previous v2 slot, and the first direct update replaces 1.2.0 for good
+   (`--replace-legacy-slot`). `cutover-run.sh --mode direct` is not wired yet.
 4. **An over-the-air base update** (a signed base image that the manager stages and a gate that
    boots into it). It depends on item 3 and on trusted time and a CA bundle on the board (R07, open); the
    [known limitations](releases/known-limitations.md) record that none exists.
