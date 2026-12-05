@@ -449,6 +449,13 @@ account (root) neither reads nor writes the manager's seed. Seed bytes are never
 logged — only which path was taken and how long it took
 (`entropy: seeded from the seed file plus N kernel and 32 urandom bytes in T ms`).
 
+Read-only verbs do not seed at all (v2.1.2): `cert-export`, and `identity` when the key
+pair and certificate already exist, read the files and print without touching the DRBG or
+the seed file. Run as root, `identity` used to take the cold-start path (root cannot read
+the manager's seed) and waited about 76 s on the board for a fingerprint it only had to
+read. `identity` on a device with no key pair yet still takes the gate, because it mints
+one. The pair-matches-certificate check stays with `serve`.
+
 The trade-off: someone who can read `/etc/gh/manager` offline (the flash, or root
 on the box) learns most of the next boot's seed input. That attacker already holds
 the HTTPS key and the state file in the same directory tree, so the seed file adds

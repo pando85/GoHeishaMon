@@ -124,8 +124,8 @@ const Args = struct {
     /// console (SSH with a key, or the recovery shell) may replace the existing
     /// credential and key list. There is no remote equivalent.
     confirm_replace: bool = false,
-    /// M3: path of the button witness (default /tmp/gh-recovery-witness). Passed
-    /// explicitly by the button handler; `re-enroll` refuses without it.
+    /// M3: path of the physical-presence witness (on a device, /tmp/gh-recovery-witness, written
+    /// by usb_recovery.sh). Passed explicitly; `re-enroll` refuses without it.
     witness: []const u8 = "",
     /// `--confirm ERASE`: the destructive acknowledgement for factory-reset. There
     /// is no default: an unquoted word the operator had to read.
@@ -461,6 +461,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (eq(command, "release-info")) return cmdReleaseInfo(a);
     if (eq(command, "helper")) return cmdHelper(a);
     if (eq(command, "helper-call")) return cmdHelperCall(a);
+    // Read-only verbs: copying the public certificate, and reporting an identity that already
+    // exists. Neither mints, signs or stores anything, so neither waits for entropy: as root, on a
+    // board whose seed file belongs to the service account, the wait was the full /dev/random
+    // collection (about 76 s) just to print a fingerprint. A missing identity still falls through
+    // to the entropy gate below, because reporting it means creating it.
+    if (eq(command, "cert-export")) return cmdCertExport(a);
+    if (eq(command, "identity") and identity.present(a.identity_dir)) return cmdIdentity(a, false);
 
     // Everything below can touch key material, so entropy comes first: fail
     // closed instead of generating anything from an unseeded source. The seed file
@@ -474,8 +481,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     defer entropy.deinit();
 
     if (eq(command, "enroll")) return cmdEnroll(a);
-    if (eq(command, "identity")) return cmdIdentity(a);
-    if (eq(command, "cert-export")) return cmdCertExport(a);
+    if (eq(command, "identity")) return cmdIdentity(a, true);
     if (eq(command, "serve")) return cmdServe(a);
     if (eq(command, "re-enroll")) return cmdReEnroll(a);
     if (eq(command, "import-bundle")) return cmdImportBundle(a);
@@ -693,19 +699,7 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
 
 fn prepare(a: Args) ?*runtime.Runtime {
     sys.mkdirPrivate(a.state_dir) catch {};
-
-    const dp = sys.joinInto(&prepare_path_buf, a.identity_dir, app.device_id_file_name) catch return null;
-    const raw_id = sys.readSmallFile(dp, &prepare_id_buf) catch |e| blk: {
-        sys.logMsg("manager", switch (e) {
-            error.NotFound => "device-id missing (M1 first boot not complete)",
-            else => "device-id unreadable",
-        });
-        break :blk "";
-    };
-
-    runtime_store = runtime.Runtime.init(runtimeConfig(a));
-    runtime_store.device_id = std.mem.trim(u8, raw_id, " \r\n");
-    runtime_store.loadState();
+    const raw_id = loadRuntime(a) orelse return null;
 
     // The identity is created for the hostname that is actually committed in state,
     // not for the command line default: after a confirmed hostname change the two
@@ -732,6 +726,25 @@ fn prepare(a: Args) ?*runtime.Runtime {
     };
 
     return &runtime_store;
+}
+
+/// The device id and the durable state, read without creating or writing anything (no state
+/// directory is made, no key is parsed or minted). Returns the raw device-id text, empty when
+/// it is missing, null only for an identity directory path that does not fit.
+fn loadRuntime(a: Args) ?[]const u8 {
+    const dp = sys.joinInto(&prepare_path_buf, a.identity_dir, app.device_id_file_name) catch return null;
+    const raw_id = sys.readSmallFile(dp, &prepare_id_buf) catch |e| blk: {
+        sys.logMsg("manager", switch (e) {
+            error.NotFound => "device-id missing (M1 first boot not complete)",
+            else => "device-id unreadable",
+        });
+        break :blk "";
+    };
+
+    runtime_store = runtime.Runtime.init(runtimeConfig(a));
+    runtime_store.device_id = std.mem.trim(u8, raw_id, " \r\n");
+    runtime_store.loadState();
+    return raw_id;
 }
 
 /// `--release-anchor FILE`: adopt one additional signing key, before anything is served. The
@@ -1075,9 +1088,12 @@ fn cmdEnroll(a: Args) u8 {
 /// Two things have to be true at the same instant, and neither of them can be produced over the
 /// network:
 ///
-///   1. a physical gesture was recorded on this device, in this boot: the button handler's
-///      witness after a 5-second WPS hold, or usb_recovery.sh's witness for a bundle that is
-///      actually in the slot (tmpfs, so neither survives a reboot), and
+///   1. a physical gesture was recorded on this device, in this boot: usb_recovery.sh's
+///      witness, written after Reset+WPS >= 10 s for a bundle that is actually in the slot
+///      (tmpfs, so it does not survive a reboot). The v2 button watcher refuses WPS >= 5 s and
+///      writes no witness of its own. On a device the operator does not run this verb at all:
+///      usb_recovery.sh runs `import-bundle` as the manager account, and that is the path the
+///      console's recovery steps describe; and
 ///   2. someone plugged in a USB stick carrying a bundle that says `intent=re-enrol` with
 ///      `confirm_wipe=yes` and this device's id.
 ///
@@ -1091,13 +1107,13 @@ fn cmdReEnroll(a: Args) u8 {
         return app.Exit.usage;
     }
     if (a.witness.len == 0) {
-        printLine("re-enroll: --witness PATH is required (hold WPS for 5 seconds)\n");
+        printLine("re-enroll: --witness PATH is required (usb_recovery.sh writes it: hold Reset+WPS for 10 s with the stick in)\n");
         return app.Exit.usage;
     }
     if (refuseOwnershipMismatch("re-enroll", a, false)) return app.Exit.identity;
     const rt = prepare(a) orelse return app.Exit.identity;
     if (!recovery.physicalWitnessFor(a.witness, sys.monotonicMs(), a.state_dir)) {
-        printLine("re-enroll: no witness for this boot (hold WPS for 5 seconds, or run this from usb_recovery.sh with the bundle in the slot)\n");
+        printLine("re-enroll: no witness for this boot (hold Reset+WPS for 10 s with the stick in: usb_recovery.sh writes it and imports the bundle)\n");
         return app.Exit.recovery;
     }
     var buf: [app.max_bundle_file_bytes]u8 = undefined;
@@ -1214,8 +1230,16 @@ fn cmdUpdateStatus() u8 {
     return app.Exit.ok;
 }
 
-fn cmdIdentity(a: Args) u8 {
-    const rt = prepare(a) orelse return app.Exit.identity;
+/// `create` is false when the key and certificate already exist: then this is a report, made
+/// before entropy.init, and nothing is created, parsed with a key or written (no seed file, no
+/// state directory). The pair check stays with `serve`, which refuses a mismatch at start.
+fn cmdIdentity(a: Args, create: bool) u8 {
+    const rt = if (create)
+        prepare(a) orelse return app.Exit.identity
+    else blk: {
+        _ = loadRuntime(a) orelse return app.Exit.identity;
+        break :blk &runtime_store;
+    };
     var fp: [64]u8 = .{0} ** 64;
     const fingerprint = if (identity.fingerprint(rt.cfg.identity_dir, &fp)) |f| f else "unavailable";
     printKV(

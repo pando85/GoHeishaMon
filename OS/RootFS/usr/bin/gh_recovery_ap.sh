@@ -11,8 +11,9 @@
 #
 # What this is for: the owner lost the Wi-Fi passphrase or mistyped a static
 # address, the device is unreachable at its new home, and the only thing that
-# proves they are standing next to it is the button they held for five seconds
-# (the witness /tmp/gh-recovery-witness, written by check_buttons.sh). The access
+# proves they are standing next to it is a physical witness in
+# /tmp/gh-recovery-witness. A v2 build writes none for a WPS hold (the button
+# watcher refuses it), so no gesture opens the access point there. The access
 # point is how they get back to the manager. It is not a login bypass: the manager
 # still authenticates them, and the WPA2 passphrase here is the *recovery
 # credential* — handed out over USB, never displayed by the API.

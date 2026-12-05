@@ -69,6 +69,17 @@ fn exists(path: []const u8) bool {
     return true;
 }
 
+/// Both halves of the identity are on disk. A report of an existing identity reads the
+/// certificate and the state and nothing else, so it needs no entropy (main.zig dispatches it
+/// before entropy.init); only a missing half means key material may be minted.
+pub fn present(dir: []const u8) bool {
+    var pbuf: [512]u8 = undefined;
+    var pbuf2: [512]u8 = undefined;
+    const kp = keyPath(dir, &pbuf) catch return false;
+    const cp = certPath(dir, &pbuf2) catch return false;
+    return exists(kp) and exists(cp);
+}
+
 /// Verify-or-create. Returns .present when a usable pair already exists.
 pub fn ensure(opts: Options) Error!Status {
     var pbuf: [512]u8 = undefined;
@@ -483,4 +494,29 @@ test "ensure fails closed without entropy" {
     const dir = std.fmt.bufPrint(&dir_buf, "/tmp/ghm-no-entropy-{d}", .{sys.pidSelf()}) catch unreachable;
     const r = ensure(.{ .identity_dir = dir, .device_id = "00", .hostname = "gh" });
     try std.testing.expectError(Error.NoEntropy, r);
+}
+
+test "present needs both the key and the certificate" {
+    var dir_buf: [64]u8 = undefined;
+    const dir = std.fmt.bufPrint(&dir_buf, "/tmp/ghm-present-{d}", .{sys.pidSelf()}) catch unreachable;
+    var pbuf: [512]u8 = undefined;
+    var pbuf2: [512]u8 = undefined;
+    const kp = try keyPath(dir, &pbuf);
+    const cp = try certPath(dir, &pbuf2);
+    var dz: [80]u8 = undefined;
+    const dirz = try std.fmt.bufPrintZ(&dz, "{s}", .{dir});
+    _ = std.os.linux.mkdir(dirz, 0o700);
+    defer {
+        var kz: [600]u8 = undefined;
+        var cz: [600]u8 = undefined;
+        _ = std.os.linux.unlink(std.fmt.bufPrintZ(&kz, "{s}", .{kp}) catch unreachable);
+        _ = std.os.linux.unlink(std.fmt.bufPrintZ(&cz, "{s}", .{cp}) catch unreachable);
+        _ = std.os.linux.rmdir(dirz);
+    }
+    try std.testing.expect(!present(dir));
+    try sys.writePrivateFileAtomic(dir, kp, "k");
+    try std.testing.expect(!present(dir)); // a key alone is not an identity to report
+    try sys.writePrivateFileAtomic(dir, cp, "c");
+    try std.testing.expect(present(dir));
+    try std.testing.expect(!present(""));
 }

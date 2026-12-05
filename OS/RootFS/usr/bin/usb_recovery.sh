@@ -2,7 +2,7 @@
 # usb_recovery.sh — M1 hardened USB recovery mount and validation
 #
 # Replaces the fragile usb_mount.sh with bounded, validated USB recovery.
-# Called by check_buttons.sh on the WPS+Reset 10s gesture.
+# Called by the goheishamon-buttons watcher on the WPS+Reset 10 s gesture.
 #
 # Design constraints (from docs/device-management.md):
 #   - Mount read-only with noexec,nodev,nosuid
@@ -611,8 +611,8 @@ write_atomic() {
     return 0
 }
 
-# A stick in the slot is physical presence. The manager's re-enroll accepts this
-# witness as an alternative to the WPS gesture; the format is its own parser's
+# A stick in the slot is physical presence. This is the only witness a v2 build
+# writes (the button watcher refuses WPS long and writes none); the format is its own parser's
 # contract (manager/src/recovery.zig) and nothing outside this boot can satisfy it.
 write_usb_witness() {
     _boot=$(tr -d ' \n' <"$BOOT_ID_FILE" 2>/dev/null)

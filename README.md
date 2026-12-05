@@ -197,7 +197,7 @@ If you attempt it:
 | --- | --- |
 | Trial boot not committed | Automatic revert to the 1.2.0 side after 600 s. |
 | Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
-| Lost web password | Physical re-enrollment: `intent=re-enrol`, `confirm_wipe=yes`, `device=<id>` bundle via WPS + Reset. Destructive to owner material, not to firmware. |
+| Lost web password and SSH, at the device | Physical re-enrollment: `goheishamon-bundle.txt` (`ghm-bundle v=2`, `intent=re-enrol`, `confirm_wipe=yes`, `device=<id>`, `admin_password=…`) on a writable FAT32 stick, then hold **WPS + Reset ≥ 10 s**. The device ID is on the Status page and on the `device=` line of the recovery handout. Two green blinks: sign in with the new password, then add a root key under **Access → Root SSH** (a bundle `ssh_key=` grants no root access). Destructive to owner material, not to firmware. |
 | Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
 | Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |
 | v2 side does not boot at all | The USB watcher cannot help (it must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |

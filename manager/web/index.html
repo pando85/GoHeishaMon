@@ -117,7 +117,7 @@
 <section class=card>
 <div class=th><h2>Recovery access point</h2><span class=pill id="ap-pill"></span></div>
 <dl class=kv id="ap-kv"></dl>
-<div class=row><form id="ap-stop-form"><button type=submit>Turn the access point off</button></form></div>
+<div class=row id="ap-stop" hidden><form id="ap-stop-form"><button type=submit>Turn the access point off</button></form></div>
 <form id="cred-rotate-form" class=inline autocomplete=off>
 <input name=confirm type=hidden value=ROTATE>
 <label>Administrator password<input name=password type=password autocomplete=current-password maxlength=128 required></label>
@@ -132,8 +132,12 @@
 <ol class=steps>
 <li>SSH with an owner RSA key: <code>ssh root@&lt;device&gt;</code>.</li>
 <li>Lost the web password: run <code>ghm-enroll --confirm-replace</code> there.</li>
-<li>Lost both: hold WPS for five seconds, then <code>goheishamon-manager re-enroll --bundle /mnt/usb/ghm-bundle.txt --witness /tmp/gh-recovery-witness --export /mnt/usb</code> with a <code>v=2</code>, <code>intent=re-enrol</code> bundle for this device.</li>
-<li>Broken application: follow the USB recovery runbook.</li>
+<li>Lost both, at the device: <code>goheishamon-bundle.txt</code> on a writable FAT32 stick:<pre>ghm-bundle v=2
+intent=re-enrol
+confirm_wipe=yes
+device=<span id="rec-dev">&lt;Device ID&gt;</span>
+admin_password=&lt;12+ characters&gt;</pre>Insert it, hold Reset+WPS 10 s until the light flashes blue. Two green blinks: sign in, add an SSH key above.</li>
+<li>Broken application: Updates, <b>Restore factory application</b>.</li>
 </ol>
 </details>
 </section>
