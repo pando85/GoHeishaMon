@@ -44,6 +44,7 @@ pub const Paths = struct {
     reboot_program: [:0]const u8 = app.default_reboot_program,
     gate_status: []const u8 = app.trial_gate_status_path,
     gate_uid: u32 = 0,
+    gate_gid: u32 = 0,
     base_counter: []const u8 = app.base_counter_file,
     base_counter_rom: []const u8 = app.base_counter_rom_file,
     base_version_file: []const u8 = app.default_base_version_file,
@@ -299,7 +300,7 @@ pub fn status(p: *const Paths) bool {
     if (sys.openReadNoFollow(p.gate_status)) |fd| {
         defer sys.closeFd(fd);
         var gb: [128]u8 = undefined;
-        if (sys.rootReportOk(fd, p.gate_uid, p.gate_uid, 0o644)) {
+        if (sys.rootReportOk(fd, p.gate_uid, p.gate_gid, 0o644)) {
             if (sys.readBounded(fd, &gb)) |n| {
                 if (report.parseGate(gb[0..n])) |g| {
                     s.armed = true;
@@ -445,6 +446,7 @@ fn testPaths(root: []const u8) ?Paths {
         .reboot_program = under(6, root, "bin/reboot") orelse return null,
         .gate_status = under(7, root, "gate.status") orelse return null,
         .gate_uid = me,
+        .gate_gid = std.os.linux.getgid(),
         .base_counter = under(8, root, "base-counter") orelse return null,
         .base_counter_rom = under(9, root, "rom-base-counter") orelse return null,
         .base_version_file = under(10, root, "base-version") orelse return null,
