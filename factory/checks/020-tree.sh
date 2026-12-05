@@ -127,6 +127,7 @@ for f in \
 	etc/init.d/sysntpd \
 	usr/bin/ghm-enroll \
 	usr/bin/ghm-ntp-hook \
+	usr/bin/gh_base_slot.sh \
 	usr/bin/goheishamon-manager-start; do
 	[ -f "$f" ] || { echo "missing $f"; exit 1; }
 	repo_hash=$(git -C "$REPO" show "HEAD:factory/overlay/$f" | sha256sum | cut -d' ' -f1)

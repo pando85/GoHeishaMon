@@ -736,25 +736,36 @@ CANON2_CMD="bootm 0x9fE80000"
 CANON2_ARGS="board=CUS531 console=ttyS0,115200 mtdparts=spi0.0:256k(u-boot)ro,64k(u-boot-env),$PAIR2,64k(apl),64k(config),1472k(kernel1),1472k(kernel2),64k(art) rootfstype=squashfs,jffs2 noinitrd"
 
 # boot_on SLOT: the kernel command line and /proc/mtd of a boot from SLOT, with
-# both rootfs partitions holding a squashfs.
+# both rootfs partitions holding a squashfs. The kernel inserts rootfs_data
+# right after the partition named "rootfs", so the numbering moves with the
+# slot (on the device: side 1 rootfs_data=mtd3, side 2 mtd4; art is mtd9).
+# The other slot is mtd4 when on slot 1 and mtd2 when on slot 2.
 boot_on() {
 	if [ "$1" = 1 ]; then
 		printf '%s\n' "$CANON1_ARGS" >"$WB/root/proc/cmdline"
-		_n2=rootfs _n3=rootfs2
+		_m2='"rootfs"' _m3='"rootfs_data"' _m4='"rootfs2"'
+		_s3=00130000 _s4=00650000
 	else
 		printf '%s\n' "$CANON2_ARGS" >"$WB/root/proc/cmdline"
-		_n2=rootfs1 _n3=rootfs
+		_m2='"rootfs1"' _m3='"rootfs"' _m4='"rootfs_data"'
+		_s3=00650000 _s4=00130000
 	fi
 	cat >"$WB/root/proc/mtd" <<EOF
 dev:    size   erasesize  name
 mtd0: 00040000 00010000 "u-boot"
 mtd1: 00010000 00010000 "u-boot-env"
-mtd2: 00650000 00010000 "$_n2"
-mtd3: 00650000 00010000 "$_n3"
-mtd4: 00010000 00010000 "apl"
+mtd2: 00650000 00010000 $_m2
+mtd3: $_s3 00010000 $_m3
+mtd4: $_s4 00010000 $_m4
+mtd5: 00010000 00010000 "apl"
+mtd6: 00010000 00010000 "config"
+mtd7: 00170000 00010000 "kernel1"
+mtd8: 00170000 00010000 "kernel2"
+mtd9: 00010000 00010000 "art"
 EOF
 	printf 'hsqs' >"$WB/root/dev/mtd2"
 	printf 'hsqs' >"$WB/root/dev/mtd3"
+	printf 'hsqs' >"$WB/root/dev/mtd4"
 }
 
 # wrote_target CMD ARGS LABEL: the gate wrote exactly this pair and rebooted.
@@ -820,7 +831,7 @@ never_wrote "13e: an erased other slot was written as the revert target"
 armed
 boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env"
-sed -i 's/^mtd3: 00650000/mtd3: 00640000/' "$WB/root/proc/mtd"
+sed -i 's/^mtd4: 00650000/mtd4: 00640000/' "$WB/root/proc/mtd"
 : >"$TRACE"
 if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
 	echo "13f: the gate reverted to a partition with the wrong size"; exit 1
@@ -850,7 +861,7 @@ if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; th
 fi
 never_wrote "13h: an invalid captured env led to a write"
 
-rm -f "$WB/root/proc/cmdline" "$WB/root/proc/mtd" "$WB/root/dev/mtd2" "$WB/root/dev/mtd3"
+rm -f "$WB/root/proc/cmdline" "$WB/root/proc/mtd" "$WB/root/dev/mtd2" "$WB/root/dev/mtd3" "$WB/root/dev/mtd4"
 write_revert_env
 
 echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot"
