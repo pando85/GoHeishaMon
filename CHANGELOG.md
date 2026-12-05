@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.1.2 — 2026-12-05
+
+Fixes from verifying v2.1.1 on hardware: a lost-password recovery that works, an MQTT form that keeps the broker login, and an instant identity command.
+
+## Fixes
+- V2.1.2 recovery procedure, MQTT form prefill, identity without entropy wait, recovery AP button (#76)
+
+## Other changes
+- Concise release notes with update guidance (#75)
+
 ## 2.1.1
 
 - V2.1.1 console fixes: entropy seed, ghm-enroll, real clock sync, rotation-safe log tail, collector MQTT view (#73)
