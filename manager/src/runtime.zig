@@ -111,6 +111,15 @@ pub const Runtime = struct {
         sshkey_report: []const u8 = "/var/run/goheishamon-manager/sshkey-report",
         sshkey_report_uid: u32 = 0,
         sshkey_report_gid: u32 = app.manager_gid,
+        /// The console base update (base_api.zig): the manager's own stage directory on tmpfs,
+        /// root's two reports and the owner and group they must carry, and where the kernel says
+        /// how much memory is free. Paths so the tests can own them.
+        base_stage_dir: []const u8 = app.base_stage_dir,
+        base_install_report: []const u8 = app.base_install_report,
+        base_status_report: []const u8 = app.base_status_report,
+        base_report_uid: u32 = 0,
+        base_report_gid: u32 = app.manager_gid,
+        meminfo_path: []const u8 = "/proc/meminfo",
     };
 
     cfg: Config,

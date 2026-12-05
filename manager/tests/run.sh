@@ -999,7 +999,7 @@ done
 # the button watcher on a WPS press and is not reachable from here (checked below).
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
 restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
-log-tail ssh-key-request ssh-key-report'
+log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -1029,6 +1029,12 @@ else
 fi
 "$MANAGER" helper-call --socket "$WORK/ops.sock" --op ssh-key-confirm >"$WORK/ops.out" 2>&1
 check "boundary: ssh-key-confirm is not an operation at all" 2 "$?"
+# The base installer's detached runner is a re-exec target of base-install, never an operation:
+# the helper starts the dispatcher, which holds the install lock before anything runs.
+for op in base-install-run base-install-legacy-run; do
+    "$MANAGER" helper-call --socket "$WORK/ops.sock" --op "$op" >"$WORK/ops.out" 2>&1
+    check "boundary: $op is not an operation at all" 2 "$?"
+done
 _args=$(LC_ALL=C sed -n 's/^helper: exec [^ ]* \([^ ]*\).*$/\1/p' "$WORK/ops.log" |
     sort -u | tr '\n' ' ')
 case " $_args " in

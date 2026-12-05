@@ -444,6 +444,39 @@ pub const default_update_program = "/usr/bin/gh_update.sh";
 /// root scripts (/tmp/gh-op-report): never a path or a value from a request.
 pub const update_report_path = "/var/run/goheishamon-manager/gh-update-report";
 pub const max_update_report_bytes = 2 * 1024;
+
+/// Console base update (base_api.zig, base_install.zig). The manager stages the signed base
+/// manifest, its hex signature and the uploaded image in its own 0700 directory on tmpfs (the
+/// image is never written to flash before root has checked it); root copies the image into its
+/// own 0700 work directory while hashing it, so nothing the manager does afterwards can change
+/// the bytes that get written.
+pub const base_stage_dir = "/tmp/ghm-base";
+pub const base_stage_manifest = "manifest";
+pub const base_stage_signature = "manifest.sig";
+pub const base_stage_image = "rootfs.bin";
+pub const base_work_dir = "/var/run/goheishamon-manager/base-work";
+pub const base_install_report = "/var/run/goheishamon-manager/gh-base-install";
+pub const base_status_report = "/var/run/goheishamon-manager/gh-base-status";
+/// The root programs the base verbs run. Fixed paths, never request data.
+pub const default_manager_program = "/usr/bin/goheishamon-manager";
+pub const default_base_slot_program = "/usr/bin/gh_base_slot.sh";
+pub const default_trial_commit_program = "/usr/bin/gh_trial_commit.sh";
+/// The trial gate's countdown line (gh_trial_gate.sh), read by root's base-status verb.
+pub const trial_gate_status_path = "/tmp/gh-trial-gate.status";
+/// Writing and reading back a 6.3 MiB slot on this NOR flash takes a few minutes; the limit is
+/// there to end a wedged write, not to hurry a slow one.
+pub const base_write_timeout_ms: u64 = 15 * 60 * 1000;
+pub const base_select_timeout_ms: u64 = 3 * 60 * 1000;
+pub const base_status_timeout_ms: u64 = 30 * 1000;
+/// Commit plus the status republish after it must fit the helper's scripted limit.
+pub const base_commit_timeout_ms: u64 = 10 * 1000;
+/// Time for the console to read "rebooting" before the board goes away.
+pub const base_reboot_delay_ms: u64 = 4_000;
+/// Headroom an upload must leave: the image is on tmpfs twice while root copies it, and the
+/// device still has to run. Measured on the board: about 36 MiB available, about 30 MiB free
+/// in /tmp, so a 5.3 MiB image passes with room to spare and a second concurrent copy does not.
+pub const base_mem_margin_bytes: u64 = 8 * 1024 * 1024;
+pub const base_tmp_margin_bytes: u64 = 2 * 1024 * 1024;
 /// The time-sync marker: BusyBox ntpd runs /usr/bin/ghm-ntp-hook (-S) as root, and the hook
 /// leaves this root-owned 0644 file once ntpd has set the clock from a server, and removes it
 /// when ntpd reports it lost sync. tmpfs, so a reboot (no RTC: the clock restarts at the build

@@ -60,6 +60,9 @@ test {
     _ = @import("jffs2.zig");
     _ = @import("base_preseed.zig");
     _ = @import("counter_floor.zig");
+    _ = @import("base_report.zig");
+    _ = @import("base_install.zig");
+    _ = @import("base_api.zig");
     _ = https;
     _ = settings;
     _ = config;
