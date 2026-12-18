@@ -315,6 +315,16 @@ Each entry has:
 | Rationale | Go's interval is a CPU throttle, not a semantic: nothing in the protocol requires the next discarded byte to wait for a timer. Counting rejects against the delivered-frame budget made the worst case one byte per poll interval — 202 s for one corrupt frame — and that is what the slower CI runner turned into two failing integration checks. Same framing rules, same bytes dropped, recovery bounded by the amount of work rather than by wall-clock pacing. |
 | Test | `loop_test.test.bytes discarded while resynchronising do not cost the reply behind them`, `loop_test.test.a bad checksum does not starve the good frame queued behind it`, `loop_test.test.the drain is bounded even when nothing it finds is a packet` |
 
+### CE-031: A missing keepalive is 60 s, and a half-open link is noticed while publishing
+
+| Field | Value |
+| --- | --- |
+| Category | Reliability |
+| Go behavior | `MqttKeepalive` absent or `0` is handed to Paho as a zero duration, and Paho then sends no PINGREQ at all. With a keepalive set, Paho pings once either direction has been quiet for the keepalive and waits `PingTimeout` (10 s) for the answer. |
+| Zig behavior | `config.keepaliveSec` returns 60 s for an absent, zero or negative value; the stored value is unchanged. The session pings once nothing has been *received*, or nothing sent, for `keepalive - 5 s`, never while a packet is half written, and declares the link dead when the PINGREQ goes unanswered for `mqtt.pingTimeoutMs` (half the keepalive, 10 s minimum, so 30 s at 60 s) measured from the ping itself, or when a write stays stuck that long past the ping's due time. Acks owed to the broker and QoS 1 resends wait for a partly written packet instead of being written over it. The TCP socket also sets `TCP_USER_TIMEOUT` (90 s) and `SO_KEEPALIVE` (probes after 60 s idle, every 10 s) as a kernel backstop: unacknowledged data or unanswered probes end the connection 90 s after the peer was last heard from (with the user timeout set, Linux ignores `TCP_KEEPCNT`). |
+| Rationale | Telemetry is QoS 0, so nothing ever comes back for it. Timing pings and their answers from the last *write* let a device that publishes every few seconds sit on a half-open connection (Wi-Fi roaming, a NAT that dropped the flow) indefinitely while the broker had long since published the Will (issue #84). Detection now takes at most 85 s at the default keepalive, inside the broker's own 1.5 × keepalive. Zero has never been documented as "off", and the manager only offers 10-3600 s. |
+| Test | `mqtt_test.test.a silent broker is detected even while qos 0 telemetry keeps flowing`, `mqtt_test.test.a ping goes out while telemetry is flowing and its deadline ignores later writes`, `mqtt_test.test.an answered ping keeps a publishing session up, one ping per interval`, `mqtt_test.test.a ping due during a partial write waits for it instead of corrupting the stream`, `mqtt_test.test.a write stuck past the ping timeout ends the session`, `mqtt_test.test.an ack owed during a partial write follows it instead of splicing into it`, `mqtt_test.test.a qos 1 resend due during a half-written ping waits for it`, `config.test.a missing or non-positive keepalive means 60 s, not no keepalive` |
+
 
 ## Valid input parity
 

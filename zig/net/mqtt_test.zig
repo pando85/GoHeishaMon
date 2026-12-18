@@ -158,6 +158,10 @@ const Harness = struct {
     sink: Sink = .{},
     buf: [8192]u8 = [_]u8{0} ** 8192,
     buf_len: usize = 0,
+    /// Bytes of `buf` the last returned packet occupies. They are dropped at the
+    /// next `recv`, not before, so the packet's `body` stays valid until then
+    /// even when more bytes follow it.
+    taken: usize = 0,
     now: i64 = 1_000_000,
 
     /// The session's transport points into `client`, so this must not be moved
@@ -182,6 +186,7 @@ const Harness = struct {
         self.client = p[0];
         self.session.tp = self.client.transport();
         self.buf_len = 0;
+        self.taken = 0;
     }
 
     /// One iteration: the session moves, the clock advances by a poll interval.
@@ -197,6 +202,12 @@ const Harness = struct {
 
     /// Reads one packet the session sent, or null.
     fn recv(self: *Harness) ?Packet {
+        if (self.taken > 0) {
+            const left = self.buf_len - self.taken;
+            std.mem.copyForwards(u8, self.buf[0..left], self.buf[self.taken..self.buf_len]);
+            self.buf_len = left;
+            self.taken = 0;
+        }
         while (self.buf_len < self.buf.len) {
             const n = self.peer.read(self.buf[self.buf_len..]) catch |err| switch (err) {
                 // Nothing more waiting: parse what the buffer already holds.
@@ -228,9 +239,7 @@ const Harness = struct {
             .flags = self.buf[0] & 0x0f,
             .body = self.buf[hdr .. hdr + remaining],
         };
-        const rest = self.buf_len - hdr - remaining;
-        std.mem.copyForwards(u8, self.buf[0..rest], self.buf[hdr + remaining .. self.buf_len]);
-        self.buf_len = rest;
+        self.taken = hdr + remaining;
         return pkt;
     }
 
@@ -684,6 +693,357 @@ test "a ping that is answered keeps the session and the deadline honest" {
     }
     try expectEqual(mqtt.SessionState.online, h.session.state);
     try expectEqual(@as(u64, 0), h.session.stats.reconnects);
+}
+
+/// What the peer saw while `telemetry` ran.
+const Seen = struct {
+    pings: usize = 0,
+    publishes: usize = 0,
+    first_ping_ms: i64 = 0,
+};
+
+/// Advances the clock in one-second polls up to `until` or until the session
+/// leaves `online`, publishing a QoS 0 value every ten seconds the way the
+/// daemon's telemetry does. The peer reads everything; it answers PINGREQ only
+/// when `answer` is set, so a silent peer is a broker behind a half-open link.
+fn telemetry(h: *Harness, until: i64, answer: bool) Seen {
+    var seen = Seen{};
+    var last_pub: i64 = h.now - 10_000;
+    while (h.now < until and h.session.state == .online) {
+        if (h.now - last_pub >= 10_000) {
+            _ = h.session.offer("Aquarea/main/Temp", "21.5", .at_most_once, false, mqtt.PRIORITY_NORMAL);
+            last_pub = h.now;
+        }
+        h.stepAt(h.now + 1_000);
+        while (h.recv()) |pkt| {
+            switch (pkt.typ) {
+                0x30 => seen.publishes += 1,
+                0xC0 => {
+                    if (seen.pings == 0) seen.first_ping_ms = h.now;
+                    seen.pings += 1;
+                    if (answer) {
+                        const pong: [2]u8 = .{ 0xD0, 0 };
+                        h.send(&pong);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    return seen;
+}
+
+test "a silent broker is detected even while qos 0 telemetry keeps flowing" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+    const started = h.now;
+
+    // Publishes every ten seconds used to refresh the one timestamp that both
+    // decided when to ping and when to give up on the ping, so a half-open link
+    // stayed "online" forever. Run well past the point it must have failed.
+    const seen = telemetry(&h, started + 4 * keepalive_ms, false);
+    try expectEqual(mqtt.SessionState.backoff, h.session.state);
+    try expectEqual(transport.Reason.closed, h.session.why);
+    try expectEqual(@as(u64, 1), h.session.stats.reconnects);
+    try expect(seen.pings == 1);
+    try expect(seen.publishes >= 5);
+    // Ping interval plus the ping timeout: inside the broker's own 1.5 x keepalive.
+    try expect(h.now - started <= keepalive_ms + @divTrunc(keepalive_ms, 2));
+}
+
+test "a ping goes out while telemetry is flowing and its deadline ignores later writes" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+    const started = h.now;
+
+    // Nothing has come back since CONNACK/SUBACK, so the ping is due a keepalive
+    // (less the margin) after that, whatever is being written meanwhile.
+    var seen = telemetry(&h, started + keepalive_ms, false);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expectEqual(@as(usize, 1), seen.pings);
+    try expect(seen.first_ping_ms <= started + keepalive_ms - h.session.opts.ping_margin_ms + 1_000);
+    try expect(h.session.ping_awaiting);
+
+    // More telemetry after the ping must not move the session's own wake-up.
+    const ping_at = h.session.ping_sent_ms;
+    seen = telemetry(&h, h.now + 15_000, false);
+    try expect(seen.publishes >= 1);
+    try expect(h.session.last_tx_ms > ping_at);
+    try expect(h.session.nextDeadline(h.now) <= ping_at + mqtt.pingTimeoutMs(keepalive_ms));
+}
+
+test "an answered ping keeps a publishing session up, one ping per interval" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+    const started = h.now;
+
+    const seen = telemetry(&h, started + 5 * keepalive_ms, true);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expectEqual(@as(u64, 0), h.session.stats.reconnects);
+    try expect(!h.session.ping_awaiting);
+    // Five keepalives at a 55 s interval: about five pings, never a burst.
+    const interval = keepalive_ms - h.session.opts.ping_margin_ms;
+    try expect(seen.pings >= 4);
+    try expect(seen.pings <= @as(usize, @intCast(@divTrunc(5 * keepalive_ms, interval))) + 1);
+    try expectEqual(@as(u64, seen.pings), h.session.stats.pings);
+}
+
+/// Forwards reads and writes to another transport, but lets only `budget`
+/// more bytes be written: a socket send buffer that filled up mid-packet.
+const Throttle = struct {
+    inner: transport.Transport,
+    budget: usize = std.math.maxInt(usize),
+
+    fn tp(self: *Throttle) transport.Transport {
+        var t = self.inner;
+        t.ptr = @ptrCast(self);
+        t.service = serviceFn;
+        t.read = readFn;
+        t.write = writeFn;
+        t.close = closeFn;
+        t.fd = fdFn;
+        t.state = stateFn;
+        t.reason = reasonFn;
+        return t;
+    }
+
+    fn from(ptr: *anyopaque) *Throttle {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn serviceFn(ptr: *anyopaque, now_ms: i64) transport.State {
+        const s = from(ptr);
+        return s.inner.service(s.inner.ptr, now_ms);
+    }
+    fn readFn(ptr: *anyopaque, buf: []u8) transport.Error!usize {
+        const s = from(ptr);
+        return s.inner.read(s.inner.ptr, buf);
+    }
+    fn writeFn(ptr: *anyopaque, data: []const u8) transport.Error!usize {
+        const s = from(ptr);
+        if (s.budget == 0) return transport.Error.WouldBlock;
+        const n = try s.inner.write(s.inner.ptr, data[0..@min(data.len, s.budget)]);
+        s.budget -= n;
+        return n;
+    }
+    fn closeFn(ptr: *anyopaque) void {
+        const s = from(ptr);
+        s.inner.close(s.inner.ptr);
+    }
+    fn fdFn(ptr: *anyopaque) ?std.posix.fd_t {
+        const s = from(ptr);
+        return s.inner.fd(s.inner.ptr);
+    }
+    fn stateFn(ptr: *anyopaque) transport.State {
+        const s = from(ptr);
+        return s.inner.state(s.inner.ptr);
+    }
+    fn reasonFn(ptr: *anyopaque) transport.Reason {
+        const s = from(ptr);
+        return s.inner.reason(s.inner.ptr);
+    }
+};
+
+test "a ping due during a partial write waits for it instead of corrupting the stream" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 10 };
+    h.session.tp = throttle.tp();
+    const payload = "x" ** 300;
+    try h.session.publish("Aquarea/main/Big", payload, .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    h.step();
+    try expectEqual(mqtt.Phase.writing, h.session.phaseOf(0));
+
+    // The ping is due, but ten bytes of the publish are already on the wire.
+    h.stepAt(h.now + keepalive_ms);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expectEqual(@as(u64, 0), h.session.stats.pings);
+    try expectEqual(mqtt.Phase.writing, h.session.phaseOf(0));
+
+    // The socket drains: the publish finishes intact, then the ping follows.
+    throttle.budget = std.math.maxInt(usize);
+    var i: usize = 0;
+    var got_publish = false;
+    var got_ping = false;
+    while (i < 10 and !got_ping) : (i += 1) {
+        h.step();
+        while (h.recv()) |pkt| {
+            switch (pkt.typ) {
+                0x30 => {
+                    try expect(!got_ping);
+                    try expectString("Aquarea/main/Big", pkt.str(0));
+                    try expectString(payload, pkt.payload());
+                    got_publish = true;
+                },
+                0xC0 => got_ping = true,
+                else => return error.UnexpectedPacket,
+            }
+        }
+    }
+    try expect(got_publish);
+    try expect(got_ping);
+    try expectEqual(@as(u64, 1), h.session.stats.pings);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+}
+
+test "a write stuck past the ping timeout ends the session" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 10 };
+    h.session.tp = throttle.tp();
+    try h.session.publish("Aquarea/main/Big", "x" ** 300, .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    const started = h.now;
+    var i: usize = 0;
+    while (i < 200 and h.session.state == .online) : (i += 1) h.stepAt(h.now + 1_000);
+    try expectEqual(mqtt.SessionState.backoff, h.session.state);
+    try expectEqual(@as(u64, 0), h.session.stats.pings);
+    try expect(h.now - started <= keepalive_ms + mqtt.pingTimeoutMs(keepalive_ms));
+    // The half-written publish is kept for after the reconnect.
+    try expectEqual(mqtt.Phase.queued, h.session.phaseOf(0));
+}
+
+test "an ack owed during a partial write follows it instead of splicing into it" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 10 };
+    h.session.tp = throttle.tp();
+    const payload = "x" ** 300;
+    try h.session.publish("Aquarea/main/Big", payload, .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    h.step();
+    try expectEqual(mqtt.Phase.writing, h.session.phaseOf(0));
+
+    // A QoS 1 command arrives while the publish is half written: it is
+    // delivered at once, and its PUBACK waits for the buffer.
+    var buf: [64]u8 = undefined;
+    h.send(publishPkt(&buf, "Aquarea/set/Mode", "2", 1, false, false, 77));
+    h.step();
+    try expectEqual(@as(usize, 1), h.sink.count);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expectEqual(@as(usize, 1), h.session.ack_len);
+
+    throttle.budget = std.math.maxInt(usize);
+    var got_publish = false;
+    var got_puback = false;
+    var i: usize = 0;
+    while (i < 10 and !got_puback) : (i += 1) {
+        h.step();
+        while (h.recv()) |pkt| {
+            switch (pkt.typ) {
+                0x30 => {
+                    try expect(!got_puback);
+                    try expectString("Aquarea/main/Big", pkt.str(0));
+                    try expectString(payload, pkt.payload());
+                    got_publish = true;
+                },
+                0x40 => {
+                    try expect(got_publish);
+                    try expectEqual(@as(u16, 77), pkt.id());
+                    got_puback = true;
+                },
+                else => return error.UnexpectedPacket,
+            }
+        }
+    }
+    try expect(got_publish);
+    try expect(got_puback);
+    try expectEqual(@as(usize, 0), h.session.ack_len);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+}
+
+test "more acks than the queue holds behind a stuck write end the session" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 10 };
+    h.session.tp = throttle.tp();
+    try h.session.publish("Aquarea/main/Big", "x" ** 300, .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    h.step();
+    var buf: [64]u8 = undefined;
+    var id: u16 = 1;
+    while (id <= mqtt.ACK_QUEUE_LEN + 1) : (id += 1) {
+        h.send(publishPkt(&buf, "Aquarea/set/Mode", "2", 1, false, false, id));
+    }
+    var i: usize = 0;
+    while (i < 10 and h.session.state == .online) : (i += 1) h.step();
+    try expectEqual(mqtt.SessionState.backoff, h.session.state);
+    try expectEqual(transport.Reason.io, h.session.why);
+    try expectEqual(@as(usize, 0), h.session.ack_len);
+}
+
+test "a qos 1 resend due during a half-written ping waits for it" {
+    var h = Harness{};
+    // The ack timeout outlasts the ping interval, so the ping goes out first
+    // and the resend comes due while it is still half written.
+    try h.attach(.{
+        .client_id = "heisha-test",
+        .keepalive_s = 60,
+        .ack_timeout_ms = 60_000,
+        .will_topic = "Aquarea/Status",
+        .will_payload = "offline",
+    });
+    try expect(h.session.subscribe("Aquarea/set/#", .exactly_once));
+    try h.shakeHands(60);
+    const t0 = h.now;
+    try h.session.publish("Aquarea/Status", "online", .at_least_once, true, mqtt.PRIORITY_STATUS);
+    h.step();
+    var first_id: u16 = 0;
+    while (h.recv()) |pkt| {
+        if (pkt.typ == 0x30) first_id = pkt.pubId();
+    }
+    try expect(first_id != 0);
+
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 1 };
+    h.session.tp = throttle.tp();
+    h.stepAt(t0 + 56_000);
+    try expectEqual(@as(u64, 1), h.session.stats.pings);
+    try expect(h.session.ping_awaiting);
+
+    // The PUBACK is overdue now, but one byte of the PINGREQ is on the wire.
+    h.stepAt(t0 + 61_000);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expectEqual(@as(u64, 0), h.session.stats.resends);
+
+    throttle.budget = std.math.maxInt(usize);
+    var got_ping = false;
+    var got_dup = false;
+    var i: usize = 0;
+    while (i < 10 and !got_dup) : (i += 1) {
+        h.step();
+        while (h.recv()) |pkt| {
+            switch (pkt.typ) {
+                0xC0 => {
+                    try expectEqual(@as(usize, 0), pkt.body.len);
+                    got_ping = true;
+                },
+                0x30 => {
+                    try expect(got_ping);
+                    try expect(pkt.flags & 8 != 0);
+                    try expectEqual(first_id, pkt.pubId());
+                    try expectString("online", pkt.payload());
+                    got_dup = true;
+                },
+                else => return error.UnexpectedPacket,
+            }
+        }
+    }
+    try expect(got_ping);
+    try expect(got_dup);
+    try expectEqual(@as(u64, 1), h.session.stats.resends);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+}
+
+test "the ping timeout is half the keepalive, within 10 s and the keepalive" {
+    try expectEqual(@as(i64, 30_000), mqtt.pingTimeoutMs(60_000));
+    try expectEqual(@as(i64, 10_000), mqtt.pingTimeoutMs(15_000));
+    try expectEqual(@as(i64, 5_000), mqtt.pingTimeoutMs(5_000));
+    try expectEqual(@as(i64, 300_000), mqtt.pingTimeoutMs(600_000));
 }
 
 test "an unacknowledged qos 1 publish is re-sent, then the session is dropped" {

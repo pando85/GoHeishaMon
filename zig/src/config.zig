@@ -667,11 +667,21 @@ pub fn stallTimeoutMs(c: Config) i64 {
     return @max(secondsToMs(c.read_interval) *| 5, 30_000);
 }
 
+/// Keepalive used when `MqttKeepalive` is absent, zero or negative: what the
+/// shipped sample and the factory config set, and Paho's own default.
+pub const DEFAULT_KEEPALIVE_S: u16 = 60;
+
 /// MQTT keepalive in seconds. Saturates rather than wrapping: Go passes the
 /// value to Paho as a duration, and a wrapped keepalive would silently disable
 /// dead-peer detection.
+///
+/// A missing key leaves `mqtt_keepalive` at Go's zero value, and Go hands that
+/// zero to Paho, which then never pings: a half-open link (a roaming Wi-Fi
+/// client, a NAT that forgot the flow) is never noticed. Absent and zero cannot
+/// be told apart here, and neither has ever been documented as "off", so both
+/// get the default instead. The manager only offers 10-3600 s.
 pub fn keepaliveSec(c: Config) u16 {
-    if (c.mqtt_keepalive <= 0) return 0;
+    if (c.mqtt_keepalive <= 0) return DEFAULT_KEEPALIVE_S;
     return @intCast(@min(c.mqtt_keepalive, std.math.maxInt(u16)));
 }
 
@@ -757,6 +767,8 @@ test "empty configuration leaves every option at its zero value" {
     try testing.expect(!r.failed());
     try testing.expectEqual(@as(i64, 0), r.config.read_interval);
     try testing.expectEqual(@as(i64, 0), r.config.mqtt_keepalive);
+    // The raw value stays Go's zero; the accessor is where the default lives.
+    try testing.expectEqual(DEFAULT_KEEPALIVE_S, keepaliveSec(r.config));
     try testing.expectEqual(@as(usize, 0), r.config.mqtt_client_id.len);
     try testing.expect(!r.config.readonly);
     try testing.expectEqual(@as(i64, 0), forceRefreshMs(r.config));
@@ -982,7 +994,19 @@ test "keepalive saturates instead of wrapping" {
     c.mqtt_keepalive = 60;
     try testing.expectEqual(@as(u16, 60), keepaliveSec(c));
     c.mqtt_keepalive = 0;
-    try testing.expectEqual(@as(u16, 0), keepaliveSec(c));
+    try testing.expectEqual(@as(u16, 60), keepaliveSec(c));
+}
+
+test "a missing or non-positive keepalive means 60 s, not no keepalive" {
+    const absent = parse("MqttServer = \"broker.lan\"\n");
+    try testing.expect(!absent.failed());
+    try testing.expectEqual(@as(u16, 60), keepaliveSec(absent.config));
+    const negative = parse("MqttKeepalive = -5\n");
+    try testing.expect(!negative.failed());
+    try testing.expectEqual(@as(u16, 60), keepaliveSec(negative.config));
+    const explicit = parse("MqttKeepalive = 120\n");
+    try testing.expect(!explicit.failed());
+    try testing.expectEqual(@as(u16, 120), keepaliveSec(explicit.config));
 }
 
 test "stall timeout follows Go's max(5*interval, 30s)" {
