@@ -325,6 +325,15 @@ Each entry has:
 | Rationale | Telemetry is QoS 0, so nothing ever comes back for it. Timing pings and their answers from the last *write* let a device that publishes every few seconds sit on a half-open connection (Wi-Fi roaming, a NAT that dropped the flow) indefinitely while the broker had long since published the Will (issue #84). Detection now takes at most 85 s at the default keepalive, inside the broker's own 1.5 × keepalive. Zero has never been documented as "off", and the manager only offers 10-3600 s. |
 | Test | `mqtt_test.test.a silent broker is detected even while qos 0 telemetry keeps flowing`, `mqtt_test.test.a ping goes out while telemetry is flowing and its deadline ignores later writes`, `mqtt_test.test.an answered ping keeps a publishing session up, one ping per interval`, `mqtt_test.test.a ping due during a partial write waits for it instead of corrupting the stream`, `mqtt_test.test.a write stuck past the ping timeout ends the session`, `mqtt_test.test.an ack owed during a partial write follows it instead of splicing into it`, `mqtt_test.test.a qos 1 resend due during a half-written ping waits for it`, `config.test.a missing or non-positive keepalive means 60 s, not no keepalive` |
 
+### CE-032: `LedMode` is a known key that the collector ignores
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | The Go struct has no `LedMode`, so the decoder reports it as undecoded and the program never looks at it (CE-026's baseline). There is no bottom LED mode in Go. |
+| Zig behavior | `LedMode` is in the collector's key whitelist, so it is neither ignored-and-warned nor applied: the collector parses it like any key (a repeated key is still a duplicate error, a value that is not a TOML scalar is still refused) and does nothing with the value. It is read only by `goheishamon-buttons`, which selects the bottom LED mode (`link`, `network`, `off`). |
+| Rationale | A v2-only key that the v2 watcher owns must not make the collector log `WARN  unknown config option: LedMode` on every start. The collector is not given the value, so there is no second reader to disagree with the watcher. |
+| Test | `config.test.LedMode is a known key: it parses, changes nothing and is not reported`, `led.test.LedMode parsing accepts only what the collector accepts, else link` (buttons) |
 
 ## Valid input parity
 

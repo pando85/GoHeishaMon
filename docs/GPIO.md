@@ -10,7 +10,17 @@
 | 15         | Output                   | Red Mid LED      |
 | 16         | Input                    | Check Button     |
 
-The v2 development factory image uses a standalone Zig watcher (`/usr/bin/goheishamon-buttons`), supervised by `procd` independently of the collector and HTTPS manager. It reads the buttons and CN-CNT GPIO10 from one debugfs snapshot and drives the middle and bottom indicators. The top LED is untouched. See the [README](../README.md#v2-buttons-and-leds) for the operator patterns; stock firmware and the published `preview1` do not use this watcher.
+The v2 development factory image uses a standalone Zig watcher (`/usr/bin/goheishamon-buttons`), supervised by `procd` independently of the collector and HTTPS manager. It reads the buttons and CN-CNT GPIO10 from one debugfs snapshot and drives the middle and bottom indicators. The top LED is untouched.
+
+The bottom LED (GPIO3, active-low) follows the `LedMode` key of `/etc/config/goheishamon.toml`, re-read about every 10 s and written again at the same cadence in case another writer changed the pin:
+
+| `LedMode` | Bottom LED |
+| --- | --- |
+| `link` (default, alias `cn-cnt`) | On while GPIO10 reads high. GPIO10 is a static CN-CNT "link present" level, not serial activity. |
+| `network` | On for one 1 s tick when `/sys/class/net/wlan0/statistics/{rx,tx}_packets` changed since the previous tick, then forced off for the next tick, so sustained traffic blinks at about 0.5 Hz. Packet flow only, not proof that MQTT delivery works. |
+| `off` | Off. |
+
+Unknown or missing values mean `link`. An unreadable GPIO10 (or unreadable counters) keeps the LED off and logs once to the watcher's stderr, so it can be told apart from a low link. See the [README](../README.md#v2-buttons-and-leds) for the operator patterns; stock firmware and the published `preview1` do not use this watcher.
 
 ## LEDs
 

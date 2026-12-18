@@ -216,6 +216,7 @@ const Field = enum {
     enable_command,
     sleep_after_command,
     ha_auto_discover,
+    led_mode,
 
     const Spec = struct { name: []const u8, field: Field };
     const specs = [_]Spec{
@@ -242,6 +243,8 @@ const Field = enum {
         .{ .name = "EnableCommand", .field = .enable_command },
         .{ .name = "SleepAfterCommand", .field = .sleep_after_command },
         .{ .name = "HAAutoDiscover", .field = .ha_auto_discover },
+        // Read only by goheishamon-buttons (bottom LED); known here so it is not reported as unknown.
+        .{ .name = "LedMode", .field = .led_mode },
     };
 
     fn lookup(key: []const u8) ?Field {
@@ -394,6 +397,7 @@ fn assign(cfg: *Config, field: Field, v: Value) ParseError!void {
         .enable_command => cfg.enable_command = try asBoolean(v),
         .sleep_after_command => cfg.sleep_after_command = try asInteger(v),
         .ha_auto_discover => cfg.ha_auto_discover = try asBoolean(v),
+        .led_mode => {},
     }
 }
 
@@ -760,6 +764,18 @@ test "parses the sample configuration" {
     // The sample asks for plaintext MQTT and enables OSCommand: both warn.
     try testing.expect(r.hasWarning(.plaintext_mqtt));
     try testing.expect(r.hasWarning(.command_enabled));
+}
+
+test "LedMode is a known key: it parses, changes nothing and is not reported" {
+    const r = parse("Device = \"/dev/ttyUSB0\"\nLedMode = \"network\"\n");
+    try testing.expect(!r.failed());
+    try testing.expectEqual(@as(usize, 0), r.undecoded_len);
+    try testing.expectEqualStrings("/dev/ttyUSB0", r.config.device.slice());
+    // Case-insensitive like every other key, and still a duplicate if repeated.
+    const lower = parse("ledmode = \"off\"\n");
+    try testing.expect(!lower.failed());
+    try testing.expectEqual(@as(usize, 0), lower.undecoded_len);
+    try testing.expectEqual(ErrorTag.duplicate_key, parse("LedMode = \"off\"\nLEDMODE = \"off\"\n").err.?.tag);
 }
 
 test "empty configuration leaves every option at its zero value" {
