@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.2.2 — 2026-12-18
+
+MQTT detects half-open broker connections while publishing (#84); configurable bottom LED mode: link, network, off (#85).
+
+## What's new
+- Configurable bottom LED mode (link, network, off) (#85) (#86)
+
+## Fixes
+- Detect half-open broker connections while publishing (#84) (#87)
+
 ## v2.2.1 — 2026-12-05
 
 Console fixes: aligned base-slot rows on the Update page, no favicon 404, no crontabs error at boot. Factory image is now the install path for stock devices.
