@@ -68,6 +68,11 @@ pub const MAX_SUBSCRIPTIONS: usize = 16;
 const ACK_SIZE: usize = c.MQTT_PUBLISH_ACK_PACKET_SIZE;
 /// How many inbound QoS 2 handshakes are remembered at once.
 const QOS2_SLOTS: usize = 4;
+/// Acks owed to the broker while another packet is still being written. Commands
+/// are rare and human-paced, so this only fills when the socket has stopped
+/// draining while the broker keeps sending; the session is dropped then,
+/// because an ack can neither be skipped nor written over a half-sent packet.
+pub const ACK_QUEUE_LEN: usize = 16;
 /// Re-sends an unacknowledged QoS 1 publish this many times before declaring the
 /// session broken.
 pub const PUBLISH_RETRY_MAX: u8 = 3;
@@ -158,7 +163,8 @@ pub const Options = struct {
     /// Wait for a PUBACK before re-sending. Go's blocking `publishTimeout` is
     /// 1 s per message; this is 10 s of not blocking.
     ack_timeout_ms: i64 = 10_000,
-    /// Send a PINGREQ once the link has been quiet for `keepalive` minus this.
+    /// Send a PINGREQ once nothing has been received, or nothing sent, for
+    /// `keepalive` minus this. See `Session.pingDueMs` and `pingTimeoutMs`.
     ping_margin_ms: i64 = 5_000,
 };
 
@@ -246,6 +252,9 @@ pub const Subscription = struct {
 /// the slot or state it belongs to.
 const Staged = enum { none, publish, connect, subscribe, pingreq, disconnect, ack };
 
+/// A PUBACK / PUBREC / PUBREL / PUBCOMP waiting for the write buffer.
+const PendingAck = struct { packet_type: u8 = 0, id: u16 = 0 };
+
 pub const Session = struct {
     opts: Options = .{},
     tp: transport.Transport,
@@ -277,6 +286,10 @@ pub const Session = struct {
     tx_off: usize = 0,
     staged: Staged = .none,
     staged_slot: ?usize = null,
+    /// Acks that arrived due while `tx` was busy, oldest at `ack_head`.
+    acks: [ACK_QUEUE_LEN]PendingAck = [_]PendingAck{.{}} ** ACK_QUEUE_LEN,
+    ack_head: usize = 0,
+    ack_len: usize = 0,
 
     rx: [MAX_RX]u8 = [_]u8{0} ** MAX_RX,
     rx_len: usize = 0,
@@ -288,6 +301,10 @@ pub const Session = struct {
     retry_ms: i64 = 1_000,
     deadline_ms: i64 = std.math.maxInt(i64),
     ping_awaiting: bool = false,
+    /// When the outstanding PINGREQ was staged. The answer is timed from here,
+    /// not from `last_tx_ms`: publishes written after the ping say nothing about
+    /// whether the broker is still there, and must not postpone the verdict.
+    ping_sent_ms: i64 = 0,
     /// Reconnect jitter comes from here when it is usable; a closed gate means no
     /// jitter, not no reconnect.
     jitter: ?*const Jitter = null,
@@ -342,6 +359,7 @@ pub const Session = struct {
         self.why = .none;
         self.ping_awaiting = false;
         self.inbound_reset();
+        self.ack_len = 0;
         self.deadline_ms = now_ms +| CONNECT_BUDGET_MS;
         self.state = .connecting;
         self.step = .dial;
@@ -482,21 +500,22 @@ pub const Session = struct {
                 // The goodbye hand is a sequence too: bytes still on the socket, or
                 // queued messages the broker has not seen, must not wait for the
                 // flush budget to expire.
-                if (self.tx_len > self.tx_off or self.staged != .none or self.pending() > 0) {
+                if (self.writing() or self.ack_len > 0 or self.pending() > 0) {
                     break :blk now_ms;
                 }
                 break :blk self.deadline_ms;
             },
             .online => blk: {
                 var best: i64 = std.math.maxInt(i64);
-                if (self.tx_len > self.tx_off or self.pending() > 0) best = now_ms;
+                if (self.tx_len > self.tx_off or self.ack_len > 0 or self.pending() > 0) best = now_ms;
                 const keepalive_ms: i64 = @as(i64, self.opts.keepalive_s) * 1000;
                 if (keepalive_ms > 0) {
-                    const quiet = @max(self.last_tx_ms, self.last_rx_ms);
                     if (self.ping_awaiting) {
-                        best = @min(best, quiet +| keepalive_ms);
+                        best = @min(best, self.ping_sent_ms +| pingTimeoutMs(keepalive_ms));
                     } else {
-                        best = @min(best, quiet +| keepalive_ms -| self.opts.ping_margin_ms);
+                        // A ping deferred behind a stuck write is already covered:
+                        // a write in flight makes `best` now.
+                        best = @min(best, self.pingDueMs(keepalive_ms));
                     }
                 }
                 if (self.awaiting) |idx| {
@@ -526,6 +545,8 @@ pub const Session = struct {
                 if (self.state != .connecting) return;
                 self.readPackets(now_ms);
                 if (self.state != .connecting) return;
+                self.flushAcks(now_ms);
+                if (self.state != .connecting) return;
                 self.serviceStep(now_ms);
             },
             .online => {
@@ -533,9 +554,13 @@ pub const Session = struct {
                 if (self.state != .online) return;
                 self.readPackets(now_ms);
                 if (self.state != .online) return;
+                // The broker is waiting for these; they go before anything new.
+                self.flushAcks(now_ms);
+                if (self.state != .online) return;
                 self.expireAck(now_ms);
                 if (self.state != .online) return;
                 self.keepalive(now_ms);
+                if (self.state != .online) return;
                 self.sendQueued(now_ms);
             },
             .stopping => self.serviceStopping(now_ms),
@@ -552,7 +577,7 @@ pub const Session = struct {
     /// SUBSCRIBE, and the availability topic would go online seconds after the
     /// broker did.
     fn connectWake(self: *const Session, now_ms: i64) i64 {
-        if (self.tx_len > self.tx_off or self.staged != .none) return now_ms;
+        if (self.writing() or self.ack_len > 0) return now_ms;
         return switch (self.step) {
             .send_connect, .send_subscribe => now_ms,
             else => self.deadline_ms,
@@ -622,6 +647,10 @@ pub const Session = struct {
             if (now_ms >= self.deadline_ms) self.finishStop();
             return;
         }
+        if (self.ack_len > 0) {
+            self.flushAcks(now_ms);
+            if (self.state != .stopping or self.writing()) return;
+        }
         if (self.pending() > 0) {
             self.sendQueued(now_ms);
             if (self.tx_len > self.tx_off) return;
@@ -642,6 +671,7 @@ pub const Session = struct {
         self.staged = .none;
         self.staged_slot = null;
         self.awaiting = null;
+        self.ack_len = 0;
         self.state = .closed;
     }
 
@@ -737,6 +767,7 @@ pub const Session = struct {
         if (c.MQTT_SerializePingreq(&buf) != c.MQTTSuccess) return;
         self.stats.pings += 1;
         self.ping_awaiting = true;
+        self.ping_sent_ms = now_ms;
         self.stage(2, .pingreq, null, now_ms);
     }
 
@@ -751,11 +782,48 @@ pub const Session = struct {
 
     /// PUBACK / PUBREC / PUBREL / PUBCOMP: four bytes, and they must not wait
     /// behind queued publishes, because the broker is waiting for them.
+    ///
+    /// They are decided while parsing, which can happen while another packet is
+    /// half written. Staging over it would splice the ack into the middle of
+    /// that packet, so the ack is queued and `flushAcks` writes it as soon as
+    /// `tx` is free, in the order the acks were owed.
     fn sendAck(self: *Session, packet_type: u8, id: u16, now_ms: i64) void {
         if (id == 0) return;
+        if (self.ack_len == 0 and !self.writing()) {
+            self.stageAck(packet_type, id, now_ms);
+            return;
+        }
+        if (self.ack_len == ACK_QUEUE_LEN) {
+            // Dropping it would leave the broker's handshake hanging, and there
+            // is nowhere else to put it: start over rather than lie.
+            self.fail(now_ms, .io);
+            return;
+        }
+        self.acks[(self.ack_head + self.ack_len) % ACK_QUEUE_LEN] = .{ .packet_type = packet_type, .id = id };
+        self.ack_len += 1;
+    }
+
+    fn stageAck(self: *Session, packet_type: u8, id: u16, now_ms: i64) void {
         var buf = c.MQTTFixedBuffer_t{ .pBuffer = &self.tx[0], .size = ACK_SIZE };
         if (c.MQTT_SerializeAck(&buf, packet_type, id) != c.MQTTSuccess) return;
         self.stage(ACK_SIZE, .ack, null, now_ms);
+    }
+
+    /// Writes queued acks while the write buffer is free. Each one is tried at
+    /// once, so a socket with room drains the queue in one call.
+    fn flushAcks(self: *Session, now_ms: i64) void {
+        while (self.ack_len > 0 and !self.writing() and self.active()) {
+            const a = self.acks[self.ack_head];
+            self.ack_head = (self.ack_head + 1) % ACK_QUEUE_LEN;
+            self.ack_len -= 1;
+            self.stageAck(a.packet_type, a.id, now_ms);
+        }
+    }
+
+    /// Whether a packet is staged and not yet fully handed to the transport.
+    /// Nothing else may be staged until it is: `tx` holds one packet.
+    fn writing(self: *const Session) bool {
+        return self.tx_len > self.tx_off or self.staged != .none;
     }
 
     fn onOnline(self: *Session, now_ms: i64) void {
@@ -1115,17 +1183,43 @@ pub const Session = struct {
         return false;
     }
 
+    /// When the next PINGREQ is due: once *either* direction has been quiet for
+    /// the ping interval. Received silence is what matters for liveness — a
+    /// session that only publishes QoS 0 telemetry gets nothing back, so the
+    /// writes alone would never prove the broker is there — and sent silence is
+    /// what MQTT 3.1.1 §3.1.2.10 requires us to fill within the keepalive.
+    ///
+    /// The interval is `keepalive - ping_margin_ms`, but never under half the
+    /// keepalive, so a short keepalive cannot turn into a ping per iteration.
+    /// Either way an answered ping moves both clocks forward, so there is at
+    /// most one ping per interval.
+    fn pingDueMs(self: *const Session, keepalive_ms: i64) i64 {
+        const interval = @max(keepalive_ms -| self.opts.ping_margin_ms, @divTrunc(keepalive_ms, 2));
+        return @min(self.last_rx_ms, self.last_tx_ms) +| interval;
+    }
+
     fn keepalive(self: *Session, now_ms: i64) void {
         const keepalive_ms: i64 = @as(i64, self.opts.keepalive_s) * 1000;
         if (keepalive_ms == 0) return; // disabled: the broker's own timeout decides
-        const quiet = @max(self.last_tx_ms, self.last_rx_ms);
+        const timeout_ms = pingTimeoutMs(keepalive_ms);
         if (self.ping_awaiting) {
-            // Nothing at all came back within a keepalive period after the
-            // PINGREQ: the link is dead even though the socket looks open.
-            if (now_ms -| self.last_tx_ms >= keepalive_ms) self.fail(now_ms, .closed);
+            // Nothing at all came back in time after the PINGREQ: the link is
+            // dead even though the socket looks open. Timed from the ping, so
+            // telemetry written since cannot keep a half-open session alive.
+            if (now_ms -| self.ping_sent_ms >= timeout_ms) self.fail(now_ms, .closed);
             return;
         }
-        if (now_ms -| quiet >= keepalive_ms -| self.opts.ping_margin_ms) self.sendPing(now_ms);
+        const due = self.pingDueMs(keepalive_ms);
+        if (now_ms < due) return;
+        if (self.writing()) {
+            // A packet is partly on the wire; staging the ping now would
+            // overwrite the rest of it and corrupt the stream. It goes out when
+            // the write finishes. A write that has not finished by the time the
+            // ping itself would have timed out means the peer stopped reading.
+            if (now_ms -| due >= timeout_ms) self.fail(now_ms, .closed);
+            return;
+        }
+        self.sendPing(now_ms);
     }
 
     /// An unacknowledged QoS 1 publish: re-send it, then give up on the session.
@@ -1133,6 +1227,10 @@ pub const Session = struct {
         const idx = self.awaiting orelse return;
         const slot = &self.outbox[idx];
         if (now_ms -| slot.sent_at_ms < self.opts.ack_timeout_ms) return;
+        // The resend is staged into `tx`, which still holds a partly written
+        // packet: wait for it. A write that never finishes is the keepalive's
+        // to end, and it does.
+        if (self.writing()) return;
         if (slot.attempts >= PUBLISH_RETRY_MAX) {
             self.awaiting = null;
             slot.phase = .queued;
@@ -1244,6 +1342,7 @@ pub const Session = struct {
         self.staged_slot = null;
         self.rx_len = 0;
         for (&self.inbound) |*r| r.* = .{};
+        self.ack_len = 0;
         self.ping_awaiting = false;
         self.step = .idle;
         self.nextRetry(now_ms);
@@ -1274,6 +1373,19 @@ pub const Session = struct {
         return buf[0..w];
     }
 };
+
+/// How long a PINGREQ may go unanswered before the session is declared dead:
+/// half the keepalive, at least 10 s, never more than the keepalive itself.
+///
+/// MQTT 3.1.1 §3.1.2.10 only asks for "a reasonable amount of time". A healthy
+/// link answers in one round trip, so 10 s is generous even over a congested
+/// mesh; half the keepalive is what keeps the whole detection, ping interval
+/// plus this wait (55 s + 30 s at the default 60 s), inside the broker's own
+/// 1.5 × keepalive limit, so the device notices a dead link no later than the
+/// broker publishes its Last Will.
+pub fn pingTimeoutMs(keepalive_ms: i64) i64 {
+    return @min(@max(@divTrunc(keepalive_ms, 2), 10_000), keepalive_ms);
+}
 
 fn slice(ptr: ?[*]const u8, len: usize) []const u8 {
     const p = ptr orelse return &[_]u8{};

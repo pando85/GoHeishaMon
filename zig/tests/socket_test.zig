@@ -163,6 +163,30 @@ test "a TCP endpoint connects to a real listener and moves bytes both ways" {
     try testing.expectEqualStrings("ack", to_client[0..n]);
 }
 
+/// Reads back an integer socket option as the kernel holds it.
+fn sockOpt(fd: posix.fd_t, level: i32, opt: u32) !i32 {
+    var v: i32 = 0;
+    var len: posix.socklen_t = @sizeOf(i32);
+    if (linux.errno(linux.getsockopt(fd, level, opt, @ptrCast(&v), &len)) != .SUCCESS) return error.GetSockOpt;
+    return v;
+}
+
+test "the TCP socket carries the kernel keepalive and user timeout backstop" {
+    var srv = try Listener.open();
+    defer srv.close();
+
+    var client = Tcp.init(.{ .v4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = srv.port } }, .{});
+    defer client.close();
+    try testing.expect(client.start(1_000));
+    const fd = client.getFd().?;
+    const o = socket.Options{};
+    try testing.expect(try sockOpt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE) != 0);
+    try testing.expectEqual(o.keepidle_s, try sockOpt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE));
+    try testing.expectEqual(o.keepintvl_s, try sockOpt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL));
+    try testing.expectEqual(o.keepcnt, try sockOpt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT));
+    try testing.expectEqual(@as(i32, @intCast(o.user_timeout_ms)), try sockOpt(fd, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT));
+}
+
 test "connecting to a port with no listener fails instead of hanging" {
     var srv = try Listener.open();
     const dead_port = srv.port + 1; // bound once, so nothing accepts there

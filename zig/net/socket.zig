@@ -54,6 +54,25 @@ pub const Options = struct {
     /// MQTT packets are small and latency-bound; Nagle would wait for an ACK
     /// behind every publish.
     nodelay: bool = true,
+    /// Kernel backstop for a half-open connection (a roaming Wi-Fi client, a
+    /// NAT that forgot the flow): MQTT's own PINGREQ is the primary check, but
+    /// these let the kernel end the socket even if that check never runs.
+    /// Probes start after `keepidle_s` of silence and repeat every
+    /// `keepintvl_s`. While `user_timeout_ms` is set Linux ignores `keepcnt`
+    /// and aborts at the first probe that finds nothing received for the user
+    /// timeout, so an idle dead peer goes at about 90 s; `keepcnt` only counts
+    /// when the user timeout is 0. Every option here is best effort; a kernel
+    /// that refuses one still gets a working socket.
+    keepalive: bool = true,
+    keepidle_s: i32 = 60,
+    keepintvl_s: i32 = 10,
+    keepcnt: i32 = 3,
+    /// Data written and not acknowledged for this long, or keepalive probes
+    /// unanswered for this long, ends the connection with `ETIMEDOUT`
+    /// (`TCP_USER_TIMEOUT`, Linux 2.6.37+). Without it a black-holed
+    /// peer keeps unacknowledged telemetry retransmitting for the kernel's
+    /// default of about fifteen minutes. `0` leaves the kernel default.
+    user_timeout_ms: u32 = 90_000,
 };
 
 pub const Tcp = struct {
@@ -74,10 +93,11 @@ pub const Tcp = struct {
         return .{
             .endpoint = endpoint,
             .armed = true,
-            .opts = if (opts.connect_timeout_ms == 0) .{
-                .connect_timeout_ms = 10_000,
-                .nodelay = opts.nodelay,
-            } else opts,
+            .opts = blk: {
+                var o = opts;
+                if (o.connect_timeout_ms == 0) o.connect_timeout_ms = 10_000;
+                break :blk o;
+            },
         };
     }
 
@@ -125,6 +145,7 @@ pub const Tcp = struct {
         self.deadline_ms = now_ms +| self.opts.connect_timeout_ms;
 
         if (self.opts.nodelay) self.applyNoDelay();
+        self.applyLiveness();
 
         var sa_buf: [28]u8 = undefined;
         const addr = self.writeSockaddr(&sa_buf) orelse {
@@ -180,6 +201,26 @@ pub const Tcp = struct {
             @ptrCast(&one),
             @sizeOf(i32),
         );
+    }
+
+    /// SO_KEEPALIVE with its timers, and TCP_USER_TIMEOUT. Failures are ignored:
+    /// these are a second line behind the MQTT keepalive, not a precondition.
+    fn applyLiveness(self: *Tcp) void {
+        const fd = self.fd orelse return;
+        if (self.opts.keepalive) {
+            setInt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, 1);
+            setInt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, self.opts.keepidle_s);
+            setInt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, self.opts.keepintvl_s);
+            setInt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, self.opts.keepcnt);
+        }
+        if (self.opts.user_timeout_ms > 0) {
+            const ms: i32 = @intCast(@min(self.opts.user_timeout_ms, std.math.maxInt(i32)));
+            setInt(fd, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, ms);
+        }
+    }
+
+    fn setInt(fd: posix.fd_t, level: i32, opt: u32, value: i32) void {
+        _ = linux.setsockopt(fd, level, opt, @ptrCast(&value), @sizeOf(i32));
     }
 
     /// One non-blocking step. See the module comment for the contract.
