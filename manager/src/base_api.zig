@@ -117,9 +117,24 @@ fn installJson(j: *api.Json, r: ?report.Install) void {
     j.raw("}");
 }
 
-fn statusJson(j: *api.Json, s: ?report.Status, now: u64) void {
+/// True while root has not published a slot view since boot: the report lives on tmpfs, so it
+/// is absent after every restart until something asks root for it (POST /api/base/status, or an
+/// install), and root's answer hashes the other slot, which is slow right after boot. An
+/// unreadable or foreign report is not "pending": that stays a bare null.
+fn slotsPending(rt: *runtime.Runtime) bool {
+    const fd = sys.openReadNoFollow(rt.cfg.base_status_report) catch |e| return e == error.FileNotFound;
+    sys.closeFd(fd);
+    return false;
+}
+
+/// `slots` is root's view, or null. `slots_pending` says which null it is: true means root has
+/// not published one yet since boot (ask with POST /api/base/status and read again).
+fn statusJson(j: *api.Json, s: ?report.Status, pending: bool, now: u64) void {
     j.key("slots");
-    const x = s orelse return j.raw("null");
+    const x = s orelse {
+        j.raw("null");
+        return j.keyBool("slots_pending", pending);
+    };
     j.raw("{");
     j.keyNum("booted", if (x.booted > 0) x.booted else null);
     j.keyStr("other", @tagName(x.other));
@@ -133,6 +148,7 @@ fn statusJson(j: *api.Json, s: ?report.Status, now: u64) void {
     j.keyBool("revert_ready", x.armed and x.revert_ok);
     j.keyNum("base_counter", x.base_counter);
     j.raw("}");
+    j.keyBool("slots_pending", false);
 }
 
 fn stageJson(j: *api.Json) void {
@@ -153,7 +169,8 @@ fn view(scratch: *api.Scratch, rt: *runtime.Runtime, code: u16, reason: []const 
     if (code >= 300) j.keyStr("error", reason) else j.keyStr("reason", reason);
     stageJson(&j);
     installJson(&j, readInstall(rt));
-    statusJson(&j, readStatus(rt), now);
+    const slots = readStatus(rt);
+    statusJson(&j, slots, slots == null and slotsPending(rt), now);
     j.keyNum("upload_chunk_bytes", app.upload_chunk_bytes);
     j.raw("}");
     return api.json(scratch, code, &j, .none, "");
@@ -546,7 +563,8 @@ test "base routes need a session and the CSRF token" {
     try expectHas(view_rsp, "\"phase\":\"idle\"");
     // No root report yet: shown as unknown, never as a default slot state.
     try expectHas(view_rsp, "\"install\":null");
-    try expectHas(view_rsp, "\"slots\":null");
+    // Not yet published since boot: null, and it says so rather than looking broken.
+    try expectHas(view_rsp, "\"slots\":null,\"slots_pending\":true");
     // Anonymous last: each one takes a session slot of its own.
     for (posts) |path| {
         var hb: [256]u8 = undefined;
@@ -665,4 +683,28 @@ test "an install over a legacy slot needs the owner's explicit consent" {
     try expectHas(r, "trial-not-committed");
     // The countdown is the gate's deadline less the uptime: 100 s - 40 s.
     try expectHas(r, "\"trial_remaining_s\":60");
+    try expectHas(r, "\"slots_pending\":false");
+}
+
+test "an unreadable status report is not reported as pending" {
+    const s = (try tSetup(plenty)) orelse return;
+    defer tCleanup();
+    s.rt.cfg.base_status_report = t_dir ++ "/status-report";
+    s.rt.cfg.base_report_uid = sys.uidSelf();
+    s.rt.cfg.base_report_gid = @intCast(std.os.linux.getgid());
+    defer sys.remove(t_dir ++ "/status-report");
+    var gb: [256]u8 = undefined;
+    const get_req = try std.fmt.bufPrint(&gb, "GET /api/base HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: {s}={s}\r\n\r\n", .{ app.session_cookie_name, s.tok[0..] });
+    // Absent: root has not been asked yet this boot.
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_000, null), "\"slots\":null,\"slots_pending\":true");
+    // Present but outside the vocabulary: the report is broken, not on its way.
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, "booted=1\nother=bogus\n", null, 0o640);
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_001, null), "\"slots\":null,\"slots_pending\":false");
+    // Present and good: the view, and nothing pending.
+    const st = report.Status{ .booted = 1, .other = .v2, .trial = .committed, .base_counter = 2 };
+    var rb: [report.max_bytes]u8 = undefined;
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &st).?, null, 0o640);
+    const ok = api.handle(&t_scratch, s.rt, get_req, "", 2_002, null);
+    try expectHas(ok, "\"slots\":{\"booted\":1");
+    try expectHas(ok, "\"slots_pending\":false");
 }

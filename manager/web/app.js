@@ -988,23 +988,30 @@ async function uploadBundle(ev, form) {
 }
 // Base image: root writes the other slot and restarts into it on trial; commit keeps it.
 let baseEnd = 0;
-let baseAsked = 0;
+let baseAskAt = 0;
+let baseTimer = 0;
 async function loadBase(d) {
+	clearTimeout(baseTimer);
 	d = d || (await api('/api/base')).data || {};
-	// No slot view yet this boot: root publishes one (it hashes the other slot).
-	if (!d.slots && !baseAsked++) d = (await post('/api/base/status')).data || d;
+	// No slot view yet this boot: root publishes one on request (it hashes the other slot, which
+	// is slow just after boot). Ask without waiting, show that it is coming, and look again.
+	if (!d.slots && Date.now() - baseAskAt > 30000) {
+		baseAskAt = Date.now();
+		post('/api/base/status');
+	}
 	const s = d.slots;
 	if (page !== 'update') return;
+	if (d.slots_pending) baseTimer = setTimeout(loadBase, 5000);
 	const trial = s && s.trial === 'uncommitted';
 	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
 	show('legacy-row', s && s.other !== 'v2');
 	show('base-commit', trial);
-	kv('run-kv', runRows.concat(baseRows = [
-		['Base slot', s && s.booted + (trial ? ', on trial' : '')],
+	kv('run-kv', runRows.concat(baseRows = s ? [
+		['Base slot', s.booted + (trial ? ', on trial' : '')],
 		baseEnd && ['Reverts in', el('b')],
-		['Other slot', s && ({ v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other)],
-		['Base counter', s && s.base_counter],
-	]));
+		['Other slot', { v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other],
+		['Base counter', s.base_counter],
+	] : [['Base slot', d.slots_pending ? 'Reading slot state…' : 'Slot state unavailable']]));
 	tickBase();
 }
 function tickBase() {
