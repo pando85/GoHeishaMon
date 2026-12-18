@@ -284,7 +284,7 @@ import base64
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 line = open('manager/trust/release-signing.pub').read().split()
 blob = base64.b64decode(line[1])
-key = Ed25519PublicKey.from_bytes(blob[19:51])
+key = Ed25519PublicKey.from_public_bytes(blob[19:51])
 key.verify(open('bundle/manifest-stable.json.sig','rb').read(),
            open('bundle/manifest-stable.json','rb').read())
 print('signature valid')
