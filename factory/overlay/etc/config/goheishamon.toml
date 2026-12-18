@@ -42,3 +42,11 @@ MqttClientKeyFile = ""
 Mqtt_topic_base = "panasonic_heat_pump/main"
 Mqtt_set_base = "panasonic_heat_pump/commands"
 HAAutoDiscover = true
+
+# Bottom (green) LED, read by goheishamon-buttons and ignored by the collector.
+# Re-read about every 10 s. Values:
+#   "link"    steady on while the CN-CNT link level (GPIO10) is high (default; "cn-cnt" is an alias)
+#   "network" blinks (~0.5 Hz under steady traffic) when wlan0 RX/TX packet counters change
+#             (packet flow, not proof that MQTT telemetry is delivered); off when idle
+#   "off"     always off
+# LedMode = "link"

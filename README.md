@@ -166,6 +166,19 @@ nothing applied, 1 long red pulse refusal/failure. While an SSH key change
 waits for its press, the middle LED blinks blue. Outside gestures, white means
 the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
 
+Bottom LED (green): set `LedMode` in `/etc/config/goheishamon.toml`; the
+watcher re-reads it about every 10 s, so no restart is needed.
+
+| `LedMode` | Bottom LED |
+| --- | --- |
+| `"link"` (default; `"cn-cnt"` is an alias) | Steady on while the CN-CNT link level (GPIO10) is high. |
+| `"network"` | On for one second when the `wlan0` RX/TX packet counters changed since the last second, and always off for the next second, so steady traffic blinks at about 0.5 Hz; off when idle. Shows packets flowing through the Wi-Fi interface, not that MQTT telemetry is being delivered. |
+| `"off"` | Always off. |
+
+An unknown or missing value means `link`. If GPIO10 (or, in `network` mode, the
+`wlan0` counters) cannot be read, the LED stays off and one line is logged by
+`goheishamon-buttons`; that is different from the link being low.
+
 ## Legacy Go firmware reference (1.x only)
 
 The instructions in this section are for the **legacy Go firmware**, not v2.
@@ -206,7 +219,8 @@ side. Restoring it requires the vendor images and `fwupdate` as described in the
 - **WPS + Reset**: resets the root password to `goheishamon` (green flash).
 - **All three**: switches back to the original firmware.
 - **Top LED** green: OS running. **Middle LED** white: GoHeishaMon running.
-  **Bottom LED**: CN-CNT data pin activity.
+  **Bottom LED**: CN-CNT link level (GPIO10), steady on while the heat pump
+  link is connected; it does not blink with serial traffic.
 
 ## Alternative hardware
 

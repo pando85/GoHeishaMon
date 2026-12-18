@@ -21,3 +21,5 @@ MqttClientCertFile=""
 MqttClientKeyFile=""
 EnableCommand=true
 HAAutoDiscover=true
+# Bottom LED on the CZ-TAW1B (v2 only): "link" (default, alias "cn-cnt"), "network" or "off".
+# LedMode="link"

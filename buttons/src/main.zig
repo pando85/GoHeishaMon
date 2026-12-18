@@ -2,6 +2,7 @@
 const std = @import("std");
 const panel = @import("panel.zig");
 const confirm = @import("confirm.zig");
+const led = @import("led.zig");
 const libc = std.c;
 extern "c" fn ghm_same_file(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn ghm_read_private(dir: [*:0]const u8, name: [*:0]const u8, buf: [*]u8, cap: c_int) c_int;
@@ -31,9 +32,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var gpio_buf: [4096]u8 = undefined;
     var wps_since: ?u64 = null;
     var blink = false;
+    var bottom: led.Controller = .{};
+    var cfg_buf: [led.max_config_bytes]u8 = undefined;
     while (true) {
         const sample = if (readBounded("/sys/kernel/debug/gpio", &gpio_buf)) |bytes| panel.parseGpio(bytes) else panel.Snapshot{};
-        board.setBottom(sample.cn_cnt orelse false);
+        // LedMode is re-read every few ticks, so a config change applies without a restart.
+        if (bottom.reloadDue()) bottom.setMode(loadLedMode(&cfg_buf, bottom.mode));
+        const bottom_step = bottom.step(sample.cn_cnt, if (bottom.mode == .network) readCounters() else null);
+        if (bottom_step.warn) |w| log(led.warningText(w));
+        if (bottom_step.reassert) board.bottom = null; // another writer may have changed GPIO3
+        board.setBottom(bottom_step.on);
         // The press time sent with a confirmation is the first tick WPS was seen down.
         const now = monotonicMs();
         const wps_down = if (sample.buttons) |b| b.wps else false;
@@ -74,12 +82,33 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 }
 
+const config_path = "/etc/config/goheishamon.toml";
+
+/// The configured bottom LED mode. Only a missing file means the default; a read that fails,
+/// is oversized or comes back empty (a rewrite in progress, say) keeps the mode in force.
+fn loadLedMode(buf: []u8, current: led.Mode) led.Mode {
+    return switch (readBoundedResult(config_path, buf)) {
+        .missing => .link,
+        .failed => current,
+        .ok => |text| if (text.len == 0) current else led.parseMode(text),
+    };
+}
+
+fn readCounters() ?led.Counters {
+    var buf: [32]u8 = undefined;
+    const base = "/sys/class/net/" ++ led.iface ++ "/statistics/";
+    const rx = led.parseCounter(readBounded(base ++ "rx_packets", &buf) orelse return null) orelse return null;
+    const tx = led.parseCounter(readBounded(base ++ "tx_packets", &buf) orelse return null) orelse return null;
+    return .{ .rx = rx, .tx = tx };
+}
+
 fn selfTest() bool {
     const inputs = "gpio-1 (wps) in lo\ngpio-16 (check) in hi\ngpio-10 (link) in hi\n";
     const idle = panel.parseGpio(inputs ++ "gpio-0 (reset) in lo\n");
     const pressed = panel.parseGpio(inputs ++ "gpio-0 (reset) in hi\n");
     if (!(idle.buttons orelse return false).idle() or idle.cn_cnt != true) return false;
     if (monotonicMs() == null or confirm.parse("") != null) return false;
+    if (led.parseMode("LedMode = \"network\"\n") != .network or led.parseMode("") != .link) return false;
     var gesture: panel.Gesture = .{};
     if (gesture.tick(idle.buttons) != .none or gesture.tick(pressed.buttons) != .none or
         gesture.tick(pressed.buttons) != .none) return false;
@@ -212,19 +241,28 @@ fn keyRequestPending(now: u64) bool {
     return confirm.armed(confirm.parse(buf[0..@intCast(n)]), now);
 }
 
-fn readBounded(path: [:0]const u8, buf: []u8) ?[]const u8 {
+const ReadResult = union(enum) { ok: []const u8, missing, failed };
+
+fn readBoundedResult(path: [:0]const u8, buf: []u8) ReadResult {
     const fd = libc.open(path, .{ .CLOEXEC = true, .NONBLOCK = true });
-    if (fd < 0) return null;
+    if (fd < 0) return if (libc.errno(fd) == .NOENT) .missing else .failed;
     defer _ = libc.close(fd);
     var len: usize = 0;
     while (len < buf.len) {
         const n = libc.read(fd, buf[len..].ptr, buf.len - len);
-        if (n == 0) return buf[0..len];
+        if (n == 0) return .{ .ok = buf[0..len] };
         if (n > 0) {
             len += @intCast(n);
-        } else if (libc.errno(n) != .INTR) return null;
+        } else if (libc.errno(n) != .INTR) return .failed;
     }
-    return null; // Never act on a truncated snapshot.
+    return .failed; // Never act on a truncated snapshot.
+}
+
+fn readBounded(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    return switch (readBoundedResult(path, buf)) {
+        .ok => |bytes| bytes,
+        else => null,
+    };
 }
 
 fn writeNode(path: [:0]const u8, bytes: []const u8) bool {
@@ -262,6 +300,16 @@ test "presence uses inode identity and strict positive PID parsing" {
     for ([_][]const u8{ "", "0", "-1", "+1", " 1", "1_2", "1\n2", "4294967296" }) |invalid| {
         try t.expectEqual(@as(?u31, null), parsePid(invalid));
     }
+}
+
+test "a bounded read tells a missing file from an unreadable one" {
+    const t = std.testing;
+    var buf: [16]u8 = undefined;
+    try t.expect(readBoundedResult("/nonexistent/ghm-led-test", &buf) == .missing);
+    try t.expect(readBoundedResult("/proc/self", &buf) == .failed); // a directory: read fails
+    try t.expectEqualStrings("", readBoundedResult("/dev/null", &buf).ok);
+    // Larger than the buffer: refused, not truncated.
+    try t.expect(readBoundedResult("/proc/self/maps", buf[0..1]) == .failed);
 }
 
 test "dispatch renders outcomes and never invokes the disabled actions" {
@@ -361,4 +409,5 @@ test "a key request is read only from a private file of this user, never through
 test {
     _ = panel;
     _ = confirm;
+    _ = led;
 }
