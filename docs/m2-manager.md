@@ -309,6 +309,8 @@ retransmits added seconds more. On the device that compounded to minutes per pag
 | GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail, `collector` (§9) |
 | GET | `/api/config` | session | the collector's settings as it loaded them, read only, credentials masked (§9) |
 | GET | `/api/cert` | session | PEM of the certificate (public only) |
+| GET | `/api/led` | session | the bottom-LED mode in effect, from root's report: `mode` (`link`/`network`/`off`, or `null` when root could not read the config safely), `source` (`set`, `default`, `invalid`, `missing`, `unreadable`), `modes`, `applies_within_s` |
+| POST | `/api/led/apply` | session + CSRF | `mode` = exactly `link`, `network` or `off` (else `400 bad-mode`); runs the helper operation of that name, `200 {"ok":true,…}` once root's report agrees, `409 config-missing`/`config-unsafe`, `429 slow-down` within 2 s, `503` otherwise |
 | GET/POST | ~~`/api/keys`, `/api/keys/add`, `/api/keys/remove`~~ | — | removed by R04; they answer `404 no-such-endpoint`, signed in or not |
 | POST | `/api/password` | session + CSRF | `current_password`, `new_password`, `confirm_password` |
 | POST | `/api/restart-app`, `/api/reboot` | session + CSRF | helper operations (`/api/keys/apply`, `/api/ssh/start`, `/api/ssh/stop` removed by R04) |

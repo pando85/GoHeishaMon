@@ -20,7 +20,7 @@ The bottom LED (GPIO3, active-low) follows the `LedMode` key of `/etc/config/goh
 | `network` | On for one 1 s tick when `/sys/class/net/wlan0/statistics/{rx,tx}_packets` changed since the previous tick, then forced off for the next tick, so sustained traffic blinks at about 0.5 Hz. Packet flow only, not proof that MQTT delivery works. |
 | `off` | Off. |
 
-Unknown or missing values mean `link`. An unreadable GPIO10 (or unreadable counters) keeps the LED off and logs once to the watcher's stderr, so it can be told apart from a low link. See the [README](../README.md#v2-buttons-and-leds) for the operator patterns; stock firmware and the published `preview1` do not use this watcher.
+Unknown or missing values mean `link`. The web console (Collector settings → Bottom LED) shows the mode in effect and can set it: root rewrites only the top-level `LedMode` line, with the same parser the watcher uses (`buttons/src/led.zig`), so what the console shows is what the LED does. An unreadable GPIO10 (or unreadable counters) keeps the LED off and logs once to the watcher's stderr, so it can be told apart from a low link. See the [README](../README.md#v2-buttons-and-leds) for the operator patterns; stock firmware and the published `preview1` do not use this watcher.
 
 ## LEDs
 

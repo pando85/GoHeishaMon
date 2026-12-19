@@ -55,6 +55,22 @@ Add RSA key to `/etc/dropbear/authorized_keys` or use LuCi web UI.
 
 Change NTP servers to your preferred ones from LuCi web UI.
 
+## Bottom LED mode
+
+The bottom (green) LED follows `LedMode` in `/etc/config/goheishamon.toml`:
+`"link"` (default), `"network"` or `"off"` (see [GPIO](GPIO.md)). Set it from the
+web console under **Collector settings → Bottom LED**, or edit the file by hand.
+Either way, `goheishamon-buttons` picks the change up within about 10 s and the
+collector is not restarted.
+
+The console's change rewrites only the top-level `LedMode` line: the line is
+replaced (or, if absent, added before the first `[table]` or at the end), a
+repeated key is collapsed into one, and every other byte, the file mode and
+the owner are kept. It refuses, and changes nothing, when the file is missing,
+is a link, is not a regular single-link root-owned file, or is 16 KiB or more.
+A hand edit made at the same moment as a console change can be lost; edit
+the file by hand or from the console, not both at once.
+
 ## Important files
 
 - `OS/RootFS/etc/gh/nextboot.sh.disabled`
