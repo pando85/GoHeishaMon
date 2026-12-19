@@ -8,6 +8,7 @@
 //! collector restart, and no rollback window, because the setting cannot cut the owner off.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const http = @import("http.zig");
 const runtime = @import("runtime.zig");
@@ -42,6 +43,15 @@ fn readReport(rt: *runtime.Runtime) ?ledmode.Report {
     return ledmode.parseReport(report_buf[0..n]);
 }
 
+/// The unit tests stand in for root here (the real verbs against a file they own, or a helper
+/// that fails); every other build always asks the helper.
+var test_root: if (builtin.is_test) ?*const fn (helper.Op) helper.CallResult else void = if (builtin.is_test) null else {};
+
+fn callRoot(rt: *runtime.Runtime, op: helper.Op) helper.CallResult {
+    if (builtin.is_test) if (test_root) |f| return f(op);
+    return rt.callHelper(op);
+}
+
 fn modeOp(m: led.Mode) helper.Op {
     return switch (m) {
         .link => .led_mode_link,
@@ -50,9 +60,22 @@ fn modeOp(m: led.Mode) helper.Op {
     };
 }
 
+/// The source in words, for the console to show as it is.
+fn why(s: ledmode.Source) []const u8 {
+    return switch (s) {
+        .set => "set",
+        .default => "not set",
+        .invalid => "invalid value",
+        .unsupported => "the config has a multi-line string; edit it by hand",
+        .missing => "no config file",
+        .unreadable => "config unreadable",
+    };
+}
+
 fn reportJson(j: *api.Json, r: ledmode.Report) void {
     j.keyOptStr("mode", if (r.mode) |m| @tagName(m) else null);
     j.keyStr("source", @tagName(r.source));
+    j.keyStr("why", why(r.source));
     j.key("modes");
     j.raw("[");
     for (std.enums.values(led.Mode), 0..) |m, i| {
@@ -70,7 +93,7 @@ pub fn get(scratch: *api.Scratch, rt: *runtime.Runtime, auth_idx: ?usize, now: u
     if (auth_idx == null) return api.err(scratch, 401, "unauthenticated");
     const stale = if (last_report_ms) |t| now < t or now - t >= report_reuse_ms else true;
     if (stale) {
-        _ = rt.callHelper(.led_mode_status);
+        _ = callRoot(rt, .led_mode_status);
         last_report_ms = now;
     }
     const r = readReport(rt) orelse return api.err(scratch, 503, "led-mode-unavailable");
@@ -90,14 +113,19 @@ pub fn apply(scratch: *api.Scratch, rt: *runtime.Runtime, req: *const http.Reque
         if (now >= t and now - t < min_request_interval_ms) return api.retryAfter(scratch, 429, "slow-down", t + min_request_interval_ms - now);
     }
     last_request_ms = now;
-    const res = rt.callHelper(modeOp(want));
     last_report_ms = now; // every led-mode verb republishes the report
+    // A status request first clears any earlier refusal from the report, so a refusal found
+    // there after the change can only be this change's. If root cannot even do that, nothing
+    // was asked of the file.
+    const pre = callRoot(rt, .led_mode_status);
+    if (pre != .ok) return api.err(scratch, 503, pre.code());
+    const res = callRoot(rt, modeOp(want));
     const r = readReport(rt);
     switch (res) {
         .ok => {
             // Root said done; the report must agree before the console does.
-            const got = r orelse return api.err(scratch, 503, "led-mode-unavailable");
-            if (got.source != .set or got.mode != want) return api.err(scratch, 503, "led-mode-unavailable");
+            const got = r orelse return api.err(scratch, 503, "led-mode-unconfirmed");
+            if (got.source != .set or got.mode != want) return api.err(scratch, 503, "led-mode-unconfirmed");
             var j = api.Json{ .buf = &scratch.body };
             j.raw("{");
             j.keyBool("ok", true);
@@ -106,11 +134,15 @@ pub fn apply(scratch: *api.Scratch, rt: *runtime.Runtime, req: *const http.Reque
             return api.json(scratch, 200, &j, .none, "");
         },
         else => {
-            // Root's report says why when it can: no config file, or one it would not touch.
-            if (r) |got| switch (got.source) {
+            // Only a verb that ran to its end and refused names the reason, and it is one that
+            // retrying cannot fix. A timeout or an unreachable helper says nothing about the
+            // file, so the report is not consulted: the outcome is unknown.
+            if (std.mem.eql(u8, res.code(), "helper-exit-nonzero")) if (r) |got| switch (got.refused) {
+                .none => {},
                 .missing => return api.err(scratch, 409, "config-missing"),
-                .unreadable => return api.err(scratch, 409, "config-unsafe"),
-                else => {},
+                .unsafe => return api.err(scratch, 409, "config-unsafe"),
+                .unsupported => return api.err(scratch, 409, "config-unsupported"),
+                .too_large => return api.err(scratch, 409, "config-too-large"),
             };
             return api.err(scratch, 503, res.code());
         },
@@ -121,12 +153,15 @@ pub fn apply(scratch: *api.Scratch, rt: *runtime.Runtime, req: *const http.Reque
 pub fn resetForTests() void {
     last_request_ms = null;
     last_report_ms = null;
+    if (builtin.is_test) test_root = null;
 }
 
 // ---------------------------------------------------------------------------
-// Route tests: session, CSRF, validation and spacing. No helper socket exists here, so a
-// request that passes every gate ends at "root did not answer"; what root does is tested in
-// ledmode.zig and in run.sh. A report the test writes itself stands in for root's.
+// Route tests: session, CSRF, validation, spacing, and what the API makes of root's answer. No
+// helper socket exists here, so by default a request that passes every gate ends at "root did
+// not answer"; `test_root` stands in for the helper, either running ledmode.zig's real verbs
+// against a config the test owns or failing the way a helper can. A report the test writes
+// itself stands in for root's where a case needs one that the verbs would not write.
 // ---------------------------------------------------------------------------
 
 const app = @import("app.zig");
@@ -166,7 +201,7 @@ fn tSetup() !?struct { rt: *runtime.Runtime, tok: [sessions.token_hex_len]u8, cs
 
 fn tCleanup() void {
     var b: [128]u8 = undefined;
-    for ([_][]const u8{ "gh-led-mode", "state", ".state.new", "state-previous" }) |name| {
+    for ([_][]const u8{ "gh-led-mode", "state", ".state.new", "state-previous", "goheishamon.toml" }) |name| {
         const path = std.fmt.bufPrintZ(&b, "{s}/{s}", .{ t_dir, name }) catch continue;
         _ = std.c.unlink(path);
     }
@@ -236,41 +271,145 @@ test "the mode must be exactly one of the three names" {
     try std.testing.expect(!has(tPost(s, s.csrf, "mode=off", now + 2), "slow-down"));
 }
 
+const t_config = t_dir ++ "/goheishamon.toml";
+
+/// Root as the helper would run it: the real verbs, on the test's own config and report.
+fn tRoot(op: helper.Op) helper.CallResult {
+    const root = ledmode.Root{
+        .config = t_config,
+        .report = t_report,
+        .report_gid = @intCast(std.os.linux.getegid()),
+        .owner = sys.uidSelf(),
+    };
+    const out = switch (op) {
+        .led_mode_status => ledmode.status(&root),
+        .led_mode_link => ledmode.set(&root, .link),
+        .led_mode_network => ledmode.set(&root, .network),
+        .led_mode_off => ledmode.set(&root, .off),
+        else => return .{ .failed = "helper-error" },
+    };
+    // What helper.call makes of a child that exits non-zero.
+    return if (out == .ok) .ok else .{ .failed = "helper-exit-nonzero" };
+}
+
+/// A helper that answers status but times out on a change, leaving whatever report there was.
+fn tTimeout(op: helper.Op) helper.CallResult {
+    return if (op == .led_mode_status) .ok else .{ .failed = "helper-timeout" };
+}
+
+/// A root that says done without doing it.
+fn tLiar(op: helper.Op) helper.CallResult {
+    _ = op;
+    return .ok;
+}
+
 test "a valid change with no root to answer is unavailable, and spaced" {
     const s = (try tSetup()) orelse return;
     defer tCleanup();
     const rsp = tPost(s, s.csrf, "mode=off", 20_000);
-    try std.testing.expect(has(rsp, " 503 "));
+    try std.testing.expect(has(rsp, " 503 ") and has(rsp, "helper-unreachable"));
     try std.testing.expect(has(tPost(s, s.csrf, "mode=link", 20_500), " 429 "));
     try std.testing.expect(!has(tPost(s, s.csrf, "mode=link", 22_001), " 429 "));
-    // An old report that names another mode does not turn a failure into a success.
-    try tReport("ghm-led-mode v=1\nmode=link\nsource=set\n", 0o640);
-    const stale = tPost(s, s.csrf, "mode=network", 30_000);
-    try std.testing.expect(has(stale, " 503 ") and !has(stale, "\"ok\":true"));
-    // Root's report explains a refusal it can name.
-    try tReport("ghm-led-mode v=1\nmode=link\nsource=missing\n", 0o640);
-    try std.testing.expect(has(tPost(s, s.csrf, "mode=network", 40_000), "config-missing"));
-    try tReport("ghm-led-mode v=1\nmode=unknown\nsource=unreadable\n", 0o640);
-    try std.testing.expect(has(tPost(s, s.csrf, "mode=network", 50_000), "config-unsafe"));
+}
+
+test "a change root makes is answered with root's new reading" {
+    const s = (try tSetup()) orelse return;
+    defer tCleanup();
+    test_root = &tRoot;
+    try sys.writePrivateFile(t_config, "A = 1\n");
+    var now: u64 = 100_000;
+    for ([_]led.Mode{ .network, .off, .off, .link }) |m| {
+        now += 5_000;
+        var body: [32]u8 = undefined;
+        const rsp = tPost(s, s.csrf, try std.fmt.bufPrint(&body, "mode={s}", .{@tagName(m)}), now);
+        var want: [64]u8 = undefined;
+        if (!has(rsp, " 200 ") or !has(rsp, "\"ok\":true") or
+            !has(rsp, try std.fmt.bufPrint(&want, "\"mode\":\"{s}\",\"source\":\"set\"", .{@tagName(m)})) or
+            !has(rsp, "\"applies_within_s\":10"))
+        {
+            std.debug.print("want 200 for {s}, got {s}\n", .{ @tagName(m), rsp });
+            return error.TestUnexpectedResult;
+        }
+        var b: [64]u8 = undefined;
+        var line: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&line, "A = 1\nLedMode = \"{s}\"\n", .{@tagName(m)}),
+            try sys.readSmallFile(t_config, &b),
+        );
+    }
+    // GET shows the same reading.
+    const got = tGet(s, now + 5_000);
+    try std.testing.expect(has(got, " 200 ") and has(got, "\"mode\":\"link\",\"source\":\"set\""));
+}
+
+test "a refusal root names is 409, and only when root ran and refused" {
+    const s = (try tSetup()) orelse return;
+    defer tCleanup();
+    test_root = &tRoot;
+    const Case = struct { text: ?[]const u8, code: []const u8 };
+    var now: u64 = 200_000;
+    for ([_]Case{
+        .{ .text = null, .code = "config-missing" },
+        .{ .text = "A = 1\n\x00\n", .code = "config-unsafe" },
+        .{ .text = "MqttPass = '''\nLedMode = \"a\" '''\n", .code = "config-unsupported" },
+        .{ .text = "MqttPass = \"\"\"\n[abc]\n\"\"\"\n", .code = "config-unsupported" },
+        .{ .text = "#" ** (led.max_config_bytes - 2) ++ "\n", .code = "config-too-large" },
+    }) |c| {
+        now += 5_000;
+        _ = std.c.unlink(t_config);
+        if (c.text) |text| try sys.writePrivateFile(t_config, text);
+        const rsp = tPost(s, s.csrf, "mode=off", now);
+        if (!has(rsp, " 409 ") or !has(rsp, c.code)) {
+            std.debug.print("want 409 {s}, got {s}\n", .{ c.code, rsp });
+            return error.TestUnexpectedResult;
+        }
+        if (c.text) |text| {
+            var b: [led.max_config_bytes + 1]u8 = undefined;
+            try std.testing.expectEqualStrings(text, try sys.readSmallFile(t_config, &b));
+        }
+    }
+    // A refusal left in the report by an earlier change does not explain a helper that timed
+    // out on this one: the outcome is unknown, and the API says only what failed.
+    test_root = &tTimeout;
+    now += 5_000;
+    try tReport("ghm-led-mode v=2\nmode=link\nsource=missing\nrefused=missing\n", 0o640);
+    const lost = tPost(s, s.csrf, "mode=network", now);
+    try std.testing.expect(has(lost, " 503 ") and has(lost, "helper-timeout") and !has(lost, "config-missing"));
+}
+
+test "root saying done is not enough: its report must agree" {
+    const s = (try tSetup()) orelse return;
+    defer tCleanup();
+    test_root = &tLiar;
+    // A report naming another mode, and then none at all.
+    try tReport("ghm-led-mode v=2\nmode=link\nsource=set\nrefused=none\n", 0o640);
+    const other = tPost(s, s.csrf, "mode=network", 30_000);
+    try std.testing.expect(has(other, " 503 ") and has(other, "led-mode-unconfirmed") and !has(other, "\"ok\":true"));
+    try tReport("ghm-led-mode v=2\nmode=network\nsource=invalid\nrefused=none\n", 0o640);
+    try std.testing.expect(has(tPost(s, s.csrf, "mode=network", 40_000), "led-mode-unconfirmed"));
+    _ = std.c.unlink(t_report);
+    try std.testing.expect(has(tPost(s, s.csrf, "mode=network", 50_000), "led-mode-unconfirmed"));
+    try tReport("ghm-led-mode v=2\nmode=network\nsource=set\nrefused=none\n", 0o640);
+    try std.testing.expect(has(tPost(s, s.csrf, "mode=network", 60_000), " 200 "));
 }
 
 test "GET shows root's report, and only a report root could have written" {
     const s = (try tSetup()) orelse return;
     defer tCleanup();
     try std.testing.expect(has(tGet(s, 1_100), "led-mode-unavailable"));
-    try tReport("ghm-led-mode v=1\nmode=network\nsource=set\n", 0o640);
+    try tReport("ghm-led-mode v=2\nmode=network\nsource=set\nrefused=none\n", 0o640);
     const ok = tGet(s, 3_000);
     try std.testing.expect(has(ok, " 200 "));
     try std.testing.expect(has(ok, "\"mode\":\"network\""));
-    try std.testing.expect(has(ok, "\"source\":\"set\""));
+    try std.testing.expect(has(ok, "\"source\":\"set\",\"why\":\"set\""));
     try std.testing.expect(has(ok, "\"modes\":[\"link\",\"network\",\"off\"]"));
     try std.testing.expect(has(ok, "\"applies_within_s\":10"));
-    try tReport("ghm-led-mode v=1\nmode=unknown\nsource=unreadable\n", 0o640);
+    try tReport("ghm-led-mode v=2\nmode=unknown\nsource=unreadable\nrefused=none\n", 0o640);
     try std.testing.expect(has(tGet(s, 5_000), "\"mode\":null"));
     // The wrong mode bits: not root's report, so no report at all.
-    try tReport("ghm-led-mode v=1\nmode=off\nsource=set\n", 0o644);
+    try tReport("ghm-led-mode v=2\nmode=off\nsource=set\nrefused=none\n", 0o644);
     try std.testing.expect(has(tGet(s, 7_000), "led-mode-unavailable"));
     // Malformed: no report either.
-    try tReport("ghm-led-mode v=1\nmode=off\nsource=set\nmore\n", 0o640);
+    try tReport("ghm-led-mode v=2\nmode=off\nsource=set\nrefused=none\nmore\n", 0o640);
     try std.testing.expect(has(tGet(s, 9_000), "led-mode-unavailable"));
 }

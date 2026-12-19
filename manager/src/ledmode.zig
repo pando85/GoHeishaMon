@@ -9,12 +9,19 @@
 //!
 //! The value is the verb itself, chosen from a closed set at compile time, so no request text
 //! reaches the file, and the only change a verb can make is to the one top-level `LedMode` line
-//! (buttons/src/led.zig `rewrite`, the same scanner the watcher reads it with). Every other byte,
-//! the file's owner, group and mode are kept, and the replacement is atomic. This is not a file
-//! writer: it cannot write another path, another key or a value of its choosing.
+//! (buttons/src/led.zig `rewrite`, the same scanner the watcher reads it with), plus removing a
+//! repeated `LedMode` line. Every other line, the file's owner, group and mode are kept, and the
+//! replacement is atomic. A file the scanner cannot follow (one that may hold a multi-line
+//! string) is refused, not rewritten. This is not a file writer: it cannot write another path,
+//! another key or a value of its choosing.
 //!
-//! Every verb ends by publishing root's reading of the key for the manager to show:
-//! /var/run/goheishamon-manager/gh-led-mode, root:ghmmanager 0640.
+//! Every verb ends by publishing root's reading of the key for the manager to show, and why a
+//! change was refused if it was: /var/run/goheishamon-manager/gh-led-mode, root:ghmmanager 0640.
+//!
+//! What the report says is root's reading with this verb's checks; it is not always what the
+//! watcher does. The watcher (buttons/src/main.zig) follows a symlink and does not check the
+//! owner or link count, so it may obey a file reported `unreadable`; and for an empty file it
+//! keeps its previous mode, where this reports `link` from `default`.
 
 const std = @import("std");
 const app = @import("app.zig");
@@ -25,41 +32,65 @@ pub const led = @import("led");
 pub const default_config = app.default_config_path;
 pub const default_report = app.led_mode_report;
 pub const max_report_bytes: usize = 96;
-const report_magic = "ghm-led-mode v=1";
+const report_magic = "ghm-led-mode v=2";
 
 /// What the report can say about the config file.
 pub const Source = enum {
     /// A valid top-level key.
     set,
-    /// No key: the watcher uses `link`.
+    /// No key: the watcher uses `link` (but keeps its previous mode for an empty file).
     default,
     /// A key the collector would refuse or that names no mode: the watcher uses `link`.
     invalid,
+    /// The file may hold a multi-line string, which the line scanner does not follow: the mode
+    /// is the watcher's reading, and the console will not rewrite such a file.
+    unsupported,
     /// No config file: the watcher uses `link`.
     missing,
-    /// The file could not be read safely; the watcher keeps whatever mode it had.
+    /// This verb would not read the file: a link, not root's, more than one link, a directory
+    /// that is not root's alone, 16 KiB or more, or a NUL. The watcher's mode is not known from
+    /// here: it may keep its previous mode, or (for a link, another owner or a second link,
+    /// which it does not check) obey the file anyway.
     unreadable,
+};
+
+/// Why the last change was refused, for the console to say: `none` when this report is from a
+/// status request or a change that was made. Every refusal is one that retrying cannot fix.
+pub const Refused = enum {
+    none,
+    /// No config file (never created here).
+    missing,
+    /// The file or its directory failed a check, or could not be read or replaced.
+    unsafe,
+    /// The file may hold a multi-line string, or would not read back as the mode.
+    unsupported,
+    /// The new line would take the file to 16 KiB or more.
+    too_large,
 };
 
 pub const Report = struct {
     /// Null when the file was unreadable: the watcher's mode is then not known from here.
     mode: ?led.Mode,
     source: Source,
+    refused: Refused = .none,
 };
 
 pub fn formatReport(r: Report, out: []u8) ?[]const u8 {
-    return std.fmt.bufPrint(out, report_magic ++ "\nmode={s}\nsource={s}\n", .{
+    return std.fmt.bufPrint(out, report_magic ++ "\nmode={s}\nsource={s}\nrefused={s}\n", .{
         if (r.mode) |m| @tagName(m) else "unknown",
         @tagName(r.source),
+        @tagName(r.refused),
     }) catch null;
 }
 
-/// Exactly the three lines `formatReport` writes, values from the closed sets, nothing else.
+/// Exactly the four lines `formatReport` writes, values from the closed sets, nothing else.
 pub fn parseReport(text: []const u8) ?Report {
     var lines = std.mem.splitScalar(u8, text, '\n');
     if (!std.mem.eql(u8, lines.next() orelse return null, report_magic)) return null;
     const mode_text = field(lines.next(), "mode=") orelse return null;
     const source = std.meta.stringToEnum(Source, field(lines.next(), "source=") orelse return null) orelse
+        return null;
+    const refused = std.meta.stringToEnum(Refused, field(lines.next(), "refused=") orelse return null) orelse
         return null;
     if (!std.mem.eql(u8, lines.next() orelse return null, "")) return null;
     if (lines.next() != null) return null;
@@ -69,7 +100,7 @@ pub fn parseReport(text: []const u8) ?Report {
         std.meta.stringToEnum(led.Mode, mode_text) orelse return null;
     // An unreadable file has no mode, and every other source has one.
     if ((mode == null) != (source == .unreadable)) return null;
-    return .{ .mode = mode, .source = source };
+    return .{ .mode = mode, .source = source, .refused = refused };
 }
 
 fn field(line: ?[]const u8, prefix: []const u8) ?[]const u8 {
@@ -183,6 +214,7 @@ fn reading(text: []const u8) Report {
         .set => .set,
         .default => .default,
         .invalid => .invalid,
+        .unsupported => .unsupported,
     } };
 }
 
@@ -217,34 +249,55 @@ pub fn set(root: *const Root, mode: led.Mode) Outcome {
         // Not created: a device without a collector config has nothing for this to edit, and
         // a file root makes from nothing would have none of the collector's settings.
         .missing => {
-            _ = publish(root, .{ .mode = .link, .source = .missing });
+            _ = publish(root, .{ .mode = .link, .source = .missing, .refused = .missing });
             log("refused: no config file");
             return .refused;
         },
         .unsafe => {
-            _ = publish(root, .{ .mode = null, .source = .unreadable });
+            _ = publish(root, .{ .mode = null, .source = .unreadable, .refused = .unsafe });
             log("refused: config file or directory unsafe");
             return .unsafe;
         },
     };
     defer c.close();
     const text = readConfig(&c) orelse {
-        _ = publish(root, .{ .mode = null, .source = .unreadable });
+        _ = publish(root, .{ .mode = null, .source = .unreadable, .refused = .unsafe });
         log("refused: config unreadable, too large or not text");
         return .unsafe;
     };
-    const next = led.rewrite(text, mode, &config_out) orelse {
-        _ = publish(root, reading(text));
-        log("refused: LedMode cannot be rewritten in this file");
-        return .refused;
+    const next = switch (led.rewrite(text, mode, &config_out)) {
+        .ok => |n| n,
+        .refused => |why| {
+            var r = reading(text);
+            r.refused = switch (why) {
+                .too_large => .too_large,
+                .unsupported => .unsupported,
+            };
+            _ = publish(root, r);
+            log(switch (why) {
+                .too_large => "refused: the config would grow to 16 KiB or more",
+                .unsupported => "refused: the config may hold a multi-line string, or would not read back",
+            });
+            return .refused;
+        },
     };
-    if (!std.mem.eql(u8, next, text)) {
-        if (!sshkeys.replaceAt(c.dir, c.name, next, c.meta.mode & 0o7777, c.meta.owner, c.meta.group)) {
-            _ = publish(root, reading(text));
+    if (std.mem.eql(u8, next, text)) return if (publish(root, reading(next))) .ok else .unsafe;
+    switch (sshkeys.replaceAtStatus(c.dir, c.name, next, c.meta.mode & 0o7777, c.meta.owner, c.meta.group)) {
+        .none => {
+            var r = reading(text);
+            r.refused = .unsafe;
+            _ = publish(root, r);
             log("failed: config not replaced");
             return .unsafe;
-        }
-        logMode("LedMode set", mode);
+        },
+        .renamed => {
+            // The new file is in place, so the report says so; the verb still fails, because a
+            // power cut before the directory reaches flash could bring the old one back.
+            _ = publish(root, reading(next));
+            logMode("LedMode set (directory not synced)", mode);
+            return .unsafe;
+        },
+        .durable => logMode("LedMode set", mode),
     }
     return if (publish(root, reading(next))) .ok else .unsafe;
 }
@@ -316,23 +369,26 @@ test "verbs are the closed set, and nothing else parses" {
 test "the report round-trips and refuses anything but its own shape" {
     var b: [max_report_bytes]u8 = undefined;
     for (std.enums.values(led.Mode)) |m| {
-        for ([_]Source{ .set, .default, .invalid, .missing }) |s| {
-            const r = parseReport(formatReport(.{ .mode = m, .source = s }, &b).?).?;
-            try tt.expectEqual(m, r.mode.?);
-            try tt.expectEqual(s, r.source);
+        for ([_]Source{ .set, .default, .invalid, .unsupported, .missing }) |s| {
+            for (std.enums.values(Refused)) |why| {
+                const r = parseReport(formatReport(.{ .mode = m, .source = s, .refused = why }, &b).?).?;
+                try tt.expectEqual(Report{ .mode = m, .source = s, .refused = why }, r);
+            }
         }
     }
-    const u = parseReport(formatReport(.{ .mode = null, .source = .unreadable }, &b).?).?;
-    try tt.expect(u.mode == null and u.source == .unreadable);
+    const u = parseReport(formatReport(.{ .mode = null, .source = .unreadable, .refused = .unsafe }, &b).?).?;
+    try tt.expect(u.mode == null and u.source == .unreadable and u.refused == .unsafe);
     for ([_][]const u8{
         "",
-        "ghm-led-mode v=1\nmode=off\nsource=set",
-        "ghm-led-mode v=1\nmode=off\nsource=set\nextra\n",
+        "ghm-led-mode v=2\nmode=off\nsource=set\nrefused=none",
+        "ghm-led-mode v=2\nmode=off\nsource=set\nrefused=none\nextra\n",
+        "ghm-led-mode v=1\nmode=off\nsource=set\n",
         "ghm-led-mode v=2\nmode=off\nsource=set\n",
-        "ghm-led-mode v=1\nmode=blink\nsource=set\n",
-        "ghm-led-mode v=1\nmode=unknown\nsource=set\n",
-        "ghm-led-mode v=1\nmode=off\nsource=unreadable\n",
-        "ghm-led-mode v=1\nsource=set\nmode=off\n",
+        "ghm-led-mode v=2\nmode=off\nsource=set\nrefused=maybe\n",
+        "ghm-led-mode v=2\nmode=blink\nsource=set\nrefused=none\n",
+        "ghm-led-mode v=2\nmode=unknown\nsource=set\nrefused=none\n",
+        "ghm-led-mode v=2\nmode=off\nsource=unreadable\nrefused=none\n",
+        "ghm-led-mode v=2\nsource=set\nmode=off\nrefused=none\n",
     }) |bad| try tt.expect(parseReport(bad) == null);
 }
 
@@ -425,7 +481,7 @@ test "set refuses a missing, linked, oversized or non-text config and writes not
     _ = std.c.unlink(cz);
     try tt.expectEqual(Outcome.refused, set(&root, .off));
     try tt.expect(std.c.access(cz, 0) != 0);
-    try tt.expectEqual(Report{ .mode = .link, .source = .missing }, try tReport(&root));
+    try tt.expectEqual(Report{ .mode = .link, .source = .missing, .refused = .missing }, try tReport(&root));
     // A symlink to a file the verb would otherwise edit: refused, the target untouched.
     var tb: [160]u8 = undefined;
     const target = try std.fmt.bufPrintZ(&tb, "{s}/target", .{t_dir});
@@ -433,7 +489,7 @@ test "set refuses a missing, linked, oversized or non-text config and writes not
     _ = std.c.symlink(target, cz);
     try tt.expectEqual(Outcome.unsafe, set(&root, .off));
     try tt.expectEqualStrings("A = 1\n", try tRead(target));
-    try tt.expectEqual(Report{ .mode = null, .source = .unreadable }, try tReport(&root));
+    try tt.expectEqual(Report{ .mode = null, .source = .unreadable, .refused = .unsafe }, try tReport(&root));
     _ = std.c.unlink(cz);
     // A second hard link: the rename would split the two names, so refused.
     _ = std.c.link(target, cz);
@@ -451,6 +507,10 @@ test "set refuses a missing, linked, oversized or non-text config and writes not
     try tWrite(root.config, big[1..], 0o640);
     try tt.expectEqual(Outcome.refused, set(&root, .off));
     try tt.expectEqual(big.len - 1, (try tRead(root.config)).len);
+    try tt.expectEqual(Refused.too_large, (try tReport(&root)).refused);
+    // A status request reports the file again and clears the refusal.
+    try tt.expectEqual(Outcome.ok, status(&root));
+    try tt.expectEqual(Report{ .mode = .link, .source = .default }, try tReport(&root));
     // A NUL byte.
     try tWrite(root.config, "A = 1\n\x00\n", 0o640);
     try tt.expectEqual(Outcome.unsafe, set(&root, .off));
@@ -463,6 +523,35 @@ test "set refuses a missing, linked, oversized or non-text config and writes not
     defer _ = std.c.chmod(dz, 0o700);
     try tt.expectEqual(Outcome.unsafe, set(&root, .off));
     try tt.expectEqualStrings("A = 1\n", try tRead(root.config));
+}
+
+test "set refuses a config that may hold a multi-line string, and says so" {
+    var cb: [128]u8 = undefined;
+    var rb: [128]u8 = undefined;
+    const root = tPaths(&cb, &rb);
+    // The reviewer's cases: in each, a line scanner would edit text inside a string value.
+    for ([_][]const u8{
+        "MqttPass = '''\nLedMode = \"a\" '''\n",
+        "MqttPass = \"\"\"\nLedMode = \"x\"\n\"\"\"\n",
+        "MqttPass = \"\"\"\n[abc]\n\"\"\"\n",
+        "MqttPass = \"\"\"\nsecret\n\"\"\"\nLedMode = \"off\"\n",
+    }) |text| {
+        try tWrite(root.config, text, 0o640);
+        for (std.enums.values(led.Mode)) |m| {
+            try tt.expectEqual(Outcome.refused, set(&root, m));
+            try tt.expectEqualStrings(text, try tRead(root.config));
+            const r = try tReport(&root);
+            try tt.expectEqual(Source.unsupported, r.source);
+            try tt.expectEqual(Refused.unsupported, r.refused);
+        }
+        // Status says so too, rather than `set`.
+        try tt.expectEqual(Outcome.ok, status(&root));
+        try tt.expectEqual(Source.unsupported, (try tReport(&root)).source);
+    }
+    // Short strings are not mistaken for one: the key is added as usual.
+    try tWrite(root.config, "A = \"a\"\nB = ''\n", 0o640);
+    try tt.expectEqual(Outcome.ok, set(&root, .off));
+    try tt.expectEqualStrings("A = \"a\"\nB = ''\nLedMode = \"off\"\n", try tRead(root.config));
 }
 
 test "the command line runs as root with the packaged paths, or as a user with test paths" {

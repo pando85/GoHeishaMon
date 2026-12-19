@@ -626,10 +626,19 @@ fn loadPrivate(dirfd: sys.Fd, name: [*:0]const u8, owner: u32, modes: []const u3
 /// bytes, the mode and owner asserted on the descriptor, fsync, rename, fsync of the directory.
 /// A crash leaves either the old file or the new one, never a mix.
 pub fn replaceAt(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, owner: u32, group: ?u32) bool {
+    return replaceAtStatus(dirfd, name, bytes, mode, owner, group) == .durable;
+}
+
+/// How far `replaceAt` got: `none` left the old file in place, `renamed` replaced it but could not
+/// sync the directory (the new file is in place; a power cut may still bring the old one back),
+/// and `durable` is done.
+pub const Replaced = enum { none, renamed, durable };
+
+pub fn replaceAtStatus(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, owner: u32, group: ?u32) Replaced {
     var tmp_buf: [96]u8 = undefined;
-    const tmp = std.fmt.bufPrintZ(&tmp_buf, ".{s}.ghm-new", .{name}) catch return false;
+    const tmp = std.fmt.bufPrintZ(&tmp_buf, ".{s}.ghm-new", .{name}) catch return .none;
     var name_buf: [64]u8 = undefined;
-    const final = std.fmt.bufPrintZ(&name_buf, "{s}", .{name}) catch return false;
+    const final = std.fmt.bufPrintZ(&name_buf, "{s}", .{name}) catch return .none;
     _ = std.c.unlinkat(dirfd, tmp, 0);
     const fd = std.posix.openatZ(dirfd, tmp, .{
         .ACCMODE = .WRONLY,
@@ -637,7 +646,7 @@ pub fn replaceAt(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, 
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0o600) catch return false;
+    }, 0o600) catch return .none;
     var ok = true;
     sys.writeAll(fd, bytes) catch {
         ok = false;
@@ -649,9 +658,9 @@ pub fn replaceAt(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, 
     if (ok and std.c.renameat(dirfd, tmp, dirfd, final) != 0) ok = false;
     if (!ok) {
         _ = std.c.unlinkat(dirfd, tmp, 0);
-        return false;
+        return .none;
     }
-    return std.c.fsync(dirfd) == 0;
+    return if (std.c.fsync(dirfd) == 0) .durable else .renamed;
 }
 
 /// Whether audit lines also go to syslog: only when running as root. The host suites run these

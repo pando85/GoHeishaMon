@@ -26,17 +26,32 @@ pub const max_config_bytes = 16 * 1024;
 /// Limitation: this is a line scanner, not a TOML parser. It stops at the first line that starts
 /// with `[` (keys in a table are not top-level, as in the collector) and it does not track
 /// multi-line string state, so a `[` or a `LedMode = ...` line inside a multi-line string is
-/// taken at face value. The shipped config has neither.
+/// taken at face value. The shipped config has neither. `inspect` says `unsupported` for any
+/// text that may hold one, and `rewrite` refuses such a text.
 pub fn parseMode(text: []const u8) Mode {
     return inspect(text).mode;
 }
 
 /// Why `parseMode` answered what it did: `set` is a valid key, `default` no key at all, and
 /// `invalid` a key the collector refuses or that names no mode (both mean `link`).
-pub const Source = enum { set, default, invalid };
+/// `unsupported`: the text may hold a multi-line string, which this scanner does not follow, so
+/// the mode is the scanner's reading (what the watcher does) but not necessarily the collector's.
+pub const Source = enum { set, default, invalid, unsupported };
 pub const Reading = struct { mode: Mode, source: Source };
 
 pub fn inspect(text: []const u8) Reading {
+    const r = scanned(text);
+    return if (hasMultilineString(text)) .{ .mode = r.mode, .source = .unsupported } else r;
+}
+
+/// Whether `text` may hold a TOML multi-line string: three quotes of one kind in a row anywhere,
+/// a comment included. Deliberately coarse, so it can only err towards refusing; a short string
+/// such as `"a"`, `""` or `''` has no run of three and is not mistaken for one.
+pub fn hasMultilineString(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, "\"\"\"") != null or std.mem.indexOf(u8, text, "'''") != null;
+}
+
+fn scanned(text: []const u8) Reading {
     var mode: ?Mode = null;
     var seen = false;
     var scan: Scan = .{ .text = text };
@@ -86,14 +101,23 @@ const Scan = struct {
 /// The longest line `rewrite` writes, line ending included.
 pub const max_line_bytes = "LedMode = \"network\"\r\n".len;
 
-/// `text` with its top-level `LedMode` set to `mode`, every byte outside the key line kept: the
+/// Why `rewrite` gave no text: the result would not fit `out`, or the text has a shape this
+/// scanner cannot rewrite safely (a possible multi-line string, or a result that would not read
+/// back as the mode).
+pub const Refusal = enum { too_large, unsupported };
+pub const Rewritten = union(enum) { ok: []const u8, refused: Refusal };
+
+/// `text` with its top-level `LedMode` set to `mode`, every byte outside the key lines kept: the
 /// first key line is replaced whole by `LedMode = "<mode>"` and keeps its own line ending; any
 /// repeated key line after it is removed (the collector refuses a repeated key); with no key, the
 /// line goes in just before the first table header, or at the end of the file. A file whose
 /// first line ends in CRLF gets CRLF on an inserted line. Only `@tagName(mode)` is ever written,
-/// so no outside text reaches the file. Null when `out` is too small, or when the result would
-/// not read back as `mode` (a shape this scanner cannot rewrite safely).
-pub fn rewrite(text: []const u8, mode: Mode, out: []u8) ?[]const u8 {
+/// so no outside text reaches the file. Refused when `out` is too small, when the text may hold
+/// a multi-line string (a `LedMode` or `[` line inside one is neither a key nor a table, so the
+/// collector would read the result differently), or when the result would not read back as
+/// `mode`.
+pub fn rewrite(text: []const u8, mode: Mode, out: []u8) Rewritten {
+    if (hasMultilineString(text)) return .{ .refused = .unsupported };
     var line_buf: [max_line_bytes]u8 = undefined;
     const value = std.fmt.bufPrint(&line_buf, "LedMode = \"{s}\"", .{@tagName(mode)}) catch unreachable;
     var w = Writer{ .out = out };
@@ -127,11 +151,11 @@ pub fn rewrite(text: []const u8, mode: Mode, out: []u8) ?[]const u8 {
         copied = at;
     }
     w.put(text[copied..]);
-    if (w.overflow) return null;
+    if (w.overflow) return .{ .refused = .too_large };
     const result = out[0..w.n];
     const back = inspect(result);
-    if (back.source != .set or back.mode != mode) return null;
-    return result;
+    if (back.source != .set or back.mode != mode) return .{ .refused = .unsupported };
+    return .{ .ok = result };
 }
 
 const Writer = struct {
@@ -320,12 +344,15 @@ test "inspect says why the mode is link" {
 
 fn expectRewrite(before: []const u8, mode: Mode, want: []const u8) !void {
     var buf: [512]u8 = undefined;
-    const got = rewrite(before, mode, &buf) orelse return error.TestUnexpectedResult;
+    const got = switch (rewrite(before, mode, &buf)) {
+        .ok => |r| r,
+        .refused => return error.TestUnexpectedResult,
+    };
     try t.expectEqualStrings(want, got);
     try t.expectEqual(Reading{ .mode = mode, .source = .set }, inspect(got));
     // Idempotent: a second rewrite to the same mode changes nothing.
     var again: [512]u8 = undefined;
-    try t.expectEqualStrings(got, rewrite(got, mode, &again) orelse return error.TestUnexpectedResult);
+    try t.expectEqualStrings(got, rewrite(got, mode, &again).ok);
 }
 
 test "rewrite replaces only the key line and keeps every other byte" {
@@ -365,11 +392,11 @@ test "rewrite keeps CRLF and collapses a repeated key" {
 
 test "rewrite refuses rather than truncates, and writes only the mode's own name" {
     var small: [8]u8 = undefined;
-    try t.expectEqual(@as(?[]const u8, null), rewrite("A = 1\n", .off, &small));
+    try t.expectEqual(Rewritten{ .refused = .too_large }, rewrite("A = 1\n", .off, &small));
     var buf: [64]u8 = undefined;
-    try t.expectEqual(@as(?[]const u8, null), rewrite("A = 1\n", .network, buf[0..20]));
+    try t.expectEqual(Rewritten{ .refused = .too_large }, rewrite("A = 1\n", .network, buf[0..20]));
     for (std.enums.values(Mode)) |m| {
-        const out = rewrite("", m, &buf).?;
+        const out = rewrite("", m, &buf).ok;
         try t.expect(out.len <= max_line_bytes);
         try t.expect(std.mem.indexOf(u8, out, @tagName(m)) != null);
     }
@@ -483,4 +510,54 @@ test "config reload and GPIO3 re-assert come every refresh_ticks, starting at th
     _ = c.step(true, null);
     try t.expectEqual(@as(u32, 0), c.tick_no);
     try t.expect(c.reloadDue());
+}
+
+test "a text that may hold a multi-line string is reported as such and never rewritten" {
+    // The collector joins multi-line strings (zig/src/config.zig); this scanner does not, so in
+    // each of these it would edit a line that is really part of a value. Reproduced cases: a
+    // key line inside a literal string (the result has an unterminated string, so the collector
+    // refuses the file), one inside a basic string (the password would change silently), and a
+    // table header inside one (the key would be inserted into the string).
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{
+        "MqttPass = Q3L\nLedMode = \"a\" Q3L\n",
+        "MqttPass = Q3B\nLedMode = \"x\"\nQ3B\n",
+        "MqttPass = Q3B\n[abc]\nQ3B\n",
+        "MqttPass = Q3B\nsecret\nQ3B\nLedMode = \"off\"\n",
+        "# a comment that mentions Q3B is enough\nLedMode = \"off\"\n",
+    }) |raw| {
+        var tb: [128]u8 = undefined;
+        const text = subst(raw, &tb);
+        for (std.enums.values(Mode)) |m| try t.expectEqual(Rewritten{ .refused = .unsupported }, rewrite(text, m, &buf));
+        try t.expectEqual(Source.unsupported, inspect(text).source);
+        // The watcher's mode is still the scanner's reading: unchanged behaviour.
+        try t.expectEqual(parseMode(text), inspect(text).mode);
+    }
+}
+
+/// Q3B and Q3L stand for three double or three single quotes, so the cases above read plainly.
+fn subst(raw: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (std.mem.startsWith(u8, raw[i..], "Q3B") or std.mem.startsWith(u8, raw[i..], "Q3L")) {
+            const q: u8 = if (raw[i + 2] == 'B') '"' else '\'';
+            @memset(out[n..][0..3], q);
+            n += 3;
+            i += 3;
+        } else {
+            out[n] = raw[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
+test "short strings are not taken for multi-line ones" {
+    // One-character, empty and adjacent short strings have no run of three quotes.
+    try t.expect(!hasMultilineString("A = \"a\"\nB = 'b'\nC = \"\"\nD = ''\nE = \"\" # ''\n"));
+    try expectRewrite("A = \"a\"\nB = ''\nC = \"\"\n", .off, "A = \"a\"\nB = ''\nC = \"\"\nLedMode = \"off\"\n");
+    try t.expectEqual(Reading{ .mode = .network, .source = .set }, inspect("P = \"a\"\nLedMode = \"network\"\n"));
+    try t.expect(hasMultilineString("x\"\"\"y") and hasMultilineString("x''" ++ "'y"));
 }

@@ -1119,6 +1119,19 @@ _rc=$?
 [ "$_rc" -ne 0 ] && ok "led: no config file is refused" || bad "led: a missing config was not refused"
 [ ! -e "$LED/goheishamon.toml" ] && ok "led: and no config file is created" || bad "led: a config file was created"
 has "led: the report says so" "$LED/gh-led-mode" "source=missing"
+has "led: and why the change was refused" "$LED/gh-led-mode" "refused=missing"
+# A multi-line string the line scanner cannot follow: refused, every byte kept, and said.
+printf 'MqttPass = """\nLedMode = "x"\n"""\n' >"$LED/goheishamon.toml"
+chmod 640 "$LED/goheishamon.toml"
+_sum=$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)
+led led-mode-off
+_rc=$?
+[ "$_rc" -ne 0 ] && ok "led: a config with a multi-line string is refused" || bad "led: a multi-line string config was rewritten"
+check "led: and left byte for byte" "$_sum" "$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)"
+has "led: the report says unsupported" "$LED/gh-led-mode" "refused=unsupported"
+led led-mode-status
+has "led: status says so too, not set" "$LED/gh-led-mode" "source=unsupported"
+has "led: and clears the refusal" "$LED/gh-led-mode" "refused=none"
 
 # --- the manager survives everything above ---------------------------------
 
