@@ -27,7 +27,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import harness as H  # noqa: E402
-from heatpump_sim import OFFSETS, HeatPumpSim  # noqa: E402
+from heatpump_sim import EXTRA_FLAG, OFFSETS, HeatPumpSim  # noqa: E402
 
 BASE = "panasonic_heat_pump/main"
 SET = "panasonic_heat_pump/commands"
@@ -75,8 +75,8 @@ class Scenario:
     def broker_up(self, mode="plain", **kwargs):
         self.broker = H.Mosquitto(self.dir, self.port, mode, **kwargs)
 
-    def pump_up(self, **kwargs):
-        self.sim = HeatPumpSim(values=dict(VALUES), **kwargs)
+    def pump_up(self, more_values=None, **kwargs):
+        self.sim = HeatPumpSim(values={**VALUES, **(more_values or {})}, **kwargs)
         return self.sim.start()
 
     def subscribe(self, mode="plain", wait=True, **kwargs):
@@ -539,6 +539,106 @@ def scenario_serial_faults(report, binary, runner):
         # Half a frame must not be mistaken for telemetry.
         s.sim.truncate(2)
         s.check("survives a truncated frame", s.wait(lambda: s.sim.frames_sent > 0, 20) and d.alive())
+        s.health()
+    finally:
+        s.close()
+
+
+# HeishaMon's documented extra data block: XTOP0 = 815 W, XTOP3 = 1863 W, the rest
+# raw 1, which is 0 W.
+EXTRA_BLOCK = {14: 0x30, 15: 0x03, 16: 1, 18: 1, 20: 0x48, 21: 0x07, 22: 1, 24: 1}
+EXTRA_BASE = "panasonic_heat_pump/extra"
+
+
+def scenario_extra(report, binary, runner):
+    """A K/L series pump: the extra data block is asked for, decoded and discovered."""
+    s = Scenario("extra", report, binary, runner)
+    if not s.has_serial:
+        s.check("skipped under an emulator (serial)", True)
+        return
+    s.broker_up("plain")
+    device = s.pump_up(more_values={EXTRA_FLAG: 3}, extra=EXTRA_BLOCK)
+    s.subscribe("plain")
+    d = s.daemon_up(H.base_options(device, s.port, MqttClientID="ghm-it-extra-%d" % os.getpid()))
+    try:
+        if not s.check("daemon reaches the broker", d.wait_for_log("broker online"), d.log()[-300:]):
+            return
+        s.check("detects the block", s.wait(lambda: "heat pump has the extra data block" in d.log(), 20))
+        for name, want in (
+            ("Heat_Power_Consumption_Extra", "815"),
+            ("Heat_Power_Production_Extra", "1863"),
+            ("Cool_Power_Consumption_Extra", "0"),
+        ):
+            got = s.sub.wait_for("%s/%s" % (EXTRA_BASE, name), timeout=25)
+            s.check("publishes %s" % name, got == want, "got %r want %r" % (got, want))
+        got = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, timeout=10)
+        s.check("main topics keep flowing", got == EXPECTED["Main_Inlet_Temp"], "got %r" % got)
+        doc = s.sub.wait_for("%s/sensor/TEST-Heat_Power_Consumption_Extra/config" % BASE, timeout=25)
+        s.check(
+            "announces the extra sensors once the pump answered",
+            doc is not None and ('"state_topic":"%s/Heat_Power_Consumption_Extra"' % EXTRA_BASE) in doc,
+            str(doc)[:160],
+        )
+        s.wait_for_polls(s.sim.queries + 8, 15)
+        q, x = s.sim.queries, s.sim.extra_queries
+        # Four main slots per extra one, give or take where the count started.
+        s.check("one slot in five carries the extra query", x >= 2 and 4 * (x - 1) <= q <= 4 * x + 6, "main=%d extra=%d" % (q, x))
+        s.check("no Status flap", not s.sub.find(BASE + "/Status", lambda p: p == "offline")[1:])
+        s.health()
+    finally:
+        s.close()
+
+
+def scenario_extra_silent(report, binary, runner):
+    """A pump that advertises the extra block and never answers its query."""
+    s = Scenario("extra_silent", report, binary, runner)
+    if not s.has_serial:
+        s.check("skipped under an emulator (serial)", True)
+        return
+    s.broker_up("plain")
+    device = s.pump_up(more_values={EXTRA_FLAG: 3}, extra=None)
+    s.subscribe("plain")
+    d = s.daemon_up(H.base_options(device, s.port, MqttClientID="ghm-it-xsilent-%d" % os.getpid()))
+    try:
+        if not s.check("daemon reaches the broker", d.wait_for_log("broker online"), d.log()[-300:]):
+            return
+        warned = s.wait(lambda: "has not answered the last 3 extra data block queries" in d.log(), 40)
+        s.check("says the extra queries go unanswered", warned, "extra=%d" % s.sim.extra_queries)
+        s.check("and says it once", d.log().count("has not answered the last") == 1)
+        before = len(s.sub.find("%s/Main_Inlet_Temp" % BASE))
+        s.sim.set_values(Main_Inlet_Temp=160)
+        got = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, lambda p: p == "32", 15)
+        s.check("main topics keep flowing", got is not None, "seen before=%d" % before)
+        s.check("Status stays online", s.sub.find(BASE + "/Status")[-1:] == ["online"])
+        s.check("no Status flap", not s.sub.find(BASE + "/Status", lambda p: p == "offline")[1:])
+        s.check("no extra topics", not any(t.startswith(EXTRA_BASE) for t, _ in s.sub.all()))
+        s.check("no extra sensors announced", not any("_Extra/config" in t for t, _ in s.sub.all()))
+        s.check("no extra discovery line", "extra data block discovery" not in d.log())
+        s.health()
+    finally:
+        s.close()
+
+
+def scenario_extra_unsolicited(report, binary, runner):
+    """A pump without the block that sends 0x21 frames nobody asked for."""
+    s = Scenario("extra_unsolicited", report, binary, runner)
+    if not s.has_serial:
+        s.check("skipped under an emulator (serial)", True)
+        return
+    s.broker_up("plain")
+    device = s.pump_up(extra=EXTRA_BLOCK, unsolicited_extra=True)
+    s.subscribe("plain")
+    d = s.daemon_up(H.base_options(device, s.port, MqttClientID="ghm-it-xunsol-%d" % os.getpid()))
+    try:
+        if not s.check("daemon reaches the broker", d.wait_for_log("broker online"), d.log()[-300:]):
+            return
+        got = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, timeout=25)
+        s.check("main topics flow", got == EXPECTED["Main_Inlet_Temp"], "got %r" % got)
+        s.wait_for_polls(s.sim.queries + 12, 20)
+        s.check("never sends the extra query", s.sim.extra_queries == 0, "extra=%d" % s.sim.extra_queries)
+        s.check("no extra topics", not any(t.startswith(EXTRA_BASE) for t, _ in s.sub.all()))
+        s.check("no extra sensors announced", not any("_Extra/config" in t for t, _ in s.sub.all()))
+        s.check("does not claim the block", "extra data block" not in d.log())
         s.health()
     finally:
         s.close()
@@ -1387,6 +1487,9 @@ SCENARIOS = {
     "tls_dates": scenario_tls_dates,
     "tls_no_ca": scenario_tls_no_ca,
     "serial": scenario_serial_faults,
+    "extra": scenario_extra,
+    "extra_silent": scenario_extra_silent,
+    "extra_unsolicited": scenario_extra_unsolicited,
     "config": scenario_config_errors,
     "progress": scenario_progress,
     "progress_socket": scenario_progress_socket,

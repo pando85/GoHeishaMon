@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const topics = @import("topics.zig");
+const telemetry = @import("telemetry.zig");
 
 /// Maximum length of a discovery topic string.
 /// Format: `<base>/<type>/TEST-<name>/config` where base is up to 255 bytes,
@@ -142,6 +143,52 @@ pub fn sensorPayload(
 
     try writeChar(buf, &pos, '}');
     return buf[0..pos];
+}
+
+// ---------------------------------------------------------------------------
+// Extra data block sensors (6 entries, CE-033)
+// ---------------------------------------------------------------------------
+
+/// Discovery topic for extra block sensor `index`: the same place as every other
+/// sensor, `<topic_base>/sensor/TEST-<name>/config`, so one discovery prefix in
+/// Home Assistant finds them all. The Go daemon has no such sensors.
+pub fn extraSensorDiscTopic(buf: []u8, opts: Options, index: usize) Error![]const u8 {
+    const name = telemetry.EXTRA_TOPICS[index].name;
+    return std.fmt.bufPrint(buf, "{s}/sensor/TEST-{s}/config", .{ opts.topic_base, name }) catch error.TooLong;
+}
+
+/// Payload for extra block sensor `index`: a power sensor in watts whose state
+/// topic is `<root>/extra/<name>` (telemetry.extraBase). The unique id carries an
+/// `extra-` prefix so it can never collide with `Aquarea-<login>-<index>`.
+pub fn extraSensorPayload(buf: []u8, opts: Options, index: usize) Error![]const u8 {
+    const name = telemetry.EXTRA_TOPICS[index].name;
+    var base_buf: [telemetry.MAX_TOPIC_LEN]u8 = undefined;
+    const base = telemetry.extraBase(&base_buf, opts.topic_base) orelse return error.TooLong;
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"device_class\":\"power\",\"name\":\"TEST-{s}\",\"state_topic\":\"{s}/{s}\"," ++
+            "\"unit_of_measurement\":\"W\",\"unique_id\":\"Aquarea-{s}-extra-{d}\"}}",
+        .{ name, base, name, opts.mqtt_login, index },
+    ) catch error.TooLong;
+}
+
+test "extra sensors are discovered beside the others, publishing under /extra" {
+    var tb: [MAX_DISC_TOPIC_LEN]u8 = undefined;
+    var pb: [MAX_PAYLOAD_LEN]u8 = undefined;
+    const o = Options{ .mqtt_login = "pump", .topic_base = "panasonic_heat_pump/main" };
+    try std.testing.expectEqualStrings(
+        "panasonic_heat_pump/main/sensor/TEST-Heat_Power_Consumption_Extra/config",
+        try extraSensorDiscTopic(&tb, o, 0),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"device_class\":\"power\",\"name\":\"TEST-DHW_Power_Production_Extra\"," ++
+            "\"state_topic\":\"panasonic_heat_pump/extra/DHW_Power_Production_Extra\"," ++
+            "\"unit_of_measurement\":\"W\",\"unique_id\":\"Aquarea-pump-extra-5\"}",
+        try extraSensorPayload(&pb, o, 5),
+    );
+    var small: [16]u8 = undefined;
+    try std.testing.expectError(error.TooLong, extraSensorDiscTopic(&small, o, 0));
+    try std.testing.expectError(error.TooLong, extraSensorPayload(&small, o, 0));
 }
 
 fn buildSensorName(buf: []u8, topic_name: []const u8) Error![]const u8 {

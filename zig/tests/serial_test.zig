@@ -476,6 +476,44 @@ test "optional 20-byte frame is recognised" {
     try std.testing.expectEqual(frame.OPTIONAL_MESSAGE_LENGTH, pkt.len);
 }
 
+test "a 203-byte 0x21 frame is the extra data block, not telemetry" {
+    var f: Fixture = undefined;
+    f.init();
+    try std.testing.expect(f.open());
+    var raw = makeDataFrame(&[_]u8{0x07});
+    raw[3] = frame.EXTRA_TYPE;
+    raw[raw.len - 1] = checksum.calcChecksum(raw[0 .. raw.len - 1]);
+    f.port().feed(&raw);
+    const pkt = f.link.poll().?;
+    try std.testing.expectEqual(serial.Kind.extra, pkt.kind);
+    try std.testing.expectEqual(frame.DATA_MESSAGE_LENGTH, pkt.len);
+    try std.testing.expectEqual(@as(u64, 1), f.link.stats.good_reads);
+}
+
+test "a short 0x21 frame is rejected like any bad header" {
+    var f: Fixture = undefined;
+    f.init();
+    try std.testing.expect(f.open());
+    var raw: [30]u8 = [_]u8{0} ** 30;
+    raw[0] = 0x71;
+    raw[1] = 27;
+    raw[2] = 0x01;
+    raw[3] = frame.EXTRA_TYPE;
+    raw[29] = checksum.calcChecksum(raw[0..29]);
+    f.port().feed(&raw);
+    f.port().feed(&makeDataFrame(&[_]u8{0x05}));
+    var pkt: ?serial.Packet = null;
+    for (0..64) |_| {
+        if (f.link.poll()) |p| {
+            pkt = p;
+            break;
+        }
+    }
+    try std.testing.expect(pkt != null);
+    try std.testing.expectEqual(serial.Kind.data, pkt.?.kind);
+    try std.testing.expectEqual(@as(u64, 0), f.link.stats.unknown_datagrams);
+}
+
 test "unknown datagram length is consumed but not delivered as data" {
     var f: Fixture = undefined;
     f.init();

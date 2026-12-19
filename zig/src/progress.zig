@@ -371,6 +371,7 @@ pub const setting_specs = [_]SettingSpec{
     .{ .key = "Mqtt_topic_base", .field = "mqtt_topic_base", .safe = true },
     .{ .key = "Mqtt_set_base", .field = "mqtt_set_base", .safe = true },
     .{ .key = "HAAutoDiscover", .field = "ha_auto_discover", .safe = true },
+    .{ .key = "ExtraDataBlock", .field = "extra_data_block", .safe = true },
     .{ .key = "Aquarea2mqttCompatible", .field = "aquarea2mqtt_compatible", .safe = true },
     .{ .key = "Aquarea2mqttPumpID", .field = "aquarea2mqtt_pump_id", .safe = true },
 };
@@ -402,6 +403,7 @@ pub fn settingsJson(cfg: *const config_mod.Config, id: Identity, config_path: []
             const v = @field(cfg.*, sp.field);
             switch (@TypeOf(v)) {
                 bool => o.raw(if (v) "\"true\"" else "\"false\""),
+                config_mod.OnByDefault => o.raw(if (v.enabled()) "\"true\"" else "\"false\""),
                 i64 => o.print("\"{d}\"", .{v}),
                 config_mod.Str => o.str(v.slice()),
                 else => @compileError("settings view: unhandled option type for " ++ sp.field),

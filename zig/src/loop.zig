@@ -108,6 +108,11 @@ pub const Stats = struct {
     commands_expired: u64 = 0,
     data_frames: u64 = 0,
     optional_frames: u64 = 0,
+    /// Extra data block queries sent (`0x21`, CE-033) and their replies.
+    extra_polls: u64 = 0,
+    extra_frames: u64 = 0,
+    /// `0x21` frames that answered no extra query, dropped.
+    extra_dropped: u64 = 0,
     status_online: u64 = 0,
     status_offline: u64 = 0,
     cache_refreshes: u64 = 0,
@@ -115,7 +120,7 @@ pub const Stats = struct {
     telemetry_deferred: u64 = 0,
 
     pub fn totalSent(self: Stats) u64 {
-        return self.polls + self.commands_sent;
+        return self.polls + self.extra_polls + self.commands_sent;
     }
 };
 
@@ -125,7 +130,25 @@ pub const Options = struct {
     time: clock.Source,
     timings: Timings = .{},
     topics: telemetry.Options = .{},
+    /// `ExtraDataBlock`: ask a pump that advertises the extra data block for it.
+    /// False keeps the Go collector's wire traffic exactly.
+    extra_block: bool = true,
 };
+
+/// One poll slot in this many carries the extra data block query instead of the
+/// periodic one, once the pump advertises the block. The main query keeps four
+/// slots in five, there is never more than one request in flight, and with the
+/// default one-second `ReadInterval` the power readings refresh every five
+/// seconds, HeishaMon's own default cadence.
+pub const EXTRA_POLL_EVERY: u8 = 5;
+
+/// Consecutive data frames that must advertise the block before the loop asks for
+/// it. HeishaMon trusts one; two keep a single frame whose damage the 8-bit
+/// checksum happened to cancel from latching the extra queries for good.
+pub const EXTRA_ADVERTISED_FRAMES: u8 = 2;
+
+/// Extra queries in a row without a reply before the loop says so, once a streak.
+pub const EXTRA_UNANSWERED_WARN: u8 = 3;
 
 pub const Loop = struct {
     link: *serial.Link,
@@ -139,6 +162,19 @@ pub const Loop = struct {
 
     /// The frame sent when nothing is queued: Go's `panasonicQuery`.
     query: [commands.COMMAND_PAYLOAD_LEN]u8 = commands.PERIODIC_QUERY,
+
+    /// Extra data block state: allowed by the configuration; advertising data
+    /// frames in a row (byte 0xC7 >= 3); detected, so polled (enough advertising
+    /// frames), which latches like HeishaMon's; answered (an extra frame has
+    /// arrived in reply to a query, which is what discovery waits for); the poll
+    /// slots left before the next extra query; and the extra queries in a row that
+    /// have had no reply yet, which is also what makes an extra frame a reply.
+    extra_allowed: bool = true,
+    extra_advertised: u8 = 0,
+    extra_detected: bool = false,
+    extra_answered: bool = false,
+    extra_countdown: u8 = 0,
+    extra_unanswered: u8 = 0,
 
     /// Set by the daemon to leave `run` after the current iteration.
     should_stop: bool = false,
@@ -170,6 +206,7 @@ pub const Loop = struct {
             .time = opts.time,
             .timings = opts.timings,
             .topics = opts.topics,
+            .extra_allowed = opts.extra_block,
             .commands = queue.CommandQueue.init(.{ .now_ms = clock.queueNowMs }),
             .cache = .{},
         };
@@ -265,8 +302,27 @@ pub const Loop = struct {
                 .data => {
                     self.stats.data_frames += 1;
                     good_reply = true;
+                    if (frame.advertisesExtraBlock(pkt.slice())) {
+                        self.extra_advertised +|= 1;
+                        if (self.extra_advertised >= EXTRA_ADVERTISED_FRAMES) self.detectExtra();
+                    } else self.extra_advertised = 0;
                     self.publishFrame(pkt.slice());
                     self.logStatistics();
+                },
+                // Only an answer to an extra query that is still outstanding counts.
+                // Anything else is dropped, as Go's header check would drop it: with
+                // ExtraDataBlock off, or a main frame whose type byte was damaged
+                // into 0x21 behind a checksum that still adds up, which must not
+                // pass bytes 14..25 of a main frame off as power readings.
+                .extra => if (self.extra_unanswered > 0) {
+                    self.stats.extra_frames += 1;
+                    good_reply = true;
+                    self.extra_answered = true;
+                    self.extra_unanswered = 0;
+                    self.publishExtra(pkt.slice());
+                    self.logStatistics();
+                } else {
+                    self.stats.extra_dropped += 1;
                 },
                 .optional => self.stats.optional_frames += 1,
                 .unknown => {},
@@ -293,6 +349,33 @@ pub const Loop = struct {
             self.stats.telemetry_deferred += self.cache.refused - before;
         }
         if (changed > 0) self.logf(.info, "{d} telemetry values changed", .{changed});
+    }
+
+    fn detectExtra(self: *Loop) void {
+        if (!self.extra_allowed or self.extra_detected) return;
+        self.extra_detected = true;
+        self.extra_countdown = 0;
+        self.logf(.info, "heat pump has the extra data block: reading it every {d} polls", .{EXTRA_POLL_EVERY});
+    }
+
+    /// A pump that advertises the block but never answers its query still gets its
+    /// main topics in the other slots; this line is what makes the silence visible.
+    fn noteExtraQuery(self: *Loop) void {
+        if (self.extra_unanswered == EXTRA_UNANSWERED_WARN) {
+            self.logf(.warn, "heat pump has not answered the last {d} extra data block queries", .{EXTRA_UNANSWERED_WARN});
+        }
+        self.extra_unanswered +|= 1;
+    }
+
+    fn publishExtra(self: *Loop, data: []const u8) void {
+        if (!self.extra_detected or data.len != frame.DATA_MESSAGE_LENGTH) return;
+        const sink = telemetry.Sink{ .ptr = @ptrCast(self), .emit = publishMessage };
+        const before = self.cache.refused;
+        const changed = self.cache.decodeExtra(data, self.topics, sink);
+        if (self.cache.refused > before) {
+            self.stats.telemetry_deferred += self.cache.refused - before;
+        }
+        if (changed > 0) self.logf(.info, "{d} extra values changed", .{changed});
     }
 
     fn publishMessage(ptr: *anyopaque, e: telemetry.Emit) bool {
@@ -444,14 +527,24 @@ pub const Loop = struct {
             return;
         }
 
-        self.link.sendCommand(&self.query) catch |err| {
+        // One slot in EXTRA_POLL_EVERY asks for the extra block instead, and only
+        // of a pump that said it has one: never two requests in one slot.
+        const extra = self.extra_detected and self.extra_countdown == 0;
+        if (self.extra_detected) {
+            self.extra_countdown = if (extra) EXTRA_POLL_EVERY - 1 else self.extra_countdown - 1;
+        }
+        const sent = if (self.link.sendCommand(if (extra) &commands.EXTRA_QUERY else &self.query)) true else |err| blk: {
             // While the port is down this would log every cycle, so the link's
             // own transitions carry the news instead.
             if (err != serial.SendError.NotOpen) {
                 self.logf(.err, "failed to send query: {s}", .{@errorName(err)});
             }
+            break :blk false;
         };
-        self.stats.polls += 1;
+        if (extra) {
+            self.stats.extra_polls += 1;
+            if (sent) self.noteExtraQuery();
+        } else self.stats.polls += 1;
         self.next_poll_ms = now +| self.timings.poll_ms;
     }
 

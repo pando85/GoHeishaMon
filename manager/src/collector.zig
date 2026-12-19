@@ -442,6 +442,7 @@ const specs = [_]Spec{
     .{ .key = "MqttClientCertFile", .section = "tls", .safe = true },
     .{ .key = "MqttClientKeyFile", .section = "tls", .safe = true },
     .{ .key = "HAAutoDiscover", .section = "integration", .safe = true },
+    .{ .key = "ExtraDataBlock", .section = "integration", .safe = true },
     .{ .key = "Aquarea2mqttCompatible", .section = "integration", .safe = true },
     .{ .key = "Aquarea2mqttPumpID", .section = "integration", .safe = true },
 };
@@ -984,7 +985,7 @@ test "every option the collector names has a decision here" {
         "Device",            "Readonly",      "EnableCommand",   "LogLevel",               "ReadInterval",       "ForceRefreshTime",
         "SleepAfterCommand", "MqttServer",    "MqttPort",        "MqttLogin",              "MqttPass",           "MqttClientID",
         "MqttKeepalive",     "MqttUseTLS",    "MqttTLSInsecure", "MqttCaCertFile",         "MqttClientCertFile", "MqttClientKeyFile",
-        "Mqtt_topic_base",   "Mqtt_set_base", "HAAutoDiscover",  "Aquarea2mqttCompatible", "Aquarea2mqttPumpID",
+        "Mqtt_topic_base",   "Mqtt_set_base", "HAAutoDiscover",  "Aquarea2mqttCompatible", "Aquarea2mqttPumpID", "ExtraDataBlock",
     };
     try testing.expectEqual(collector_keys.len, specs.len);
     for (collector_keys) |k| try testing.expect(specFor(k) != null);

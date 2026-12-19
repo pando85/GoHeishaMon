@@ -19,6 +19,7 @@ const mqtt = secure.mqtt;
 const serial = protocol.serial;
 const topics = protocol.topics;
 const discovery = protocol.discovery;
+const telemetry = protocol.telemetry;
 const tr = net.transport;
 
 const testing = std.testing;
@@ -739,6 +740,97 @@ test "a saturated outbox defers discovery instead of dropping it" {
     }
     try testing.expect(!h.d.disc_running);
     try testing.expectEqual(@as(u64, topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES), h.d.stats.discovery_published);
+}
+
+/// Steps with the broker answering until the discovery run in progress ends.
+fn finishDiscovery(h: *Harness) !void {
+    var guard: usize = 0;
+    while (h.d.disc_running and guard < 400) : (guard += 1) {
+        h.brk.reset();
+        h.step();
+    }
+    try testing.expect(!h.d.disc_running);
+}
+
+const BASE_DOCS: u64 = topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES;
+const EXTRA_DOCS: u64 = telemetry.NUMBER_OF_EXTRA_TOPICS;
+
+test "the extra block sensors are discovered only once the pump has the block" {
+    var h = Harness{};
+    h.build(base_config ++ "\nHAAutoDiscover = true\n");
+    try h.comeOnline();
+    try finishDiscovery(&h);
+    // A pump that never advertised the block gets Go's documents and nothing else.
+    for (0..5) |_| h.step();
+    try testing.expectEqual(BASE_DOCS, h.d.stats.discovery_published);
+
+    // The loop finds the block later: a run of its own, six documents, beside the
+    // other sensors and pointing at the /extra state topics.
+    h.d.lp.extra_answered = true;
+    h.brk.reset();
+    h.step();
+    try testing.expect(h.logs.mentions("publishing 6 extra data block discovery documents"));
+    h.brk.frameAll();
+    try finishDiscovery(&h);
+    try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
+    for (0..5) |_| h.step();
+    try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
+}
+
+test "a pump that advertises the block but never answers it gets no extra sensors" {
+    var h = Harness{};
+    h.build(base_config ++ "\nHAAutoDiscover = true\n");
+    // Polled for the block, which a frame alone can claim; announced only on proof.
+    h.d.lp.extra_detected = true;
+    try h.comeOnline();
+    try finishDiscovery(&h);
+    for (0..5) |_| h.step();
+    try testing.expectEqual(BASE_DOCS, h.d.stats.discovery_published);
+    try testing.expect(!h.logs.mentions("extra data block discovery"));
+}
+
+test "an extra block found mid-run extends the run instead of starting another" {
+    var h = Harness{};
+    h.build(base_config ++ "\nHAAutoDiscover = true\n");
+    try h.comeOnline();
+    try testing.expect(h.d.disc_running);
+    h.d.lp.extra_answered = true;
+    try finishDiscovery(&h);
+    try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
+}
+
+test "the extra block sensors are announced with the right topics" {
+    var h = Harness{};
+    h.build(base_config ++ "\nHAAutoDiscover = true\n");
+    h.d.lp.extra_answered = true;
+    try h.comeOnline();
+    const wants = [_][]const u8{
+        "panasonic_heat_pump/main/sensor/TEST-DHW_Power_Production_Extra/config",
+        "\"state_topic\":\"panasonic_heat_pump/extra/DHW_Power_Production_Extra\"",
+        "\"unique_id\":\"Aquarea-user-extra-5\"",
+    };
+    var seen = [_]bool{false} ** wants.len;
+    var guard: usize = 0;
+    // The run ends when the outbox has taken every document; the session writes
+    // them out one per step after that, so keep stepping until the last is seen.
+    while (!seen[seen.len - 1] and guard < 400) : (guard += 1) {
+        h.brk.reset();
+        h.step();
+        // Whole packets only, so a document is never split across two looks.
+        for (wants, 0..) |want, i| {
+            if (std.mem.indexOf(u8, h.brk.written(), want) != null) seen[i] = true;
+        }
+    }
+    try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
+    for (seen) |ok| try testing.expect(ok);
+}
+
+test "ExtraDataBlock reaches the loop" {
+    var h = Harness{};
+    h.build(base_config);
+    try testing.expect(h.d.lp.extra_allowed);
+    h.build(base_config ++ "\nExtraDataBlock = false\n");
+    try testing.expect(!h.d.lp.extra_allowed);
 }
 
 test "discovery stays off unless the configuration asks for it" {

@@ -84,7 +84,8 @@ pub const Opener = struct {
     detail: ?*const fn (ptr: *anyopaque) []const u8 = null,
 };
 
-pub const Kind = enum { data, optional, unknown };
+/// `extra` is the 203-byte answer to the `0x21` query (frame.EXTRA_TYPE).
+pub const Kind = enum { data, extra, optional, unknown };
 
 pub const Packet = struct {
     kind: Kind,
@@ -329,7 +330,7 @@ pub const Link = struct {
 
         var pkt: Packet = .{
             .kind = switch (hc.length) {
-                frame.DATA_MESSAGE_LENGTH => .data,
+                frame.DATA_MESSAGE_LENGTH => if (self.rx[3] == frame.EXTRA_TYPE) .extra else .data,
                 frame.OPTIONAL_MESSAGE_LENGTH => .optional,
                 else => .unknown,
             },
