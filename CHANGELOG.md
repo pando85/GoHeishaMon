@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.4 — 2026-12-19
+
+Collector reads the extra data block (1 W power and heat readings) from K/L/M series heat pumps that advertise it, published under extra/ with Home Assistant discovery (#96).
+
+## What's new
+- Read the extra data block from K/L series pumps (#97)
+
 ## v2.2.3 — 2026-12-19
 
 Bottom LED mode settable from the web console (#89); collector accepts one-character quoted values (#91); base slot view reads clearly after boot (#88).
