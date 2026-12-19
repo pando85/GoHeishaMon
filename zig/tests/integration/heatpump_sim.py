@@ -25,6 +25,9 @@ Faults are switched from the test thread while the link thread keeps serving:
 to the daemon), :meth:`garble` sends a frame with a broken checksum,
 :meth:`junk` puts noise on the wire before a good frame, :meth:`truncate` sends
 half a frame, and :meth:`silent` stops the pump from replying to nothing else.
+A K/L series pump is ``values={EXTRA_FLAG: 3}``: its main frame advertises the
+extra data block, and ``extra`` (a dict of byte offsets, or ``None`` for a pump
+that ignores the query) is what it answers the ``0x21`` query with.
 A lost *port* (``open`` failing with ENOENT) is not simulated here: closing the
 master of a pty makes the slave path unopenable for good, and that path is
 covered by the mock transport in ``tests/serial_test.zig``.
@@ -39,6 +42,9 @@ import time
 QUERY_SYNC = 0x71
 COMMAND_SYNC = 0xF1
 TELEMETRY_LEN = 203
+EXTRA_TYPE = 0x21
+# Byte of the main frame that says the pump has the extra data block (>= 3).
+EXTRA_FLAG = 0xC7
 OPTIONAL_LEN = 20
 
 # Offsets inside the 203-byte frame, taken from `TopicData.topic_bit`. They count
@@ -78,6 +84,10 @@ def telemetry_frame(values: dict) -> bytes:
     return build_frame(bytes([QUERY_SYNC, 0xC8, 0x01, 0x10]), TELEMETRY_LEN - 1, values)
 
 
+def extra_frame(values: dict) -> bytes:
+    return build_frame(bytes([QUERY_SYNC, 0xC8, 0x01, EXTRA_TYPE]), TELEMETRY_LEN - 1, values)
+
+
 def optional_frame(values: dict) -> bytes:
     return build_frame(bytes([QUERY_SYNC, 0x11, 0x01, 0x50]), OPTIONAL_LEN - 1, values)
 
@@ -90,8 +100,10 @@ class HeatPumpSim:
     :attr:`frames_sent`.
     """
 
-    def __init__(self, values=None, respond=True, with_optional=False):
+    def __init__(self, values=None, respond=True, with_optional=False, extra=None):
         self.values = dict(values or {})
+        self.extra = extra
+        self.extra_queries = 0
         self.respond = respond
         self.with_optional = with_optional
         self.queries = 0
@@ -229,6 +241,16 @@ class HeatPumpSim:
         if frame[0] == COMMAND_SYNC:
             with self._lock:
                 self.commands.append(frame)
+        elif frame[3] == EXTRA_TYPE:
+            with self._lock:
+                self.extra_queries += 1
+                extra = None if self.extra is None else dict(self.extra)
+            if extra is not None and self.respond:
+                try:
+                    os.write(self._master, extra_frame(extra))
+                except OSError:
+                    pass
+            return
         else:
             with self._lock:
                 self.queries += 1
