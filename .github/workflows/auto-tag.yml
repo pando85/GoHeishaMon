@@ -17,8 +17,13 @@ name: Auto Tag
 # and publishes it signed as the `base` component for the console base update
 # (docs/cz-taw1b-ab-base-update.md). App-only releases leave it false and carry no base counter.
 #
-# main only requires linear history (no required reviews/checks), so a
-# fast-forward bot commit is allowed. The tag push itself is not a branch update.
+# main is protected by the `main-pull-requests` ruleset (PRs and status checks
+# required). The changelog commit is pushed to main with the deploy key stored as
+# the MAIN_PUSH_DEPLOY_KEY secret of the `main-push` environment (deployment branch
+# policy: main only); that deploy key is the ruleset's only always-bypass actor
+# (GITHUB_TOKEN cannot be a bypass actor on a personal repository). The tag push
+# stays on GITHUB_TOKEN. Unlike GITHUB_TOKEN pushes, the deploy-key push triggers
+# the push:main CI workflows on the release commit.
 
 on:
   workflow_dispatch:
@@ -73,6 +78,7 @@ permissions:
 jobs:
   tag:
     runs-on: ubuntu-24.04
+    environment: main-push
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,10 +143,23 @@ jobs:
           SINCE: ${{ inputs.since }}
           SUMMARY: ${{ inputs.summary }}
           REFLASH: ${{ inputs.reflash }}
+          DEPLOY_KEY: ${{ secrets.MAIN_PUSH_DEPLOY_KEY }}
         run: |
           set -eu
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The push to main goes over SSH with the main-push deploy key (the
+          # ruleset bypass actor); fetch/reset stay on origin (HTTPS GITHUB_TOKEN).
+          # Key and known_hosts are created 0600 and removed when the step exits.
+          key_file="$RUNNER_TEMP/main-push-deploy-key"
+          known_hosts="$RUNNER_TEMP/main-push-known-hosts"
+          trap 'rm -f "$key_file" "$known_hosts"' EXIT
+          (
+            umask 077
+            printf '%s\n' "$DEPLOY_KEY" > "$key_file"
+            printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known_hosts"
+          )
+          chmod 600 "$key_file" "$known_hosts"
           # Bounded retry loop for push rejection (concurrent auto-tag run).
           # Every attempt starts from a fresh origin/main and regenerates the
           # changelog, notes and counter allocation from that tree: a pulled
@@ -199,7 +218,8 @@ jobs:
             sh scripts/test-counter-ledger.sh
             git add CHANGELOG.md "docs/releases/v$REL_VERSION.md" release-counters.json
             git commit -q -m "docs: changelog, release notes and counter ledger for v$REL_VERSION"
-            if git push origin main; then
+            if GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_hosts -o StrictHostKeyChecking=yes" \
+              git push "git@github.com:${GITHUB_REPOSITORY}.git" HEAD:main; then
               echo "REL_COUNTER=$counter" >> "$GITHUB_ENV"
               echo "Committed changelog and ledger (attempt $attempt, counter $counter)."
               pushed=true
@@ -216,6 +236,9 @@ jobs:
         run: |
           set -eu
           git tag -a "v$REL_VERSION" -m "GoHeishaMon $REL_VERSION (signed CI release)"
+          # Keep this push on GITHUB_TOKEN (origin), not the deploy key: a tag pushed
+          # with the deploy key would fire auto-release.yml's on:push:tags in addition
+          # to the explicit dispatch below, producing two release runs.
           git push origin "v$REL_VERSION"
           echo "Pushed v$REL_VERSION."
 
