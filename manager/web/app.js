@@ -1045,6 +1045,23 @@ async function commitBase() {
 	note('update-note', good(r) ? 'Base committed.' : 'Not committed: ' + errCode(r), good(r) ? 'ok' : 'bad');
 	loadBase(r.data && r.data.stage && r.data);
 }
+async function loadLed() {
+	const r = await api('/api/led'), f = $('led-form'), d = obj(r.data) || {}, ok = r.status === 200;
+	if (page !== 'config' || r.status === 401) return;
+	// Only a mode root reported can be sent back, and a file root will not rewrite would only
+	// get a 409: the reason text already says why.
+	for (const e of f.elements) e.disabled = !(ok && d.mode && d.source !== 'unsupported');
+	if (d.mode) f.mode.value = d.mode;
+	$('led-now').textContent = ok ? 'Now: ' + (d.mode || 'unknown') + ' (' + d.why + '). Applies within ' + d.applies_within_s + ' s; the collector keeps running.' : 'Unavailable: ' + errCode(r);
+}
+async function applyLed(ev, f) {
+	note('led-note', 'Applying…');
+	const r = await post('/api/led/apply', { mode: f.mode.value });
+	// The API's promise: a 503 (or no answer) means root may or may not have changed the file;
+	// any other failure means it did not.
+	note('led-note', good(r) ? 'Saved.' : r.status && r.status != 503 ? 'Not changed: ' + errCode(r) : 'Outcome unknown (' + errCode(r) + '): reload to see the mode now.', good(r) ? 'ok' : 'bad');
+	await loadLed();
+}
 const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };
 async function loadConfig() {
 	const r = await api('/api/config');
@@ -1092,7 +1109,7 @@ function filterCfg() {
 		card.hidden = !any;
 	}
 }
-const LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: () => (loadBase(), loadUpdate()), config: loadConfig };
+const LOADERS = { status: loadStatus, access: loadAccess, network: loadNetwork, mqtt: loadMqtt, update: () => (loadBase(), loadUpdate()), config: () => (loadLed(), loadConfig()) };
 function on(id, type, fn) {
 	const e = $(id);
 	e.addEventListener(type, async (ev) => {
@@ -1147,6 +1164,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	on('revert-network-form', 'submit', revertTxn('network', 'network-note', loadNetwork));
 	on('revert-mqtt-form', 'submit', revertTxn('mqtt', 'revert-note', loadMqtt));
 	on('mqtt-form', 'submit', applyMqtt);
+	on('led-form', 'submit', applyLed);
 	on('upload-form', 'submit', uploadBundle);
 	on('approve', 'click', approveUpdate);
 	on('discard', 'click', discardUpdate);

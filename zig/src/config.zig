@@ -26,7 +26,6 @@
 ///
 /// No file I/O and no allocation: the daemon reads the file and hands the
 /// buffer to `parse`, which leaves strings in a fixed-size struct.
-
 const std = @import("std");
 
 /// Longest a string option may hold. Go has no limit; a bounded one keeps the
@@ -433,7 +432,7 @@ fn parseValue(text: []const u8) ParseError!?Value {
 
     if (text[0] == '"' or text[0] == '\'') {
         const quote = text[0];
-        const triple = text.len >= 3 and text[2] == quote;
+        const triple = opensTriple(text);
         const delim_len: usize = if (triple) 3 else 1;
         const end = findStringEnd(text, quote, triple) orelse return error.syntax;
         var body = text[delim_len .. end - delim_len];
@@ -601,8 +600,14 @@ fn opensUnterminatedString(line: []const u8) bool {
     if (value.len == 0) return false;
     const quote = value[0];
     if (quote != '"' and quote != '\'') return false;
-    const triple = value.len >= 3 and value[2] == quote;
-    return findStringEnd(value, quote, triple) == null;
+    return findStringEnd(value, quote, opensTriple(value)) == null;
+}
+
+/// Whether a quoted value opens a multi-line string: its first three bytes are all the same
+/// quote. Checking only the third byte took a one-character string such as `"a"` for an opener
+/// that never closes, and refused the whole file (#91).
+fn opensTriple(value: []const u8) bool {
+    return value.len >= 3 and value[1] == value[0] and value[2] == value[0];
 }
 
 /// Bare keys are `[A-Za-z0-9_-]+`. Quoted keys are allowed. Dotted keys are
@@ -861,6 +866,51 @@ test "multi-line basic string" {
     const d = parse("MqttPass = \"\"\"x\"\"\" trailing\n");
     try testing.expect(d.failed());
     try testing.expectEqual(ErrorTag.syntax, d.err.?.tag);
+}
+
+test "one-character and empty strings are ordinary strings, not multi-line openers (#91)" {
+    const Case = struct { line: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .line = "MqttPass = \"a\"\n", .want = "a" },
+        .{ .line = "MqttPass = 'a'\n", .want = "a" },
+        .{ .line = "MqttPass = \"\"\n", .want = "" },
+        .{ .line = "MqttPass = ''\n", .want = "" },
+        .{ .line = "MqttPass = \"a\" # comment\n", .want = "a" },
+        .{ .line = "MqttPass = \"\\\"\"\n", .want = "\"" },
+        .{ .line = "MqttPass = \"\"\"a\"\"\"\n", .want = "a" },
+        .{ .line = "MqttPass = '''a'''\n", .want = "a" },
+        .{ .line = "MqttPass = \"\"\"\na\n\"\"\"\n", .want = "a\n" },
+        .{ .line = "MqttPass = '''\na\n'''\n", .want = "a\n" },
+    }) |c| {
+        const r = parse(c.line);
+        if (r.err) |e| {
+            std.debug.print("{s}: line {d} {s}\n", .{ c.line, e.line, @tagName(e.tag) });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqualStrings(c.want, r.config.mqtt_pass.slice());
+    }
+}
+
+test "a one-character value does not swallow the rest of a full config (#91)" {
+    const r = parse(
+        \\Device = "/dev/ttyS1"
+        \\MqttLogin = 'u'
+        \\MqttPass = "x"
+        \\MqttServer = "192.168.1.10"
+        \\ReadInterval = 5
+        \\LedMode = "off"
+        \\[extra]
+        \\Key = "y"
+        \\
+    );
+    if (r.err) |e| {
+        std.debug.print("line {d} {s}\n", .{ e.line, @tagName(e.tag) });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqualStrings("u", r.config.mqtt_login.slice());
+    try testing.expectEqualStrings("x", r.config.mqtt_pass.slice());
+    try testing.expectEqualStrings("192.168.1.10", r.config.mqtt_server.slice());
+    try testing.expectEqual(@as(i64, 5), r.config.read_interval);
 }
 
 test "values in a table are not applied" {

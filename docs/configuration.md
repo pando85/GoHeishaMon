@@ -55,6 +55,38 @@ Add RSA key to `/etc/dropbear/authorized_keys` or use LuCi web UI.
 
 Change NTP servers to your preferred ones from LuCi web UI.
 
+## Bottom LED mode
+
+The bottom (green) LED follows `LedMode` in `/etc/config/goheishamon.toml`:
+`"link"` (default), `"network"` or `"off"` (see [GPIO](GPIO.md)). Set it from the
+web console under **Collector settings → Bottom LED**, or edit the file by hand.
+Either way, `goheishamon-buttons` picks the change up within about 10 s and the
+collector is not restarted.
+
+The console's change rewrites only the top-level `LedMode` line: the line is
+replaced (or, if absent, added before the first `[table]` or at the end), a
+repeated `LedMode` key is collapsed into one, and every other line, the file
+mode and the owner are kept. It refuses, and changes nothing, when the file is
+missing, is a link, is not a regular single-link root-owned file, is 16 KiB or
+more (or the new line would make it so), contains a NUL byte, or may hold a
+string that spans lines: `"""` or `'''` anywhere, or a line (a comment
+included) whose value after `=` opens a `"` or `'` string it does not close.
+The rewrite is a line scanner and does not follow such strings, which the
+collector joins, so such a file is left for a hand edit, and the console shows
+it as "a string in the config spans lines", with the setting disabled. A
+refusal, or a new file that could not be written (for example a full
+filesystem), is shown as "Not changed"; if the console cannot tell what
+happened (root did not answer in time), it says so and asks for a reload.
+
+What the console shows is root's reading of the file, which can differ from
+the watcher in two cases: for an empty file the console says `link (not set)`
+while the watcher keeps the mode it had; and the watcher follows a symlink and
+does not check the owner or link count, so it may obey a file the console
+calls unreadable.
+
+A hand edit made at the same moment as a console change can be lost; edit
+the file by hand or from the console, not both at once.
+
 ## Important files
 
 - `OS/RootFS/etc/gh/nextboot.sh.disabled`

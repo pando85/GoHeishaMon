@@ -75,6 +75,12 @@
 
 <section data-page="config" aria-labelledby=h-config hidden>
 <div class=head><h1 id="h-config" tabindex=-1>Collector settings</h1><input type=search id="cfg-filter" class=sm placeholder="Filter settings" aria-label="Filter settings" spellcheck=false></div>
+<section class=card>
+<h2>Bottom LED</h2>
+<form id="led-form" class=row><select name=mode aria-label="Bottom LED shows" disabled><option value=link>Heat pump link<option value=network>Network traffic<option value=off>Off</select><button type=submit disabled>Apply</button></form>
+<p class=help id="led-now"></p>
+<p class=msg id="led-note"></p>
+</section>
 <p class=help id="cfg-path"></p>
 <div id="cfg"></div>
 </section>

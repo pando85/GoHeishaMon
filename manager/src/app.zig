@@ -457,6 +457,9 @@ pub const base_stage_image = "rootfs.bin";
 pub const base_work_dir = "/var/run/goheishamon-manager/base-work";
 pub const base_install_report = "/var/run/goheishamon-manager/gh-base-install";
 pub const base_status_report = "/var/run/goheishamon-manager/gh-base-status";
+/// The bottom-LED mode (ledmode.zig): root's reading of `LedMode` in the collector config,
+/// republished by every `led-mode-*` verb. The manager cannot read the config itself.
+pub const led_mode_report = "/var/run/goheishamon-manager/gh-led-mode";
 /// The root programs the base verbs run. Fixed paths, never request data.
 pub const default_manager_program = "/usr/bin/goheishamon-manager";
 pub const default_base_slot_program = "/usr/bin/gh_base_slot.sh";
