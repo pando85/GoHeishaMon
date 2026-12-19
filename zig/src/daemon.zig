@@ -142,8 +142,9 @@ pub const Daemon = struct {
     disc_total: usize = 0,
     disc_running: bool = false,
     /// Whether this broker session has been offered the extra data block sensors.
-    /// The block is found on the first data frames, often after the main run has
-    /// started, so the six documents follow as soon as the loop detects it.
+    /// They wait for the pump's first extra frame, often after the main run has
+    /// started: advertising the block is not proof it will ever answer, and a
+    /// sensor announced in error stays in Home Assistant's registry.
     disc_extra_offered: bool = false,
 
     stopping: bool = false,
@@ -444,7 +445,7 @@ pub const Daemon = struct {
         self.disc_running = true;
         self.disc_defer_warned = false;
         self.disc_total = DISC_BASE;
-        self.disc_extra_offered = self.lp.extra_detected;
+        self.disc_extra_offered = self.lp.extra_answered;
         if (self.disc_extra_offered) self.disc_total += telemetry.NUMBER_OF_EXTRA_TOPICS;
         self.logf(.info, "publishing {d} discovery documents", .{self.disc_total});
     }
@@ -452,12 +453,12 @@ pub const Daemon = struct {
     /// Sensors and switches; the extra block sensors, when there are any, follow.
     const DISC_BASE = topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES;
 
-    /// Adds the extra block sensors to this session's discovery once the loop has
-    /// found the block: appended to a run still in progress, or as a run of their
+    /// Adds the extra block sensors to this session's discovery once the pump has
+    /// answered an extra query: appended to a run still in progress, or as a run of their
     /// own after a finished one. A pump without the block never gets them.
     fn serviceExtraDiscovery(self: *Daemon) void {
         if (!self.online or !self.cfg.ha_auto_discover) return;
-        if (!self.lp.extra_detected or self.disc_extra_offered) return;
+        if (!self.lp.extra_answered or self.disc_extra_offered) return;
         self.disc_extra_offered = true;
         if (!self.disc_running) {
             self.disc_next = DISC_BASE;

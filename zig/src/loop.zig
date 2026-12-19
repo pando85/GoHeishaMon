@@ -140,6 +140,14 @@ pub const Options = struct {
 /// seconds, HeishaMon's own default cadence.
 pub const EXTRA_POLL_EVERY: u8 = 5;
 
+/// Consecutive data frames that must advertise the block before the loop asks for
+/// it. HeishaMon trusts one; two keep a single frame whose damage the 8-bit
+/// checksum happened to cancel from latching the extra queries for good.
+pub const EXTRA_ADVERTISED_FRAMES: u8 = 2;
+
+/// Extra queries in a row without a reply before the loop says so, once a streak.
+pub const EXTRA_UNANSWERED_WARN: u8 = 3;
+
 pub const Loop = struct {
     link: *serial.Link,
     io: Io,
@@ -153,12 +161,18 @@ pub const Loop = struct {
     /// The frame sent when nothing is queued: Go's `panasonicQuery`.
     query: [commands.COMMAND_PAYLOAD_LEN]u8 = commands.PERIODIC_QUERY,
 
-    /// Extra data block state: allowed by the configuration, seen advertised (a
-    /// data frame with byte 0xC7 >= 3, or an extra frame arriving), and the poll
-    /// slots left before the next extra query. Detection latches like HeishaMon's.
+    /// Extra data block state: allowed by the configuration; advertising data
+    /// frames in a row (byte 0xC7 >= 3); detected, so polled (enough advertising
+    /// frames, or an extra frame arriving), which latches like HeishaMon's; answered
+    /// (an extra frame has arrived, which is what discovery waits for); the poll
+    /// slots left before the next extra query; and the extra queries in a row that
+    /// have had no reply yet.
     extra_allowed: bool = true,
+    extra_advertised: u8 = 0,
     extra_detected: bool = false,
+    extra_answered: bool = false,
     extra_countdown: u8 = 0,
+    extra_unanswered: u8 = 0,
 
     /// Set by the daemon to leave `run` after the current iteration.
     should_stop: bool = false,
@@ -286,13 +300,20 @@ pub const Loop = struct {
                 .data => {
                     self.stats.data_frames += 1;
                     good_reply = true;
-                    if (frame.advertisesExtraBlock(pkt.slice())) self.detectExtra();
+                    if (frame.advertisesExtraBlock(pkt.slice())) {
+                        self.extra_advertised +|= 1;
+                        if (self.extra_advertised >= EXTRA_ADVERTISED_FRAMES) self.detectExtra();
+                    } else self.extra_advertised = 0;
                     self.publishFrame(pkt.slice());
                     self.logStatistics();
                 },
-                .extra => {
+                // With ExtraDataBlock off the frame is dropped, as Go's header check
+                // would drop it: no reply for availability, nothing published.
+                .extra => if (self.extra_allowed) {
                     self.stats.extra_frames += 1;
                     good_reply = true;
+                    self.extra_answered = true;
+                    self.extra_unanswered = 0;
                     self.detectExtra();
                     self.publishExtra(pkt.slice());
                     self.logStatistics();
@@ -329,6 +350,15 @@ pub const Loop = struct {
         self.extra_detected = true;
         self.extra_countdown = 0;
         self.logf(.info, "heat pump has the extra data block: reading it every {d} polls", .{EXTRA_POLL_EVERY});
+    }
+
+    /// A pump that advertises the block but never answers its query still gets its
+    /// main topics in the other slots; this line is what makes the silence visible.
+    fn noteExtraQuery(self: *Loop) void {
+        if (self.extra_unanswered == EXTRA_UNANSWERED_WARN) {
+            self.logf(.warn, "heat pump has not answered the last {d} extra data block queries", .{EXTRA_UNANSWERED_WARN});
+        }
+        self.extra_unanswered +|= 1;
     }
 
     fn publishExtra(self: *Loop, data: []const u8) void {
@@ -497,14 +527,18 @@ pub const Loop = struct {
         if (self.extra_detected) {
             self.extra_countdown = if (extra) EXTRA_POLL_EVERY - 1 else self.extra_countdown - 1;
         }
-        self.link.sendCommand(if (extra) &commands.EXTRA_QUERY else &self.query) catch |err| {
+        const sent = if (self.link.sendCommand(if (extra) &commands.EXTRA_QUERY else &self.query)) true else |err| blk: {
             // While the port is down this would log every cycle, so the link's
             // own transitions carry the news instead.
             if (err != serial.SendError.NotOpen) {
                 self.logf(.err, "failed to send query: {s}", .{@errorName(err)});
             }
+            break :blk false;
         };
-        if (extra) self.stats.extra_polls += 1 else self.stats.polls += 1;
+        if (extra) {
+            self.stats.extra_polls += 1;
+            if (sent) self.noteExtraQuery();
+        } else self.stats.polls += 1;
         self.next_poll_ms = now +| self.timings.poll_ms;
     }
 

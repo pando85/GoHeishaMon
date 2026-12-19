@@ -920,13 +920,13 @@ test "a pump that advertises the block gets the extra query in one slot of five"
     try testing.expect(h.lp.extra_detected);
     try testing.expect(h.containing("extra data block"));
     var buf: [64]u8 = undefined;
-    // The first slot after the frame that advertised it, then every fifth.
+    // The slot after the second frame that advertised it, then every fifth.
     try testing.expectEqualSlices(u8, &.{
-        0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x21,
+        0x10, 0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x21, 0x10, 0x10, 0x10, 0x10,
     }, queryTypes(h, &buf));
-    try testing.expectEqualStrings(&commands.EXTRA_QUERY, h.port.nthFrame(1)[0..110]);
-    try testing.expectEqual(@as(u64, 3), h.lp.stats.extra_polls);
-    try testing.expectEqual(@as(u64, 9), h.lp.stats.polls);
+    try testing.expectEqualStrings(&commands.EXTRA_QUERY, h.port.nthFrame(2)[0..110]);
+    try testing.expectEqual(@as(u64, 2), h.lp.stats.extra_polls);
+    try testing.expectEqual(@as(u64, 10), h.lp.stats.polls);
     try testing.expectEqual(@as(u64, 12), h.lp.stats.totalSent());
 }
 
@@ -939,6 +939,9 @@ test "an extra block reply publishes the six power topics under /extra" {
     h.port.feed(&extra);
     _ = h.advance(1_000);
     try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_frames);
+    // One advertising frame did not start the queries; the reply itself proves
+    // the block, as in HeishaMon.
+    try testing.expect(h.lp.extra_detected and h.lp.extra_answered);
     try testing.expect(h.lp.online);
     try testing.expectEqualStrings("815", h.lastOn("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra").?.valueStr());
     try testing.expectEqualStrings("1863", h.lastOn("panasonic_heat_pump/extra/Heat_Power_Production_Extra").?.valueStr());
@@ -968,16 +971,68 @@ test "ExtraDataBlock = false never asks and publishes nothing under /extra" {
         h.port.feed(&f);
         _ = h.advance(1_000);
     }
-    // Even a block nobody asked for is only counted.
+    // A block nobody asked for is dropped, as Go's header check drops it: not a
+    // reply, so no Status republish, and nothing published.
+    const status_before = h.on(STATUS_TOPIC);
     h.port.feed(&extra);
-    _ = h.advance(1_000);
-    try testing.expect(!h.lp.extra_detected);
+    _ = h.lp.step();
+    try testing.expectEqual(status_before, h.on(STATUS_TOPIC));
+    try testing.expect(!h.lp.extra_detected and !h.lp.extra_answered);
     try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
-    try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_frames);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_frames);
     try testing.expect(!h.port.sawBytes(&.{ 0x71, 0x6c, 0x01, 0x21 }));
     for (0..h.msg_len) |i| {
         try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
     }
+}
+
+test "a lone advertising frame does not start the extra queries" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const plain = realFrame();
+    const odd = advertisingFrame();
+    _ = h.lp.step();
+    // Every other frame says 0xC7 >= 3, as a cancelling two-byte error could:
+    // never twice in a row, so the pump is never asked.
+    for (0..10) |i| {
+        h.port.feed(if (i % 2 == 0) &odd else &plain);
+        _ = h.advance(1_000);
+    }
+    try testing.expect(!h.lp.extra_detected);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
+    try testing.expect(!h.port.sawBytes(&.{ 0x71, 0x6c, 0x01, 0x21 }));
+}
+
+test "a pump that advertises the block but never answers it keeps its main topics" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const f = advertisingFrame();
+    _ = h.lp.step();
+    // The pump answers every main query and ignores every extra one.
+    for (0..30) |_| {
+        if (h.port.nthFrame(h.port.frames_sent() - 1)[3] == 0x10) h.port.feed(&f);
+        _ = h.advance(1_000);
+    }
+    try testing.expect(h.lp.extra_detected and !h.lp.extra_answered);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_frames);
+    try testing.expectEqual(@as(u64, 6), h.lp.stats.extra_polls);
+    try testing.expectEqual(@as(u64, 24), h.lp.stats.data_frames);
+    // No flap: the only "offline" is the one announced before the first frame.
+    try testing.expect(h.lp.online);
+    var offline: usize = 0;
+    for (0..h.msg_len) |i| {
+        const m = &h.msgs[i];
+        if (std.mem.eql(u8, m.topicStr(), STATUS_TOPIC) and std.mem.eql(u8, m.valueStr(), "offline")) offline += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), offline);
+    try testing.expectEqualStrings("23", h.lastOn("panasonic_heat_pump/main/Main_Outlet_Temp").?.valueStr());
+    for (0..h.msg_len) |i| {
+        try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
+    }
+    // Said once, after three unanswered queries, not once per query.
+    var warned: usize = 0;
+    for (0..h.log_count) |i| {
+        if (std.mem.indexOf(u8, h.logs[i][0..h.log_lens[i]], "has not answered the last 3 extra") != null) warned += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), warned);
 }
 
 test "a queued command keeps priority over the extra query" {
@@ -985,13 +1040,15 @@ test "a queued command keeps priority over the extra query" {
     var h = try harnessFor(.{ .poll_ms = 1_000 });
     const f = advertisingFrame();
     h.port.feed(&f);
-    _ = h.lp.step(); // detects, sends the extra query at once
+    _ = h.lp.step();
+    h.port.feed(&f);
+    _ = h.advance(1_000); // detects, sends the extra query at once
     h.lp.queueCommand(&cmd);
     for (0..6) |_| _ = h.advance(1_000);
     var buf: [64]u8 = undefined;
     // Command first; the main queries keep their four slots, then the extra one.
-    try testing.expectEqualSlices(u8, &.{ 0x21, 0x10, 0x10, 0x10, 0x10, 0x10, 0x21 }, queryTypes(h, &buf));
-    try testing.expectEqual(@as(u8, 0xf1), h.port.nthFrame(1)[0]);
+    try testing.expectEqualSlices(u8, &.{ 0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x10, 0x21 }, queryTypes(h, &buf));
+    try testing.expectEqual(@as(u8, 0xf1), h.port.nthFrame(2)[0]);
     try testing.expectEqual(@as(u64, 1), h.lp.stats.commands_sent);
 }
 

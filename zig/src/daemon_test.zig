@@ -766,7 +766,7 @@ test "the extra block sensors are discovered only once the pump has the block" {
 
     // The loop finds the block later: a run of its own, six documents, beside the
     // other sensors and pointing at the /extra state topics.
-    h.d.lp.extra_detected = true;
+    h.d.lp.extra_answered = true;
     h.brk.reset();
     h.step();
     try testing.expect(h.logs.mentions("publishing 6 extra data block discovery documents"));
@@ -777,12 +777,24 @@ test "the extra block sensors are discovered only once the pump has the block" {
     try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
 }
 
+test "a pump that advertises the block but never answers it gets no extra sensors" {
+    var h = Harness{};
+    h.build(base_config ++ "\nHAAutoDiscover = true\n");
+    // Polled for the block, which a frame alone can claim; announced only on proof.
+    h.d.lp.extra_detected = true;
+    try h.comeOnline();
+    try finishDiscovery(&h);
+    for (0..5) |_| h.step();
+    try testing.expectEqual(BASE_DOCS, h.d.stats.discovery_published);
+    try testing.expect(!h.logs.mentions("extra data block discovery"));
+}
+
 test "an extra block found mid-run extends the run instead of starting another" {
     var h = Harness{};
     h.build(base_config ++ "\nHAAutoDiscover = true\n");
     try h.comeOnline();
     try testing.expect(h.d.disc_running);
-    h.d.lp.extra_detected = true;
+    h.d.lp.extra_answered = true;
     try finishDiscovery(&h);
     try testing.expectEqual(BASE_DOCS + EXTRA_DOCS, h.d.stats.discovery_published);
 }
@@ -790,7 +802,7 @@ test "an extra block found mid-run extends the run instead of starting another" 
 test "the extra block sensors are announced with the right topics" {
     var h = Harness{};
     h.build(base_config ++ "\nHAAutoDiscover = true\n");
-    h.d.lp.extra_detected = true;
+    h.d.lp.extra_answered = true;
     try h.comeOnline();
     const wants = [_][]const u8{
         "panasonic_heat_pump/main/sensor/TEST-DHW_Power_Production_Extra/config",
