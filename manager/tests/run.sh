@@ -1132,6 +1132,15 @@ has "led: the report says unsupported" "$LED/gh-led-mode" "refused=unsupported"
 led led-mode-status
 has "led: status says so too, not set" "$LED/gh-led-mode" "source=unsupported"
 has "led: and clears the refusal" "$LED/gh-led-mode" "refused=none"
+# A one-quote string left open on its line, which the collector joins just the same.
+printf "MqttPass = 'abc\nLedMode = \"off\"\ndef'\n" >"$LED/goheishamon.toml"
+chmod 640 "$LED/goheishamon.toml"
+_sum=$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)
+led led-mode-network
+_rc=$?
+[ "$_rc" -ne 0 ] && ok "led: a string left open on its line is refused" || bad "led: an open-string config was rewritten"
+check "led: and that file is left byte for byte" "$_sum" "$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)"
+has "led: and reported unsupported" "$LED/gh-led-mode" "refused=unsupported"
 
 # --- the manager survives everything above ---------------------------------
 

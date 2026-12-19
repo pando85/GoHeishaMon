@@ -25,7 +25,7 @@ pub const max_config_bytes = 16 * 1024;
 ///
 /// Limitation: this is a line scanner, not a TOML parser. It stops at the first line that starts
 /// with `[` (keys in a table are not top-level, as in the collector) and it does not track
-/// multi-line string state, so a `[` or a `LedMode = ...` line inside a multi-line string is
+/// string state across lines, so a `[` or a `LedMode = ...` line inside a string spanning lines is
 /// taken at face value. The shipped config has neither. `inspect` says `unsupported` for any
 /// text that may hold one, and `rewrite` refuses such a text.
 pub fn parseMode(text: []const u8) Mode {
@@ -34,7 +34,7 @@ pub fn parseMode(text: []const u8) Mode {
 
 /// Why `parseMode` answered what it did: `set` is a valid key, `default` no key at all, and
 /// `invalid` a key the collector refuses or that names no mode (both mean `link`).
-/// `unsupported`: the text may hold a multi-line string, which this scanner does not follow, so
+/// `unsupported`: the text may hold a string spanning lines, which this scanner does not follow, so
 /// the mode is the scanner's reading (what the watcher does) but not necessarily the collector's.
 pub const Source = enum { set, default, invalid, unsupported };
 pub const Reading = struct { mode: Mode, source: Source };
@@ -44,11 +44,33 @@ pub fn inspect(text: []const u8) Reading {
     return if (hasMultilineString(text)) .{ .mode = r.mode, .source = .unsupported } else r;
 }
 
-/// Whether `text` may hold a TOML multi-line string: three quotes of one kind in a row anywhere,
-/// a comment included. Deliberately coarse, so it can only err towards refusing; a short string
-/// such as `"a"`, `""` or `''` has no run of three and is not mistaken for one.
+/// Whether `text` may hold a string that spans lines, which the collector joins into one logical
+/// line (zig/src/config.zig `parse` and `opensUnterminatedString`) and this scanner does not
+/// follow: three quotes of one kind in a row anywhere, or any line, a comment included, whose
+/// value after its first `=` opens a quoted string that does not close on that line. Deliberately
+/// coarse, so it can only err towards refusing. A short string such as `"a"`, `""` or `''` closes
+/// on its line and is not mistaken for one (unlike the collector's own triple-quote test, #91).
 pub fn hasMultilineString(text: []const u8) bool {
-    return std.mem.indexOf(u8, text, "\"\"\"") != null or std.mem.indexOf(u8, text, "'''") != null;
+    if (std.mem.indexOf(u8, text, "\"\"\"") != null or std.mem.indexOf(u8, text, "'''") != null) return true;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (opensString(line)) return true;
+    return false;
+}
+
+/// The collector's test for a line that continues onto the next, for a one-quote string: the
+/// value after the first `=` starts with a quote that is not closed on the line, a backslash
+/// skipping the byte after it in either kind of string, as the collector does.
+fn opensString(line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
+    if (value.len == 0 or (value[0] != '"' and value[0] != '\'')) return false;
+    var i: usize = 1;
+    while (i < value.len) : (i += 1) {
+        if (value[i] == '\\') {
+            i += 1;
+        } else if (value[i] == value[0]) return false;
+    }
+    return true;
 }
 
 fn scanned(text: []const u8) Reading {
@@ -102,7 +124,7 @@ const Scan = struct {
 pub const max_line_bytes = "LedMode = \"network\"\r\n".len;
 
 /// Why `rewrite` gave no text: the result would not fit `out`, or the text has a shape this
-/// scanner cannot rewrite safely (a possible multi-line string, or a result that would not read
+/// scanner cannot rewrite safely (a possible string spanning lines, or a result that would not read
 /// back as the mode).
 pub const Refusal = enum { too_large, unsupported };
 pub const Rewritten = union(enum) { ok: []const u8, refused: Refusal };
@@ -113,7 +135,7 @@ pub const Rewritten = union(enum) { ok: []const u8, refused: Refusal };
 /// line goes in just before the first table header, or at the end of the file. A file whose
 /// first line ends in CRLF gets CRLF on an inserted line. Only `@tagName(mode)` is ever written,
 /// so no outside text reaches the file. Refused when `out` is too small, when the text may hold
-/// a multi-line string (a `LedMode` or `[` line inside one is neither a key nor a table, so the
+/// a string spanning lines (a `LedMode` or `[` line inside one is neither a key nor a table, so the
 /// collector would read the result differently), or when the result would not read back as
 /// `mode`.
 pub fn rewrite(text: []const u8, mode: Mode, out: []u8) Rewritten {
@@ -560,4 +582,26 @@ test "short strings are not taken for multi-line ones" {
     try expectRewrite("A = \"a\"\nB = ''\nC = \"\"\n", .off, "A = \"a\"\nB = ''\nC = \"\"\nLedMode = \"off\"\n");
     try t.expectEqual(Reading{ .mode = .network, .source = .set }, inspect("P = \"a\"\nLedMode = \"network\"\n"));
     try t.expect(hasMultilineString("x\"\"\"y") and hasMultilineString("x''" ++ "'y"));
+    // Closed one-quote strings, escapes included, and lines with no quoted value.
+    try t.expect(!hasMultilineString("A = \"a\\\"b\"\nB = 'c\\d'\nC = 1\n# just = a comment\nD = x \"y\n"));
+}
+
+test "a one-quote string left open on its line is reported as such and never rewritten" {
+    // The collector joins the next line onto a line whose string is not closed, and accepts the
+    // result; so did the reviewer's cases, and a rewrite then changed the value or broke the file.
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{
+        "MqttPass = 'abc\nLedMode = \"off\"\ndef'\n",
+        "MqttPass = \"abc\nLedMode = 'off'\ndef\"\n",
+        "MqttPass = \"abc\n[t]\ndef\"\n",
+        // A backslash before the closing quote leaves it open, in the collector's reading too.
+        "P = 'C:\\'\nLedMode = \"off\"\n",
+        // A comment line is joined by the collector just the same.
+        "# Example = \"x\nLedMode = \"off\"\n",
+        "A = 1\r\nP = \"open\r\nB = 2\r\n",
+    }) |text| {
+        for (std.enums.values(Mode)) |m| try t.expectEqual(Rewritten{ .refused = .unsupported }, rewrite(text, m, &buf));
+        try t.expectEqual(Source.unsupported, inspect(text).source);
+        try t.expectEqual(parseMode(text), inspect(text).mode);
+    }
 }

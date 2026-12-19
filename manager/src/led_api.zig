@@ -66,7 +66,7 @@ fn why(s: ledmode.Source) []const u8 {
         .set => "set",
         .default => "not set",
         .invalid => "invalid value",
-        .unsupported => "the config has a multi-line string; edit it by hand",
+        .unsupported => "a string in the config spans lines; edit it by hand",
         .missing => "no config file",
         .unreadable => "config unreadable",
     };
@@ -117,8 +117,10 @@ pub fn apply(scratch: *api.Scratch, rt: *runtime.Runtime, req: *const http.Reque
     // A status request first clears any earlier refusal from the report, so a refusal found
     // there after the change can only be this change's. If root cannot even do that, nothing
     // was asked of the file.
-    const pre = callRoot(rt, .led_mode_status);
-    if (pre != .ok) return api.err(scratch, 503, pre.code());
+    //
+    // The status codes are a promise to the console: 503 alone means the outcome is unknown;
+    // every other failure means the file was not changed.
+    if (callRoot(rt, .led_mode_status) != .ok) return api.err(scratch, 500, "led-mode-unavailable");
     const res = callRoot(rt, modeOp(want));
     const r = readReport(rt);
     switch (res) {
@@ -143,6 +145,8 @@ pub fn apply(scratch: *api.Scratch, rt: *runtime.Runtime, req: *const http.Reque
                 .unsafe => return api.err(scratch, 409, "config-unsafe"),
                 .unsupported => return api.err(scratch, 409, "config-unsupported"),
                 .too_large => return api.err(scratch, 409, "config-too-large"),
+                // Not changed, but another try may work.
+                .write_failed => return api.err(scratch, 500, "config-write-failed"),
             };
             return api.err(scratch, 503, res.code());
         },
@@ -292,9 +296,21 @@ fn tRoot(op: helper.Op) helper.CallResult {
     return if (out == .ok) .ok else .{ .failed = "helper-exit-nonzero" };
 }
 
+/// A helper that cannot even run the status request.
+fn tDown(op: helper.Op) helper.CallResult {
+    _ = op;
+    return .{ .failed = "helper-unreachable" };
+}
+
 /// A helper that answers status but times out on a change, leaving whatever report there was.
 fn tTimeout(op: helper.Op) helper.CallResult {
     return if (op == .led_mode_status) .ok else .{ .failed = "helper-timeout" };
+}
+
+/// A root whose change failed to write: it leaves the report the test wrote, as root would have
+/// published it, and exits non-zero.
+fn tWriteFailed(op: helper.Op) helper.CallResult {
+    return if (op == .led_mode_status) .ok else .{ .failed = "helper-exit-nonzero" };
 }
 
 /// A root that says done without doing it.
@@ -306,8 +322,9 @@ fn tLiar(op: helper.Op) helper.CallResult {
 test "a valid change with no root to answer is unavailable, and spaced" {
     const s = (try tSetup()) orelse return;
     defer tCleanup();
+    // The status request before the change already fails, so nothing was asked of the file.
     const rsp = tPost(s, s.csrf, "mode=off", 20_000);
-    try std.testing.expect(has(rsp, " 503 ") and has(rsp, "helper-unreachable"));
+    try std.testing.expect(has(rsp, " 500 ") and has(rsp, "led-mode-unavailable"));
     try std.testing.expect(has(tPost(s, s.csrf, "mode=link", 20_500), " 429 "));
     try std.testing.expect(!has(tPost(s, s.csrf, "mode=link", 22_001), " 429 "));
 }
@@ -375,6 +392,17 @@ test "a refusal root names is 409, and only when root ran and refused" {
     try tReport("ghm-led-mode v=2\nmode=link\nsource=missing\nrefused=missing\n", 0o640);
     const lost = tPost(s, s.csrf, "mode=network", now);
     try std.testing.expect(has(lost, " 503 ") and has(lost, "helper-timeout") and !has(lost, "config-missing"));
+    // A failed write is not a refusal retrying cannot fix: its own code, and not a 503.
+    now += 5_000;
+    try tReport("ghm-led-mode v=2\nmode=link\nsource=set\nrefused=write_failed\n", 0o640);
+    test_root = &tWriteFailed;
+    const wf = tPost(s, s.csrf, "mode=network", now);
+    try std.testing.expect(has(wf, " 500 ") and has(wf, "config-write-failed"));
+    // When the status request before the change fails, no change was asked for: not a 503.
+    test_root = &tDown;
+    now += 5_000;
+    const down = tPost(s, s.csrf, "mode=network", now);
+    try std.testing.expect(has(down, " 500 ") and has(down, "led-mode-unavailable"));
 }
 
 test "root saying done is not enough: its report must agree" {

@@ -11,8 +11,8 @@
 //! reaches the file, and the only change a verb can make is to the one top-level `LedMode` line
 //! (buttons/src/led.zig `rewrite`, the same scanner the watcher reads it with), plus removing a
 //! repeated `LedMode` line. Every other line, the file's owner, group and mode are kept, and the
-//! replacement is atomic. A file the scanner cannot follow (one that may hold a multi-line
-//! string) is refused, not rewritten. This is not a file writer: it cannot write another path,
+//! replacement is atomic. A file the scanner cannot follow (one that may hold a string
+//! spanning lines) is refused, not rewritten. This is not a file writer: it cannot write another path,
 //! another key or a value of its choosing.
 //!
 //! Every verb ends by publishing root's reading of the key for the manager to show, and why a
@@ -42,8 +42,9 @@ pub const Source = enum {
     default,
     /// A key the collector would refuse or that names no mode: the watcher uses `link`.
     invalid,
-    /// The file may hold a multi-line string, which the line scanner does not follow: the mode
-    /// is the watcher's reading, and the console will not rewrite such a file.
+    /// The file may hold a string that spans lines (`"""`, `'''`, or a quote left open on its
+    /// line), which the collector joins and the line scanner does not follow: the mode is the
+    /// watcher's reading, and the console will not rewrite such a file.
     unsupported,
     /// No config file: the watcher uses `link`.
     missing,
@@ -55,17 +56,20 @@ pub const Source = enum {
 };
 
 /// Why the last change was refused, for the console to say: `none` when this report is from a
-/// status request or a change that was made. Every refusal is one that retrying cannot fix.
+/// status request or a change that was made. Every refusal but `write_failed` is one that
+/// retrying cannot fix.
 pub const Refused = enum {
     none,
     /// No config file (never created here).
     missing,
     /// The file or its directory failed a check, or could not be read or replaced.
     unsafe,
-    /// The file may hold a multi-line string, or would not read back as the mode.
+    /// The file may hold a string spanning lines, or would not read back as the mode.
     unsupported,
     /// The new line would take the file to 16 KiB or more.
     too_large,
+    /// The new file could not be written (a full or failing filesystem); the old one is intact.
+    write_failed,
 };
 
 pub const Report = struct {
@@ -276,7 +280,7 @@ pub fn set(root: *const Root, mode: led.Mode) Outcome {
             _ = publish(root, r);
             log(switch (why) {
                 .too_large => "refused: the config would grow to 16 KiB or more",
-                .unsupported => "refused: the config may hold a multi-line string, or would not read back",
+                .unsupported => "refused: the config may hold a string spanning lines, or would not read back",
             });
             return .refused;
         },
@@ -285,7 +289,7 @@ pub fn set(root: *const Root, mode: led.Mode) Outcome {
     switch (sshkeys.replaceAtStatus(c.dir, c.name, next, c.meta.mode & 0o7777, c.meta.owner, c.meta.group)) {
         .none => {
             var r = reading(text);
-            r.refused = .unsafe;
+            r.refused = .write_failed;
             _ = publish(root, r);
             log("failed: config not replaced");
             return .unsafe;
@@ -525,6 +529,29 @@ test "set refuses a missing, linked, oversized or non-text config and writes not
     try tt.expectEqualStrings("A = 1\n", try tRead(root.config));
 }
 
+test "a change that cannot be written is reported as such, not as an unsafe file" {
+    var cb: [128]u8 = undefined;
+    var rb: [128]u8 = undefined;
+    var root = tPaths(&cb, &rb);
+    // The config in a directory the verb may trust but cannot create the new file in; the report
+    // goes elsewhere, so only the config's replacement fails.
+    const ro = t_dir ++ "/ro";
+    _ = std.c.mkdir(ro, 0o700);
+    var pb: [128]u8 = undefined;
+    root.config = try std.fmt.bufPrint(&pb, "{s}/goheishamon.toml", .{ro});
+    try tWrite(root.config, "A = 1\n", 0o640);
+    _ = std.c.chmod(ro, 0o500);
+    defer {
+        _ = std.c.chmod(ro, 0o700);
+        _ = std.c.unlink(ro ++ "/goheishamon.toml");
+        _ = std.c.rmdir(ro);
+    }
+    if (std.c.geteuid() == 0) return; // root writes through 0500
+    try tt.expectEqual(Outcome.unsafe, set(&root, .off));
+    try tt.expectEqualStrings("A = 1\n", try tRead(root.config));
+    try tt.expectEqual(Report{ .mode = .link, .source = .default, .refused = .write_failed }, try tReport(&root));
+}
+
 test "set refuses a config that may hold a multi-line string, and says so" {
     var cb: [128]u8 = undefined;
     var rb: [128]u8 = undefined;
@@ -535,6 +562,10 @@ test "set refuses a config that may hold a multi-line string, and says so" {
         "MqttPass = \"\"\"\nLedMode = \"x\"\n\"\"\"\n",
         "MqttPass = \"\"\"\n[abc]\n\"\"\"\n",
         "MqttPass = \"\"\"\nsecret\n\"\"\"\nLedMode = \"off\"\n",
+        // A one-quote string left open on its line, which the collector also joins.
+        "MqttPass = 'abc\nLedMode = \"off\"\ndef'\n",
+        "MqttPass = \"abc\nLedMode = 'off'\ndef\"\n",
+        "MqttPass = \"abc\n[t]\ndef\"\n",
     }) |text| {
         try tWrite(root.config, text, 0o640);
         for (std.enums.values(led.Mode)) |m| {
