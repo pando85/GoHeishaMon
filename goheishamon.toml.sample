@@ -21,5 +21,8 @@ MqttClientCertFile=""
 MqttClientKeyFile=""
 EnableCommand=true
 HAAutoDiscover=true
+# Read the extra power block from K/L series pumps that advertise it (HeishaMon's
+# extra/ topics). Pumps without it are never asked. Default true.
+# ExtraDataBlock=true
 # Bottom LED on the CZ-TAW1B (v2 only): "link" (default, alias "cn-cnt"), "network" or "off".
 # LedMode="link"

@@ -335,6 +335,16 @@ Each entry has:
 | Rationale | A v2-only key that the v2 watcher owns must not make the collector log `WARN  unknown config option: LedMode` on every start. The collector is not given the value, so there is no second reader to disagree with the watcher. |
 | Test | `config.test.LedMode is a known key: it parses, changes nothing and is not reported`, `led.test.LedMode parsing accepts only what the collector accepts, else link` (buttons) |
 
+### CE-033: Extra data block (`0x21`) on pumps that advertise it
+
+| Field | Value |
+| --- | --- |
+| Category | Correctness |
+| Go behavior | Sends only the periodic `0x10` query. A frame whose fourth byte is `0x21` fails `checkHeader` and is discarded. There is no `ExtraDataBlock` key (CE-026 would report it). |
+| Zig behavior | Follows HeishaMon: a valid main frame with byte `0xC7 >= 3` marks the pump as having the extra data block (latched; a received `0x21` frame marks it too). After that, one poll slot in five (`EXTRA_POLL_EVERY`) sends `0x71 0x6c 0x01 0x21` + zeros instead of the periodic query; queued commands keep priority and there is never more than one request per slot. A 203-byte `0x21` reply is accepted as a valid frame (any other length with that type byte is not), counts as a good reply for availability, and is decoded into HeishaMon's XTOP0..XTOP5 (`<root>/extra/<Name>`, little-endian u16 minus one, raw 0 → `-1`), changed-only, QoS 0, not retained, refreshed by `ForceRefreshTime`. With `HAAutoDiscover`, six power sensors are announced at `<Mqtt_topic_base>/sensor/TEST-<Name>/config` with `unique_id` `Aquarea-<login>-extra-<i>`, only once the block has been detected. `ExtraDataBlock = false` (default `true`) restores Go's wire traffic and topics exactly. |
+| Rationale | K/L series pumps report their power readings only in this block; the main frame's power topics are not valid on them (HeishaMon MQTT-Topics.md). Gating on the pump's own flag keeps every other pump byte-for-byte on Go's traffic. Sharing slots instead of HeishaMon's back-to-back second query keeps the 1 s `ReadInterval` honest: a measured main round trip is 0.44–0.51 s at 9600 baud, so two requests do not fit in one second. |
+| Test | `frame.test.checkHeader accepts the extra data block only at full length`, `frame.test.advertisesExtraBlock follows HeishaMon's byte 0xC7 >= 3 rule`, `commands.test.extra query is HeishaMon's panasonicQuery with byte 3 = 0x21`, `telemetry.test.the extra block decodes like HeishaMon's sample`, `loop_test.test.the real J-series frame decodes and the pump is never asked for the extra block`, `loop_test.test.a pump that advertises the block gets the extra query in one slot of five`, `loop_test.test.ExtraDataBlock = false never asks and publishes nothing under /extra`, `daemon_test.test.the extra block sensors are discovered only once the pump has the block` |
+
 ## Valid input parity
 
 No deviations are permitted on valid inputs. The differential tests load all fixture

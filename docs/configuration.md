@@ -87,6 +87,46 @@ calls unreadable.
 A hand edit made at the same moment as a console change can be lost; edit
 the file by hand or from the console, not both at once.
 
+## Extra power readings (K/L series)
+
+Newer Aquarea generations (K and L series and later) report their power
+figures in a second 203-byte block, the "extra data block", that the pump only
+sends when asked with its own query (`0x71 0x6c 0x01 0x21`). On those pumps the
+`Heat/Cool/DHW_Power_Production/Consumption` topics of the main frame are not
+valid, and the extra block is where the readings are.
+
+The collector follows HeishaMon: a main frame whose byte `0xC7` is 3 or more
+says the pump has the block. From then on one poll in five asks for the extra
+block instead of the main frame (with `ReadInterval = 1`, the power readings
+refresh every 5 s and the main topics every 1.25 s on average), and the six
+values are published, in watts, next to the main topics:
+
+| Topic | HeishaMon |
+| --- | --- |
+| `panasonic_heat_pump/extra/Heat_Power_Consumption_Extra` | XTOP0 |
+| `panasonic_heat_pump/extra/Cool_Power_Consumption_Extra` | XTOP1 |
+| `panasonic_heat_pump/extra/DHW_Power_Consumption_Extra` | XTOP2 |
+| `panasonic_heat_pump/extra/Heat_Power_Production_Extra` | XTOP3 |
+| `panasonic_heat_pump/extra/Cool_Power_Production_Extra` | XTOP4 |
+| `panasonic_heat_pump/extra/DHW_Power_Production_Extra` | XTOP5 |
+
+The root is `Mqtt_topic_base` without its trailing `/main`; a base that does not
+end in `/main` gets `/extra` appended (`home/hp` → `home/hp/extra/...`). Values
+are HeishaMon's: the raw 16-bit number minus one, so a pump that leaves a field
+at zero reports `-1`. With `HAAutoDiscover = true`, six power sensors are
+announced beside the others once the block has been seen; a pump without it
+gets no extra sensors.
+
+A pump that does not advertise the block is never sent the `0x21` query, so on
+J series and older pumps nothing changes. To turn the feature off anyway, set:
+
+```toml
+ExtraDataBlock = false
+```
+
+The collector then never asks for the block and publishes nothing under
+`extra/`, exactly like the Go collector (CE-033).
+
 ## Important files
 
 - `OS/RootFS/etc/gh/nextboot.sh.disabled`
