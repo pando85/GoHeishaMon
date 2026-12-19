@@ -546,7 +546,9 @@ async function factoryReset(ev, form) {
 const prefilled = { network: false, mqtt: false };
 let pendingDeadline = 0;
 let pendingTimer = 0;
-let pendingReload = 0;
+// The open page's one-shot reload: the network page after a window closes, the Update page's
+// next slot-view ask. Leaving the page clears it (stopTimers).
+let pageTimer = 0;
 async function loadView(path, name, render, noteId, what) {
 	if (C[path]) render(C[path]);
 	const r = await api(path);
@@ -639,8 +641,8 @@ function tickPending() {
 	clearInterval(pendingTimer);
 	pendingTimer = 0;
 	note('network-note', 'The window closed: the previous configuration is being restored.', 'warn');
-	clearTimeout(pendingReload);
-	pendingReload = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
+	clearTimeout(pageTimer);
+	pageTimer = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
 }
 function showStatic() { $('static-fields').hidden = $('protocol').value !== 'static'; }
 function networkFields(form) {
@@ -889,7 +891,7 @@ function stopTimers() {
 	stopPoll();
 	clearInterval(pendingTimer);
 	pendingTimer = 0;
-	clearTimeout(pendingReload);
+	clearTimeout(pageTimer);
 }
 async function updateAction(path, okText, noteId) {
 	note(noteId, 'Working…');
@@ -988,20 +990,17 @@ async function uploadBundle(ev, form) {
 }
 // Base image: root writes the other slot and restarts into it on trial; commit keeps it.
 let baseEnd = 0;
-let baseAskAt = 0;
-let baseTimer = 0;
+let baseAsks = 3;
+// No complete slot view (none since boot, or root's slot script did not answer): ask root, which
+// hashes the other slot, slow just after boot. Its answer carries the view. The first ask goes now,
+// the next two 30 s after the answer before; none while the tab is hidden, and at most one waits.
+// send() queues every request, so the rest of the page waits for root's answer too.
+const baseAsk = (n) => (clearTimeout(pageTimer), pageTimer = setTimeout(() => document.hidden ? baseAsk() : post('/api/base/status').then((r) => loadBase(r.data)), n > 2 ? 0 : 3e4));
 async function loadBase(d) {
-	clearTimeout(baseTimer);
 	d = d || (await api('/api/base')).data || {};
-	// No slot view yet this boot: root publishes one on request (it hashes the other slot, which
-	// is slow just after boot). Ask without waiting, show that it is coming, and look again.
-	if (!d.slots && Date.now() - baseAskAt > 30000) {
-		baseAskAt = Date.now();
-		post('/api/base/status');
-	}
-	const s = d.slots;
 	if (page !== 'update') return;
-	if (d.slots_pending) baseTimer = setTimeout(loadBase, 5000);
+	const s = d.slots, wait = d.slots_pending && baseAsks;
+	if (wait) baseAsk(baseAsks--);
 	const trial = s && s.trial === 'uncommitted';
 	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
 	show('legacy-row', s && s.other !== 'v2');
@@ -1011,7 +1010,7 @@ async function loadBase(d) {
 		baseEnd && ['Reverts in', el('b')],
 		['Other slot', { v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other],
 		['Base counter', s.base_counter],
-	] : [['Base slot', d.slots_pending ? 'Reading slot state…' : 'Slot state unavailable']]));
+	] : [['Base slot', wait ? 'Reading…' : 'Slot state unavailable' + (d.error ? ': ' + d.error + '. Reload to retry.' : '')]]));
 	tickBase();
 }
 function tickBase() {
