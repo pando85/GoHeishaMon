@@ -25,6 +25,22 @@ pub const PERIODIC_QUERY: [COMMAND_PAYLOAD_LEN]u8 = blk: {
     break :blk q;
 };
 
+/// HeishaMon's request for the extra data block of K/L series pumps: the periodic
+/// query with the type byte set to 0x21. Read-only, like `PERIODIC_QUERY`; the loop
+/// sends it only to a pump whose data frame advertises the block (CE-033).
+pub const EXTRA_QUERY: [COMMAND_PAYLOAD_LEN]u8 = blk: {
+    var q = PERIODIC_QUERY;
+    q[3] = 0x21;
+    break :blk q;
+};
+
+test "extra query is HeishaMon's panasonicQuery with byte 3 = 0x21" {
+    // 0x71 + 0x6c + 0x01 + 0x21 = 0xFF, so the checksum byte is 0x01.
+    try std.testing.expectEqual(@as(u8, 0x01), checksum.calcChecksum(&EXTRA_QUERY));
+    try std.testing.expectEqualSlices(u8, &.{ 0x71, 0x6c, 0x01, 0x21 }, EXTRA_QUERY[0..4]);
+    for (EXTRA_QUERY[4..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
 test "periodic query matches Go's panasonicQuery and its checksum" {
     // Go appends calcChecksum(command) = (sum ^ 0xFF) + 1; the sum of the four
     // header bytes is 0xEE, so the wire byte is 0x12.

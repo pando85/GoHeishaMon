@@ -180,7 +180,9 @@ fn commandPayload(marker: u8) [commands.COMMAND_PAYLOAD_LEN]u8 {
     return c;
 }
 
-/// A 203-byte data frame whose payload is filled with `fill`.
+/// A 203-byte data frame whose payload is filled with `fill`. Byte 0xC7 is
+/// cleared, as on a pump without the extra data block, so the fill does not
+/// change what the loop sends.
 fn dataFrame(fill: u8) [frame.DATA_MESSAGE_LENGTH]u8 {
     var f: [frame.DATA_MESSAGE_LENGTH]u8 = undefined;
     @memset(&f, fill);
@@ -188,7 +190,46 @@ fn dataFrame(fill: u8) [frame.DATA_MESSAGE_LENGTH]u8 {
     f[1] = frame.DATA_MESSAGE_LENGTH - 3;
     f[2] = 0x01;
     f[3] = 0x10;
+    f[frame.EXTRA_FLAG_INDEX] = 0;
     f[f.len - 1] = checksum.calcChecksum(f[0 .. f.len - 1]);
+    return f;
+}
+
+/// A real data frame, captured from a WH-ADC0309J3E5C (J series, All-In-One) on
+/// 2026-12-19 while idle. Byte 0xC7 is 2: this pump has no extra data block.
+const REAL_J_SERIES_FRAME_HEX =
+    "71c801105655614900650002000000000000000059151155961555556a1a000000000000" ++
+    "0000a18f9c8ab271719f9900000000000000000000008085158a8585d07b781f7e1f1f79" ++
+    "798d8da1a37b8f9ca37b8fa385808f8a949e8a8a949e85998f023d7cc10b7e7c157c7e00" ++
+    "000055555521a915550519126a010000000000000042d40b837142d20b72669700b0889d" ++
+    "973232a19c323232a1a19d958f9687808b808c31010101000022000101010179790101c1" ++
+    "2a00a21d002000000100000a010101010101010200004f";
+
+fn realFrame() [frame.DATA_MESSAGE_LENGTH]u8 {
+    var f: [frame.DATA_MESSAGE_LENGTH]u8 = undefined;
+    _ = std.fmt.hexToBytes(&f, REAL_J_SERIES_FRAME_HEX) catch unreachable;
+    return f;
+}
+
+/// The same frame as a K/L series pump would send it: byte 0xC7 = 3.
+fn advertisingFrame() [frame.DATA_MESSAGE_LENGTH]u8 {
+    var f = realFrame();
+    f[frame.EXTRA_FLAG_INDEX] = frame.EXTRA_FLAG_MIN;
+    f[f.len - 1] = checksum.calcChecksum(f[0 .. f.len - 1]);
+    return f;
+}
+
+/// HeishaMon's documented extra data block (ProtocolByteDecrypt-extra.md).
+fn extraFrame() [frame.DATA_MESSAGE_LENGTH]u8 {
+    var f = [_]u8{0} ** frame.DATA_MESSAGE_LENGTH;
+    const head = [_]u8{
+        0x71, 0xC8, 0x01, 0x21, 0x8A, 0xEA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x30, 0x03, 0x01, 0x00, 0x01, 0x00, 0x48, 0x07, 0x01, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+    };
+    @memcpy(f[0..head.len], &head);
+    f[f.len - 1] = 0xA3;
     return f;
 }
 
@@ -247,6 +288,10 @@ const H = struct {
     ticks: usize = 0,
 
     fn initWith(self: *H, timings: loop.Timings, topics: telemetry.Options) void {
+        self.initExtra(timings, topics, true);
+    }
+
+    fn initExtra(self: *H, timings: loop.Timings, topics: telemetry.Options, extra_block: bool) void {
         self.* = .{ .time = .{ .ms = 1_000_000 } };
         self.link = serial.Link.init(self.port.opener(), self.time.source(), .{ .stall_ms = 30_000 });
         self.lp = loop.Loop.init(.{
@@ -255,6 +300,7 @@ const H = struct {
             .time = self.time.source(),
             .timings = timings,
             .topics = topics,
+            .extra_block = extra_block,
         });
     }
 
@@ -827,6 +873,126 @@ test "the broker is ticked once per iteration, after the serial work" {
     _ = h.advance(1_000);
     try testing.expectEqual(@as(usize, 2), h.ticks);
     try testing.expectEqual(@as(usize, 2), h.port.frames_sent());
+}
+
+// ---------------------------------------------------------------------------
+// Extra data block (CE-033)
+// ---------------------------------------------------------------------------
+
+/// The type byte of every query written so far, in order.
+fn queryTypes(h: *const H, out: []u8) []const u8 {
+    const n = h.port.frames_sent();
+    for (0..n) |i| out[i] = h.port.nthFrame(i)[3];
+    return out[0..n];
+}
+
+test "the real J-series frame decodes and the pump is never asked for the extra block" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const f = realFrame();
+    try testing.expectEqual(f[f.len - 1], checksum.calcChecksum(f[0 .. f.len - 1]));
+    _ = h.lp.step();
+    for (0..20) |_| {
+        h.port.feed(&f);
+        _ = h.advance(1_000);
+    }
+    try testing.expectEqual(@as(u64, 20), h.lp.stats.data_frames);
+    try testing.expect(!h.lp.extra_detected);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
+    try testing.expectEqual(@as(usize, 21), h.port.frames_sent());
+    for (0..21) |i| try testing.expectEqualStrings(&commands.PERIODIC_QUERY, h.port.nthFrame(i)[0..110]);
+    // Go's main topics, decoded from the real bytes; nothing under /extra.
+    try testing.expectEqualStrings("0", h.lastOn("panasonic_heat_pump/main/Heat_Power_Production").?.valueStr());
+    try testing.expectEqualStrings("23", h.lastOn("panasonic_heat_pump/main/Main_Outlet_Temp").?.valueStr());
+    try testing.expectEqualStrings("0", h.lastOn("panasonic_heat_pump/main/DHW_Power_Consumption").?.valueStr());
+    for (0..h.msg_len) |i| {
+        try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
+    }
+}
+
+test "a pump that advertises the block gets the extra query in one slot of five" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const f = advertisingFrame();
+    _ = h.lp.step(); // query 0, before anything is known
+    for (0..11) |_| {
+        h.port.feed(&f);
+        _ = h.advance(1_000);
+    }
+    try testing.expect(h.lp.extra_detected);
+    try testing.expect(h.containing("extra data block"));
+    var buf: [64]u8 = undefined;
+    // The first slot after the frame that advertised it, then every fifth.
+    try testing.expectEqualSlices(u8, &.{
+        0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x21, 0x10, 0x10, 0x10, 0x10, 0x21,
+    }, queryTypes(h, &buf));
+    try testing.expectEqualStrings(&commands.EXTRA_QUERY, h.port.nthFrame(1)[0..110]);
+    try testing.expectEqual(@as(u64, 3), h.lp.stats.extra_polls);
+    try testing.expectEqual(@as(u64, 9), h.lp.stats.polls);
+    try testing.expectEqual(@as(u64, 12), h.lp.stats.totalSent());
+}
+
+test "an extra block reply publishes the six power topics under /extra" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const main = advertisingFrame();
+    const extra = extraFrame();
+    h.port.feed(&main);
+    _ = h.lp.step();
+    h.port.feed(&extra);
+    _ = h.advance(1_000);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_frames);
+    try testing.expect(h.lp.online);
+    try testing.expectEqualStrings("815", h.lastOn("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra").?.valueStr());
+    try testing.expectEqualStrings("1863", h.lastOn("panasonic_heat_pump/extra/Heat_Power_Production_Extra").?.valueStr());
+    try testing.expectEqualStrings("0", h.lastOn("panasonic_heat_pump/extra/DHW_Power_Production_Extra").?.valueStr());
+    // The block is not a main frame: the readings the health record shows stay the
+    // main frame's.
+    try testing.expectEqual(@as(u8, 0x10), h.lp.last_frame[3]);
+
+    // Unchanged values are silent; ForceRefreshTime-style reset republishes them.
+    const before = h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra");
+    h.port.feed(&extra);
+    _ = h.advance(1_000);
+    try testing.expectEqual(before, h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra"));
+    h.lp.cache.reset();
+    h.port.feed(&extra);
+    _ = h.advance(1_000);
+    try testing.expectEqual(before + 1, h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra"));
+}
+
+test "ExtraDataBlock = false never asks and publishes nothing under /extra" {
+    harness.initExtra(.{ .poll_ms = 1_000 }, .{ .topic_base = "panasonic_heat_pump/main" }, false);
+    const h = &harness;
+    const f = advertisingFrame();
+    const extra = extraFrame();
+    _ = h.lp.step();
+    for (0..10) |_| {
+        h.port.feed(&f);
+        _ = h.advance(1_000);
+    }
+    // Even a block nobody asked for is only counted.
+    h.port.feed(&extra);
+    _ = h.advance(1_000);
+    try testing.expect(!h.lp.extra_detected);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_frames);
+    try testing.expect(!h.port.sawBytes(&.{ 0x71, 0x6c, 0x01, 0x21 }));
+    for (0..h.msg_len) |i| {
+        try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
+    }
+}
+
+test "a queued command keeps priority over the extra query" {
+    const cmd = commandPayload(0x2a);
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const f = advertisingFrame();
+    h.port.feed(&f);
+    _ = h.lp.step(); // detects, sends the extra query at once
+    h.lp.queueCommand(&cmd);
+    for (0..6) |_| _ = h.advance(1_000);
+    var buf: [64]u8 = undefined;
+    // Command first; the main queries keep their four slots, then the extra one.
+    try testing.expectEqualSlices(u8, &.{ 0x21, 0x10, 0x10, 0x10, 0x10, 0x10, 0x21 }, queryTypes(h, &buf));
+    try testing.expectEqual(@as(u8, 0xf1), h.port.nthFrame(1)[0]);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.commands_sent);
 }
 
 test "link statistics are logged every 150 reads, like Go" {

@@ -108,6 +108,9 @@ pub const Stats = struct {
     commands_expired: u64 = 0,
     data_frames: u64 = 0,
     optional_frames: u64 = 0,
+    /// Extra data block queries sent (`0x21`, CE-033) and their replies.
+    extra_polls: u64 = 0,
+    extra_frames: u64 = 0,
     status_online: u64 = 0,
     status_offline: u64 = 0,
     cache_refreshes: u64 = 0,
@@ -115,7 +118,7 @@ pub const Stats = struct {
     telemetry_deferred: u64 = 0,
 
     pub fn totalSent(self: Stats) u64 {
-        return self.polls + self.commands_sent;
+        return self.polls + self.extra_polls + self.commands_sent;
     }
 };
 
@@ -125,7 +128,17 @@ pub const Options = struct {
     time: clock.Source,
     timings: Timings = .{},
     topics: telemetry.Options = .{},
+    /// `ExtraDataBlock`: ask a pump that advertises the extra data block for it.
+    /// False keeps the Go collector's wire traffic exactly.
+    extra_block: bool = true,
 };
+
+/// One poll slot in this many carries the extra data block query instead of the
+/// periodic one, once the pump advertises the block. The main query keeps four
+/// slots in five, there is never more than one request in flight, and with the
+/// default one-second `ReadInterval` the power readings refresh every five
+/// seconds, HeishaMon's own default cadence.
+pub const EXTRA_POLL_EVERY: u8 = 5;
 
 pub const Loop = struct {
     link: *serial.Link,
@@ -139,6 +152,13 @@ pub const Loop = struct {
 
     /// The frame sent when nothing is queued: Go's `panasonicQuery`.
     query: [commands.COMMAND_PAYLOAD_LEN]u8 = commands.PERIODIC_QUERY,
+
+    /// Extra data block state: allowed by the configuration, seen advertised (a
+    /// data frame with byte 0xC7 >= 3, or an extra frame arriving), and the poll
+    /// slots left before the next extra query. Detection latches like HeishaMon's.
+    extra_allowed: bool = true,
+    extra_detected: bool = false,
+    extra_countdown: u8 = 0,
 
     /// Set by the daemon to leave `run` after the current iteration.
     should_stop: bool = false,
@@ -170,6 +190,7 @@ pub const Loop = struct {
             .time = opts.time,
             .timings = opts.timings,
             .topics = opts.topics,
+            .extra_allowed = opts.extra_block,
             .commands = queue.CommandQueue.init(.{ .now_ms = clock.queueNowMs }),
             .cache = .{},
         };
@@ -265,7 +286,15 @@ pub const Loop = struct {
                 .data => {
                     self.stats.data_frames += 1;
                     good_reply = true;
+                    if (frame.advertisesExtraBlock(pkt.slice())) self.detectExtra();
                     self.publishFrame(pkt.slice());
+                    self.logStatistics();
+                },
+                .extra => {
+                    self.stats.extra_frames += 1;
+                    good_reply = true;
+                    self.detectExtra();
+                    self.publishExtra(pkt.slice());
                     self.logStatistics();
                 },
                 .optional => self.stats.optional_frames += 1,
@@ -293,6 +322,24 @@ pub const Loop = struct {
             self.stats.telemetry_deferred += self.cache.refused - before;
         }
         if (changed > 0) self.logf(.info, "{d} telemetry values changed", .{changed});
+    }
+
+    fn detectExtra(self: *Loop) void {
+        if (!self.extra_allowed or self.extra_detected) return;
+        self.extra_detected = true;
+        self.extra_countdown = 0;
+        self.logf(.info, "heat pump has the extra data block: reading it every {d} polls", .{EXTRA_POLL_EVERY});
+    }
+
+    fn publishExtra(self: *Loop, data: []const u8) void {
+        if (!self.extra_detected or data.len != frame.DATA_MESSAGE_LENGTH) return;
+        const sink = telemetry.Sink{ .ptr = @ptrCast(self), .emit = publishMessage };
+        const before = self.cache.refused;
+        const changed = self.cache.decodeExtra(data, self.topics, sink);
+        if (self.cache.refused > before) {
+            self.stats.telemetry_deferred += self.cache.refused - before;
+        }
+        if (changed > 0) self.logf(.info, "{d} extra values changed", .{changed});
     }
 
     fn publishMessage(ptr: *anyopaque, e: telemetry.Emit) bool {
@@ -444,14 +491,20 @@ pub const Loop = struct {
             return;
         }
 
-        self.link.sendCommand(&self.query) catch |err| {
+        // One slot in EXTRA_POLL_EVERY asks for the extra block instead, and only
+        // of a pump that said it has one: never two requests in one slot.
+        const extra = self.extra_detected and self.extra_countdown == 0;
+        if (self.extra_detected) {
+            self.extra_countdown = if (extra) EXTRA_POLL_EVERY - 1 else self.extra_countdown - 1;
+        }
+        self.link.sendCommand(if (extra) &commands.EXTRA_QUERY else &self.query) catch |err| {
             // While the port is down this would log every cycle, so the link's
             // own transitions carry the news instead.
             if (err != serial.SendError.NotOpen) {
                 self.logf(.err, "failed to send query: {s}", .{@errorName(err)});
             }
         };
-        self.stats.polls += 1;
+        if (extra) self.stats.extra_polls += 1 else self.stats.polls += 1;
         self.next_poll_ms = now +| self.timings.poll_ms;
     }
 

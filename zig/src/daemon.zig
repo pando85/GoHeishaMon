@@ -141,6 +141,10 @@ pub const Daemon = struct {
     disc_next: usize = 0,
     disc_total: usize = 0,
     disc_running: bool = false,
+    /// Whether this broker session has been offered the extra data block sensors.
+    /// The block is found on the first data frames, often after the main run has
+    /// started, so the six documents follow as soon as the loop detects it.
+    disc_extra_offered: bool = false,
 
     stopping: bool = false,
     started: bool = false,
@@ -209,6 +213,7 @@ pub const Daemon = struct {
                 .a2m = out.cfg.aquarea2mqtt_compatible,
                 .a2m_pump_id = out.cfg.aquarea2mqtt_pump_id.slice(),
             },
+            .extra_block = out.cfg.extra_data_block.enabled(),
         });
     }
 
@@ -230,6 +235,7 @@ pub const Daemon = struct {
         }
         self.serviceOnlineEdge(now);
         self.serviceBrokerState();
+        self.serviceExtraDiscovery();
         self.serviceDiscovery();
         self.reportRefusal();
     }
@@ -437,8 +443,29 @@ pub const Daemon = struct {
         self.disc_next = 0;
         self.disc_running = true;
         self.disc_defer_warned = false;
-        self.disc_total = topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES;
+        self.disc_total = DISC_BASE;
+        self.disc_extra_offered = self.lp.extra_detected;
+        if (self.disc_extra_offered) self.disc_total += telemetry.NUMBER_OF_EXTRA_TOPICS;
         self.logf(.info, "publishing {d} discovery documents", .{self.disc_total});
+    }
+
+    /// Sensors and switches; the extra block sensors, when there are any, follow.
+    const DISC_BASE = topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES;
+
+    /// Adds the extra block sensors to this session's discovery once the loop has
+    /// found the block: appended to a run still in progress, or as a run of their
+    /// own after a finished one. A pump without the block never gets them.
+    fn serviceExtraDiscovery(self: *Daemon) void {
+        if (!self.online or !self.cfg.ha_auto_discover) return;
+        if (!self.lp.extra_detected or self.disc_extra_offered) return;
+        self.disc_extra_offered = true;
+        if (!self.disc_running) {
+            self.disc_next = DISC_BASE;
+            self.disc_running = true;
+            self.disc_defer_warned = false;
+        }
+        self.disc_total = DISC_BASE + telemetry.NUMBER_OF_EXTRA_TOPICS;
+        self.logf(.info, "publishing {d} extra data block discovery documents", .{telemetry.NUMBER_OF_EXTRA_TOPICS});
     }
 
     /// Offers up to `DISCOVERY_PER_STEP` documents and stops the moment the outbox
@@ -451,10 +478,13 @@ pub const Daemon = struct {
         while (self.disc_next < self.disc_total and sent < DISCOVERY_PER_STEP) {
             const index = self.disc_next;
             const is_sensor = index < topics.NUMBER_OF_TOPICS;
-            const which = if (is_sensor) index else index - topics.NUMBER_OF_TOPICS;
+            const is_extra = index >= DISC_BASE;
+            const which = if (is_sensor) index else if (is_extra) index - DISC_BASE else index - topics.NUMBER_OF_TOPICS;
 
             const topic = (if (is_sensor)
                 discovery.sensorDiscTopic(&self.topic_buf, self.disc, which)
+            else if (is_extra)
+                discovery.extraSensorDiscTopic(&self.topic_buf, self.disc, which)
             else
                 discovery.switchDiscTopic(&self.topic_buf, self.disc, which)) catch |err| {
                 self.disc_next += 1;
@@ -463,6 +493,8 @@ pub const Daemon = struct {
             };
             const payload = (if (is_sensor)
                 discovery.sensorPayload(&self.payload_buf, self.disc, which)
+            else if (is_extra)
+                discovery.extraSensorPayload(&self.payload_buf, self.disc, which)
             else
                 discovery.switchPayload(&self.payload_buf, self.disc, which)) catch |err| {
                 self.disc_next += 1;

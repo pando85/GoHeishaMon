@@ -237,7 +237,7 @@ fn signalCounters(d: *daemon.Daemon) progress.Counters {
         .up_ms = d.nowMs() -| d.boot_ms,
         .polls = s.polls,
         .sent = s.totalSent(),
-        .frames = s.data_frames + s.optional_frames,
+        .frames = s.data_frames + s.extra_frames + s.optional_frames,
         .pump_online = d.lp.online,
         .entropy_open = d.gate_was_ready,
         .mqtt_online = d.online,

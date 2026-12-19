@@ -92,6 +92,23 @@ pub const Config = struct {
     enable_command: bool = false,
     sleep_after_command: i64 = 0,
     ha_auto_discover: bool = false,
+    /// `ExtraDataBlock`: read the extra data block (`0x21`, HeishaMon's XTOP
+    /// power topics) from a pump that advertises it. Not a Go key; on by default
+    /// because a pump that does not advertise the block is never asked (CE-033).
+    extra_data_block: OnByDefault = .on,
+};
+
+/// A boolean option that is on unless the file turns it off. Its zero value is
+/// `.on`, so a default `Config` stays all zero bytes: a `bool = true` default
+/// makes the compiler keep non-zero copies of the struct in `.rodata`, about
+/// 12 KiB on the MIPS build.
+pub const OnByDefault = enum(u1) {
+    on = 0,
+    off = 1,
+
+    pub fn enabled(self: OnByDefault) bool {
+        return self == .on;
+    }
 };
 
 /// What went wrong. `Result.err` pairs it with the line it happened on.
@@ -215,6 +232,7 @@ const Field = enum {
     enable_command,
     sleep_after_command,
     ha_auto_discover,
+    extra_data_block,
     led_mode,
 
     const Spec = struct { name: []const u8, field: Field };
@@ -242,6 +260,7 @@ const Field = enum {
         .{ .name = "EnableCommand", .field = .enable_command },
         .{ .name = "SleepAfterCommand", .field = .sleep_after_command },
         .{ .name = "HAAutoDiscover", .field = .ha_auto_discover },
+        .{ .name = "ExtraDataBlock", .field = .extra_data_block },
         // Read only by goheishamon-buttons (bottom LED); known here so it is not reported as unknown.
         .{ .name = "LedMode", .field = .led_mode },
     };
@@ -396,6 +415,7 @@ fn assign(cfg: *Config, field: Field, v: Value) ParseError!void {
         .enable_command => cfg.enable_command = try asBoolean(v),
         .sleep_after_command => cfg.sleep_after_command = try asInteger(v),
         .ha_auto_discover => cfg.ha_auto_discover = try asBoolean(v),
+        .extra_data_block => cfg.extra_data_block = if (try asBoolean(v)) .on else .off,
         .led_mode => {},
     }
 }
@@ -769,6 +789,19 @@ test "parses the sample configuration" {
     // The sample asks for plaintext MQTT and enables OSCommand: both warn.
     try testing.expect(r.hasWarning(.plaintext_mqtt));
     try testing.expect(r.hasWarning(.command_enabled));
+}
+
+test "ExtraDataBlock is on unless the file turns it off" {
+    try testing.expect(parse("").config.extra_data_block.enabled());
+    const off = parse("ExtraDataBlock = false\n");
+    try testing.expect(!off.failed());
+    try testing.expectEqual(@as(usize, 0), off.undecoded_len);
+    try testing.expect(!off.config.extra_data_block.enabled());
+    try testing.expect(parse("extradatablock = true\n").config.extra_data_block.enabled());
+    // The default is the zero value, so a default Config is all zero bytes.
+    const default: Config = .{};
+    try testing.expectEqual(@as(u1, 0), @intFromEnum(default.extra_data_block));
+    try testing.expect(parse("ExtraDataBlock = \"yes\"\n").failed());
 }
 
 test "LedMode is a known key: it parses, changes nothing and is not reported" {

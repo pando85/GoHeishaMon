@@ -13,6 +13,9 @@
 ///   Aquarea2mqtt topic layout, upper-cased and trimmed, in addition to the
 ///   native topic.
 ///
+/// The extra data block (`0x21`, HeishaMon's XTOP0..XTOP5) has six slots of its
+/// own next to those, published under `<root>/extra/<Name>` (CE-033).
+///
 /// The cache is bounded and never allocates: 95 slots, each holding the last
 /// published string. Unknown or overlong decoder output is not possible (the
 /// decoders in `decoders.zig` produce at most 8 bytes), and the tests assert it.
@@ -58,20 +61,58 @@ pub const Options = struct {
 const QOS: u8 = 0;
 const RETAINED: bool = false;
 
+/// HeishaMon's XTOP0..XTOP5: little-endian u16 pairs in the `0x21` block, in watts.
+/// Names, byte offsets and order are HeishaMon's (`decode.h`, `xtopics` and
+/// `xtopicBytes`), so dashboards built for it keep working.
+pub const ExtraTopic = struct { name: []const u8, byte: u8 };
+pub const EXTRA_TOPICS = [_]ExtraTopic{
+    .{ .name = "Heat_Power_Consumption_Extra", .byte = 14 },
+    .{ .name = "Cool_Power_Consumption_Extra", .byte = 16 },
+    .{ .name = "DHW_Power_Consumption_Extra", .byte = 18 },
+    .{ .name = "Heat_Power_Production_Extra", .byte = 20 },
+    .{ .name = "Cool_Power_Production_Extra", .byte = 22 },
+    .{ .name = "DHW_Power_Production_Extra", .byte = 24 },
+};
+pub const NUMBER_OF_EXTRA_TOPICS: usize = EXTRA_TOPICS.len;
+
+/// HeishaMon's `getUintt16`: the little-endian pair minus one, as a signed number,
+/// so a raw 0 (no value) reads `-1` exactly as HeishaMon publishes it.
+pub fn decodeExtraTopic(data: []const u8, index: usize, buf: *[MAX_VALUE_LEN]u8) []const u8 {
+    const at = EXTRA_TOPICS[index].byte;
+    const raw: i32 = @as(i32, data[at]) | (@as(i32, data[at + 1]) << 8);
+    return std.fmt.bufPrint(buf, "{d}", .{raw - 1}) catch unreachable;
+}
+
+/// Where the extra topics live: HeishaMon publishes `<base>/main/<Name>` and
+/// `<base>/extra/<Name>`, and `Mqtt_topic_base` here already holds the `/main`
+/// part, so a base ending in `/main` is replaced by `/extra`; any other base gets
+/// `/extra` appended.
+pub fn extraBase(buf: *[MAX_TOPIC_LEN]u8, topic_base: []const u8) ?[]const u8 {
+    const root = if (std.mem.endsWith(u8, topic_base, "/main"))
+        topic_base[0 .. topic_base.len - "/main".len]
+    else
+        topic_base;
+    return join(buf, root, "extra");
+}
+
 pub const Cache = struct {
     values: [topics.NUMBER_OF_TOPICS][MAX_VALUE_LEN]u8 = undefined,
     /// 0 means "never published", which is how the cache differs from Go's
     /// empty string without changing the outcome: no decoder can produce an
     /// empty value.
     lens: [topics.NUMBER_OF_TOPICS]u8 = [_]u8{0} ** topics.NUMBER_OF_TOPICS,
+    /// The same, for the extra data block.
+    extra_values: [NUMBER_OF_EXTRA_TOPICS][MAX_VALUE_LEN]u8 = undefined,
+    extra_lens: [NUMBER_OF_EXTRA_TOPICS]u8 = [_]u8{0} ** NUMBER_OF_EXTRA_TOPICS,
     /// Values handed to the sink.
     published: u64 = 0,
     /// Values the sink refused; they are retried with the next frame.
     refused: u64 = 0,
 
-    /// Forget everything, so the next frame republishes all 95 topics.
+    /// Forget everything, so the next frames republish every topic.
     pub fn reset(self: *Cache) void {
         @memset(&self.lens, 0);
+        @memset(&self.extra_lens, 0);
     }
 
     /// Last published value of a slot, empty when nothing has been sent yet.
@@ -118,6 +159,40 @@ pub const Cache = struct {
             }
             @memcpy(self.values[i][0..val.len], val);
             self.lens[i] = @intCast(val.len);
+            self.published += 1;
+            changed += 1;
+        }
+        return changed;
+    }
+
+    /// Decodes an extra data block (`0x21`, 203 bytes) and emits every changed
+    /// XTOP value under `extraBase`. Same rules as `decode`: unchanged values are
+    /// silent, a refusal stops the frame and leaves the rest for the next one.
+    /// Aquarea2mqtt has no such topics, so there is no compatibility copy.
+    pub fn decodeExtra(self: *Cache, data: []const u8, opts: Options, sink: Sink) usize {
+        std.debug.assert(data.len >= frame.DATA_MESSAGE_LENGTH);
+        var scratch: [MAX_VALUE_LEN]u8 = undefined;
+        var base_buf: [MAX_TOPIC_LEN]u8 = undefined;
+        var topic: [MAX_TOPIC_LEN]u8 = undefined;
+        var changed: usize = 0;
+        const base = extraBase(&base_buf, opts.topic_base) orelse {
+            self.refused += 1;
+            return 0;
+        };
+
+        for (EXTRA_TOPICS, 0..) |t, i| {
+            const val = decodeExtraTopic(data, i, &scratch);
+            if (self.extra_lens[i] == val.len and std.mem.eql(u8, self.extra_values[i][0..val.len], val)) continue;
+            const native = join(&topic, base, t.name) orelse {
+                self.refused += 1;
+                continue;
+            };
+            if (!sink.emit(sink.ptr, .{ .topic = native, .value = val, .qos = QOS, .retained = RETAINED })) {
+                self.refused += 1;
+                return changed;
+            }
+            @memcpy(self.extra_values[i][0..val.len], val);
+            self.extra_lens[i] = @intCast(val.len);
             self.published += 1;
             changed += 1;
         }
@@ -417,4 +492,78 @@ test "no decoder overflows the value buffer" {
     // a future decoder without becoming a truncation risk.
     try testing.expect(longest <= 8);
     try testing.expect(longest >= 6);
+}
+
+/// HeishaMon's documented extra block (ProtocolByteDecrypt-extra.md): 815 W heat
+/// consumption, 1863 W heat production, the rest raw 1 (= 0 W).
+fn heishamonExtraSample() [frame.DATA_MESSAGE_LENGTH]u8 {
+    var f = [_]u8{0} ** frame.DATA_MESSAGE_LENGTH;
+    const head = [_]u8{
+        0x71, 0xC8, 0x01, 0x21, 0x8A, 0xEA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x30, 0x03, 0x01, 0x00, 0x01, 0x00, 0x48, 0x07, 0x01, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+    };
+    @memcpy(f[0..head.len], &head);
+    f[f.len - 1] = 0xA3;
+    return f;
+}
+
+test "the extra block decodes like HeishaMon's sample" {
+    const f = heishamonExtraSample();
+    var sum: u8 = 0;
+    for (f) |b| sum +%= b;
+    try testing.expectEqual(@as(u8, 0), sum); // a valid frame sums to 0
+    var cache = Cache{};
+    var rec = Recorder{};
+    try testing.expectEqual(@as(usize, 6), cache.decodeExtra(&f, .{ .topic_base = "panasonic_heat_pump/main" }, rec.sink()));
+    const want = [_][2][]const u8{
+        .{ "panasonic_heat_pump/extra/Heat_Power_Consumption_Extra", "815" },
+        .{ "panasonic_heat_pump/extra/Cool_Power_Consumption_Extra", "0" },
+        .{ "panasonic_heat_pump/extra/DHW_Power_Consumption_Extra", "0" },
+        .{ "panasonic_heat_pump/extra/Heat_Power_Production_Extra", "1863" },
+        .{ "panasonic_heat_pump/extra/Cool_Power_Production_Extra", "0" },
+        .{ "panasonic_heat_pump/extra/DHW_Power_Production_Extra", "0" },
+    };
+    for (want, 0..) |w, i| {
+        try testing.expectEqualStrings(w[0], rec.topic(i));
+        try testing.expectEqualStrings(w[1], rec.value(i));
+        try testing.expectEqual(QOS, rec.qos[i]);
+        try testing.expectEqual(RETAINED, rec.retained[i]);
+    }
+
+    // Unchanged values are silent; reset republishes them.
+    try testing.expectEqual(@as(usize, 0), cache.decodeExtra(&f, .{ .topic_base = "panasonic_heat_pump/main" }, rec.sink()));
+    cache.reset();
+    try testing.expectEqual(@as(usize, 6), cache.decodeExtra(&f, .{ .topic_base = "panasonic_heat_pump/main" }, rec.sink()));
+}
+
+test "a raw zero extra value reads -1, as HeishaMon publishes it" {
+    var f = heishamonExtraSample();
+    f[14] = 0;
+    f[15] = 0;
+    var buf: [MAX_VALUE_LEN]u8 = undefined;
+    try testing.expectEqualStrings("-1", decodeExtraTopic(&f, 0, &buf));
+    f[14] = 0xFF;
+    f[15] = 0xFF;
+    try testing.expectEqualStrings("65534", decodeExtraTopic(&f, 0, &buf));
+}
+
+test "the extra topics sit next to main under the same root" {
+    var buf: [MAX_TOPIC_LEN]u8 = undefined;
+    try testing.expectEqualStrings("panasonic_heat_pump/extra", extraBase(&buf, "panasonic_heat_pump/main").?);
+    try testing.expectEqualStrings("home/hp/extra", extraBase(&buf, "home/hp/main").?);
+    // A base that does not end in /main keeps everything and gains /extra.
+    try testing.expectEqualStrings("aquarea/extra", extraBase(&buf, "aquarea").?);
+    try testing.expectEqualStrings("domain/extra", extraBase(&buf, "domain").?);
+}
+
+test "a refusing sink stops the extra diff and keeps the old values" {
+    const f = heishamonExtraSample();
+    var cache = Cache{};
+    var rec = Recorder{ .accept = 2 };
+    try testing.expectEqual(@as(usize, 2), cache.decodeExtra(&f, .{}, rec.sink()));
+    try testing.expectEqual(@as(u64, 1), cache.refused);
+    rec.accept = std.math.maxInt(usize);
+    try testing.expectEqual(@as(usize, 4), cache.decodeExtra(&f, .{}, rec.sink()));
 }
