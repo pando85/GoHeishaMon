@@ -96,7 +96,8 @@ sends when asked with its own query (`0x71 0x6c 0x01 0x21`). On those pumps the
 valid, and the extra block is where the readings are.
 
 The collector follows HeishaMon: a main frame whose byte `0xC7` is 3 or more
-says the pump has the block (the collector waits for two such frames in a row).
+says the pump has the block (the collector waits for two such frames in a row,
+and only takes a `0x21` frame as the answer to a query it sent).
 From then on one poll in five asks for the extra block instead of the main frame,
 and the six values are published, in watts, next to the main topics. With
 `ReadInterval = 1` the power readings refresh every 5 s and the main topics
