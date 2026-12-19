@@ -85,23 +85,25 @@ fn discardStage(rt: *runtime.Runtime) void {
 var install_buf: [report.max_bytes]u8 = undefined;
 var status_buf: [report.max_bytes]u8 = undefined;
 
-fn readRootReport(rt: *runtime.Runtime, path: []const u8, dst: []u8) ?[]const u8 {
-    const fd = sys.openReadNoFollow(path) catch return null;
+/// One open and one read, so a caller can tell an absent report (error.FileNotFound) from a
+/// broken one from the same look at the file.
+fn readRootReport(rt: *runtime.Runtime, path: []const u8, dst: []u8) ![]const u8 {
+    const fd = try sys.openReadNoFollow(path);
     defer sys.closeFd(fd);
     if (!sys.rootReportOk(fd, rt.cfg.base_report_uid, rt.cfg.base_report_gid, 0o640)) {
         sys.logMsg("base", "report not owned by root");
-        return null;
+        return error.NotRootOwned;
     }
-    const n = sys.readBounded(fd, dst) catch return null;
+    const n = try sys.readBounded(fd, dst);
     return dst[0..n];
 }
 
 fn readInstall(rt: *runtime.Runtime) ?report.Install {
-    return report.parseInstall(readRootReport(rt, rt.cfg.base_install_report, &install_buf) orelse return null);
+    return report.parseInstall(readRootReport(rt, rt.cfg.base_install_report, &install_buf) catch return null);
 }
 
 fn readStatus(rt: *runtime.Runtime) ?report.Status {
-    return report.parseStatus(readRootReport(rt, rt.cfg.base_status_report, &status_buf) orelse return null);
+    return report.parseStatus(readRootReport(rt, rt.cfg.base_status_report, &status_buf) catch return null);
 }
 
 fn installJson(j: *api.Json, r: ?report.Install) void {
@@ -117,11 +119,32 @@ fn installJson(j: *api.Json, r: ?report.Install) void {
     j.raw("}");
 }
 
-fn statusJson(j: *api.Json, s: ?report.Status, now: u64) void {
+/// Root's slot view as the console gets it. `slots` is null without a complete view, and
+/// `pending` says whether asking root again (POST /api/base/status) can bring one:
+/// - no report: root has not published one since boot (it lives on tmpfs, so it is gone after
+///   every restart, and nothing asks root until the console or an install does);
+/// - a report without the booted slot: root answered, but its slot script failed or timed out
+///   (it hashes the other slot, which is slow right after boot), so every slot field is unknown.
+/// An unreadable, malformed or foreign report is not pending: it is broken, not on its way, and
+/// the console says so instead of asking root again.
+const SlotView = struct { slots: ?report.Status = null, pending: bool = false };
+
+fn slotView(rt: *runtime.Runtime) SlotView {
+    const text = readRootReport(rt, rt.cfg.base_status_report, &status_buf) catch |e|
+        return .{ .pending = e == error.FileNotFound };
+    const s = report.parseStatus(text) orelse return .{};
+    return if (s.booted == 0) .{ .pending = true } else .{ .slots = s };
+}
+
+/// `slots` is root's complete view, or null; `slots_pending` says which null it is (see slotView).
+fn statusJson(j: *api.Json, v: SlotView, now: u64) void {
     j.key("slots");
-    const x = s orelse return j.raw("null");
+    const x = v.slots orelse {
+        j.raw("null");
+        return j.keyBool("slots_pending", v.pending);
+    };
     j.raw("{");
-    j.keyNum("booted", if (x.booted > 0) x.booted else null);
+    j.keyNum("booted", x.booted);
     j.keyStr("other", @tagName(x.other));
     j.keyStr("trial", @tagName(x.trial));
     j.keyBool("armed", x.armed);
@@ -133,6 +156,7 @@ fn statusJson(j: *api.Json, s: ?report.Status, now: u64) void {
     j.keyBool("revert_ready", x.armed and x.revert_ok);
     j.keyNum("base_counter", x.base_counter);
     j.raw("}");
+    j.keyBool("slots_pending", false);
 }
 
 fn stageJson(j: *api.Json) void {
@@ -153,7 +177,7 @@ fn view(scratch: *api.Scratch, rt: *runtime.Runtime, code: u16, reason: []const 
     if (code >= 300) j.keyStr("error", reason) else j.keyStr("reason", reason);
     stageJson(&j);
     installJson(&j, readInstall(rt));
-    statusJson(&j, readStatus(rt), now);
+    statusJson(&j, slotView(rt), now);
     j.keyNum("upload_chunk_bytes", app.upload_chunk_bytes);
     j.raw("}");
     return api.json(scratch, code, &j, .none, "");
@@ -546,7 +570,8 @@ test "base routes need a session and the CSRF token" {
     try expectHas(view_rsp, "\"phase\":\"idle\"");
     // No root report yet: shown as unknown, never as a default slot state.
     try expectHas(view_rsp, "\"install\":null");
-    try expectHas(view_rsp, "\"slots\":null");
+    // Not yet published since boot: null, and it says so rather than looking broken.
+    try expectHas(view_rsp, "\"slots\":null,\"slots_pending\":true");
     // Anonymous last: each one takes a session slot of its own.
     for (posts) |path| {
         var hb: [256]u8 = undefined;
@@ -665,4 +690,44 @@ test "an install over a legacy slot needs the owner's explicit consent" {
     try expectHas(r, "trial-not-committed");
     // The countdown is the gate's deadline less the uptime: 100 s - 40 s.
     try expectHas(r, "\"trial_remaining_s\":60");
+    try expectHas(r, "\"slots_pending\":false");
+}
+
+test "slots_pending says whether asking root again can bring the slot view" {
+    const s = (try tSetup(plenty)) orelse return;
+    defer tCleanup();
+    s.rt.cfg.base_status_report = t_dir ++ "/status-report";
+    s.rt.cfg.base_report_uid = sys.uidSelf();
+    s.rt.cfg.base_report_gid = @intCast(std.os.linux.getgid());
+    defer sys.remove(t_dir ++ "/status-report");
+    var gb: [256]u8 = undefined;
+    const get_req = try std.fmt.bufPrint(&gb, "GET /api/base HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: {s}={s}\r\n\r\n", .{ app.session_cookie_name, s.tok[0..] });
+    const pending = "\"slots\":null,\"slots_pending\":true";
+    const broken = "\"slots\":null,\"slots_pending\":false";
+    // Absent: root has not been asked yet this boot.
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_000, null), pending);
+    // Root answered but its slot script did not (failed or timed out): the report has the
+    // gate's countdown and the counter but no booted slot, so the view is incomplete, and
+    // asking again can complete it. Never a slot view with "booted":null.
+    const unanswered = report.Status{ .armed = true, .deadline_s = 100, .window_s = 1800, .revert_ok = true, .base_counter = 2 };
+    var rb: [report.max_bytes]u8 = undefined;
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &unanswered).?, null, 0o640);
+    const half = api.handle(&t_scratch, s.rt, get_req, "", 2_001, null);
+    try expectHas(half, pending);
+    try std.testing.expect(std.mem.indexOf(u8, half, "\"booted\"") == null);
+    // Malformed (outside the vocabulary): the report is broken, not on its way.
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, "booted=1\nother=bogus\n", null, 0o640);
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_002, null), broken);
+    // Too large to be root's report: unreadable, also not pending.
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, "x" ** report.max_bytes, null, 0o640);
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_003, null), broken);
+    // Present and good: the view, and nothing pending.
+    const st = report.Status{ .booted = 1, .other = .v2, .trial = .committed, .base_counter = 2 };
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &st).?, null, 0o640);
+    const ok = api.handle(&t_scratch, s.rt, get_req, "", 2_004, null);
+    try expectHas(ok, "\"slots\":{\"booted\":1");
+    try expectHas(ok, "\"slots_pending\":false");
+    // Not root's (here: the wrong owner configured): unreadable, not pending.
+    s.rt.cfg.base_report_uid = sys.uidSelf() +% 1;
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_005, null), broken);
 }

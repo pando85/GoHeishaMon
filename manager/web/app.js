@@ -546,7 +546,9 @@ async function factoryReset(ev, form) {
 const prefilled = { network: false, mqtt: false };
 let pendingDeadline = 0;
 let pendingTimer = 0;
-let pendingReload = 0;
+// The open page's one-shot reload: the network page after a window closes, the Update page's
+// next slot-view ask. Leaving the page clears it (stopTimers).
+let pageTimer = 0;
 async function loadView(path, name, render, noteId, what) {
 	if (C[path]) render(C[path]);
 	const r = await api(path);
@@ -639,8 +641,8 @@ function tickPending() {
 	clearInterval(pendingTimer);
 	pendingTimer = 0;
 	note('network-note', 'The window closed: the previous configuration is being restored.', 'warn');
-	clearTimeout(pendingReload);
-	pendingReload = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
+	clearTimeout(pageTimer);
+	pageTimer = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
 }
 function showStatic() { $('static-fields').hidden = $('protocol').value !== 'static'; }
 function networkFields(form) {
@@ -889,7 +891,8 @@ function stopTimers() {
 	stopPoll();
 	clearInterval(pendingTimer);
 	pendingTimer = 0;
-	clearTimeout(pendingReload);
+	clearTimeout(pageTimer);
+	asks = 3, baseErr = '';
 }
 async function updateAction(path, okText, noteId) {
 	note(noteId, 'Working…');
@@ -987,23 +990,32 @@ async function uploadBundle(ev, form) {
 	await loadUpdate();
 }
 // Base image: root writes the other slot and restarts into it on trial; commit keeps it.
-let baseEnd = 0;
-let baseAsked = 0;
+let baseEnd = 0, asks = 3, baseErr = '';
+// No complete slot view (none since boot, or root's slot script did not answer): ask root, which
+// hashes the other slot, slow just after boot. Its answer carries the view. Three asks at most:
+// the first at once, the others 30 s after the answer before, none while the tab is hidden, and
+// at most one waits. Only an ask sent counts (asks); a view or entering a page (stopTimers) resets
+// the count. The last refused ask's code (baseErr) stays on the page until stopTimers clears it.
+// w: still asking. send() queues every request, so the rest of the page waits for root too.
+function baseAsk(n) {
+	clearTimeout(pageTimer);
+	pageTimer = setTimeout(() => document.hidden ? baseAsk() : (asks--, post('/api/base/status').then((r) => (good(r) || (baseErr = ': ' + errCode(r) + '. Reload.'), loadBase(r.data)))), !n * 3e4);
+}
 async function loadBase(d) {
 	d = d || (await api('/api/base')).data || {};
-	// No slot view yet this boot: root publishes one (it hashes the other slot).
-	if (!d.slots && !baseAsked++) d = (await post('/api/base/status')).data || d;
-	const s = d.slots;
 	if (page !== 'update') return;
+	const s = d.slots, w = d.slots_pending && asks;
+	if (s) asks = 3;
+	if (w) baseAsk(w > 2);
 	const trial = s && s.trial === 'uncommitted';
 	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
 	show('legacy-row', s && s.other !== 'v2');
 	show('base-commit', trial);
 	kv('run-kv', runRows.concat(baseRows = [
-		['Base slot', s && s.booted + (trial ? ', on trial' : '')],
+		['Base slot', s ? s.booted + (trial ? ', on trial' : '') : w ? 'Reading…' : 'Unknown' + baseErr],
 		baseEnd && ['Reverts in', el('b')],
-		['Other slot', s && ({ v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other)],
-		['Base counter', s && s.base_counter],
+		s && ['Other slot', { v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other],
+		s && ['Base counter', s.base_counter],
 	]));
 	tickBase();
 }
