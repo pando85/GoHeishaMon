@@ -1039,17 +1039,18 @@ async function commitBase() {
 	loadBase(r.data && r.data.stage && r.data);
 }
 async function loadLed() {
-	const r = await api('/api/led');
+	const r = await api('/api/led'), f = $('led-form'), d = obj(r.data) || {}, ok = r.status === 200;
 	if (page !== 'config' || r.status === 401) return;
-	const d = obj(r.data) || {};
-	if (d.mode) $('led-form').mode.value = d.mode;
-	$('led-now').textContent = r.status !== 200 ? 'Unavailable: ' + errCode(r)
-		: 'Now: ' + (d.mode || 'unknown') + ' (' + { set: 'set', default: 'not set', invalid: 'invalid value', missing: 'no config file', unreadable: 'config unreadable' }[d.source] + '). Applies within 10 s; the collector keeps running.';
+	// Only a mode root reported can be sent back: until then there is nothing to choose from.
+	for (const e of f.elements) e.disabled = !ok;
+	if (d.mode) f.mode.value = d.mode;
+	$('led-now').textContent = ok ? 'Now: ' + (d.mode || 'unknown') + ' (' + d.why + '). Applies within ' + d.applies_within_s + ' s; the collector keeps running.' : 'Unavailable: ' + errCode(r);
 }
 async function applyLed(ev, f) {
 	note('led-note', 'Applying…');
 	const r = await post('/api/led/apply', { mode: f.mode.value });
-	note('led-note', good(r) ? 'Saved.' : 'Nothing was changed: ' + errCode(r), good(r) ? 'ok' : 'bad');
+	// Below 500 the request never changed the file; otherwise root may or may not have.
+	note('led-note', good(r) ? 'Saved.' : r.status && r.status < 500 ? 'Not changed: ' + errCode(r) : 'Outcome unknown (' + errCode(r) + '): reload to see the mode now.', good(r) ? 'ok' : 'bad');
 	await loadLed();
 }
 const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };
