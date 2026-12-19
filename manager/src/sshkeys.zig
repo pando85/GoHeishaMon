@@ -551,16 +551,16 @@ pub fn parseReport(text: []const u8) ?Report {
 extern "c" fn ghm_fd_stat(fd: c_int, out: *[4]u32) c_int;
 extern "c" fn ghm_open_private_input(dir: [*:0]const u8, name: [*:0]const u8, owner: u32) c_int;
 
-const Meta = struct { mode: u32, links: u32, owner: u32, group: u32 };
+pub const Meta = struct { mode: u32, links: u32, owner: u32, group: u32 };
 
-fn meta(fd: sys.Fd) ?Meta {
+pub fn meta(fd: sys.Fd) ?Meta {
     var m: [4]u32 = undefined;
     if (ghm_fd_stat(fd, &m) != 0) return null;
     return .{ .mode = m[0], .links = m[1], .owner = m[2], .group = m[3] };
 }
 
-const S_IFMT: u32 = 0o170000;
-const S_IFREG: u32 = 0o100000;
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 
 /// Where the root side works and whom it believes. Production values are the defaults; the
@@ -580,7 +580,7 @@ pub const Root = struct {
     }
 };
 
-fn openDir(path: []const u8) ?sys.Fd {
+pub fn openDir(path: []const u8) ?sys.Fd {
     const pz = sys.pathZ(path);
     if (!pz.ok) return null;
     return std.posix.openatZ(std.posix.AT.FDCWD, pz.constPtr(), .{
@@ -593,7 +593,7 @@ fn openDir(path: []const u8) ?sys.Fd {
 
 /// A directory only `owner` can change: reached without a symlink, owned by `owner`, writable by
 /// nobody else. For the key directory the mode must also be one /etc/init.d/dropbear accepts.
-fn dirOk(fd: sys.Fd, owner: u32, dropbear_modes: bool) bool {
+pub fn dirOk(fd: sys.Fd, owner: u32, dropbear_modes: bool) bool {
     const m = meta(fd) orelse return false;
     if (m.mode & S_IFMT != S_IFDIR or m.owner != owner) return false;
     const perm = m.mode & 0o7777;
@@ -625,7 +625,7 @@ fn loadPrivate(dirfd: sys.Fd, name: [*:0]const u8, owner: u32, modes: []const u3
 /// Replace `name` in `dirfd` atomically: a fresh sibling (O_EXCL, never through a link), the
 /// bytes, the mode and owner asserted on the descriptor, fsync, rename, fsync of the directory.
 /// A crash leaves either the old file or the new one, never a mix.
-fn replaceAt(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, owner: u32, group: ?u32) bool {
+pub fn replaceAt(dirfd: sys.Fd, name: []const u8, bytes: []const u8, mode: u32, owner: u32, group: ?u32) bool {
     var tmp_buf: [96]u8 = undefined;
     const tmp = std.fmt.bufPrintZ(&tmp_buf, ".{s}.ghm-new", .{name}) catch return false;
     var name_buf: [64]u8 = undefined;

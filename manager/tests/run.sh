@@ -999,7 +999,8 @@ done
 # the button watcher on a WPS press and is not reachable from here (checked below).
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
 restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
-log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit'
+log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit
+led-mode-link led-mode-network led-mode-off led-mode-status'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -1072,6 +1073,52 @@ rm -f "$LT/messages" && ln -s /etc/passwd "$LT/messages"
 check "log-tail: a symlinked log is answered, not followed" 0 "$?"
 has "log-tail: and reported as unreadable" "$LT/mirror" "state=unreadable"
 hasnt "log-tail: nothing of the link target was copied" "$LT/mirror" "root:"
+
+# The bottom-LED verbs that the led-mode-* operations run, run here as this user against a copy
+# of the shipped config. Root runs them with the packaged paths only; a caller that is not root
+# must name both files, so a test can never touch the real config by accident.
+LED="$WORK/led"
+mkdir -p "$LED"
+chmod 700 "$LED"
+SHIPPED="$MGR/../factory/overlay/etc/config/goheishamon.toml"
+cp "$SHIPPED" "$LED/goheishamon.toml"
+chmod 640 "$LED/goheishamon.toml"
+_gid=$(id -g)
+led() { "$MANAGER" "$1" --config "$LED/goheishamon.toml" --report "$LED/gh-led-mode" --group "$_gid" >"$WORK/led.out" 2>&1; }
+led led-mode-status
+check "led: status of the shipped config" 0 "$?"
+has "led: the shipped config leaves the default" "$LED/gh-led-mode" "source=default"
+has "led: which is the link mode" "$LED/gh-led-mode" "mode=link"
+check "led: the report is 0640" 640 "$(mode_of "$LED/gh-led-mode")"
+led led-mode-network
+check "led: set network" 0 "$?"
+check "led: one LedMode line, the new one" 'LedMode = "network"' "$(grep -i '^ *"\{0,1\}ledmode' "$LED/goheishamon.toml")"
+# Every other line is the shipped file's, in order: the change is that one line and nothing else.
+grep -iv '^ *"\{0,1\}ledmode' "$LED/goheishamon.toml" >"$WORK/led.rest"
+check "led: every other line is untouched" "$(md5sum <"$SHIPPED" | cut -d' ' -f1)" "$(md5sum <"$WORK/led.rest" | cut -d' ' -f1)"
+check "led: the config keeps its mode" 640 "$(mode_of "$LED/goheishamon.toml")"
+has "led: the report says what was set" "$LED/gh-led-mode" "source=set"
+has "led: and the mode" "$LED/gh-led-mode" "mode=network"
+_sum=$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)
+led led-mode-network
+check "led: setting the same mode again" 0 "$?"
+check "led: changes nothing" "$_sum" "$(md5sum <"$LED/goheishamon.toml" | cut -d' ' -f1)"
+led led-mode-off
+check "led: set off" 0 "$?"
+check "led: still one line" 'LedMode = "off"' "$(grep -i '^ *"\{0,1\}ledmode' "$LED/goheishamon.toml")"
+"$MANAGER" led-mode-link >"$WORK/led.out" 2>&1
+check "led: without both test paths a user is refused before anything is read" 2 "$?"
+"$MANAGER" led-mode-blink --config "$LED/goheishamon.toml" --report "$LED/gh-led-mode" >"$WORK/led.out" 2>&1
+_rc=$?
+[ "$_rc" -ne 0 ] && ok "led: a mode outside the three is not a verb" || bad "led: led-mode-blink ran"
+"$MANAGER" helper-call --socket "$WORK/ops.sock" --op led-mode-blink >"$WORK/ops.out" 2>&1
+check "led: nor an operation" 2 "$?"
+rm -f "$LED/goheishamon.toml"
+led led-mode-network
+_rc=$?
+[ "$_rc" -ne 0 ] && ok "led: no config file is refused" || bad "led: a missing config was not refused"
+[ ! -e "$LED/goheishamon.toml" ] && ok "led: and no config file is created" || bad "led: a config file was created"
+has "led: the report says so" "$LED/gh-led-mode" "source=missing"
 
 # --- the manager survives everything above ---------------------------------
 

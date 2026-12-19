@@ -37,6 +37,7 @@ const trust = @import("trust.zig");
 const livenet = @import("livenet.zig");
 const collector = @import("collector.zig");
 const sshkey_api = @import("sshkey_api.zig");
+const led_api = @import("led_api.zig");
 const base_api = @import("base_api.zig");
 
 pub const Scratch = struct {
@@ -426,6 +427,8 @@ pub fn handle(
         // The console base update: what is staged, what root's installer did, the slots and the
         // trial countdown.
         if (p(req.path, "/api/base")) return base_api.get(scratch, rt, auth_idx, now);
+        // The bottom-LED mode as root reads it from the collector config (led_api.zig).
+        if (p(req.path, "/api/led")) return led_api.get(scratch, rt, auth_idx, now);
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
 
@@ -492,6 +495,9 @@ pub fn handle(
     if (p(req.path, "/api/base/install")) return base_api.postInstall(scratch, rt, &req, now);
     if (p(req.path, "/api/base/commit")) return base_api.postCommit(scratch, rt, now);
     if (p(req.path, "/api/base/status")) return base_api.postStatus(scratch, rt, now);
+    // The bottom-LED mode: one of three fixed helper operations, chosen by a form field that
+    // must name one of them exactly. Root rewrites the one `LedMode` line (led_api.zig).
+    if (p(req.path, "/api/led/apply")) return led_api.apply(scratch, rt, &req, now);
     return err(scratch, 404, "no-such-endpoint");
 }
 
