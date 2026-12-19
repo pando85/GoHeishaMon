@@ -219,11 +219,13 @@ fi
 # paths are filtered out; everything else under src/, manager/ or zig/ — including
 # an untracked new .zig file, which absolutely does change the artifact — still
 # refuses the build. The app ships from src/, so an uncommitted Go change would
-# otherwise be published under a commit that does not contain it.
+# otherwise be published under a commit that does not contain it. The manager also
+# compiles buttons/src/led.zig (the LedMode reader and writer it shares with the
+# button watcher), so that file counts as manager source.
 # ---------------------------------------------------------------------------
 
 if [ -z "$allow_dirty" ]; then
-    raw_status=$(cd "$repo_root" && git status --porcelain -- src/ manager/ zig/ 2>/dev/null) || true
+    raw_status=$(cd "$repo_root" && git status --porcelain -- src/ manager/ zig/ buttons/src/led.zig 2>/dev/null) || true
     dirty=$(printf '%s\n' "$raw_status" \
         | grep -vE '^(.. )?(manager|zig)/(\.zig-cache|\.out|zig-out[-A-Za-z0-9_]*)/' \
         || true)

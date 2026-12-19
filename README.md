@@ -166,7 +166,8 @@ nothing applied, 1 long red pulse refusal/failure. While an SSH key change
 waits for its press, the middle LED blinks blue. Outside gestures, white means
 the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
 
-Bottom LED (green): set `LedMode` in `/etc/config/goheishamon.toml`; the
+Bottom LED (green): choose the mode in the web console (**Collector settings →
+Bottom LED**), or set `LedMode` in `/etc/config/goheishamon.toml` yourself; the
 watcher re-reads it about every 10 s, so no restart is needed.
 
 | `LedMode` | Bottom LED |
@@ -177,7 +178,11 @@ watcher re-reads it about every 10 s, so no restart is needed.
 
 An unknown or missing value means `link`. If GPIO10 (or, in `network` mode, the
 `wlan0` counters) cannot be read, the LED stays off and one line is logged by
-`goheishamon-buttons`; that is different from the link being low.
+`goheishamon-buttons`; that is different from the link being low. The console
+shows the mode in effect and why (set, default, or an invalid value read as
+`link`). It writes only the canonical names, and changes only the `LedMode` line;
+it leaves a file with a string spanning lines (`"""`, `'''`, or a quote left
+open on its line) for you to edit by hand. See [Bottom LED mode](docs/configuration.md#bottom-led-mode).
 
 ## Legacy Go firmware reference (1.x only)
 

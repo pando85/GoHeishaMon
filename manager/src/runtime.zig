@@ -111,6 +111,11 @@ pub const Runtime = struct {
         sshkey_report: []const u8 = "/var/run/goheishamon-manager/sshkey-report",
         sshkey_report_uid: u32 = 0,
         sshkey_report_gid: u32 = app.manager_gid,
+        /// The bottom-LED setting (led_api.zig): root's report of `LedMode`, and the owner and
+        /// group it must carry to be believed. The manager never opens the collector config.
+        led_mode_report: []const u8 = app.led_mode_report,
+        led_mode_report_uid: u32 = 0,
+        led_mode_report_gid: u32 = app.manager_gid,
         /// The console base update (base_api.zig): the manager's own stage directory on tmpfs,
         /// root's two reports and the owner and group they must carry, and where the kernel says
         /// how much memory is free. Paths so the tests can own them.

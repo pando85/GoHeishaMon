@@ -113,6 +113,15 @@ fn trustModule(b: *std.Build, target: std.Build.ResolvedTarget, pin_file: []cons
     });
 }
 
+fn ledModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    // The bottom-LED policy lives with the button watcher that acts on it. The manager imports
+    // the same file, so the console and the watcher read and write `LedMode` with one scanner.
+    return b.createModule(.{
+        .root_source_file = b.path("../buttons/src/led.zig"),
+        .target = target,
+    });
+}
+
 fn buildExe(
     b: *std.Build,
     name: []const u8,
@@ -143,6 +152,7 @@ fn buildExe(
     exe.root_module.addOptions("options", options);
     exe.root_module.addImport("web_assets", webModule(b, target));
     exe.root_module.addImport("release_trust", trustModule(b, target, pin_file));
+    exe.root_module.addImport("led", ledModule(b, target));
     return exe;
 }
 
@@ -225,6 +235,7 @@ pub fn build(b: *std.Build) void {
     test_exe.root_module.addOptions("options", options);
     test_exe.root_module.addImport("web_assets", webModule(b, b.graph.host));
     test_exe.root_module.addImport("release_trust", trustModule(b, b.graph.host, "trust/pin.zig"));
+    test_exe.root_module.addImport("led", ledModule(b, b.graph.host));
     const run_test = b.addRunArtifact(test_exe);
     const test_step = b.step("test", "Run native unit tests");
     test_step.dependOn(&run_test.step);

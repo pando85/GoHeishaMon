@@ -461,6 +461,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // `base-install[-legacy]`, `base-status` and `base-commit`; the `-run` forms are the
     // detached runner the dispatcher re-execs into and are reachable from no request.
     if (@import("base_install.zig").isVerb(command)) return @import("base_install.zig").cli(command, &it);
+    // The console's bottom-LED setting (ledmode.zig): `led-mode-{link,network,off}` set the one
+    // `LedMode` line of the collector config to the mode the verb names, `led-mode-status` only
+    // republishes root's reading of it. No argument reaches the file.
+    if (@import("ledmode.zig").isVerb(command)) return @import("ledmode.zig").cli(command, &it);
 
     const a = parseArgs(&it) catch {
         printLine(usage);

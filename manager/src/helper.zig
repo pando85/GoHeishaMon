@@ -85,6 +85,14 @@ pub const Op = enum {
     base_install_legacy,
     base_status,
     base_commit,
+    // The console's bottom-LED setting: the manager binary's own `led-mode-*` verbs
+    // (ledmode.zig). The mode is the operation, one per value of a closed set, so a request
+    // still carries nothing but a name: root sets the one `LedMode` line of the collector
+    // config to the mode the verb names and republishes what it reads. Status only republishes.
+    led_mode_link,
+    led_mode_network,
+    led_mode_off,
+    led_mode_status,
 
     pub fn name(self: Op) []const u8 {
         return switch (self) {
@@ -110,6 +118,10 @@ pub const Op = enum {
             .base_install_legacy => "base-install-legacy",
             .base_status => "base-status",
             .base_commit => "base-commit",
+            .led_mode_link => "led-mode-link",
+            .led_mode_network => "led-mode-network",
+            .led_mode_off => "led-mode-off",
+            .led_mode_status => "led-mode-status",
         };
     }
 
@@ -128,6 +140,8 @@ pub const Op = enum {
             // and then republishes that status. The install dispatch only hands off.
             .base_status, .base_commit => true,
             .update_trial, .update_status, .log_tail, .base_install, .base_install_legacy => false,
+            // One bounded read, one small rename, no restart: the watcher re-reads the key.
+            .led_mode_link, .led_mode_network, .led_mode_off, .led_mode_status => false,
             else => false,
         };
     }
@@ -299,6 +313,26 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.manager, "base-commit", null, null },
             .label = "base-commit",
             .op = .base_commit,
+        },
+        .led_mode_link => Exec{
+            .argv = .{ paths.manager, "led-mode-link", null, null },
+            .label = "led-mode-link",
+            .op = .led_mode_link,
+        },
+        .led_mode_network => Exec{
+            .argv = .{ paths.manager, "led-mode-network", null, null },
+            .label = "led-mode-network",
+            .op = .led_mode_network,
+        },
+        .led_mode_off => Exec{
+            .argv = .{ paths.manager, "led-mode-off", null, null },
+            .label = "led-mode-off",
+            .op = .led_mode_off,
+        },
+        .led_mode_status => Exec{
+            .argv = .{ paths.manager, "led-mode-status", null, null },
+            .label = "led-mode-status",
+            .op = .led_mode_status,
         },
     };
 }
@@ -833,6 +867,26 @@ test "plan uses fixed absolute argv only" {
     // packaged scripts. A caller cannot supply one.
     const custom = plan(.{ .settings = "/tmp/zzz-test-script" }, .apply_network).?;
     try std.testing.expectEqualStrings("/tmp/zzz-test-script", std.mem.sliceTo(custom.argv[0].?, 0));
+}
+
+test "the LED operations run the manager's own led-mode verbs and nothing else" {
+    // Each one is the manager binary with the one verb of the same name, and that verb is one
+    // ledmode.zig accepts: the mode travels as the operation, never as an argument.
+    const ledmode = @import("ledmode.zig");
+    var count: usize = 0;
+    for (std.enums.values(Op)) |op| {
+        const is_led = std.mem.startsWith(u8, op.name(), "led-mode-");
+        const e = plan(.{}, op).?;
+        const sub = if (e.argv[1]) |a| std.mem.sliceTo(a, 0) else "";
+        // No other operation reaches a led-mode verb.
+        try std.testing.expectEqual(is_led, ledmode.isVerb(sub));
+        if (!is_led) continue;
+        count += 1;
+        try std.testing.expectEqualStrings(app.default_manager_program, std.mem.sliceTo(e.argv[0].?, 0));
+        try std.testing.expectEqualStrings(op.name(), sub);
+        try std.testing.expect(!op.isScripted());
+    }
+    try std.testing.expectEqual(@as(usize, 4), count);
 }
 
 test "policy denies by default and in a fixed order" {
