@@ -180,7 +180,9 @@ An unknown or missing value means `link`. If GPIO10 (or, in `network` mode, the
 `wlan0` counters) cannot be read, the LED stays off and one line is logged by
 `goheishamon-buttons`; that is different from the link being low. The console
 shows the mode in effect and why (set, default, or an invalid value read as
-`link`). It writes only the canonical names, and changes only the `LedMode` line.
+`link`). It writes only the canonical names, and changes only the `LedMode` line;
+it leaves a file containing a multi-line string (`"""` or `'''`) for you to edit
+by hand. See [Bottom LED mode](docs/configuration.md#bottom-led-mode).
 
 ## Legacy Go firmware reference (1.x only)
 
