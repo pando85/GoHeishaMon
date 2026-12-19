@@ -936,11 +936,13 @@ test "an extra block reply publishes the six power topics under /extra" {
     const extra = extraFrame();
     h.port.feed(&main);
     _ = h.lp.step();
+    h.port.feed(&main);
+    _ = h.advance(1_000); // the second advertising frame: the extra query goes out
+    try testing.expectEqual(@as(u8, 0x21), h.port.nthFrame(h.port.frames_sent() - 1)[3]);
+    try testing.expect(!h.lp.extra_answered);
     h.port.feed(&extra);
-    _ = h.advance(1_000);
+    _ = h.lp.step();
     try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_frames);
-    // One advertising frame did not start the queries; the reply itself proves
-    // the block, as in HeishaMon.
     try testing.expect(h.lp.extra_detected and h.lp.extra_answered);
     try testing.expect(h.lp.online);
     try testing.expectEqualStrings("815", h.lastOn("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra").?.valueStr());
@@ -951,13 +953,18 @@ test "an extra block reply publishes the six power topics under /extra" {
     try testing.expectEqual(@as(u8, 0x10), h.lp.last_frame[3]);
 
     // Unchanged values are silent; ForceRefreshTime-style reset republishes them.
+    // Each reply answers a query of its own: run to the next extra slot first.
     const before = h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra");
+    for (0..5) |_| _ = h.advance(1_000);
     h.port.feed(&extra);
-    _ = h.advance(1_000);
+    _ = h.lp.step();
+    try testing.expectEqual(@as(u64, 2), h.lp.stats.extra_frames);
     try testing.expectEqual(before, h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra"));
     h.lp.cache.reset();
+    for (0..5) |_| _ = h.advance(1_000);
     h.port.feed(&extra);
-    _ = h.advance(1_000);
+    _ = h.lp.step();
+    try testing.expectEqual(@as(u64, 3), h.lp.stats.extra_frames);
     try testing.expectEqual(before + 1, h.on("panasonic_heat_pump/extra/Heat_Power_Consumption_Extra"));
 }
 
@@ -980,7 +987,32 @@ test "ExtraDataBlock = false never asks and publishes nothing under /extra" {
     try testing.expect(!h.lp.extra_detected and !h.lp.extra_answered);
     try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
     try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_frames);
+    try testing.expectEqual(@as(u64, 1), h.lp.stats.extra_dropped);
     try testing.expect(!h.port.sawBytes(&.{ 0x71, 0x6c, 0x01, 0x21 }));
+    for (0..h.msg_len) |i| {
+        try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
+    }
+}
+
+test "an unsolicited 0x21 frame on a pump without the block is dropped" {
+    var h = try harnessFor(.{ .poll_ms = 1_000 });
+    const plain = realFrame();
+    // A J-series main frame whose type byte was damaged into 0x21, with a
+    // checksum that still adds up: header and checksum both pass.
+    var damaged = realFrame();
+    damaged[3] = frame.EXTRA_TYPE;
+    damaged[damaged.len - 1] = checksum.calcChecksum(damaged[0 .. damaged.len - 1]);
+    _ = h.lp.step();
+    for (0..10) |i| {
+        h.port.feed(if (i == 3 or i == 7) &damaged else &plain);
+        _ = h.advance(1_000);
+    }
+    try testing.expectEqual(@as(u64, 2), h.lp.stats.extra_dropped);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_frames);
+    try testing.expect(!h.lp.extra_detected and !h.lp.extra_answered);
+    try testing.expectEqual(@as(u64, 0), h.lp.stats.extra_polls);
+    try testing.expect(!h.port.sawBytes(&.{ 0x71, 0x6c, 0x01, 0x21 }));
+    try testing.expect(!h.containing("extra"));
     for (0..h.msg_len) |i| {
         try testing.expect(std.mem.indexOf(u8, h.msgs[i].topicStr(), "/extra/") == null);
     }

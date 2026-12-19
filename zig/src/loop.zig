@@ -111,6 +111,8 @@ pub const Stats = struct {
     /// Extra data block queries sent (`0x21`, CE-033) and their replies.
     extra_polls: u64 = 0,
     extra_frames: u64 = 0,
+    /// `0x21` frames that answered no extra query, dropped.
+    extra_dropped: u64 = 0,
     status_online: u64 = 0,
     status_offline: u64 = 0,
     cache_refreshes: u64 = 0,
@@ -163,10 +165,10 @@ pub const Loop = struct {
 
     /// Extra data block state: allowed by the configuration; advertising data
     /// frames in a row (byte 0xC7 >= 3); detected, so polled (enough advertising
-    /// frames, or an extra frame arriving), which latches like HeishaMon's; answered
-    /// (an extra frame has arrived, which is what discovery waits for); the poll
+    /// frames), which latches like HeishaMon's; answered (an extra frame has
+    /// arrived in reply to a query, which is what discovery waits for); the poll
     /// slots left before the next extra query; and the extra queries in a row that
-    /// have had no reply yet.
+    /// have had no reply yet, which is also what makes an extra frame a reply.
     extra_allowed: bool = true,
     extra_advertised: u8 = 0,
     extra_detected: bool = false,
@@ -307,16 +309,20 @@ pub const Loop = struct {
                     self.publishFrame(pkt.slice());
                     self.logStatistics();
                 },
-                // With ExtraDataBlock off the frame is dropped, as Go's header check
-                // would drop it: no reply for availability, nothing published.
-                .extra => if (self.extra_allowed) {
+                // Only an answer to an extra query that is still outstanding counts.
+                // Anything else is dropped, as Go's header check would drop it: with
+                // ExtraDataBlock off, or a main frame whose type byte was damaged
+                // into 0x21 behind a checksum that still adds up, which must not
+                // pass bytes 14..25 of a main frame off as power readings.
+                .extra => if (self.extra_unanswered > 0) {
                     self.stats.extra_frames += 1;
                     good_reply = true;
                     self.extra_answered = true;
                     self.extra_unanswered = 0;
-                    self.detectExtra();
                     self.publishExtra(pkt.slice());
                     self.logStatistics();
+                } else {
+                    self.stats.extra_dropped += 1;
                 },
                 .optional => self.stats.optional_frames += 1,
                 .unknown => {},
