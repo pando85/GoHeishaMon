@@ -68,12 +68,15 @@ replaced (or, if absent, added before the first `[table]` or at the end), a
 repeated `LedMode` key is collapsed into one, and every other line, the file
 mode and the owner are kept. It refuses, and changes nothing, when the file is
 missing, is a link, is not a regular single-link root-owned file, is 16 KiB or
-more (or the new line would make it so), contains a NUL byte, or contains
-`"""` or `'''` anywhere, comments included: the rewrite is a line scanner and
-does not follow multi-line strings, so such a file is left for a hand edit, and
-the console shows it as "the config has a multi-line string". A refusal is
-shown as "Not changed"; if the console cannot tell what happened (root did not
-answer in time), it says so and asks for a reload.
+more (or the new line would make it so), contains a NUL byte, or may hold a
+string that spans lines: `"""` or `'''` anywhere, or a line (a comment
+included) whose value after `=` opens a `"` or `'` string it does not close.
+The rewrite is a line scanner and does not follow such strings, which the
+collector joins, so such a file is left for a hand edit, and the console shows
+it as "a string in the config spans lines". A refusal, or a new file that
+could not be written (for example a full filesystem), is shown as "Not
+changed"; if the console cannot tell what happened (root did not answer in
+time), it says so and asks for a reload.
 
 What the console shows is root's reading of the file, which can differ from
 the watcher in two cases: for an empty file the console says `link (not set)`

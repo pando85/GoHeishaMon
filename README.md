@@ -181,8 +181,8 @@ An unknown or missing value means `link`. If GPIO10 (or, in `network` mode, the
 `goheishamon-buttons`; that is different from the link being low. The console
 shows the mode in effect and why (set, default, or an invalid value read as
 `link`). It writes only the canonical names, and changes only the `LedMode` line;
-it leaves a file containing a multi-line string (`"""` or `'''`) for you to edit
-by hand. See [Bottom LED mode](docs/configuration.md#bottom-led-mode).
+it leaves a file with a string spanning lines (`"""`, `'''`, or a quote left
+open on its line) for you to edit by hand. See [Bottom LED mode](docs/configuration.md#bottom-led-mode).
 
 ## Legacy Go firmware reference (1.x only)
 
