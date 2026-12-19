@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.2.3 — 2026-12-19
+
+Bottom LED mode settable from the web console (#89); collector accepts one-character quoted values (#91); base slot view reads clearly after boot (#88).
+
+## What's new
+- Set the bottom LED mode from the web console (#89) (#90)
+
+## Fixes
+- Show 'reading' for the base slot view after boot; fix README verify snippet (#88)
+
+## Other changes
+- Push the release commit to main with a deploy key (#94)
+
 ## v2.2.2 — 2026-12-18
 
 MQTT detects half-open broker connections while publishing (#84); configurable bottom LED mode: link, network, off (#85).
