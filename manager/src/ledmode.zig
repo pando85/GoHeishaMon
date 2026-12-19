@@ -552,7 +552,7 @@ test "a change that cannot be written is reported as such, not as an unsafe file
     try tt.expectEqual(Report{ .mode = .link, .source = .default, .refused = .write_failed }, try tReport(&root));
 }
 
-test "set refuses a config that may hold a multi-line string, and says so" {
+test "set refuses a config where a string may span lines (triple quotes, or a quote left open on a line), and says so" {
     var cb: [128]u8 = undefined;
     var rb: [128]u8 = undefined;
     const root = tPaths(&cb, &rb);

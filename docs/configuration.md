@@ -73,10 +73,10 @@ string that spans lines: `"""` or `'''` anywhere, or a line (a comment
 included) whose value after `=` opens a `"` or `'` string it does not close.
 The rewrite is a line scanner and does not follow such strings, which the
 collector joins, so such a file is left for a hand edit, and the console shows
-it as "a string in the config spans lines". A refusal, or a new file that
-could not be written (for example a full filesystem), is shown as "Not
-changed"; if the console cannot tell what happened (root did not answer in
-time), it says so and asks for a reload.
+it as "a string in the config spans lines", with the setting disabled. A
+refusal, or a new file that could not be written (for example a full
+filesystem), is shown as "Not changed"; if the console cannot tell what
+happened (root did not answer in time), it says so and asks for a reload.
 
 What the console shows is root's reading of the file, which can differ from
 the watcher in two cases: for an empty file the console says `link (not set)`

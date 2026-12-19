@@ -1041,8 +1041,9 @@ async function commitBase() {
 async function loadLed() {
 	const r = await api('/api/led'), f = $('led-form'), d = obj(r.data) || {}, ok = r.status === 200;
 	if (page !== 'config' || r.status === 401) return;
-	// Only a mode root reported can be sent back: until then there is nothing to choose from.
-	for (const e of f.elements) e.disabled = !(ok && d.mode);
+	// Only a mode root reported can be sent back, and a file root will not rewrite would only
+	// get a 409: the reason text already says why.
+	for (const e of f.elements) e.disabled = !(ok && d.mode && d.source !== 'unsupported');
 	if (d.mode) f.mode.value = d.mode;
 	$('led-now').textContent = ok ? 'Now: ' + (d.mode || 'unknown') + ' (' + d.why + '). Applies within ' + d.applies_within_s + ' s; the collector keeps running.' : 'Unavailable: ' + errCode(r);
 }
