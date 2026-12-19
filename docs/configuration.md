@@ -96,10 +96,13 @@ sends when asked with its own query (`0x71 0x6c 0x01 0x21`). On those pumps the
 valid, and the extra block is where the readings are.
 
 The collector follows HeishaMon: a main frame whose byte `0xC7` is 3 or more
-says the pump has the block. From then on one poll in five asks for the extra
-block instead of the main frame (with `ReadInterval = 1`, the power readings
-refresh every 5 s and the main topics every 1.25 s on average), and the six
-values are published, in watts, next to the main topics:
+says the pump has the block (the collector waits for two such frames in a row).
+From then on one poll in five asks for the extra block instead of the main frame,
+and the six values are published, in watts, next to the main topics. With
+`ReadInterval = 1` the power readings refresh every 5 s and the main topics
+every 1.25 s on average; with a long interval the gap grows with it
+(`ReadInterval = 30`: extra values every 150 s, and one 60 s gap in the main
+topics every fifth slot).
 
 | Topic | HeishaMon |
 | --- | --- |
@@ -114,8 +117,11 @@ The root is `Mqtt_topic_base` without its trailing `/main`; a base that does not
 end in `/main` gets `/extra` appended (`home/hp` → `home/hp/extra/...`). Values
 are HeishaMon's: the raw 16-bit number minus one, so a pump that leaves a field
 at zero reports `-1`. With `HAAutoDiscover = true`, six power sensors are
-announced beside the others once the block has been seen; a pump without it
-gets no extra sensors.
+announced beside the others once the pump has answered its first extra query; a
+pump without the block gets no extra sensors. A pump that advertises the block
+but does not answer the query keeps its main topics; the collector logs
+`heat pump has not answered the last 3 extra data block queries` once, and the
+console's poll count (which includes extra queries) runs ahead of its frame count.
 
 A pump that does not advertise the block is never sent the `0x21` query, so on
 J series and older pumps nothing changes. To turn the feature off anyway, set:
@@ -124,8 +130,8 @@ J series and older pumps nothing changes. To turn the feature off anyway, set:
 ExtraDataBlock = false
 ```
 
-The collector then never asks for the block and publishes nothing under
-`extra/`, exactly like the Go collector (CE-033).
+The collector then never asks for the block, publishes nothing under `extra/`
+and drops a `0x21` frame that arrives anyway, like the Go collector (CE-033).
 
 ## Important files
 
