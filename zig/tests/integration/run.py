@@ -619,6 +619,31 @@ def scenario_extra_silent(report, binary, runner):
         s.close()
 
 
+def scenario_extra_unsolicited(report, binary, runner):
+    """A pump without the block that sends 0x21 frames nobody asked for."""
+    s = Scenario("extra_unsolicited", report, binary, runner)
+    if not s.has_serial:
+        s.check("skipped under an emulator (serial)", True)
+        return
+    s.broker_up("plain")
+    device = s.pump_up(extra=EXTRA_BLOCK, unsolicited_extra=True)
+    s.subscribe("plain")
+    d = s.daemon_up(H.base_options(device, s.port, MqttClientID="ghm-it-xunsol-%d" % os.getpid()))
+    try:
+        if not s.check("daemon reaches the broker", d.wait_for_log("broker online"), d.log()[-300:]):
+            return
+        got = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, timeout=25)
+        s.check("main topics flow", got == EXPECTED["Main_Inlet_Temp"], "got %r" % got)
+        s.wait_for_polls(s.sim.queries + 12, 20)
+        s.check("never sends the extra query", s.sim.extra_queries == 0, "extra=%d" % s.sim.extra_queries)
+        s.check("no extra topics", not any(t.startswith(EXTRA_BASE) for t, _ in s.sub.all()))
+        s.check("no extra sensors announced", not any("_Extra/config" in t for t, _ in s.sub.all()))
+        s.check("does not claim the block", "extra data block" not in d.log())
+        s.health()
+    finally:
+        s.close()
+
+
 def scenario_config_errors(report, binary, runner):
     """Configuration mistakes are loud, and never silently insecure."""
     wd = H.workdir_for("config")
@@ -1464,6 +1489,7 @@ SCENARIOS = {
     "serial": scenario_serial_faults,
     "extra": scenario_extra,
     "extra_silent": scenario_extra_silent,
+    "extra_unsolicited": scenario_extra_unsolicited,
     "config": scenario_config_errors,
     "progress": scenario_progress,
     "progress_socket": scenario_progress_socket,

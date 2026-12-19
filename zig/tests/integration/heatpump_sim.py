@@ -27,7 +27,8 @@ to the daemon), :meth:`garble` sends a frame with a broken checksum,
 half a frame, and :meth:`silent` stops the pump from replying to nothing else.
 A K/L series pump is ``values={EXTRA_FLAG: 3}``: its main frame advertises the
 extra data block, and ``extra`` (a dict of byte offsets, or ``None`` for a pump
-that ignores the query) is what it answers the ``0x21`` query with.
+that ignores the query) is what it answers the ``0x21`` query with;
+``unsolicited_extra`` sends that block after every main frame, asked or not.
 A lost *port* (``open`` failing with ENOENT) is not simulated here: closing the
 master of a pty makes the slave path unopenable for good, and that path is
 covered by the mock transport in ``tests/serial_test.zig``.
@@ -100,9 +101,10 @@ class HeatPumpSim:
     :attr:`frames_sent`.
     """
 
-    def __init__(self, values=None, respond=True, with_optional=False, extra=None):
+    def __init__(self, values=None, respond=True, with_optional=False, extra=None, unsolicited_extra=False):
         self.values = dict(values or {})
         self.extra = extra
+        self.unsolicited_extra = unsolicited_extra
         self.extra_queries = 0
         self.respond = respond
         self.with_optional = with_optional
@@ -281,6 +283,8 @@ class HeatPumpSim:
             os.write(self._master, frame)
             if self.with_optional:
                 os.write(self._master, optional_frame(values))
+            if self.unsolicited_extra:
+                os.write(self._master, extra_frame(self.extra or {}))
             self.frames_sent += 1
         except OSError:
             pass
