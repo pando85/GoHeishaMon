@@ -892,6 +892,7 @@ function stopTimers() {
 	clearInterval(pendingTimer);
 	pendingTimer = 0;
 	clearTimeout(pageTimer);
+	baseAsks = 3;
 }
 async function updateAction(path, okText, noteId) {
 	note(noteId, 'Working…');
@@ -989,28 +990,33 @@ async function uploadBundle(ev, form) {
 	await loadUpdate();
 }
 // Base image: root writes the other slot and restarts into it on trial; commit keeps it.
-let baseEnd = 0;
-let baseAsks = 3;
+let baseEnd = 0, baseAsks = 3, baseErr = '';
 // No complete slot view (none since boot, or root's slot script did not answer): ask root, which
-// hashes the other slot, slow just after boot. Its answer carries the view. The first ask goes now,
-// the next two 30 s after the answer before; none while the tab is hidden, and at most one waits.
-// send() queues every request, so the rest of the page waits for root's answer too.
-const baseAsk = (n) => (clearTimeout(pageTimer), pageTimer = setTimeout(() => document.hidden ? baseAsk() : post('/api/base/status').then((r) => loadBase(r.data)), n > 2 ? 0 : 3e4));
+// hashes the other slot, slow just after boot. Its answer carries the view. Three asks at most:
+// the first at once, the others 30 s after the answer before, none while the tab is hidden, and
+// at most one waits. Only an ask sent counts; a view or entering a page (stopTimers) resets them.
+// The last refusal stays on the page. send() queues every request, so the rest of the page
+// waits for root's answer too.
+function baseAsk(n) {
+	clearTimeout(pageTimer);
+	pageTimer = setTimeout(() => document.hidden ? baseAsk() : (baseAsks--, post('/api/base/status').then((r) => (baseErr = ': ' + errCode(r) + '. Reload.', loadBase(r.data)))), !n * 3e4);
+}
 async function loadBase(d) {
 	d = d || (await api('/api/base')).data || {};
 	if (page !== 'update') return;
 	const s = d.slots, wait = d.slots_pending && baseAsks;
-	if (wait) baseAsk(baseAsks--);
+	if (s) baseAsks = 3;
+	if (wait) baseAsk(wait > 2);
 	const trial = s && s.trial === 'uncommitted';
 	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
 	show('legacy-row', s && s.other !== 'v2');
 	show('base-commit', trial);
-	kv('run-kv', runRows.concat(baseRows = s ? [
-		['Base slot', s.booted + (trial ? ', on trial' : '')],
+	kv('run-kv', runRows.concat(baseRows = [
+		['Base slot', s ? s.booted + (trial ? ', on trial' : '') : wait ? 'Reading…' : 'Unknown' + baseErr],
 		baseEnd && ['Reverts in', el('b')],
-		['Other slot', { v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other],
-		['Base counter', s.base_counter],
-	] : [['Base slot', wait ? 'Reading…' : 'Slot state unavailable' + (d.error ? ': ' + d.error + '. Reload to retry.' : '')]]));
+		s && ['Other slot', { v2: 'v2 base', legacy: 'stock 1.2.0' }[s.other] || s.other],
+		s && ['Base counter', s.base_counter],
+	]));
 	tickBase();
 }
 function tickBase() {

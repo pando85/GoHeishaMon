@@ -763,9 +763,11 @@ the view, because root has published no report since boot (it lives on tmpfs) or
 report has no booted slot (the slot script failed or timed out). `false`: the report is
 unreadable, malformed or not root's, or `slots` is a view. `POST /api/base/status` answers with
 the same body, so its answer carries the view when root produced one; when root could not, it
-is a `503` whose `error` names the helper's failure. The console asks once on opening the
-Update page and at most twice more, 30 s after each failed answer and not while its tab is
-hidden, then shows that code.
+is a `503` whose `error` names the helper's failure. The console asks at once when the Update
+page shows a pending view and at most twice more, 30 s after each failed answer and not while
+its tab is hidden, then shows that code with a hint to reload. Only asks it sends count, and
+the count starts again each time the page is entered (signing in again included) or a view
+arrives, so a trial boot after an install in the same tab gets all three.
 
 There is deliberately no `/api/update/commit`: committing is what probation passing does,
 and an endpoint that lets a console declare an unobserved release good would undo the
