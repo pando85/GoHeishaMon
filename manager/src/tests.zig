@@ -134,8 +134,9 @@ test "the console fits its size budget" {
     // Everything the browser loads lives in the manager binary on a 16 MiB flash and is sent
     // over a slow board's TLS: the served assets together stay within 76,500 bytes. They are
     // measured as served: app.js and style.css after web/assets.zig drops their indentation,
-    // comment lines and the newlines a browser ignores. (75,000 until the bottom-LED card,
-    // #89: v2.2.2 served 74,979 bytes, and the card adds about 1,100.)
+    // comment lines and the newlines a browser ignores. Raised from 75,000 to 76,500 for the
+    // bottom-LED card (#89): v2.2.2 served 74,979 bytes, and the card adds about 1,200. Do not
+    // raise it again: further growth should come from serving the assets precompressed (#92).
     var total: usize = 0;
     for (web.all) |asset| total += asset.len;
     try std.testing.expect(total <= 76_500);
