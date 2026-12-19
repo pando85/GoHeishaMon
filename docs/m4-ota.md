@@ -756,6 +756,17 @@ The base image has its own routes (`manager/src/base_api.zig`; design in
 `replace_legacy_slot=true` when the other slot is not a recorded v2), `/commit` and `/status`.
 The page picks the route from the manifest's `component`.
 
+`slots` is root's slot view only when it is complete; otherwise it is `null`, and
+`slots_pending` says which kind of null. `true`: asking root again (`POST /api/base/status`,
+which runs the slot script and hashes the other slot, so it is slow just after boot) can bring
+the view, because root has published no report since boot (it lives on tmpfs) or its last
+report has no booted slot (the slot script failed or timed out). `false`: the report is
+unreadable, malformed or not root's, or `slots` is a view. `POST /api/base/status` answers with
+the same body, so its answer carries the view when root produced one; when root could not, it
+is a `503` whose `error` names the helper's failure. The console asks once on opening the
+Update page and at most twice more, 30 s after each failed answer and not while its tab is
+hidden, then shows that code.
+
 There is deliberately no `/api/update/commit`: committing is what probation passing does,
 and an endpoint that lets a console declare an unobserved release good would undo the
 point of the observation window. There is also no `restore_available` field: the answer is
