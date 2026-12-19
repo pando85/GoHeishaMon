@@ -1038,35 +1038,18 @@ async function commitBase() {
 	note('update-note', good(r) ? 'Base committed.' : 'Not committed: ' + errCode(r), good(r) ? 'ok' : 'bad');
 	loadBase(r.data && r.data.stage && r.data);
 }
-const LED_MODES = { link: 'Link to the heat pump', network: 'Network', off: 'Off' };
-const LED_SOURCES = { set: '', default: 'default: not set in the config', invalid: 'default: the config value is not valid' };
 async function loadLed() {
 	const r = await api('/api/led');
 	if (page !== 'config' || r.status === 401) return;
 	const d = obj(r.data) || {};
-	if (r.status !== 200) {
-		kv('led-now', [['Current', null]]);
-		note('led-note', r.status === 404 ? 'Not available on this firmware.' : 'LED setting unavailable: ' + errCode(r), 'bad');
-		return;
-	}
-	const why = d.source === 'missing' ? 'no collector config file'
-		: d.source === 'unreadable' ? 'the config file could not be read safely' : LED_SOURCES[d.source];
-	kv('led-now', [['Current', LED_MODES[d.mode] ? joinp([LED_MODES[d.mode], why]) : null]]);
-	for (const i of $('led-form').mode) i.checked = i.value === d.mode;
+	if (d.mode) $('led-form').mode.value = d.mode;
+	$('led-now').textContent = r.status !== 200 ? 'Unavailable: ' + errCode(r)
+		: 'Now: ' + (d.mode || 'unknown') + ' (' + { set: 'set', default: 'not set', invalid: 'invalid value', missing: 'no config file', unreadable: 'config unreadable' }[d.source] + '). Applies within 10 s; the collector keeps running.';
 }
-async function applyLed(ev, form) {
-	const mode = form.mode.value;
-	if (!LED_MODES[mode]) { note('led-note', 'Choose what the light shows.', 'bad'); return; }
+async function applyLed(ev, f) {
 	note('led-note', 'Applying…');
-	const r = await post('/api/led/apply', { mode });
-	const wait = r.data && r.data.retry_after_sec;
-	const text = {
-		'slow-down': 'Too fast: wait ' + wait + ' s and try again.',
-		'config-missing': 'There is no collector config file to change.',
-		'config-unsafe': 'The collector config file is not one the device will rewrite.',
-	}[errCode(r)];
-	if (good(r)) note('led-note', 'Saved; the light changes within about ' + (r.data.applies_within_s || 10) + ' s.', 'ok');
-	else note('led-note', text || 'Nothing was changed: ' + errCode(r), 'bad');
+	const r = await post('/api/led/apply', { mode: f.mode.value });
+	note('led-note', good(r) ? 'Saved.' : 'Nothing was changed: ' + errCode(r), good(r) ? 'ok' : 'bad');
 	await loadLed();
 }
 const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };

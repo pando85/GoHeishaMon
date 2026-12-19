@@ -75,19 +75,10 @@
 
 <section data-page="config" aria-labelledby=h-config hidden>
 <div class=head><h1 id="h-config" tabindex=-1>Collector settings</h1><input type=search id="cfg-filter" class=sm placeholder="Filter settings" aria-label="Filter settings" spellcheck=false></div>
-<section class=card aria-labelledby=h-led>
-<h2 id="h-led">Bottom LED</h2>
-<dl class=kv id="led-now"></dl>
-<form id="led-form">
-<fieldset>
-<legend>Shows</legend>
-<label class=check><input type=radio name=mode value=link> Link to the heat pump (CN-CNT) — the default</label>
-<label class=check><input type=radio name=mode value=network> Network: on while the device has an address</label>
-<label class=check><input type=radio name=mode value=off> Off</label>
-</fieldset>
-<div class=row><button type=submit class=primary>Apply</button></div>
-</form>
-<p class=help>Saved as LedMode in the collector config. The light changes within about 10 s; the collector is not restarted.</p>
+<section class=card>
+<h2>Bottom LED</h2>
+<form id="led-form" class=row><select name=mode aria-label="Bottom LED shows"><option value=link>Heat pump link<option value=network>Network traffic<option value=off>Off</select><button type=submit>Apply</button></form>
+<p class=help id="led-now"></p>
 <p class=msg id="led-note"></p>
 </section>
 <p class=help id="cfg-path"></p>
