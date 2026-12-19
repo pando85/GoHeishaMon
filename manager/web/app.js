@@ -1042,15 +1042,16 @@ async function loadLed() {
 	const r = await api('/api/led'), f = $('led-form'), d = obj(r.data) || {}, ok = r.status === 200;
 	if (page !== 'config' || r.status === 401) return;
 	// Only a mode root reported can be sent back: until then there is nothing to choose from.
-	for (const e of f.elements) e.disabled = !ok;
+	for (const e of f.elements) e.disabled = !(ok && d.mode);
 	if (d.mode) f.mode.value = d.mode;
 	$('led-now').textContent = ok ? 'Now: ' + (d.mode || 'unknown') + ' (' + d.why + '). Applies within ' + d.applies_within_s + ' s; the collector keeps running.' : 'Unavailable: ' + errCode(r);
 }
 async function applyLed(ev, f) {
 	note('led-note', 'Applying…');
 	const r = await post('/api/led/apply', { mode: f.mode.value });
-	// Below 500 the request never changed the file; otherwise root may or may not have.
-	note('led-note', good(r) ? 'Saved.' : r.status && r.status < 500 ? 'Not changed: ' + errCode(r) : 'Outcome unknown (' + errCode(r) + '): reload to see the mode now.', good(r) ? 'ok' : 'bad');
+	// The API's promise: a 503 (or no answer) means root may or may not have changed the file;
+	// any other failure means it did not.
+	note('led-note', good(r) ? 'Saved.' : r.status && r.status != 503 ? 'Not changed: ' + errCode(r) : 'Outcome unknown (' + errCode(r) + '): reload to see the mode now.', good(r) ? 'ok' : 'bad');
 	await loadLed();
 }
 const SECTIONS = { serial: 'Serial port', general: 'General', mqtt: 'MQTT', tls: 'TLS', integration: 'Integration', other: 'Other' };
