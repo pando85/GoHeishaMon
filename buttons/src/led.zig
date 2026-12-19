@@ -49,7 +49,8 @@ pub fn inspect(text: []const u8) Reading {
 /// follow: three quotes of one kind in a row anywhere, or any line, a comment included, whose
 /// value after its first `=` opens a quoted string that does not close on that line. Deliberately
 /// coarse, so it can only err towards refusing. A short string such as `"a"`, `""` or `''` closes
-/// on its line and is not mistaken for one (unlike the collector's own triple-quote test, #91).
+/// on its line and is not mistaken for one; the collector agrees since #91 (an opener is three
+/// quotes, not a quote at the third byte).
 pub fn hasMultilineString(text: []const u8) bool {
     if (std.mem.indexOf(u8, text, "\"\"\"") != null or std.mem.indexOf(u8, text, "'''") != null) return true;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -584,6 +585,13 @@ test "short strings are not taken for multi-line ones" {
     try t.expect(hasMultilineString("x\"\"\"y") and hasMultilineString("x''" ++ "'y"));
     // Closed one-quote strings, escapes included, and lines with no quoted value.
     try t.expect(!hasMultilineString("A = \"a\\\"b\"\nB = 'c\\d'\nC = 1\n# just = a comment\nD = x \"y\n"));
+    // The collector's cases from #91, one per file as it tests them: the short ones are closed
+    // strings here as there; a triple-quoted one is refused here even when it closes on its
+    // line, which only errs towards leaving the file alone.
+    for ([_][]const u8{ "P = \"a\"\n", "P = 'a'\n", "P = \"\"\n", "P = ''\n" }) |text|
+        try t.expect(!hasMultilineString(text));
+    for ([_][]const u8{ "P = \"\"\"a\"\"\"\n", "P = '''a'''\n", "P = \"\"\"\na\n\"\"\"\n", "P = '''\na'''\n" }) |text|
+        try t.expect(hasMultilineString(text));
 }
 
 test "a one-quote string left open on its line is reported as such and never rewritten" {
