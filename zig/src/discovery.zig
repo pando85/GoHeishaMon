@@ -6,7 +6,10 @@
 ///
 /// The Go code iterates `AllTopics` (95 entries) and `SwitchTopics` (8 entries)
 /// and publishes one JSON config payload per entity to a discovery topic of the
-/// form `<base>/<type>/TEST-<name>/config`. The JSON fields follow Go's struct
+/// form `<base>/<type>/TEST-<name>/config`, which Home Assistant never sees. Here
+/// the documents go to HA's discovery prefix instead, as
+/// `homeassistant/<type>/<node_id>/<object_id>/config` (CE-034), and the `TEST-`
+/// prefix is gone from names and unique ids. The JSON fields follow Go's struct
 /// definition order with `omitempty`, which is why the fixture shows fields in
 /// a specific sequence that must be reproduced exactly.
 ///
@@ -20,9 +23,14 @@ const topics = @import("topics.zig");
 const telemetry = @import("telemetry.zig");
 
 /// Maximum length of a discovery topic string.
-/// Format: `<base>/<type>/TEST-<name>/config` where base is up to 255 bytes,
-/// type is at most "binary_sensor" (13 bytes), name is at most ~40 bytes.
+/// Format: `homeassistant/<type>/<node_id>/<object_id>/config`: 14 bytes of prefix,
+/// type at most "binary_sensor" (13 bytes), node id as long as `Mqtt_topic_base`
+/// (up to 255 bytes), object id at most ~40 bytes, 7 bytes of `/config`: under 340.
+/// The MQTT session's own bound (`mqtt.MAX_TOPIC`, 160) is the tighter one.
 pub const MAX_DISC_TOPIC_LEN: usize = 512;
+
+/// Home Assistant's default discovery prefix.
+pub const DISCOVERY_PREFIX = "homeassistant";
 
 /// Maximum length of a discovery JSON payload.
 /// The longest is TOP4 (Operating_Mode_State) with its multi-branch
@@ -49,7 +57,7 @@ pub const Options = struct {
 // ---------------------------------------------------------------------------
 
 /// Generate the discovery topic for sensor at `index`.
-/// Format: `<topic_base>/<type>/TEST-<topic_name>/config`
+/// Format: `homeassistant/<type>/<node_id>/<topic_name>/config`
 /// where `<type>` is "binary_sensor" or "sensor" (when topic_type is empty).
 pub fn sensorDiscTopic(
     buf: []u8,
@@ -58,26 +66,49 @@ pub fn sensorDiscTopic(
 ) Error![]const u8 {
     const t = &topics.AllTopics[index];
     const topic_type = if (t.topic_type.len == 0) "sensor" else t.topic_type;
-    // Name is "TEST-<topic_name>"; no spaces in topic_name so no replacement.
-    const prefix_len = opts.topic_base.len + 1 + topic_type.len + 1 + 5; // base/type/TEST-
-    const total = prefix_len + t.topic_name.len + 7; // + /config
+    return discTopic(buf, topic_type, opts.topic_base, t.topic_name);
+}
+
+/// `homeassistant/<type>/<node_id>/<object_id>/config`. `node_id` is the topic
+/// base and `object_id` the entity name, each with every byte outside
+/// `[A-Za-z0-9_-]` replaced by `_` (Home Assistant accepts nothing else in those
+/// two levels). Two pumps with different topic bases get different node ids, so
+/// their entities cannot collide.
+fn discTopic(
+    buf: []u8,
+    topic_type: []const u8,
+    topic_base: []const u8,
+    object: []const u8,
+) Error![]const u8 {
+    const total = DISCOVERY_PREFIX.len + 1 + topic_type.len + 1 +
+        topic_base.len + 1 + object.len + "/config".len;
     if (total > buf.len) return error.TooLong;
     var pos: usize = 0;
-    @memcpy(buf[pos..][0..opts.topic_base.len], opts.topic_base);
-    pos += opts.topic_base.len;
-    buf[pos] = '/';
-    pos += 1;
-    @memcpy(buf[pos..][0..topic_type.len], topic_type);
-    pos += topic_type.len;
-    buf[pos] = '/';
-    pos += 1;
-    @memcpy(buf[pos..][0..5], "TEST-");
-    pos += 5;
-    @memcpy(buf[pos..][0..t.topic_name.len], t.topic_name);
-    pos += t.topic_name.len;
-    @memcpy(buf[pos..][0..7], "/config");
-    pos += 7;
+    writeRaw(buf, &pos, DISCOVERY_PREFIX ++ "/");
+    writeRaw(buf, &pos, topic_type);
+    writeRaw(buf, &pos, "/");
+    writeSanitized(buf, &pos, topic_base);
+    writeRaw(buf, &pos, "/");
+    writeSanitized(buf, &pos, object);
+    writeRaw(buf, &pos, "/config");
     return buf[0..pos];
+}
+
+/// Caller has checked the room.
+fn writeRaw(buf: []u8, pos: *usize, data: []const u8) void {
+    @memcpy(buf[pos.*..][0..data.len], data);
+    pos.* += data.len;
+}
+
+/// Caller has checked the room.
+fn writeSanitized(buf: []u8, pos: *usize, data: []const u8) void {
+    for (data) |ch| {
+        buf[pos.*] = switch (ch) {
+            'A'...'Z', 'a'...'z', '0'...'9', '_', '-' => ch,
+            else => '_',
+        };
+        pos.* += 1;
+    }
 }
 
 /// Generate the JSON discovery payload for sensor at `index`.
@@ -102,12 +133,8 @@ pub fn sensorPayload(
         try writeJsonField(buf, &pos, "device_class", "power");
     }
 
-    // name (always present): "TEST-<topic_name>"
-    {
-        var name_buf: [64]u8 = undefined;
-        const name = try buildSensorName(&name_buf, t.topic_name);
-        try writeJsonField(buf, &pos, "name", name);
-    }
+    // name (always present): the plain topic name.
+    try writeJsonField(buf, &pos, "name", t.topic_name);
 
     // state_topic (always present): "<topic_base>/<topic_name>"
     {
@@ -150,11 +177,11 @@ pub fn sensorPayload(
 // ---------------------------------------------------------------------------
 
 /// Discovery topic for extra block sensor `index`: the same place as every other
-/// sensor, `<topic_base>/sensor/TEST-<name>/config`, so one discovery prefix in
-/// Home Assistant finds them all. The Go daemon has no such sensors.
+/// sensor, `homeassistant/sensor/<node_id>/<name>/config`. The Go daemon has no
+/// such sensors.
 pub fn extraSensorDiscTopic(buf: []u8, opts: Options, index: usize) Error![]const u8 {
     const name = telemetry.EXTRA_TOPICS[index].name;
-    return std.fmt.bufPrint(buf, "{s}/sensor/TEST-{s}/config", .{ opts.topic_base, name }) catch error.TooLong;
+    return discTopic(buf, "sensor", opts.topic_base, name);
 }
 
 /// Payload for extra block sensor `index`: a power sensor in watts whose state
@@ -166,7 +193,7 @@ pub fn extraSensorPayload(buf: []u8, opts: Options, index: usize) Error![]const 
     const base = telemetry.extraBase(&base_buf, opts.topic_base) orelse return error.TooLong;
     return std.fmt.bufPrint(
         buf,
-        "{{\"device_class\":\"power\",\"name\":\"TEST-{s}\",\"state_topic\":\"{s}/{s}\"," ++
+        "{{\"device_class\":\"power\",\"name\":\"{s}\",\"state_topic\":\"{s}/{s}\"," ++
             "\"unit_of_measurement\":\"W\",\"unique_id\":\"Aquarea-{s}-extra-{d}\"}}",
         .{ name, base, name, opts.mqtt_login, index },
     ) catch error.TooLong;
@@ -177,11 +204,11 @@ test "extra sensors are discovered beside the others, publishing under /extra" {
     var pb: [MAX_PAYLOAD_LEN]u8 = undefined;
     const o = Options{ .mqtt_login = "pump", .topic_base = "panasonic_heat_pump/main" };
     try std.testing.expectEqualStrings(
-        "panasonic_heat_pump/main/sensor/TEST-Heat_Power_Consumption_Extra/config",
+        "homeassistant/sensor/panasonic_heat_pump_main/Heat_Power_Consumption_Extra/config",
         try extraSensorDiscTopic(&tb, o, 0),
     );
     try std.testing.expectEqualStrings(
-        "{\"device_class\":\"power\",\"name\":\"TEST-DHW_Power_Production_Extra\"," ++
+        "{\"device_class\":\"power\",\"name\":\"DHW_Power_Production_Extra\"," ++
             "\"state_topic\":\"panasonic_heat_pump/extra/DHW_Power_Production_Extra\"," ++
             "\"unit_of_measurement\":\"W\",\"unique_id\":\"Aquarea-pump-extra-5\"}",
         try extraSensorPayload(&pb, o, 5),
@@ -191,12 +218,59 @@ test "extra sensors are discovered beside the others, publishing under /extra" {
     try std.testing.expectError(error.TooLong, extraSensorPayload(&small, o, 0));
 }
 
-fn buildSensorName(buf: []u8, topic_name: []const u8) Error![]const u8 {
-    const total = 5 + topic_name.len;
-    if (total > buf.len) return error.TooLong;
-    @memcpy(buf[0..5], "TEST-");
-    @memcpy(buf[5..][0..topic_name.len], topic_name);
-    return buf[0..total];
+test "every entity name is already a valid object id" {
+    // The `name` field and the object id in the topic are the same string, which
+    // is only true while no name needs the `_` replacement.
+    const ok = struct {
+        fn f(name: []const u8) bool {
+            for (name) |ch| switch (ch) {
+                'A'...'Z', 'a'...'z', '0'...'9', '_', '-' => {},
+                else => return false,
+            };
+            return name.len > 0;
+        }
+    }.f;
+    for (&topics.AllTopics) |t| try std.testing.expect(ok(t.topic_name));
+    for (&SwitchDefs) |sw| try std.testing.expect(ok(sw.name));
+    for (&telemetry.EXTRA_TOPICS) |e| try std.testing.expect(ok(e.name));
+}
+
+test "node id and object id are sanitized, the rest of the topic is not" {
+    var tb: [MAX_DISC_TOPIC_LEN]u8 = undefined;
+    const o = Options{ .topic_base = "Heat Pump/ü.1+#/main" }; // ü is two bytes: two underscores
+    try std.testing.expectEqualStrings(
+        "homeassistant/switch/Heat_Pump____1___main/SetPowerfulMode-30min/config",
+        try switchDiscTopic(&tb, o, 5),
+    );
+    try std.testing.expectEqualStrings(
+        "homeassistant/sensor/a_b_c/x_y_z/config",
+        try discTopic(&tb, "sensor", "a/b c", "x y.z"),
+    );
+}
+
+test "a maximum-length topic base fits the buffers, one byte short does not" {
+    var tb: [MAX_DISC_TOPIC_LEN]u8 = undefined;
+    const base = "b" ** 255;
+    const o = Options{ .topic_base = base };
+    var longest: usize = 0;
+    for (0..topics.NUMBER_OF_TOPICS) |i| {
+        const t = try sensorDiscTopic(&tb, o, i);
+        longest = @max(longest, t.len);
+        const want = DISCOVERY_PREFIX.len + 1 +
+            (if (topics.AllTopics[i].topic_type.len == 0) "sensor".len else topics.AllTopics[i].topic_type.len) +
+            1 + base.len + 1 + topics.AllTopics[i].topic_name.len + "/config".len;
+        try std.testing.expectEqual(want, t.len);
+    }
+    for (0..NUMBER_OF_SWITCHES) |i| longest = @max(longest, (try switchDiscTopic(&tb, o, i)).len);
+    for (0..telemetry.NUMBER_OF_EXTRA_TOPICS) |i| longest = @max(longest, (try extraSensorDiscTopic(&tb, o, i)).len);
+    try std.testing.expect(longest <= MAX_DISC_TOPIC_LEN);
+    // The exact size is accepted and one byte less is refused, never truncated.
+    var exact: [80]u8 = undefined;
+    const o2 = Options{ .topic_base = "panasonic_heat_pump/main" };
+    const n = (try sensorDiscTopic(&exact, o2, 5)).len;
+    try std.testing.expectEqual(@as(usize, "homeassistant/sensor/panasonic_heat_pump_main/Main_Inlet_Temp/config".len), n);
+    try std.testing.expectError(error.TooLong, sensorDiscTopic(exact[0 .. n - 1], o2, 5));
+    _ = try sensorDiscTopic(exact[0..n], o2, 5);
 }
 
 fn buildStateTopic(buf: []u8, topic_base: []const u8, topic_name: []const u8) Error![]const u8 {
@@ -234,7 +308,7 @@ fn buildSensorUid(buf: []u8, login: []const u8, index: usize) Error![]const u8 {
 const SwitchDef = struct {
     /// Map key in Go's SwitchTopics (used for sorting in tests).
     key: []const u8,
-    /// `name` field: "TEST-<something>".
+    /// `name` field, and the entity's object id and the tail of its unique id.
     name: []const u8,
     /// `state_topic`: "<topic_base>/<state_name>".
     state_name: []const u8,
@@ -256,7 +330,7 @@ const SwitchDef = struct {
 const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     .{
         .key = "SetForceDHW",
-        .name = "TEST-SetForceDHW",
+        .name = "SetForceDHW",
         .state_name = "Force_DHW_State",
         .command_name = "SetForceDHW",
         .payload_on = "1",
@@ -266,7 +340,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetForceDefrost",
-        .name = "TEST-SetForceDefrost",
+        .name = "SetForceDefrost",
         .state_name = "Defrosting_State",
         .command_name = "SetForceDefrost",
         .payload_on = "1",
@@ -276,7 +350,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetForceSterilization",
-        .name = "TEST-SetForceSterilization",
+        .name = "SetForceSterilization",
         .state_name = "Sterilization_State",
         .command_name = "SetForceSterilization",
         .payload_on = "1",
@@ -286,7 +360,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetHeatpump",
-        .name = "TEST-SetHeatpump",
+        .name = "SetHeatpump",
         .state_name = "Heatpump_State",
         .command_name = "SetHeatpump",
         .payload_on = "1",
@@ -296,7 +370,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetHolidayMode",
-        .name = "TEST-SetHolidayMode",
+        .name = "SetHolidayMode",
         .state_name = "Holiday_Mode_State",
         .command_name = "SetHolidayMode",
         .payload_on = "1",
@@ -306,7 +380,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetPowerfulMode1",
-        .name = "TEST-SetPowerfulMode-30min",
+        .name = "SetPowerfulMode-30min",
         .state_name = "Powerful_Mode_Time",
         .command_name = "SetPowerfulMode",
         .payload_on = "1",
@@ -316,7 +390,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetPowerfulMode2",
-        .name = "TEST-SetPowerfulMode-60min",
+        .name = "SetPowerfulMode-60min",
         .state_name = "Powerful_Mode_Time",
         .command_name = "SetPowerfulMode",
         .payload_on = "2",
@@ -326,7 +400,7 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
     },
     .{
         .key = "SetPowerfulMode3",
-        .name = "TEST-SetPowerfulMode-90min",
+        .name = "SetPowerfulMode-90min",
         .state_name = "Powerful_Mode_Time",
         .command_name = "SetPowerfulMode",
         .payload_on = "3",
@@ -337,31 +411,13 @@ const SwitchDefs: [NUMBER_OF_SWITCHES]SwitchDef = .{
 };
 
 /// Generate the discovery topic for switch at `index` (0..7).
-/// Format: `<topic_base>/switch/<name>/config` where name has spaces→_.
+/// Format: `homeassistant/switch/<node_id>/<name>/config`.
 pub fn switchDiscTopic(
     buf: []u8,
     opts: Options,
     index: usize,
 ) Error![]const u8 {
-    const sw = &SwitchDefs[index];
-    // "<topic_base>/switch/<name>/config"
-    const total = opts.topic_base.len + 1 + 6 + 1 + sw.name.len + 7;
-    if (total > buf.len) return error.TooLong;
-    var pos: usize = 0;
-    @memcpy(buf[pos..][0..opts.topic_base.len], opts.topic_base);
-    pos += opts.topic_base.len;
-    buf[pos] = '/';
-    pos += 1;
-    @memcpy(buf[pos..][0..6], "switch");
-    pos += 6;
-    buf[pos] = '/';
-    pos += 1;
-    // Name has no spaces, but Go does ReplaceAll(" ", "_") anyway.
-    @memcpy(buf[pos..][0..sw.name.len], sw.name);
-    pos += sw.name.len;
-    @memcpy(buf[pos..][0..7], "/config");
-    pos += 7;
-    return buf[0..pos];
+    return discTopic(buf, "switch", opts.topic_base, SwitchDefs[index].name);
 }
 
 /// Generate the JSON discovery payload for switch at `index` (0..7).

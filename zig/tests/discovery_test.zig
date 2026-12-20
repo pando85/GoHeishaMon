@@ -27,7 +27,7 @@ test "sensor discovery topic format" {
     var buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
     const topic = try discovery.sensorDiscTopic(&buf, test_opts, 0);
     try testing.expectEqualStrings(
-        "panasonic_heat_pump/main/binary_sensor/TEST-Heatpump_State/config",
+        "homeassistant/binary_sensor/panasonic_heat_pump_main/Heatpump_State/config",
         topic,
     );
 }
@@ -37,7 +37,7 @@ test "sensor discovery topic for regular sensor" {
     // index 5 = Main_Inlet_Temp, no binary_sensor type
     const topic = try discovery.sensorDiscTopic(&buf, test_opts, 5);
     try testing.expectEqualStrings(
-        "panasonic_heat_pump/main/sensor/TEST-Main_Inlet_Temp/config",
+        "homeassistant/sensor/panasonic_heat_pump_main/Main_Inlet_Temp/config",
         topic,
     );
 }
@@ -47,7 +47,7 @@ test "sensor discovery topic for last entry" {
     // index 94 = Zones_State
     const topic = try discovery.sensorDiscTopic(&buf, test_opts, 94);
     try testing.expectEqualStrings(
-        "panasonic_heat_pump/main/sensor/TEST-Zones_State/config",
+        "homeassistant/sensor/panasonic_heat_pump_main/Zones_State/config",
         topic,
     );
 }
@@ -69,7 +69,7 @@ test "binary_sensor payload: Heatpump_State (index 0)" {
     defer parsed.deinit();
     const obj = parsed.value.object;
 
-    try testing.expectEqualStrings("TEST-Heatpump_State", obj.get("name").?.string);
+    try testing.expectEqualStrings("Heatpump_State", obj.get("name").?.string);
     try testing.expectEqualStrings(
         "panasonic_heat_pump/main/Heatpump_State",
         obj.get("state_topic").?.string,
@@ -101,7 +101,7 @@ test "temperature sensor payload: Main_Inlet_Temp (index 5)" {
     const obj = parsed.value.object;
 
     try testing.expectEqualStrings("temperature", obj.get("device_class").?.string);
-    try testing.expectEqualStrings("TEST-Main_Inlet_Temp", obj.get("name").?.string);
+    try testing.expectEqualStrings("Main_Inlet_Temp", obj.get("name").?.string);
     try testing.expectEqualStrings(
         "panasonic_heat_pump/main/Main_Inlet_Temp",
         obj.get("state_topic").?.string,
@@ -152,7 +152,7 @@ test "sensor with complex value_template: Operating_Mode_State (index 4)" {
     defer parsed.deinit();
     const obj = parsed.value.object;
 
-    try testing.expectEqualStrings("TEST-Operating_Mode_State", obj.get("name").?.string);
+    try testing.expectEqualStrings("Operating_Mode_State", obj.get("name").?.string);
     const vt = obj.get("value_template").?.string;
     try testing.expect(std.mem.indexOf(u8, vt, "Heat") != null);
     try testing.expect(std.mem.indexOf(u8, vt, "Cool") != null);
@@ -203,7 +203,7 @@ test "plain sensor: Operations_Counter (index 12)" {
     defer parsed.deinit();
     const obj = parsed.value.object;
 
-    try testing.expectEqualStrings("TEST-Operations_Counter", obj.get("name").?.string);
+    try testing.expectEqualStrings("Operations_Counter", obj.get("name").?.string);
     try testing.expect(obj.get("unit_of_measurement") == null);
     try testing.expect(obj.get("value_template") == null);
     try testing.expect(obj.get("device_class") == null);
@@ -226,7 +226,7 @@ test "TOP44 Error sensor: empty a2m does not affect discovery payload" {
     defer parsed.deinit();
     const obj = parsed.value.object;
 
-    try testing.expectEqualStrings("TEST-Error", obj.get("name").?.string);
+    try testing.expectEqualStrings("Error", obj.get("name").?.string);
     try testing.expectEqualStrings(
         "panasonic_heat_pump/main/Error",
         obj.get("state_topic").?.string,
@@ -251,7 +251,7 @@ test "simple switch: SetForceDHW (index 0)" {
     defer parsed.deinit();
     const obj = parsed.value.object;
 
-    try testing.expectEqualStrings("TEST-SetForceDHW", obj.get("name").?.string);
+    try testing.expectEqualStrings("SetForceDHW", obj.get("name").?.string);
     try testing.expectEqualStrings(
         "panasonic_heat_pump/main/Force_DHW_State",
         obj.get("state_topic").?.string,
@@ -261,7 +261,7 @@ test "simple switch: SetForceDHW (index 0)" {
         obj.get("command_topic").?.string,
     );
     try testing.expectEqualStrings(
-        "Aquarea-testuser-TEST-SetForceDHW",
+        "Aquarea-testuser-SetForceDHW",
         obj.get("unique_id").?.string,
     );
     try testing.expectEqualStrings("1", obj.get("payload_on").?.string);
@@ -286,7 +286,7 @@ test "powerful mode switch: SetPowerfulMode1 (index 5)" {
     const obj = parsed.value.object;
 
     try testing.expectEqualStrings(
-        "TEST-SetPowerfulMode-30min",
+        "SetPowerfulMode-30min",
         obj.get("name").?.string,
     );
     try testing.expectEqualStrings(
@@ -298,7 +298,7 @@ test "powerful mode switch: SetPowerfulMode1 (index 5)" {
         obj.get("command_topic").?.string,
     );
     try testing.expectEqualStrings(
-        "Aquarea-testuser-TEST-SetPowerfulMode-30min",
+        "Aquarea-testuser-SetPowerfulMode-30min",
         obj.get("unique_id").?.string,
     );
     try testing.expectEqualStrings("1", obj.get("payload_on").?.string);
@@ -314,7 +314,7 @@ test "switch discovery topic format" {
     var buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
     const topic = try discovery.switchDiscTopic(&buf, test_opts, 0);
     try testing.expectEqualStrings(
-        "panasonic_heat_pump/main/switch/TEST-SetForceDHW/config",
+        "homeassistant/switch/panasonic_heat_pump_main/SetForceDHW/config",
         topic,
     );
 }
@@ -323,7 +323,7 @@ test "powerful mode switch discovery topic" {
     var buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
     const topic = try discovery.switchDiscTopic(&buf, test_opts, 5);
     try testing.expectEqualStrings(
-        "panasonic_heat_pump/main/switch/TEST-SetPowerfulMode-30min/config",
+        "homeassistant/switch/panasonic_heat_pump_main/SetPowerfulMode-30min/config",
         topic,
     );
 }
@@ -426,7 +426,8 @@ test "differential: sensor payloads match Go golden fixture" {
             test_opts,
             idx,
         );
-        try testing.expectEqualStrings(want_topic, got_topic);
+        var want_buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
+        try testing.expectEqualStrings(try haTopic(&want_buf, want_topic), got_topic);
 
         // Check payload fields.
         const got_raw = try discovery.sensorPayload(
@@ -482,7 +483,8 @@ test "differential: switch payloads match Go golden fixture" {
             test_opts,
             i,
         );
-        try testing.expectEqualStrings(want_topic, got_topic);
+        var want_buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
+        try testing.expectEqualStrings(try haTopic(&want_buf, want_topic), got_topic);
 
         const got_raw = try discovery.switchPayload(
             &payload_buf,
@@ -502,6 +504,37 @@ test "differential: switch payloads match Go golden fixture" {
     }
 }
 
+// The Go fixture is Go's output: topics `<base>/<type>/TEST-<name>/config`, names
+// `TEST-<name>`, switch unique ids `Aquarea-<login>-TEST-<name>`. The documented
+// divergence (CE-034) is exactly: publish under `homeassistant/<type>/<node_id>/
+// <name>/config` and drop `TEST-` from `name` and `unique_id`. Every other field
+// must still equal Go's.
+
+/// The Zig discovery topic for a Go fixture topic `<base>/<type>/TEST-<name>/config`.
+fn haTopic(buf: []u8, go_topic: []const u8) ![]const u8 {
+    const base = test_opts.topic_base;
+    try testing.expect(std.mem.startsWith(u8, go_topic, base ++ "/"));
+    const rest = go_topic[base.len + 1 ..]; // <type>/TEST-<name>/config
+    const slash = std.mem.indexOfScalar(u8, rest, '/').?;
+    const typ = rest[0..slash];
+    const tail = rest[slash + 1 ..];
+    try testing.expect(std.mem.startsWith(u8, tail, "TEST-"));
+    try testing.expect(std.mem.endsWith(u8, tail, "/config"));
+    const name = tail["TEST-".len .. tail.len - "/config".len];
+    return std.fmt.bufPrint(buf, "homeassistant/{s}/panasonic_heat_pump_main/{s}/config", .{ typ, name });
+}
+
+/// Go's value for `name` and `unique_id` with `TEST-` removed; any other field is
+/// returned as is.
+fn withoutTestPrefix(buf: []u8, key: []const u8, want: []const u8) []const u8 {
+    if (!std.mem.eql(u8, key, "name") and !std.mem.eql(u8, key, "unique_id")) return want;
+    const at = std.mem.indexOf(u8, want, "TEST-") orelse return want;
+    @memcpy(buf[0..at], want[0..at]);
+    const tail = want[at + "TEST-".len ..];
+    @memcpy(buf[at..][0..tail.len], tail);
+    return buf[0 .. at + tail.len];
+}
+
 /// Compares all fields of a sensor discovery JSON object.
 fn compareJsonFields(
     idx: usize,
@@ -518,7 +551,8 @@ fn compareJsonFields(
         };
         switch (wv) {
             .string => |ws| {
-                try testing.expectEqualStrings(ws, gv.string);
+                var adapted: [256]u8 = undefined;
+                try testing.expectEqualStrings(withoutTestPrefix(&adapted, kv.key_ptr.*, ws), gv.string);
             },
             else => return error.TestUnexpectedResult,
         }
@@ -551,7 +585,8 @@ fn compareSwitchFields(
         };
         switch (wv) {
             .string => |ws| {
-                try testing.expectEqualStrings(ws, gv.string);
+                var adapted: [256]u8 = undefined;
+                try testing.expectEqualStrings(withoutTestPrefix(&adapted, kv.key_ptr.*, ws), gv.string);
             },
             else => return error.TestUnexpectedResult,
         }

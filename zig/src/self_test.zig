@@ -17,6 +17,7 @@ comptime {
     _ = @import("commands.zig");
     _ = @import("policy.zig");
     _ = @import("queue.zig");
+    _ = @import("discovery.zig");
     // Service layer (P3).
     _ = @import("clock.zig");
     _ = @import("serial.zig");

@@ -20,6 +20,8 @@ MqttCaCertFile=""
 MqttClientCertFile=""
 MqttClientKeyFile=""
 EnableCommand=true
+# Publish Home Assistant discovery documents to homeassistant/<type>/<node_id>/<name>/config,
+# where <node_id> is Mqtt_topic_base with characters outside A-Za-z0-9_- replaced by "_".
 HAAutoDiscover=true
 # Read the extra power block from K/L series pumps that advertise it (HeishaMon's
 # extra/ topics). Pumps without it are never asked. Default true.

@@ -40,8 +40,9 @@ const State = transport.State;
 const TError = transport.Error;
 const Reason = transport.Reason;
 
-/// Longest topic accepted. `<base>/sensor/TEST-Set_Z1_Heat_Request_Temperature/config`
-/// is 70 bytes; the bound leaves room for a long `Mqtt_topic_base`.
+/// Longest topic accepted. A discovery topic, `homeassistant/<type>/<node_id>/<Name>/config`,
+/// is at most 66 bytes plus the topic base (`Z1_Heat_Curve_Outside_High_Temp` is the
+/// longest name); the bound leaves room for a long `Mqtt_topic_base`.
 pub const MAX_TOPIC: usize = 160;
 /// Longest payload. The biggest published thing is a discovery JSON, whose
 /// longest entry in `testdata/ha_discovery.json` is a few hundred bytes.
