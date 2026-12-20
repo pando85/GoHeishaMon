@@ -503,9 +503,20 @@ pub const Daemon = struct {
                 continue;
             };
 
-            self.sess.publish(topic, payload, .at_most_once, false, mqtt.PRIORITY_NORMAL) catch {
-                self.last_refusal = .discovery_deferred;
-                break;
+            self.sess.publish(topic, payload, .at_most_once, false, mqtt.PRIORITY_NORMAL) catch |err| switch (err) {
+                // A document the session can never carry (a topic base so long that
+                // `homeassistant/<type>/<node_id>/<name>/config` passes `mqtt.MAX_TOPIC`)
+                // is skipped, not retried: offering it again would hold the run, and every
+                // document behind it, for good.
+                error.TooLong => {
+                    self.disc_next += 1;
+                    self.logf(.err, "discovery document {d} does not fit the session: topic is {d} bytes, limit {d}", .{ index, topic.len, mqtt.MAX_TOPIC });
+                    continue;
+                },
+                error.NoRoom => {
+                    self.last_refusal = .discovery_deferred;
+                    break;
+                },
             };
             self.disc_next += 1;
             self.stats.discovery_published += 1;

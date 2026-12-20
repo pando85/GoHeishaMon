@@ -742,6 +742,31 @@ test "a saturated outbox defers discovery instead of dropping it" {
     try testing.expectEqual(@as(u64, topics.NUMBER_OF_TOPICS + discovery.NUMBER_OF_SWITCHES), h.d.stats.discovery_published);
 }
 
+test "a topic base too long for the session skips discovery documents instead of stalling" {
+    var h = Harness{};
+    // 140 bytes of base: even the shortest discovery topic (14 + 6 + 1 + 140 + 1 + 7
+    // + a name) is past the 160-byte session limit, so every document is refused.
+    h.build(
+        \\Device = "/dev/ttyAMA0"
+        \\ReadInterval = 3
+        \\MqttServer = "127.0.0.1"
+        \\MqttPort = "1883"
+        \\MqttLogin = "user"
+        \\MqttPass = "secret"
+        \\Mqtt_topic_base = "
+    ++ "b" ** 140 ++
+        \\"
+        \\Mqtt_set_base = "panasonic_heat_pump/commands"
+        \\MqttClientID = "TESTPUMP"
+        \\HAAutoDiscover = true
+        \\
+    );
+    try h.comeOnline();
+    try finishDiscovery(&h);
+    try testing.expect(h.logs.mentions("does not fit the session"));
+    try testing.expect(h.d.stats.discovery_published == 0);
+}
+
 /// Steps with the broker answering until the discovery run in progress ends.
 fn finishDiscovery(h: *Harness) !void {
     var guard: usize = 0;
@@ -805,7 +830,7 @@ test "the extra block sensors are announced with the right topics" {
     h.d.lp.extra_answered = true;
     try h.comeOnline();
     const wants = [_][]const u8{
-        "panasonic_heat_pump/main/sensor/TEST-DHW_Power_Production_Extra/config",
+        "homeassistant/sensor/panasonic_heat_pump_main/DHW_Power_Production_Extra/config",
         "\"state_topic\":\"panasonic_heat_pump/extra/DHW_Power_Production_Extra\"",
         "\"unique_id\":\"Aquarea-user-extra-5\"",
     };

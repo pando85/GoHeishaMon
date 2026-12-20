@@ -31,6 +31,10 @@ from heatpump_sim import EXTRA_FLAG, OFFSETS, HeatPumpSim  # noqa: E402
 
 BASE = "panasonic_heat_pump/main"
 SET = "panasonic_heat_pump/commands"
+# Home Assistant discovery: homeassistant/<type>/<node_id>/<object_id>/config, with
+# the node id being the topic base with everything outside [A-Za-z0-9_-] as "_".
+NODE_ID = "panasonic_heat_pump_main"
+DISC_SENSOR = "homeassistant/sensor/" + NODE_ID
 
 # Raw frame bytes chosen so the decoded numbers are unmistakable: the temperature
 # decoders subtract 128, the frequency decoder subtracts 1.
@@ -200,7 +204,7 @@ def scenario_plain(report, binary, runner):
             # comes back after ReadInterval instead of asking once and stopping.
             got = s.wait_for_polls(2, 15)
             s.check("polls the pump", got, "queries=%d" % s.sim.queries)
-        disc = s.sub.wait_for_any(lambda t, p: t.startswith(BASE + "/sensor/TEST-") and t.endswith("/config"), 25)
+        disc = s.sub.wait_for_any(lambda t, p: t.startswith(DISC_SENSOR + "/") and t.endswith("/config"), 25)
         s.check("publishes a sensor discovery document", disc is not None)
         if disc:
             topic, payload = disc
@@ -209,10 +213,24 @@ def scenario_plain(report, binary, runner):
                 '"unique_id"' in payload and '"state_topic"' in payload,
                 payload[:120],
             )
+            parts = topic.split("/")
             s.check(
-                "discovery topic names the sensor",
-                topic.split("/")[3].startswith("TEST-"),
+                "discovery topic is homeassistant/sensor/<node_id>/<name>/config",
+                len(parts) == 5 and parts[3] != "" and not parts[3].startswith("TEST-"),
                 topic,
+            )
+            try:
+                doc = json.loads(payload)
+            except ValueError:
+                doc = {}
+            s.check(
+                "discovery name is the plain topic name, no TEST- prefix",
+                doc.get("name") == parts[3] and "TEST-" not in payload,
+                payload[:120],
+            )
+            s.check(
+                "nothing is announced under the topic base",
+                not any(t.startswith(BASE + "/") and t.endswith("/config") for t, _ in s.sub.all()),
             )
 
         # A fresh command has to reach the serial wire. 45 + 128 = 173 at offset 42.
@@ -573,7 +591,7 @@ def scenario_extra(report, binary, runner):
             s.check("publishes %s" % name, got == want, "got %r want %r" % (got, want))
         got = s.sub.wait_for("%s/Main_Inlet_Temp" % BASE, timeout=10)
         s.check("main topics keep flowing", got == EXPECTED["Main_Inlet_Temp"], "got %r" % got)
-        doc = s.sub.wait_for("%s/sensor/TEST-Heat_Power_Consumption_Extra/config" % BASE, timeout=25)
+        doc = s.sub.wait_for("%s/Heat_Power_Consumption_Extra/config" % DISC_SENSOR, timeout=25)
         s.check(
             "announces the extra sensors once the pump answered",
             doc is not None and ('"state_topic":"%s/Heat_Power_Consumption_Extra"' % EXTRA_BASE) in doc,

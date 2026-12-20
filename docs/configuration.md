@@ -118,8 +118,9 @@ The root is `Mqtt_topic_base` without its trailing `/main`; a base that does not
 end in `/main` gets `/extra` appended (`home/hp` → `home/hp/extra/...`). Values
 are HeishaMon's: the raw 16-bit number minus one, so a pump that leaves a field
 at zero reports `-1`. With `HAAutoDiscover = true`, six power sensors are
-announced beside the others once the pump has answered its first extra query; a
-pump without the block gets no extra sensors. A pump that advertises the block
+announced beside the others (see [Home Assistant discovery](#home-assistant-discovery))
+once the pump has answered its first extra query; a pump without the block gets
+no extra sensors. A pump that advertises the block
 but does not answer the query keeps its main topics; the collector logs
 `heat pump has not answered the last 3 extra data block queries` once, and the
 console's poll count (which includes extra queries) runs ahead of its frame count.
@@ -133,6 +134,39 @@ ExtraDataBlock = false
 
 The collector then never asks for the block, publishes nothing under `extra/`
 and drops a `0x21` frame that arrives anyway, like the Go collector (CE-033).
+
+## Home Assistant discovery
+
+With `HAAutoDiscover=true` (the default in the sample file) the collector
+publishes one discovery document per entity each time it connects to the broker:
+every sensor and binary sensor, the eight switches, and, on pumps with the extra
+data block, the six extra power sensors. The documents go to Home Assistant's
+default discovery prefix:
+
+```
+homeassistant/<type>/<node_id>/<object_id>/config
+```
+
+- `<type>` is `sensor`, `binary_sensor` or `switch`.
+- `<node_id>` is `Mqtt_topic_base` with every character outside `A-Z a-z 0-9 _ -`
+  replaced by `_`, so the default `panasonic_heat_pump/main` gives
+  `panasonic_heat_pump_main`. Two pumps with different topic bases do not collide.
+- `<object_id>` is the entity's name, for example `Main_Inlet_Temp` or
+  `SetPowerfulMode-30min`; it is also the `name` shown in Home Assistant.
+
+For example, `homeassistant/sensor/panasonic_heat_pump_main/Main_Inlet_Temp/config`.
+State and command topics are unchanged (`<Mqtt_topic_base>/<Name>`,
+`<Mqtt_set_base>/<Command>`). Documents are published unretained, so a broker
+restart is followed by a fresh run on the next connect.
+
+The whole discovery topic has to fit the MQTT client's 160-byte topic limit, which
+leaves room for a `Mqtt_topic_base` of about 100 characters; a longer base logs
+`discovery document N does not fit the session` for the documents that do not fit
+and skips them. Versions before this change published to
+`<Mqtt_topic_base>/<type>/TEST-<Name>/config` as the Go collector does, which Home
+Assistant never reads; see CE-034 in [compat-exceptions.md](compat-exceptions.md).
+Switch `unique_id`s lose their `TEST-` too, so a switch Home Assistant had already
+registered from an old document appears as a new entity.
 
 ## Important files
 
