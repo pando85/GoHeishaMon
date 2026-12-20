@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.5 — 2026-12-20
+
+Breaking: HA discovery moves to homeassistant/<type>/<node>/<name>/config and drops the TEST- prefix; switches get new unique ids, so HA re-creates them.
+
+## Fixes
+- Publish Home Assistant discovery under homeassistant/ (#98)
+
 ## v2.2.4 — 2026-12-19
 
 Collector reads the extra data block (1 W power and heat readings) from K/L/M series heat pumps that advertise it, published under extra/ with Home Assistant discovery (#96).
