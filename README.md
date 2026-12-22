@@ -36,8 +36,10 @@ Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
 3. Insert the stick and hold **Reset + WPS + Check** together for more than 10 s, until the
    middle LED starts cycling. The install takes about 3 minutes and the device reboots; then
    remove the stick.
-4. **Enrol** with a second stick holding `goheishamon-bundle.txt` (the image has no Wi-Fi and no
-   SSH key, so this is the only way in):
+4. **Enrol.** If the device is wired, open `https://<device>:8443/`, type a password and hold
+   **WPS** when the page asks ([how](#set-or-replace-the-web-password-with-the-wps-button);
+   releases after v2.2.7). The image has no Wi-Fi and no SSH key, so without a cable use a second stick holding
+   `goheishamon-bundle.txt`:
 
    ```text
    ghm-bundle v=3
@@ -55,8 +57,8 @@ Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
    device certificate as described in [first boot](#first-boot-enrollment-and-access).
 5. **Sign in to the console within one hour of the first boot.** The first sign-in keeps v2. If
    nobody signs in, the device goes back to Panasonic by itself, and you can install again over
-   USB. The sign-in page shows the time left. Enrolling, or an SSH login, is not enough: you must
-   sign in on the web page. After a restart or a power cut the hour starts again. (Releases after
+   USB. The sign-in page shows the time left. Setting the password (with WPS or a USB bundle) or an
+   SSH login is not enough: you must sign in on the web page. After a restart or a power cut the hour starts again. (Releases after
    v2.2.7. Older ones stay on v2 whatever happens.)
 6. Set your broker on the console's **MQTT** page and check that telemetry arrives.
 
@@ -118,8 +120,10 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
   self-signed identity (SANs `goheishamon.local` / `goheishamon`). Verify its
   SHA-256 fingerprint against `goheishamon-manager identity` over SSH before
   trusting it; export it with `goheishamon-manager cert-export --to DIR`.
-- **Enrollment** creates the web password and owner material. The physical path:
-  FAT32 stick with `goheishamon-bundle.txt` (schema v3: `ghm-bundle v=3`,
+- **Enrollment** creates the web password and owner material. If the device is on
+  your network, the login page does it with the
+  [WPS button](#set-or-replace-the-web-password-with-the-wps-button). Without a
+  network: FAT32 stick with `goheishamon-bundle.txt` (schema v3: `ghm-bundle v=3`,
   `intent=enrol`, `admin_password=…`, optional `device=<id>` binding and Wi-Fi
   `network_ssid=` / `network_psk=`), then hold **WPS + Reset ≥ 10 s**. The stick is
   only read; a first enrollment writes nothing back to it. Operators with SSH
@@ -143,14 +147,41 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
   the protection: keep the device on a trusted LAN/IoT VLAN and never
   port-forward SSH or the manager from the internet.
 
+### Set or replace the web password with the WPS button
+
+You need to be next to the device, and it must be on your network. No old password, SSH key
+or USB stick is needed.
+
+1. Open `https://<device-address>:8443/`. Click **Forgot password?**. A device without a
+   password asks for one straight away.
+2. Type the new password twice (12 to 128 characters) and click **Continue**.
+3. The middle LED blinks **purple**. Within 2 minutes, hold **WPS** for about 2 s until the LED
+   flashes blue, then let go.
+4. Two green blinks mean the press was accepted. The page then says the password is set.
+   Sign in with it.
+
+Only the web password changes. MQTT, network, collector settings, SSH keys and the certificate
+stay. Everybody who was signed in is signed out.
+
+**If the LED blinks purple and you did not ask for it, do not press WPS.** Somebody else on your
+network is asking to set the password. Without the press nothing changes, and the request ends
+after 2 minutes. If this keeps you from making your own request, see
+[management access](docs/cz-taw1b-management-access.md#somebody-else-keeps-asking).
+
+On a new USB install, sign in right after: the sign-in keeps v2, the password alone does not.
+
+Releases after v2.2.7. This is tested on a host and in emulation, **not yet on real hardware**.
+
 ## Recovery
 
 | Situation | Path |
 | --- | --- |
+| First USB install, not signed in yet | Set a password on the login page with the WPS button, then sign in within the hour. |
 | First USB install, nobody signed in to the console for one hour | Automatic return to Panasonic (releases after v2.2.7, not tested on hardware yet), if that side passes the same checks as the three-button switch. If it does not, the device stays on v2 and logs why. |
 | Trial boot not committed | Automatic revert to the 1.2.0 side when the trial window ends (600 s in the documented procedure). |
+| Lost web password, at the device | **Forgot password?** on the login page, then the [WPS button](#set-or-replace-the-web-password-with-the-wps-button). |
 | Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
-| Lost web password and SSH, or enrolment does not work, at the device | Hold **all three buttons ≥ 10 s** to go to the other firmware side (releases after v2.2.7, see [below](#the-other-firmware-side)). If that side is Panasonic, you can install v2 again over USB. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`), and the factory reset itself needs the web password or SSH, so keep a root key under **Access → Root SSH**. |
+| Lost web password and SSH, or enrolment does not work, at the device | The same WPS button path, as long as a browser reaches the device. Then add a root key under **Access → Root SSH**. If no browser reaches it, hold **all three buttons ≥ 10 s** to go to the other firmware side (releases after v2.2.7, see [below](#the-other-firmware-side)). If that side is Panasonic, you can install v2 again over USB. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`). |
 | Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
 | Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |
 | v2 side does not boot at all | The buttons cannot help (the watcher must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |
@@ -164,13 +195,16 @@ collector. A brief **blue flash** on a recognized hold means *release now*.
 | --- | --- |
 | Reset only, 2–4 s | Collector restart request (two green blinks acknowledge the command). |
 | WPS + Reset ≥ 10 s | USB bundle validation/import (enrollment, re-enrollment). |
-| WPS only 2–4 s, while a root SSH key change is pending | Confirms that change (v2.1.1). Inert otherwise. |
+| WPS only 2–4 s, while a root SSH key change is pending (blue blink) | Confirms that change (v2.1.1). |
+| WPS only 2–4 s, while a new web password is pending (purple blink) | Confirms that password. |
+| WPS only 2–4 s, with nothing pending | Nothing. |
 | WPS only ≥ 5 s | Recovery AP: unavailable in this build (long red pulse). |
-| All three ≥ 10 s | Restarts into the [other firmware side](#the-other-firmware-side) (releases after v2.2.7). Up to v2.2.7: disabled, long red pulse. |
+| All three ≥ 10 s | Restarts into the [other firmware side](#the-other-firmware-side) (releases after v2.2.7). It never confirms a waiting password or SSH key. Up to v2.2.7: disabled, long red pulse. |
 
 Middle LED: steady amber while working → 2 green blinks success, 3 amber blinks
 nothing applied, 1 long red pulse refusal/failure. While an SSH key change
-waits for its press, the middle LED blinks blue. Outside gestures, white means
+waits for its press, the middle LED blinks blue; while a new web password waits,
+it blinks purple. The two never wait at the same time. Outside gestures, white means
 the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
 
 #### The other firmware side
@@ -184,6 +218,9 @@ where it is.
   passwords.
 - After a first install from Panasonic, the other side is Panasonic. After a base update it is the
   previous v2, not Panasonic. After a migration it is 1.2.0 until the first base update.
+- **Know the way back first.** v2.2.7 and older have neither this gesture nor the WPS password. If the
+  other side is one of them, switch only if you know its password or have its SSH key. Otherwise only
+  the UART brings the device back.
 - It refuses when the other side does not look able to start: a damaged or half-written system, or a
   kernel with a bad checksum. It also refuses during a base update. If it was refused for no clear
   reason, power-cycle the device and try once more.

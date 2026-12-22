@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (wps_down and wps_since == null) wps_since = now;
         const press_ms = wps_since;
         if (!wps_down) wps_since = null;
-        const pending = if (now) |n| keyRequestPending(n) else false;
+        const pending = if (now) |n| requestPending(n) else null;
         board.press_ms = press_ms;
         switch (gesture.tickWith(sample.buttons, pending)) {
             .none => {},
@@ -64,6 +64,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                     .ap_unavailable => log("goheishamon-buttons: recovery AP is disabled\n"),
                     .side_switch => log("goheishamon-buttons: switching to the other firmware side\n"),
                     .ssh_confirm => log("goheishamon-buttons: SSH key request confirmed on the panel\n"),
+                    .password_confirm => log("goheishamon-buttons: password request confirmed on the panel\n"),
                     else => {},
                 }
                 perform(&board, action);
@@ -74,9 +75,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         if (sample.buttons == null or sample.buttons.?.idle()) {
             board.idle = if (collectorPresent("/var/run/goheishamon/collector.pid", "/usr/bin/goheishamon")) .white else .off;
-            // A key request waiting for the WPS confirm blinks the middle LED blue.
-            blink = pending and !blink;
-            board.setMiddle(if (blink) panel.pending_blink else board.idle);
+            // A request waiting for the WPS confirm blinks the middle LED: blue over the idle
+            // colour for an SSH key, purple over dark for a web password.
+            blink = pending != null and !blink;
+            const password = pending == .password_confirm;
+            board.setMiddle(if (blink)
+                (if (password) panel.password_blink else panel.pending_blink)
+            else if (password) .off else board.idle);
         }
         pause(panel.tick_ms);
     }
@@ -107,7 +112,7 @@ fn selfTest() bool {
     const idle = panel.parseGpio(inputs ++ "gpio-0 (reset) in lo\n");
     const pressed = panel.parseGpio(inputs ++ "gpio-0 (reset) in hi\n");
     if (!(idle.buttons orelse return false).idle() or idle.cn_cnt != true) return false;
-    if (monotonicMs() == null or confirm.parse("") != null) return false;
+    if (monotonicMs() == null or confirm.parse("") != null or confirm.parsePassword("") != null) return false;
     if (led.parseMode("LedMode = \"network\"\n") != .network or led.parseMode("") != .link) return false;
     var gesture: panel.Gesture = .{};
     if (gesture.tick(idle.buttons) != .none or gesture.tick(pressed.buttons) != .none or
@@ -169,7 +174,7 @@ const Board = struct {
 
 fn perform(board: anytype, action: panel.Action) void {
     const rc = switch (action) {
-        .restart, .usb, .ssh_confirm, .side_switch => blk: {
+        .restart, .usb, .ssh_confirm, .password_confirm, .side_switch => blk: {
             board.setMiddle(panel.working);
             break :blk board.run(action);
         },
@@ -201,16 +206,16 @@ fn runAction(action: panel.Action, press_ms: ?u64) ?u8 {
     const path: [:0]const u8 = switch (action) {
         .restart => "/etc/init.d/goheishamon",
         .usb => "/usr/bin/usb_recovery.sh",
-        .ssh_confirm => "/usr/bin/goheishamon-manager",
+        .ssh_confirm, .password_confirm => "/usr/bin/goheishamon-manager",
         .side_switch => return spawn(@tagName(action), &side_switch_argv),
         .ap_unavailable => return null,
     };
     var press_buf: [24]u8 = undefined;
     const argv = switch (action) {
         .restart => [_:null]?[*:0]const u8{ path, "restart", null, null },
-        // The only caller of the key-file writer. It judges the press time against the
-        // request under its own lock; this process only reports when the press began.
-        .ssh_confirm => [_:null]?[*:0]const u8{ path, "sshkey-confirm", "--press-ms", confirm.pressArg(&press_buf, press_ms orelse return null) orelse return null },
+        // The only caller of the two confirm verbs. Each judges the press time against its
+        // request under root's lock; this process only reports when the press began.
+        .ssh_confirm, .password_confirm => [_:null]?[*:0]const u8{ path, if (action == .ssh_confirm) "sshkey-confirm" else "password-confirm", "--press-ms", confirm.pressArg(&press_buf, press_ms orelse return null) orelse return null },
         else => [_:null]?[*:0]const u8{ path, null, null, null },
     };
     return spawn(@tagName(action), &argv);
@@ -254,13 +259,19 @@ fn monotonicMs() ?u64 {
     return if (ms < 0) null else @intCast(ms);
 }
 
-/// Whether a root SSH key request is pending now. The file is read only if it is root's own and
-/// private (file_identity.c); anything else, including a manager-planted file, is "no request".
-fn keyRequestPending(now: u64) bool {
+/// What a WPS hold would confirm now, if anything. A request file is read only if it is root's
+/// own and private (file_identity.c); anything else, including a manager-planted file, is "no
+/// request". Root never has both kinds pending, so finding both means neither can be trusted.
+fn requestPending(now: u64) ?panel.Action {
     var buf: [confirm.max_bytes]u8 = undefined;
-    const n = ghm_read_private(confirm.dir, confirm.name, &buf, buf.len);
-    if (n < 0) return false;
-    return confirm.armed(confirm.parse(buf[0..@intCast(n)]), now);
+    const key = confirm.armed(confirm.parse(readRequest(confirm.name, &buf)), now);
+    const password = confirm.armed(confirm.parsePassword(readRequest(confirm.password_name, &buf)), now);
+    return if (key == password) null else if (key) .ssh_confirm else .password_confirm;
+}
+
+fn readRequest(name: [:0]const u8, buf: *[confirm.max_bytes]u8) []const u8 {
+    const n = ghm_read_private(confirm.dir, name, buf, buf.len);
+    return if (n < 0) "" else buf[0..@intCast(n)];
 }
 
 const ReadResult = union(enum) { ok: []const u8, missing, failed };
@@ -389,6 +400,10 @@ test "dispatch renders outcomes, never invokes the AP and reboots only after a g
         .{ .action = .ssh_confirm, .rc = 1, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .ssh_confirm, .rc = 3, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .ssh_confirm, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        // The password confirm: green means the press was accepted; the page shows the rest.
+        .{ .action = .password_confirm, .rc = 0, .calls = 1, .colors = &success, .times = &.{ 0, 300, 300, 300, 300, 300 } },
+        .{ .action = .password_confirm, .rc = 1, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .password_confirm, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
     }) |case| {
         var mock: Mock = .{ .rc = case.rc, .reboot_rc = case.reboot_rc };
         perform(&mock, case.action);

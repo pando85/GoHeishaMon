@@ -139,9 +139,42 @@ Recovery portal allows network repair, replacement of web credentials and SSH pu
 
 ### All credentials lost
 
-Buttons alone cannot communicate a fresh secret securely to the owner; an open AP or predictable password would let nearby attackers race enrollment. Therefore support a deliberate physical re-enrollment procedure requiring the recovery gesture plus a physically inserted USB bundle containing a newly generated high-entropy setup/recovery secret and new owner credentials (or new SSH keys and trusted HTTPS provisioning material). Document how to create it with standard host tooling. No existing network or owner keys required after explicit physical confirmation. Treat physical possession as the recovery trust boundary; do not claim protection against an attacker with unrestricted physical access.
+Buttons alone cannot communicate a fresh secret securely to the owner; an open AP or predictable password would let nearby attackers race enrollment. They do not have to: the owner types the secret into the login page and the button only confirms it. That is the first route, and it needs no preparation ([below](#web-password-confirmed-by-button)). For a device that no browser can reach, also support a deliberate physical re-enrollment procedure requiring the recovery gesture plus a physically inserted USB bundle containing a newly generated high-entropy setup/recovery secret and new owner credentials (or new SSH keys and trusted HTTPS provisioning material). Document how to create it with standard host tooling. No existing network or owner keys required after explicit physical confirmation. Treat physical possession as the recovery trust boundary; do not claim protection against an attacker with unrestricted physical access.
 
 Use an explicit destructive reset/re-enroll confirmation, clear old owner credentials/sessions and network secrets as appropriate, and never enable a shared password. Preserve stock partition and verified base code. Preserve heat-pump configuration only where compatible with ownership reset; wipe old MQTT credentials and private keys when ownership changes. Provide a less destructive authenticated network repair path for owners with recovery credentials. If the device cannot safely create new secrets at boot, use securely provisioned USB material or fail closed.
+
+### Web password confirmed by button
+
+Whoever has physical access must be able to sign in. The login page takes a new password without a session, and it is installed only after a WPS hold of 2 to 4 s on the device. This covers first enrollment and a lost password. Status: implemented and tested on the host and in emulation, not yet on a board. Code: `manager/src/pwreset.zig` (root), `manager/src/pwreset_api.zig` (manager), `buttons/src/confirm.zig` (gesture). Protocol: [m2-manager.md](m2-manager.md#setting-a-password-with-the-button).
+
+**What holds.**
+
+- Without a press, nothing sent over the network changes the password. Root records the press in a file the manager cannot write. The helper has no operation that confirms.
+- A press confirms one request: the one that was waiting when the hold began. Requests have a random id, wait at most 120 s on the monotonic clock, are used up by one press, and are gone after a reboot.
+- A waiting request is never replaced. The next one is refused, and stays refused for 30 s after the first one ends.
+- Password and SSH key requests exclude each other and blink in different colours (purple, blue).
+- Only the browser that asked is told to press and told the outcome. It holds a random 256-bit cookie; the manager keeps its hash.
+- The password is never stored. Its verifier stays in the manager's memory until the request ends.
+
+**The race on the LAN.**
+
+| Attacker | What happens |
+| --- | --- |
+| Asks first, before the owner | The owner's page says somebody else is asking and not to press. The owner's own request is refused, so no page tells them to press. Nobody presses, and the request ends. |
+| Asks between the owner opening the page and pressing | If the owner has already clicked Continue, the slot is taken and the attacker is refused. If not, this is the row above. |
+| Asks just after the owner's request ends, hoping for a late press | Refused for 30 s. The person's press comes too late for the first request and finds no second one. |
+| Keeps the slot busy | The owner cannot ask. This denial of service remains: the device cannot tell two strangers apart. It gives the attacker nothing. The owner isolates the network or power-cycles the device and asks first, or uses SSH. |
+| Talks the owner into pressing | The attacker's password is set. The purple blink, the page's warning and the documentation say when not to press. |
+| Intercepts the owner's first, untrusted HTTPS connection | Can send its own password under the owner's press. Only checking the certificate fingerprint prevents this, as for any login. The owner notices because their password does not work, and can repeat it on a trusted network. |
+| Runs a script in the owner's browser from another site | Refused: a custom header, the Origin check and a SameSite cookie. |
+| Uses the request to exhaust the CPU | Root opens at most one request per window, and only then is a password hashed. |
+| Uses it to unlock or lock the login | It never touches the login counter. Only an accepted press clears a lockout. |
+
+**A compromised manager process.** The manager owns the file with its verifier, so it can replace the web password without a press, with or without this feature. It can also lie on its own pages. It cannot forge root's record of a press, and it gains no root access: a root SSH key still needs its own press, under its own colour.
+
+**With the first-hour trial.** A confirmed password does not keep a new USB install on v2; only a console sign-in does ([trial gate](cz-taw1b-trial-gate.md#the-trial-of-a-factory-install)). So a password that a stranger got confirmed does not commit the firmware until they also sign in. The three-button side switch never confirms a request, and a confirm never switches sides.
+
+**What the press does not prove** is who asked. Physical possession is the trust boundary here, as everywhere in this document: a person at the device can take over its web console.
 
 ### USB fallback
 

@@ -152,10 +152,58 @@ async function boot() {
 	csrfToken = d.csrf || '';
 	setVersion(d.manager_version);
 	keepEnd = Date.now() + d.factory_trial_s * 1000;
-	if (d.authenticated) enter();
-	else if (d.enrolled === false) {
-		signedOut('Not enrolled yet. Set the password from a shell: ssh -t root@' + location.hostname + ' ghm-enroll', 'warn');
-	} else signedOut('');
+	fresh = !d.enrolled;
+	if (d.authenticated) return enter();
+	signedOut('');
+	// Asked twice if the first answer is lost: the warning below must not be.
+	const p = (await api(PW_API)).data || (await api(PW_API)).data || {};
+	if (p.state === 'pending') pwWait(p);
+	if (p.state === 'other') note('login-note', PW_OTHER, 'warn');
+}
+// A new password without a session: root changes nothing until WPS is held on the device.
+const PW_API = '/api/password-request';
+const PW_OTHER = 'Someone else is setting a new password. If it is not you, do not press WPS.';
+let fresh = false;
+function pwView(id) {
+	if (fresh && id === 'login-form') id = 'pw-form';
+	for (const n of ['login-form', 'pw-form', 'pw-wait']) show(n, n === id);
+	show('pw-back', !fresh);
+	setText('h-login', id === 'login-form' ? 'Sign in' : 'Set a password');
+	note('login-note', '');
+	($(id).querySelector('input') || $(id)).focus();
+}
+async function pwAsk(ev, f) {
+	const r = await post(PW_API, new FormData(f), { 'X-GHM-Password-Request': '1' });
+	if (r.status === 202) return f.reset(), void pwWait(r.data);
+	const code = errCode(r);
+	const wait = r.data && r.data.retry_after_sec;
+	note('login-note', ({
+		'confirmation-mismatch': 'The two passwords differ.',
+		'password-too-weak': 'Too easy to guess. Choose another one.',
+		'request-pending': PW_OTHER,
+		'ssh-key-request-pending': 'An SSH key change is waiting for WPS.',
+		'quiet-period': 'The last request has just ended.',
+	}[code] || 'Not possible: ' + code + '.') + (wait ? ' Try again in ' + mmss(wait) + '.' : ''), 'bad');
+}
+async function pwWait(d) {
+	const end = Date.now() + d.remaining_ms;
+	pwView('pw-wait');
+	while (!d || d.state === 'pending') {
+		setText('pw-left', mmss(secondsLeft(end - Date.now())));
+		await new Promise((done) => setTimeout(done, 1000));
+		d = Date.now() < end + 60000 ? (await api(PW_API)).data : { state: 'lost' };
+	}
+	const ok = d.state === 'confirmed';
+	const text = {
+		confirmed: 'Password set. Sign in with it.',
+		expired: 'WPS was not pressed in time. Nothing changed.',
+		refused: 'WPS was pressed too early. Nothing changed.',
+		failed: 'Not saved: ' + d.reason + '.',
+	}[d.state];
+	if (ok) fresh = false;
+	if (text) pwView(ok ? 'login-form' : 'pw-form'); else await boot();
+	if (d.state === 'other') return;
+	note('login-note', text || 'The device restarted. Try the new password, or set it again.', ok ? 'ok' : 'bad');
 }
 function enter() {
 	authed = true;
@@ -176,7 +224,7 @@ function signedOut(msg, kind) {
 	n.textContent = msg || '';
 	n.className = 'callout ' + (kind || '');
 	n.hidden = !msg;
-	$('login-pw').focus();
+	pwView('login-form');
 }
 async function doLogin(ev, form) {
 	const password = form.password.value;
@@ -192,13 +240,12 @@ async function doLogin(ev, form) {
 		return;
 	}
 	const code = errCode(r);
-	if (code === 'already-authenticated') { note('login-note', ''); await boot(); return; }
+	if (code === 'already-authenticated' || code === 'not-enrolled') return boot();
 	const wait = r.data && r.data.retry_after_sec ? r.data.retry_after_sec : 0;
 	const text = {
 		'invalid-credentials': 'Wrong password.',
 		locked: 'Too many attempts: sign-in is locked for ' + wait + ' s.',
 		'slow-down': 'Too fast: wait ' + wait + ' s and try again.',
-		'not-enrolled': 'This device is not enrolled yet.',
 		'password-login-disabled': 'Password sign-in is disabled on this device.',
 	}[code] || ('Sign-in failed: ' + code + (wait ? ' (retry in ' + wait + ' s)' : ''));
 	note('login-note', text, 'bad');
@@ -450,7 +497,6 @@ function renderAccessStatus() {
 	const s = C['/api/status'];
 	if (!s) return;
 	setText('acc-cert', s.cert_sha256 === 'unavailable' ? null : s.cert_sha256);
-	setText('rec-dev', s.device_id);
 	setPill($('acc-ssh'), s.sshd_listening ? 'ok' : s.sshd_running ? 'warn' : 'unk',
 		s.sshd_listening ? 'Running, listening' : s.sshd_running ? 'Running, not listening' : 'Not running');
 }
@@ -1157,6 +1203,9 @@ document.addEventListener('DOMContentLoaded', () => {
 	});
 	on('boot-retry', 'click', boot);
 	on('login-form', 'submit', doLogin);
+	on('pw-form', 'submit', pwAsk);
+	on('pw-open', 'click', () => pwView('pw-form'));
+	on('pw-back', 'click', () => pwView('login-form'));
 	on('logout', 'click', doLogout);
 	on('refresh', 'click', loadStatus);
 	$('log-filter').addEventListener('input', filterLog);

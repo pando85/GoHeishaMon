@@ -681,6 +681,10 @@ pub const default_sshkey_program = "/usr/bin/goheishamon-manager";
 /// through the authenticated API response, never through a readable cookie.
 pub const session_cookie_name = "ghm_session";
 pub const csrf_header_name = "X-GHM-CSRF";
+/// The web password request made before any session exists (pwreset_api.zig): the cookie only the
+/// browser that asked holds, and the header a cross-site form cannot send.
+pub const password_request_cookie_name = "ghm_pwreq";
+pub const password_request_header_name = "X-GHM-Password-Request";
 
 pub const Exit = struct {
     pub const ok: u8 = 0;

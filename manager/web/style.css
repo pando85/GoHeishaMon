@@ -143,7 +143,7 @@ ol.steps{padding-left:1.2rem;display:grid;gap:.5rem}
 .auth{display:grid;place-items:center;min-height:60vh}
 .auth-card{width:100%;max-width:23rem;padding:1.6rem 1.4rem;text-align:left}
 .auth-card h1{margin-bottom:.1rem}
-.auth-card form{margin-top:1rem}
+.auth-card form,#pw-wait{margin-top:1rem}
 #boot .auth-card{text-align:center;color:var(--mu)}
 #boot button{justify-self:center;margin-top:.5rem}
 .loader{height:3px;border-radius:3px;margin:.4rem auto 1rem;width:60%;background:var(--ac);animation:pulse 1.2s ease-in-out infinite}

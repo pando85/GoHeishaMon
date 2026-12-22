@@ -50,7 +50,8 @@ A USB install has no `trial-state` and no captured env. On its first boot the ga
 `factory`. A sign-in never commits the trial of a base update. If the commit fails, the manager
 tries again every 15 s and the console shows an alert. `gh_trial_commit.sh` over SSH also works.
 
-**What does not keep it.** Enrolment (USB bundle or `ghm-enroll`), an SSH login, a failed sign-in,
+**What does not keep it.** Enrolment (USB bundle, `ghm-enroll`, or a password set on the login page
+and [confirmed with WPS](cz-taw1b-management-access.md#setting-or-replacing-the-web-password-with-the-wps-button)), an SSH login, a failed sign-in,
 or just opening the page. A device that is enrolled but where nobody signed in goes back too: the
 password may be mistyped or the network wrong, and that is the lockout this trial is for. An owner
 who only uses SSH keys has no console password, so they must run `gh_trial_commit.sh`.
@@ -77,7 +78,7 @@ boot could not tell the device from one with an owner.
 | Both sides are v2 without an owner | They would send the device back and forth. `/etc/gh/trial-returns` counts, and a side stops after 3 returns. |
 | Back on Panasonic | The buttons there do not lead back to v2. Install v2 again over USB. The new install has a new overlay and a new hour. |
 
-The countdown on the sign-in page comes from the gate's status file, whose first word is `factory`.
+The countdown on the sign-in page, also shown while a password is being set, comes from the gate's status file, whose first word is `factory`.
 Anyone who can open the page can see the time left.
 
 ## Commit via SSH

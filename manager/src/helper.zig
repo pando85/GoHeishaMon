@@ -76,6 +76,12 @@ pub const Op = enum {
     // nothing on this socket can put a key in place for root.
     ssh_key_request,
     ssh_key_report,
+    // The same two halves for a web password set from the login page (pwreset.zig). `request`
+    // opens root's one pending record and `report` closes it once its window has passed. The
+    // verb that records the WPS press, `password-confirm`, is not here: only the button daemon
+    // runs it.
+    password_request,
+    password_report,
     // The console base update: the manager binary's own `base-*` verbs (base_install.zig). The
     // install operation only starts root's detached installer, which reads nothing from the
     // manager but three files it re-verifies against the release key; the legacy form is the
@@ -117,6 +123,8 @@ pub const Op = enum {
             .log_tail => "log-tail",
             .ssh_key_request => "ssh-key-request",
             .ssh_key_report => "ssh-key-report",
+            .password_request => "password-request",
+            .password_report => "password-report",
             .base_install => "base-install",
             .base_install_legacy => "base-install-legacy",
             .base_status => "base-status",
@@ -297,6 +305,16 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.sshkey, "sshkey-report", null, null },
             .label = "ssh-key-report",
             .op = .ssh_key_report,
+        },
+        .password_request => Exec{
+            .argv = .{ paths.manager, "password-request", null, null },
+            .label = "password-request",
+            .op = .password_request,
+        },
+        .password_report => Exec{
+            .argv = .{ paths.manager, "password-report", null, null },
+            .label = "password-report",
+            .op = .password_report,
         },
         .base_install => Exec{
             .argv = .{ paths.manager, "base-install", null, null },
@@ -896,6 +914,22 @@ test "the LED operations run the manager's own led-mode verbs and nothing else" 
         try std.testing.expect(!op.isScripted());
     }
     try std.testing.expectEqual(@as(usize, 4), count);
+}
+
+test "no operation can confirm a password request" {
+    const pwreset = @import("pwreset.zig");
+    for (std.enums.values(Op)) |op| {
+        const mine = op == .password_request or op == .password_report;
+        const e = plan(.{}, op).?;
+        const sub = if (e.argv[1]) |a| std.mem.sliceTo(a, 0) else "";
+        // Only these two reach a password verb, and it is the one they are named after.
+        try std.testing.expectEqual(mine, pwreset.isVerb(sub));
+        try std.testing.expectEqual(mine, std.mem.indexOf(u8, op.name(), "password") != null);
+        if (!mine) continue;
+        try std.testing.expectEqualStrings(app.default_manager_program, std.mem.sliceTo(e.argv[0].?, 0));
+        try std.testing.expectEqualStrings(op.name(), sub);
+    }
+    try std.testing.expectEqual(@as(?Op, null), parseOp("password-confirm"));
 }
 
 test "policy denies by default and in a fixed order" {

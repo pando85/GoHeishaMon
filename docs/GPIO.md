@@ -14,6 +14,8 @@ The v2 development factory image uses a standalone Zig watcher (`/usr/bin/goheis
 
 Holding Reset, WPS and Check together for 10 s switches to the other firmware side and restarts (releases after v2.2.7; not tested on hardware yet). The middle LED is amber while the other side is checked, blinks green twice before the restart, and gives one long red pulse if the switch is refused. See [the other firmware side](../README.md#the-other-firmware-side).
 
+While a request from the web console waits for a WPS press, the middle LED blinks once every two seconds: blue for a root SSH key change, purple (blue and red) for a new web password. It is dark between purple blinks and shows its usual colour between blue ones.
+
 The bottom LED (GPIO3, active-low) follows the `LedMode` key of `/etc/config/goheishamon.toml`, re-read about every 10 s and written again at the same cadence in case another writer changed the pin:
 
 | `LedMode` | Bottom LED |

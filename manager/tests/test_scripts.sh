@@ -4407,6 +4407,18 @@ case_packaged_ssh_boundary() {
             grep -vc '^[0-9]*:pub const default_[a-z_]* = "')
         t_eq "sshkeys.zig names $_path only as a packaged default" 0 "$_hits"
     done
+    # The two confirm verbs belong to the button daemon alone. The helper must not even name them
+    # outside a comment or a test, and no script on the device may run them.
+    _tests_at=$(grep -n '^test "' "$MGR/src/helper.zig" | head -1 | cut -d: -f1)
+    _hits=$(grep -nE '(sshkey|ssh-key|password)-confirm' "$MGR/src/helper.zig" |
+        grep -v '^[0-9]*:[[:space:]]*//' | awk -F: -v t="${_tests_at:-999999}" '$1 < t' | grep -c .)
+    t_eq "no helper operation names a confirm verb" 0 "$_hits"
+    _hits=$(grep -rhE '(sshkey|password)-confirm' "$ROOT/factory/overlay" "$ROOT/OS/RootFS" 2>/dev/null |
+        sed 's/#.*$//' | grep -cE '(sshkey|password)-confirm')
+    t_eq "no script on the device runs a confirm verb" 0 "$_hits"
+    # The password request holds nothing secret, so its root half must not learn to write one.
+    _hits=$(grep -nE 'kdf|verifier|pbkdf2' "$MGR/src/pwreset.zig" | grep -vc '^[0-9]*:[[:space:]]*//')
+    t_eq "the root half of a password request never handles a verifier" 0 "$_hits"
     # And the helper broker that root runs is started with one uid on its allowlist: the manager's.
     _init="$ROOT/factory/overlay/etc/init.d/goheishamon-manager"
     _allow=$(grep -c -- '--allow-uid' "$_init")

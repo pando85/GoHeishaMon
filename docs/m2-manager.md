@@ -185,17 +185,49 @@ share a parser bug with the product):
   any password on the denylist (`changeme`, `password`, `goheishamon`, `admin`,
   `administrator`). **There is no default password anywhere in the product**: an
   unenrolled manager has no credential at all and answers only
-  `GET /api/session` with `enrolled: false`.
+  `GET /api/session` with `enrolled: false` and the password request below.
 
 Enrolment parses and serialises the whole state before touching the filesystem,
 then writes atomically (`state` then the key file for a first enrolment; keys
 first when replacing, so a power cut in the middle cannot leave the device with
-no credential at all), then clears the session table. It is the only thing that
-can create a password verifier.
+no credential at all), then clears the session table. The only other thing that
+creates a password verifier is the password request confirmed by button (below).
 
 Since R04 the `ssh_key=` lines are kept as that record and nothing more: they
 describe the bundle the device was enrolled with, and no operation left on the
 manager carries them to `/etc/dropbear/authorized_keys`.
+
+### Setting a password with the button
+
+`POST /api/password-request` lets a browser without a session propose a password. It is
+installed only after a person holds WPS on the device. The reasons and the threat analysis
+are in [device-management.md](device-management.md#web-password-confirmed-by-button). Not yet
+tested on a board.
+
+1. **Manager** (`src/pwreset_api.zig`). Checks Host, Origin and the `X-GHM-Password-Request`
+   header, then the password rules. If root's last report says the slot is free, it asks the
+   helper for `password-request`. It sends nothing: no operation takes an argument.
+2. **Root** (`goheishamon-manager password-request`, `src/pwreset.zig`). Under the lock it
+   shares with SSH key requests, it refuses if either kind is waiting or ended less than 30 s
+   ago. Otherwise it writes `/var/run/goheishamon-manager/password-request` (root `0600`):
+   a random id, the state and monotonic times. The copy the manager reads is
+   `password-report` (`root:ghmmanager 0640`). Neither holds a secret.
+3. **Manager.** Now derives the verifier (one KDF run) and keeps it in RAM with root's id. The
+   browser gets a random token in a `Secure; HttpOnly; SameSite=Strict` cookie.
+4. **Button daemon.** Blinks purple while the request is waiting. After WPS alone is held 2 to 4
+   ticks and released it runs `password-confirm --press-ms <start of the press>`. That verb
+   accepts only a press that began inside the window, and closes the request either way.
+5. **Manager.** Looks at the report once a second. If its own id is `confirmed`, it installs the
+   verifier through the enrollment journal (`Runtime.setConfirmedPassword`, intent `enrol`).
+   A power cut leaves the old password or the new one, never neither. `generation` goes up,
+   all sessions end, the login lockout is cleared. On a device without an owner the result is
+   the same as an `intent=enrol` bundle that holds only a password. It does not keep a USB
+   install on trial: that is `Runtime.signedIn()`, called by a successful login only.
+
+If the manager restarts while a request waits, it has forgotten the verifier. Root still
+records the press and the LED still blinks green, but nothing changes; the page says so.
+An unreadable journal or an undelivered USB handout stops step 5 with
+`enrollment-outstanding`.
 
 ### Replacing a credential locally
 
@@ -231,9 +263,8 @@ what authorises a root login is `/etc/dropbear/authorized_keys`, and the only tw
 ways onto that path are `FACTORY_SSH_KEYS_FILE` at build time and a console or
 SSH session somebody already had.
 
-`--confirm-replace` only ever exists on the command line — there is no API
-endpoint, so a browser session can never overwrite a credential it did not
-already know. It replaces the key file rather than merging into it, bumps
+`--confirm-replace` only ever exists on the command line. A browser can overwrite
+a credential it does not know only with a press on the device (above). It replaces the key file rather than merging into it, bumps
 `generation`, and drops every session. A running `serve` picks the change up on
 its next request (§5), so the destroyed password stops working without a
 restart; the suites assert exactly that (old password `401`, new password `200`,
@@ -305,6 +336,8 @@ retransmits added seconds more. On the device that compounded to minutes per pag
 | GET | `/`, `/status`, `/access`, `/network`, `/mqtt`, `/update` | optional | five static pages; the last three are honest placeholders |
 | GET | `/api/session` | no | `enrolled`, `authenticated`, `password_login`, `csrf`, `csrf_header` |
 | POST | `/api/login` | no | 200 rotates the cookie and CSRF token, 401 wrong password, 403 `password-login-disabled`, 409 already signed in, 429 locked |
+| GET | `/api/password-request` | no | to the browser that asked: `state` = `pending`, `confirmed`, `expired`, `refused` or `failed`, with `reason` and `remaining_ms`; `lost` after a manager restart. To anybody else: `other` or `none`, with `wait_ms` |
+| POST | `/api/password-request` | `X-GHM-Password-Request` header, then a WPS press | `new_password`, `confirm_password`. 202 and the token cookie; 400 for a password the rules refuse; 409 `request-pending` / `ssh-key-request-pending`; 429 `quiet-period` / `slow-down`; 503 when root cannot be asked |
 | POST | `/api/logout` | session + CSRF | gated like any mutation |
 | GET | `/api/status` | session | device id, versions, uptime, daemon liveness, memory, flash, log tail, `collector` (§9) |
 | GET | `/api/config` | session | the collector's settings as it loaded them, read only, credentials masked (§9) |
@@ -400,7 +433,11 @@ changes (`src/api.zig`, `src/hostcheck.zig`):
 3. **CSRF token** must equal the one bound to the session and arrive in
    `X-GHM-CSRF`. Missing or wrong → `403 csrf-missing` / `csrf-wrong`.
 
-`POST /api/login` is the one mutation with no CSRF token requirement, and that
+`POST /api/password-request` has no session either. It needs the custom header
+`X-GHM-Password-Request` instead, which another site can only send after a preflight that
+this server refuses, and it changes nothing without a press on the device.
+
+`POST /api/login` is the one other mutation with no CSRF token requirement, and that
 is deliberate: at login time there is no session and therefore nothing to
 protect — the attacker's request would gain them nothing they do not already
 have to type, and the same-origin Host check plus the lockout counter is what
@@ -799,7 +836,7 @@ checked on a development host:
 * The manager cannot wipe itself back to an unenrolled state; that is the
   factory-reset work in M3. What it does support is a local, explicitly confirmed
   replacement of the credential and key list (§4), which is the case an owner
-  with an SSH key actually needs.
+  with an SSH key actually needs, and a new password confirmed on the device.
 * Re-enrolment changes only `/etc/gh/manager/authorized_keys`, and since R04 that
   file changes nothing else: it is the bundle's record, not an input to root
   access. Who may log in as root is decided by `/etc/dropbear/authorized_keys`,
