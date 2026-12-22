@@ -59,15 +59,16 @@ pub fn hasMultilineString(text: []const u8) bool {
 }
 
 /// The collector's test for a line that continues onto the next, for a one-quote string: the
-/// value after the first `=` starts with a quote that is not closed on the line, a backslash
-/// skipping the byte after it in either kind of string, as the collector does.
+/// value after the first `=` starts with a quote that is not closed on the line. As in the
+/// collector, a backslash skips the byte after it in a `"` string only; in a `'` string it is an
+/// ordinary character.
 fn opensString(line: []const u8) bool {
     const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
     const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
     if (value.len == 0 or (value[0] != '"' and value[0] != '\'')) return false;
     var i: usize = 1;
     while (i < value.len) : (i += 1) {
-        if (value[i] == '\\') {
+        if (value[0] == '"' and value[i] == '\\') {
             i += 1;
         } else if (value[i] == value[0]) return false;
     }
@@ -602,8 +603,8 @@ test "a one-quote string left open on its line is reported as such and never rew
         "MqttPass = 'abc\nLedMode = \"off\"\ndef'\n",
         "MqttPass = \"abc\nLedMode = 'off'\ndef\"\n",
         "MqttPass = \"abc\n[t]\ndef\"\n",
-        // A backslash before the closing quote leaves it open, in the collector's reading too.
-        "P = 'C:\\'\nLedMode = \"off\"\n",
+        // A backslash before the closing quote of a basic string leaves it open.
+        "P = \"C:\\\"\nLedMode = 'off'\n",
         // A comment line is joined by the collector just the same.
         "# Example = \"x\nLedMode = \"off\"\n",
         "A = 1\r\nP = \"open\r\nB = 2\r\n",
@@ -612,4 +613,20 @@ test "a one-quote string left open on its line is reported as such and never rew
         try t.expectEqual(Source.unsupported, inspect(text).source);
         try t.expectEqual(parseMode(text), inspect(text).mode);
     }
+}
+
+test "a backslash is an ordinary character in a literal string (#93)" {
+    for ([_][]const u8{
+        "P = 'C:\\'\n",
+        "P = 'C:\\' # it's quoted\r\n",
+        "P = '\\'\n",
+        // The collector refuses this one (junk after `a\`); it does not span lines.
+        "P = 'a\\'b'\n",
+        "P = \"a\\\"b\"\n",
+    }) |text| try t.expect(!hasMultilineString(text));
+    // Triple-quoted text is refused here whatever it holds.
+    try t.expect(hasMultilineString("P = '''C:\\'''\n"));
+    try expectRewrite("P = 'C:\\'\n", .off, "P = 'C:\\'\nLedMode = \"off\"\n");
+    try expectRewrite("P = 'C:\\' # x\nLedMode = 'off'\n", .network, "P = 'C:\\' # x\nLedMode = \"network\"\n");
+    try t.expectEqual(Reading{ .mode = .off, .source = .set }, inspect("P = 'C:\\'\nLedMode = 'off' # c\\\n"));
 }

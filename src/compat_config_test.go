@@ -114,3 +114,27 @@ func compareConfig(t *testing.T, name string, a, b Config) {
 		t.Errorf("config %s mismatch:\n  got:  %s\n  want: %s", name, string(bb), string(ab))
 	}
 }
+
+// The Zig collector and the LED scanner are tested against these same readings
+// (issue #93): a backslash escapes only in basic strings.
+func TestLiteralStringBackslash(t *testing.T) {
+	for _, c := range []struct{ line, want string }{
+		{`MqttPass = 'C:\'`, `C:\`},
+		{`MqttPass = 'C:\' # a comment`, `C:\`},
+		{`MqttPass = '''C:\'''`, `C:\`},
+		{`MqttPass = "a\"b"`, `a"b`},
+	} {
+		var cfg Config
+		if _, err := toml.Decode(c.line+"\n", &cfg); err != nil {
+			t.Errorf("decode %s: %v", c.line, err)
+		} else if cfg.MqttPass != c.want {
+			t.Errorf("decode %s: got %q, want %q", c.line, cfg.MqttPass, c.want)
+		}
+	}
+	for _, line := range []string{`MqttPass = 'a\'b'`, `MqttPass = "C:\"`} {
+		var cfg Config
+		if _, err := toml.Decode(line+"\n", &cfg); err == nil {
+			t.Errorf("decode %s: accepted as %q", line, cfg.MqttPass)
+		}
+	}
+}

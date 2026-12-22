@@ -592,10 +592,13 @@ fn unescape(out: *Str, body: []const u8) ParseError!void {
 /// A multi-line string ends at the first run of three or more quotes; when that
 /// run is longer than three, the extra quotes are content and the closing
 /// delimiter is the last three of them.
+///
+/// A backslash escapes only in a basic (`"`) string. In a literal (`'`) one it
+/// is an ordinary character, so `'C:\'` closes at its second quote (#93).
 fn findStringEnd(text: []const u8, quote: u8, triple: bool) ?usize {
     var i: usize = if (triple) 3 else 1;
     while (i < text.len) {
-        if (!triple and text[i] == '\\') {
+        if (!triple and quote == '"' and text[i] == '\\') {
             i += 2;
             continue;
         }
@@ -876,6 +879,35 @@ test "escapes are resolved in basic strings" {
     const r = parse("MqttClientID = \"a\\tb\\nc\\\\d\\\"e\"\n");
     try testing.expect(!r.failed());
     try testing.expectEqualStrings("a\tb\nc\\d\"e", r.config.mqtt_client_id.slice());
+}
+
+test "a backslash is an ordinary character in a literal string (#93)" {
+    for ([_]struct { line: []const u8, want: []const u8 }{
+        .{ .line = "MqttPass = 'C:\\'\n", .want = "C:\\" },
+        .{ .line = "MqttPass = 'C:\\' # a comment\n", .want = "C:\\" },
+        .{ .line = "MqttPass = 'C:\\' # it's quoted\r\n", .want = "C:\\" },
+        .{ .line = "MqttPass = '\\'\n", .want = "\\" },
+        .{ .line = "MqttPass = '''C:\\'''\n", .want = "C:\\" },
+        .{ .line = "MqttPass = '''C:\\''' # a comment\n", .want = "C:\\" },
+        .{ .line = "MqttPass = '''\nC:\\\n'''\n", .want = "C:\\\n" },
+        .{ .line = "MqttPass = \"a\\\"b\"\n", .want = "a\"b" },
+    }) |case| {
+        var buf: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s}MqttLogin = 'user'\n", .{case.line});
+        const r = parse(text);
+        try testing.expect(!r.failed());
+        try testing.expectEqualStrings(case.want, r.config.mqtt_pass.slice());
+        // The string closed where it should: the next line is still its own line.
+        try testing.expectEqualStrings("user", r.config.mqtt_login.slice());
+    }
+    // Closes after `a\`, so `b'` is trailing junk.
+    const junk = parse("MqttPass = 'a\\'b'\n");
+    try testing.expect(junk.failed());
+    try testing.expectEqual(ErrorTag.syntax, junk.err.?.tag);
+    // A basic string still escapes its closing quote, so this one stays open.
+    const open = parse("MqttPass = \"C:\\\"\n");
+    try testing.expect(open.failed());
+    try testing.expectEqual(ErrorTag.syntax, open.err.?.tag);
 }
 
 test "multi-line basic string" {
