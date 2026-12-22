@@ -511,7 +511,8 @@ pub const Resolver = struct {
         var buf: [MAX_RESPONSE]u8 = undefined;
         const n = self.buildQuery(&buf);
         if (n == 0) return false;
-        var sa: [28]u8 = undefined;
+        // The transport hands these bytes to the kernel as a `sockaddr`.
+        var sa: [28]u8 align(8) = undefined;
         const sa_len = self.servers[self.server_idx].addr.fillSockaddr(
             &sa, self.servers[self.server_idx].port,
         ) orelse return false;

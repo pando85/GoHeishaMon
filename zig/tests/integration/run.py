@@ -92,8 +92,8 @@ class Scenario:
         if wait and self.broker is not None and not self.sub.wait_until_listening(self.broker):
             raise RuntimeError("the subscriber never subscribed on port %d" % self.port)
 
-    def daemon_up(self, options):
-        self.daemon = H.Daemon(self.binary, self.dir, options, runner=self.runner)
+    def daemon_up(self, options, args=()):
+        self.daemon = H.Daemon(self.binary, self.dir, options, runner=self.runner, args=args)
         return self.daemon
 
     def check(self, label, passed, detail=""):
@@ -1496,6 +1496,119 @@ def scenario_progress_socket(report, binary, runner):
             fh.close()
 
 
+# A healthy idle second is one query, one answer in a few pieces and one progress record,
+# plus a step per topic when the forced refresh lands in the window: 15 to 30 a second.
+# A loop that polls on its 5 ms floor does two hundred, and one whose `poll` returns at
+# once does tens of thousands.
+MAX_IDLE_STEPS_PER_S = 100
+
+
+def _step_rate(s, record, settle, window=4.0):
+    """Event-loop steps per second over `window`, from the daemon's own counter."""
+    if s.wait(lambda: _record_read(record)[1] is not None, 10) is False:
+        return None
+    time.sleep(settle)
+    _, a = _record_read(record)
+    time.sleep(window)
+    _, b = _record_read(record)
+    if a is None or b is None or b["mono_ms"] <= a["mono_ms"]:
+        return None
+    return (b["steps"] - a["steps"]) * 1000.0 / (b["mono_ms"] - a["mono_ms"])
+
+
+def scenario_idle(report, binary, runner):
+    """The event loop sleeps when it has nothing to do, whatever state the broker is in.
+
+    A daemon that spins passes every other scenario: it only costs CPU, which this host has
+    and the device's single 24Kc core does not (issue #100). Each phase holds the broker
+    connection in one state and counts loop steps."""
+    tls = dict(MqttUseTLS=True, MqttCaCertFile=H.CA)
+    phases = [
+        # label, broker, options, seconds to let the state settle
+        ("online", "plain", {}, 2.0),
+        ("online_tls", "tls", tls, 2.0),
+        # Between attempts nobody reads the broker's socket, so a peer that hung up is a
+        # condition `poll` would report for the whole backoff.
+        ("hangup", "hangup", {}, 3.5),
+        ("tls_refused", "junk", tls, 3.5),
+        # One QoS 1 publish outstanding and more queued behind it: the socket is writable
+        # and there is nothing to write.
+        ("no_ack", "no_ack", {}, 2.0),
+    ]
+    for label, mode, extra, settle in phases:
+        s = Scenario("idle_%s" % label, report, binary, runner)
+        stub = None
+        try:
+            rt = H.volatile_workdir("idle_%s" % label)
+            if not s.check("a volatile home for the record", rt is not None):
+                return
+            if mode in ("plain", "tls"):
+                s.broker_up(mode)
+            else:
+                stub = H.StubBroker(s.port, mode)
+            device = s.pump_up()
+            record = os.path.join(rt, "sig", "record.json")
+            d = s.daemon_up(
+                H.base_options(device, s.port, MqttClientID="ghm-it-idle-%d" % os.getpid(), **extra),
+                ["--progress-file", record],
+            )
+            if mode in ("plain", "tls", "no_ack"):
+                s.check("reaches the broker", d.wait_for_log("broker online"), tail(d.log()))
+            rate = _step_rate(s, record, settle)
+            s.check(
+                "the loop sleeps",
+                rate is not None and rate <= MAX_IDLE_STEPS_PER_S,
+                "%s steps/s, limit %d" % ("no" if rate is None else "%.1f" % rate, MAX_IDLE_STEPS_PER_S),
+            )
+            if stub is not None:
+                s.check(
+                    "and the broker really was in that state",
+                    stub.unacked > 0 if mode == "no_ack" else stub.connections > 0,
+                    "connections=%d unacked=%d" % (stub.connections, stub.unacked),
+                )
+            began = time.monotonic()
+            code = d.stop()
+            spent = time.monotonic() - began
+            s.check("SIGTERM is prompt", code == 0 and spent < 1.0, "exit=%s after %.2fs" % (code, spent))
+            s.health()
+        finally:
+            s.close()
+            if stub is not None:
+                stub.stop()
+
+
+def scenario_tls_burst(report, binary, runner):
+    """Bytes Mbed TLS has decrypted but the session has not read are invisible to `poll`,
+    so the loop must come back for them by itself. One step reads the stream eight times at
+    most and one record per read: seven small records use up all but the last read, which
+    then takes only the front of a record that ends in a command."""
+    s = Scenario("tls_burst", report, binary, runner)
+    small = H.mqtt_publish(SET + "/NoSuchCommand", "x")
+    large = H.mqtt_publish(SET + "/NoSuchCommand", "x" * 450)
+    chunks = [small] * 7 + [large * 7 + H.mqtt_publish(SET + "/SetQuietMode", "1")]
+    stub = H.StubBroker(s.port, "burst", tls=True, chunks=chunks)
+    try:
+        # No pump and a long poll interval: nothing else may wake the loop.
+        d = s.daemon_up(
+            H.base_options(
+                os.path.join(s.dir, "no-such-port"), s.port, ReadInterval=60, HAAutoDiscover=False,
+                MqttUseTLS=True, MqttCaCertFile=H.CA, MqttClientID="ghm-it-burst-%d" % os.getpid(),
+            )
+        )
+        if not s.check("reaches the broker", d.wait_for_log("broker online"), tail(d.log())):
+            return
+        got = s.wait(lambda: 'command SetQuietMode = "1" queued' in d.log(), 10, 0.01)
+        late = time.monotonic() - stub.burst_at if got and stub.burst_at else None
+        s.check(
+            "the last packet of a burst is not left in the TLS buffer",
+            late is not None and late < 0.3,
+            "never" if late is None else "%.3fs after it was sent" % late,
+        )
+    finally:
+        s.close()
+        stub.stop()
+
+
 SCENARIOS = {
     "plain": scenario_plain,
     "readonly": scenario_readonly,
@@ -1509,6 +1622,8 @@ SCENARIOS = {
     "extra_silent": scenario_extra_silent,
     "extra_unsolicited": scenario_extra_unsolicited,
     "config": scenario_config_errors,
+    "idle": scenario_idle,
+    "tls_burst": scenario_tls_burst,
     "progress": scenario_progress,
     "progress_socket": scenario_progress_socket,
 }
