@@ -769,6 +769,10 @@ its tab is hidden, then shows that code with a hint to reload. Only asks it send
 the count starts again each time the page is entered (signing in again included) or a view
 arrives, so a trial boot after an install in the same tab gets all three.
 
+A report with no booted slot can still carry the trial gate's deadline. While that deadline is
+ahead, the body with `slots: null` also has a top-level `trial_remaining_s`, and the page shows
+"Reverts in". It names no slot, and Commit stays hidden until the view is complete.
+
 There is deliberately no `/api/update/commit`: committing is what probation passing does,
 and an endpoint that lets a console declare an unobserved release good would undo the
 point of the observation window. There is also no `restore_available` field: the answer is
