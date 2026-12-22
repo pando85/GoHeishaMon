@@ -204,7 +204,7 @@ else
     v2_cell='Console → **Update** → upload `goheishamon-mips-linux-softfloat` with `manifest-stable.json` and its `.sig`.'
 fi
 if [ "$factory" = true ]; then
-    stock_cell="Install the factory images (the two \`openwrt-ar71xx-*\` files below) over USB: [README: Install from the factory image](${blob%/docs}/README.md#install-from-the-factory-image-stock--v2). Not yet confirmed on hardware, and the first install has no automatic-revert trial: keep your vendor files and report the result in an issue."
+    stock_cell="Install the factory images (the two \`openwrt-ar71xx-*\` files below) over USB: [README: Install from the factory image](${blob%/docs}/README.md#install-from-the-factory-image-stock--v2). Sign in to the web console within one hour of the first boot, or the device goes back to Panasonic. Not yet confirmed on hardware: keep your vendor files and report the result in an issue."
 else
     stock_cell="Factory images are not part of this release; use the latest release that has them."
 fi

@@ -179,7 +179,7 @@ pub const Server = struct {
         // one bounded chunk per tick and probation samples have their own deadlines, and both
         // are time facts rather than traffic. A device nobody is talking to still has to
         // finish deciding about its own firmware.
-        if (self.rt.updateBusy()) return app.txn_tick_ms;
+        if (self.rt.updateBusy() or self.rt.keepOpen()) return app.txn_tick_ms;
         return app.connect_wait_ms;
     }
 
@@ -196,6 +196,7 @@ pub const Server = struct {
             }
         }
         self.rt.tickUpdate(now);
+        self.rt.tickKeep(now);
         // Last, so a restore that moved the hostname back in this very tick is
         // adopted before the next handshake rather than one full wait later: until
         // then every new connection would be handshaken on the stale certificate,

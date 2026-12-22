@@ -13,17 +13,23 @@
 # State machine:
 #   /etc/gh/trial-state contains exactly "committed" -> exit 0 (disarmed).
 #   /etc/gh/trial-state absent AND no captured /rom/etc/gh/trial-revert-env AND
-#     /rom is visible -> exit 0 (never armed: a factory install). Every armed
-#     trial is created with trial-state present: the cutover preseed and
-#     base-preseed both write "trial", and a cutover image also carries the
-#     captured env in /rom. Only a blank overlay on a generic image has neither.
+#     /rom is visible -> a factory install; the cutover preseed and base-preseed
+#     both write "trial", and a cutover image also carries the captured env.
+#       - Used before (used_before: an identity, manager state, any other file of
+#         ours, or an SSH key): exit 0, no trial was ever armed. It is an install
+#         of an older release, or a private image with its owner's key in it.
+#       - A blank overlay: its first boot. trial-state becomes "factory" and it is
+#         ARMED for FACTORY_WINDOW. The first console sign-in commits it
+#         (goheishamon-manager base-commit-factory).
+#   "factory" -> ARMED again after a reboot, with a full window.
 #   Anything else (present but not "committed", unreadable, a symlink, or absent
 #     on a cutover image) -> ARMED.
 #
 # While armed it publishes ${GH_TRIAL_GATE_STATUS:-/tmp/gh-trial-gate.status},
-# one line "armed DEADLINE_UPTIME_S WINDOW_S REVERT_VALID", for the console's
-# countdown (goheishamon-manager base-status reads it as root). It is removed
-# when the trial disarms. Nothing reads it back into this script.
+# one line "armed DEADLINE_UPTIME_S WINDOW_S REVERT_VALID" ("factory ..." for a
+# factory install's trial), for the console's countdown (goheishamon-manager
+# base-status reads it as root, and the sign-in page reads the factory one). It is
+# removed when the trial disarms. Nothing reads it back into this script.
 #
 # Armed behavior:
 #   1. Read window from /etc/gh/trial-window (default 1800, validate 60..86400).
@@ -33,7 +39,9 @@
 #      slot. Never the booted slot, never anything from the overlay.
 #   3. STRICT validation of the revert env before any fw_setenv.
 #   4. Poll every 5s: if state becomes "committed" -> exit 0.
-#   5. Deadline reached -> fw_setenv -s -, verify readback, reboot.
+#   5. Deadline reached -> fw_setenv -s -, verify readback, reboot. A factory
+#      install first has gh_base_slot.sh prove that the other slot boots, and
+#      stays here if it does not.
 #
 # This script never trusts overlay bytes as code. It reads only its own marker
 # and the captured env strings stored in root-only locations.
@@ -44,10 +52,18 @@ TRIAL_WINDOW_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-window"
 TRIAL_REVERT_ENV_FILE="${GH_TRIAL_ROM_DIR:-/rom/etc/gh}/trial-revert-env"
 GATE_STATUS_FILE="${GH_TRIAL_GATE_STATUS:-/tmp/gh-trial-gate.status}"
 PROC_UPTIME="${GH_PROC_UPTIME:-/proc/uptime}"
+SSH_DIR="${GH_SSH_DIR:-/etc/dropbear}"
+BASE_SLOT="${GH_BASE_SLOT:-/usr/bin/gh_base_slot.sh}"
+# How often this slot sent the device back at the end of a factory trial.
+RETURNS_FILE="${GH_TRIAL_STATE_DIR:-/etc/gh}/trial-returns"
 
 DEFAULT_WINDOW=1800
 MIN_WINDOW=60
 MAX_WINDOW=86400
+FACTORY_WINDOW="${GH_TRIAL_FACTORY_WINDOW:-3600}"
+# Two sides that both wait for a first sign-in would send the device back and
+# forth for ever. After this many returns a slot stops doing so.
+MAX_RETURNS=3
 POLL_INTERVAL=${GH_TRIAL_POLL_INTERVAL:-5}
 RETRY_INTERVAL=30
 # Retries once the environment block refuses a write. Zero (the device default)
@@ -432,16 +448,68 @@ if read_state; then
 	exit 0
 fi
 
-# Never armed: a factory install boots a generic image with a blank overlay. No
-# trial was ever started, so there is nothing to revert, and reverting would
-# take a device that nobody can commit (no SSH key, no trial) back to whatever
-# the other slot holds. /rom must be visible (the canonical fw_env.config is in
-# it), or the absence of the captured env would prove nothing.
+# True when this overlay is not a first boot: it holds a file of ours that the
+# image does not ship (the manager makes its identity on the first boot, and a
+# factory reset keeps it), or the SSH server already has a host key or an owner's
+# key. A release image ships neither.
+used_before() {
+	for _f in "$SSH_DIR"/*; do
+		[ -s "$_f" ] && return 0
+	done
+	for _f in "${TRIAL_STATE_FILE%/*}"/* "${TRIAL_STATE_FILE%/*}"/.[!.]*; do
+		[ -e "$_f" ] || [ -L "$_f" ] || continue
+		[ -e "${TRIAL_REVERT_ENV_FILE%/*}/${_f##*/}" ] || return 0
+	done
+	return 1
+}
+
+# Makes the factory trial durable. Without the file the next boot could not tell
+# this device from one that has an owner, so a trial that cannot be recorded is
+# not started. The state is in RAM until S95done moves the overlay to flash; a
+# power cut before that is simply a first boot again.
+start_factory_trial() {
+	_tmp="$TRIAL_STATE_FILE.tmp.$$"
+	( umask 077; printf 'factory' > "$_tmp" ) && mv -f "$_tmp" "$TRIAL_STATE_FILE" || {
+		rm -f "$_tmp"
+		return 1
+	}
+	sync
+	[ "$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null)" = factory ]
+}
+
+# A factory install boots a generic image with no trial-state. /rom must be
+# visible (the canonical fw_env.config is in it), or the absence of the captured
+# env would prove nothing.
 if [ ! -e "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ] &&
 	[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] &&
 	[ -f "$FW_ENV_CANONICAL" ]; then
 	rm -f "$GATE_STATUS_FILE" 2>/dev/null
-	log "disarmed: no trial was ever armed (no trial-state, no captured revert env: factory install)"
+	if used_before; then
+		log "disarmed: no trial was ever armed (no trial-state, no captured revert env: factory install)"
+		exit 0
+	fi
+	if ! start_factory_trial; then
+		log "CRITICAL: cannot record a factory trial in $TRIAL_STATE_FILE; staying here without one"
+		exit 0
+	fi
+	log "first boot of a factory install: trial started, the first console sign-in keeps this firmware"
+fi
+
+FACTORY=0
+if [ -f "$TRIAL_STATE_FILE" ] && [ ! -L "$TRIAL_STATE_FILE" ] &&
+	[ "$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null)" = factory ]; then
+	FACTORY=1
+fi
+
+returns() {
+	_n=$(head -c 8 "$RETURNS_FILE" 2>/dev/null)
+	case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+	printf '%s' "$_n"
+}
+
+if [ "$FACTORY" = 1 ] && [ "$(returns)" -ge "$MAX_RETURNS" ]; then
+	rm -f "$GATE_STATUS_FILE" 2>/dev/null
+	log "staying here: this side already went back $(returns) times without a sign-in"
 	exit 0
 fi
 
@@ -468,6 +536,11 @@ read_window() {
 }
 
 WINDOW=$(read_window)
+GATE_WORD=armed
+if [ "$FACTORY" = 1 ]; then
+	WINDOW=$FACTORY_WINDOW
+	GATE_WORD=factory
+fi
 log "trial window: ${WINDOW}s"
 
 # Validate the revert env at startup. If invalid, we cannot revert, so we
@@ -504,7 +577,7 @@ publish_status() {
 	fi
 	_tmp="$GATE_STATUS_FILE.$$"
 	rm -f "$_tmp" 2>/dev/null
-	if ( set -C; umask 022; printf 'armed %s %s %s\n' "$GATE_DEADLINE" "$WINDOW" "$REVERT_VALID" > "$_tmp" ) 2>/dev/null; then
+	if ( set -C; umask 022; printf '%s %s %s %s\n' "$GATE_WORD" "$GATE_DEADLINE" "$WINDOW" "$REVERT_VALID" > "$_tmp" ) 2>/dev/null; then
 		mv -f "$_tmp" "$GATE_STATUS_FILE" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
 	fi
 	return 0
@@ -715,4 +788,17 @@ done
 
 # Deadline reached.
 log "deadline reached after $MAX_POLLS polls ($(( MAX_POLLS * POLL_INTERVAL ))s)"
+if [ "$FACTORY" = 1 ]; then
+	# A person may be watching the countdown: from here it has no meaning.
+	rm -f "$GATE_STATUS_FILE" 2>/dev/null
+	# The checks of the three-button switch: the rootfs, the kernel's CRCs and the
+	# interrupted-write marker. A dead side is worse than one without an owner.
+	if ! _why=$("$BASE_SLOT" check-other 2>&1); then
+		log "CRITICAL: staying here without an owner; the other side does not look able to start: $_why"
+		exit 1
+	fi
+	# Best effort: losing the count costs a retry, not going back costs a lockout.
+	printf '%s' $(($(returns) + 1)) > "$RETURNS_FILE" 2>/dev/null
+	sync
+fi
 do_revert

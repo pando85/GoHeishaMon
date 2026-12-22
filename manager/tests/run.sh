@@ -999,7 +999,7 @@ done
 # the button watcher on a WPS press and is not reachable from here (checked below).
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
 restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
-log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit
+log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit base-commit-factory
 led-mode-link led-mode-network led-mode-off led-mode-status'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run

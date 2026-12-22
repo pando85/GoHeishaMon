@@ -64,7 +64,8 @@ const usage =
     \\                helper runs the first two, the button daemon the third)
     \\  base-preseed  root only: build the inactive slot's overlay tail from the live
     \\                state (--squashfs-bytes N --out PATH [--trial-window S])
-    \\  base-install, base-install-legacy, base-status, base-commit
+    \\  base-install, base-install-legacy, base-status, base-commit,
+    \\  base-commit-factory
     \\                root only: the console base update (the helper runs these)
     \\
     \\Common options:
@@ -458,7 +459,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // entropy, no state writes: it reads a fixed table of files and creates one new file.
     if (eq(command, "base-preseed")) return @import("base_preseed.zig").cli(&it);
     // The console base update's root verbs (base_install.zig): the helper reaches
-    // `base-install[-legacy]`, `base-status` and `base-commit`; the `-run` forms are the
+    // `base-install[-legacy]`, `base-status` and `base-commit[-factory]`; the `-run` forms are the
     // detached runner the dispatcher re-execs into and are reachable from no request.
     if (@import("base_install.zig").isVerb(command)) return @import("base_install.zig").cli(command, &it);
     // The console's bottom-LED setting (ledmode.zig): `led-mode-{link,network,off}` set the one

@@ -11,6 +11,7 @@
 #   gh_base_slot.sh write --image FILE SHA256 [--replace-legacy-slot]
 #   gh_base_slot.sh select-other
 #   gh_base_slot.sh switch-side
+#   gh_base_slot.sh check-other
 #
 # write --squashfs: FILE is a release rootfs-squashfs.bin. The slot tail (0xff
 #   pad, JFFS2 preseed, 0xff) is generated here by `goheishamon-manager
@@ -33,7 +34,9 @@
 #
 # Committed: trial-state is exactly "committed", or no trial was ever armed
 # (trial-state absent, no captured revert env in /rom, /rom visible: a factory
-# install). The same rule as gh_trial_gate.sh.
+# install of a release before the factory trial). The same rule as
+# gh_trial_gate.sh, which writes "factory" on a first boot before anything here
+# can run; that is not committed until the first console sign-in.
 #
 # select-other: in the same boot as a verified write, re-hashes the whole target
 #   partition, then writes bootcmd and bootargs for it with one fw_setenv -s -
@@ -49,6 +52,9 @@
 #   It never writes a rootfs or a kernel and does not reboot. After success both
 #   locks stay held until the reboot, so nothing can overwrite the slot that is
 #   now selected.
+#
+# check-other: the checks of switch-side alone, writing nothing. The trial gate
+#   runs it before it takes a factory install without an owner back.
 #
 # Replacing 1.2.0: the first base update from slot 1 overwrites slot 2, which
 # still holds the vendor 1.2.0 the cutover kept as its fallback. A slot is only
@@ -119,7 +125,7 @@ die() {
 }
 
 usage() {
-	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other | switch-side\n' >&2
+	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other | switch-side | check-other\n' >&2
 	exit 2
 }
 
@@ -556,6 +562,13 @@ cmd_switch() {
 	HOLD_FLASH_LOCK=0
 }
 
+cmd_check() {
+	resolve_slots
+	prove_other_rootfs
+	prove_other_kernel
+	log "OK: slot $OTHER looks able to start"
+}
+
 [ "$#" -ge 1 ] || usage
 _cmd=$1
 shift
@@ -565,5 +578,6 @@ case "$_cmd" in
 	write) cmd_write "$@" ;;
 	select-other) [ "$#" -eq 0 ] || usage; cmd_select ;;
 	switch-side) [ "$#" -eq 0 ] || usage; cmd_switch ;;
+	check-other) [ "$#" -eq 0 ] || usage; cmd_check ;;
 	*) usage ;;
 esac

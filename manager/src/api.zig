@@ -550,6 +550,8 @@ fn apiSession(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize, cookie:
     j.keyBool("authenticated", auth_idx != null);
     j.keyBool("enrolled", rt.enrolled());
     j.keyBool("password_login", rt.st.has_password);
+    // A factory install nobody has signed in to: seconds until it goes back to its other side.
+    j.keyNum("factory_trial_s", rt.factoryTrialLeft(sys.monotonicMs()));
     j.keyStr("manager_version", app.manager_version);
     j.keyStr("csrf_header", app.csrf_header_name);
     if (auth_idx) |i| {
@@ -602,6 +604,8 @@ fn apiStatus(scratch: *Scratch, rt: *runtime.Runtime, auth_idx: ?usize) []const 
     // waiting for approval, or one that rolled itself back overnight, should be obvious before
     // anyone navigates to the update page.
     updateSummaryJson(rt, &j);
+    // A sign-in should have kept this factory install, and root has refused so far.
+    j.keyBool("keep_failed", rt.keep == .failed);
     j.keyBool("enrolled", snap.enrolled);
     j.keyBool("daemon_running", snap.daemon_running);
     j.keyBool("sshd_running", snap.sshd_running);
@@ -1616,6 +1620,51 @@ test "unauthenticated status and key access is refused, login is not enrolled" {
     try std.testing.expect(std.mem.indexOf(u8, login, "not-enrolled") != null);
     // The submitted password must never appear anywhere in the reply.
     try std.testing.expect(std.mem.indexOf(u8, login, "whatever") == null);
+}
+
+test "the sign-in page learns the factory trial's countdown, and only from the gate" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    const req = "GET /api/session HTTP/1.1\r\nHost: goheishamon.local\r\n\r\n";
+    const none = "\"factory_trial_s\":null";
+    const path = "/tmp/opencode/ghm-api-gate.status";
+    _ = std.c.mkdir("/tmp/opencode", 0o755);
+    defer sys.remove(path);
+    rt.cfg.trial_gate_status = path;
+    rt.cfg.trial_gate_uid = sys.uidSelf();
+    rt.cfg.trial_gate_gid = std.os.linux.getgid();
+    sys.remove(path);
+    try std.testing.expect(std.mem.indexOf(u8, handle(&test_scratch, rt, req, "", 1, null), none) != null);
+    const Case = struct { text: []const u8, mode: u32 = 0o644, shown: bool };
+    for ([_]Case{
+        .{ .text = "factory 9000000000 3600 1\n", .shown = true },
+        // A base update's trial, one that cannot go back, a file anyone could have written.
+        .{ .text = "armed 9000000000 1800 1\n", .shown = false },
+        .{ .text = "factory 9000000000 3600 0\n", .shown = false },
+        .{ .text = "factory 9000000000 3600 1\n", .mode = 0o666, .shown = false },
+        .{ .text = "factory soon\n", .shown = false },
+    }) |case| {
+        sys.remove(path);
+        try sys.writeReportAtomic(path, case.text, null, case.mode);
+        _ = std.c.chmod(path, @intCast(case.mode));
+        const rsp = handle(&test_scratch, rt, req, "", 1, null);
+        try std.testing.expect(isJson(rspBody(rsp)));
+        try std.testing.expectEqual(!case.shown, std.mem.indexOf(u8, rsp, none) != null);
+    }
+    // Asking changes nothing: without a sign-in nothing is due.
+    try std.testing.expect(!rt.keepOpen());
+}
+
+test "only a password that opens a session starts keeping a factory install" {
+    if (!sessionsReady()) return;
+    const rt = setup("goheishamon");
+    rt.st.enrolled = true;
+    rt.st.has_password = true;
+    rt.st.verifier = try @import("kdf.zig").create("correct-horse-battery", &.{}, app.kdf_min_iters);
+    try std.testing.expect(rt.login(0, "wrong-horse-battery", 2_000) == .invalid);
+    try std.testing.expect(!rt.keepOpen());
+    try std.testing.expect(rt.login(0, "correct-horse-battery", 100_000) == .ok);
+    try std.testing.expect(rt.keepOpen());
 }
 
 test "mutations without CSRF are refused even with a plausible session" {

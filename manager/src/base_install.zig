@@ -43,6 +43,7 @@ pub const Paths = struct {
     commit_program: [:0]const u8 = app.default_trial_commit_program,
     reboot_program: [:0]const u8 = app.default_reboot_program,
     gate_status: []const u8 = app.trial_gate_status_path,
+    trial_state: []const u8 = app.trial_state_file,
     gate_uid: u32 = 0,
     gate_gid: u32 = 0,
     base_counter: []const u8 = app.base_counter_file,
@@ -333,6 +334,32 @@ pub fn commit(p: *const Paths) bool {
     return ok;
 }
 
+/// What a console sign-in runs: keeps this slot if, and only if, its trial is the one the gate
+/// starts on the first boot of a factory install. A base update's trial still needs the owner's
+/// explicit commit. True when there is nothing left to keep.
+pub fn commitFactory(p: *const Paths) bool {
+    const factory = isFactoryTrial(p.trial_state) catch |e| {
+        sys.logMsg("base-commit-factory", @errorName(e));
+        return false;
+    };
+    if (!factory) return true;
+    const argv = [_:null]?[*:0]const u8{ p.commit_program, null };
+    const st = sys.runFixed(&argv, app.base_commit_timeout_ms);
+    const ok = st != null and sys.exitOk(st.?);
+    sys.logMsg("base-commit-factory", if (ok) "signed in: factory trial committed" else "commit refused");
+    // Any slot view published before now says "on trial". Without it the console asks again.
+    if (ok) sys.remove(p.status_report);
+    return ok;
+}
+
+fn isFactoryTrial(path: []const u8) !bool {
+    const fd = sys.openReadNoFollow(path) catch |e| return if (e == error.FileNotFound) false else e;
+    defer sys.closeFd(fd);
+    var b: [64]u8 = undefined;
+    const n = try sys.readBounded(fd, &b);
+    return std.mem.eql(u8, b[0..n], "factory");
+}
+
 // ---------------------------------------------------------------------------
 // the detached runner
 // ---------------------------------------------------------------------------
@@ -429,7 +456,7 @@ pub fn runner(p: *const Paths, legacy: bool) u8 {
 // command line
 // ---------------------------------------------------------------------------
 
-var tr_bufs: [12][512]u8 = undefined;
+var tr_bufs: [13][512]u8 = undefined;
 
 fn under(i: usize, root: []const u8, rel: []const u8) ?[:0]const u8 {
     return std.fmt.bufPrintZ(&tr_bufs[i], "{s}/{s}", .{ root, rel }) catch null;
@@ -451,6 +478,7 @@ fn testPaths(root: []const u8) ?Paths {
         .commit_program = under(5, root, "bin/gh_trial_commit.sh") orelse return null,
         .reboot_program = under(6, root, "bin/reboot") orelse return null,
         .gate_status = under(7, root, "gate.status") orelse return null,
+        .trial_state = under(12, root, "trial-state") orelse return null,
         .gate_uid = me,
         .gate_gid = std.os.linux.getgid(),
         .base_counter = under(8, root, "base-counter") orelse return null,
@@ -478,11 +506,12 @@ pub fn cli(command: []const u8, it: anytype) u8 {
     if (eq(u8, command, "base-install-legacy-run")) return runner(&p, true);
     if (eq(u8, command, "base-status")) return if (status(&p)) Exit.ok else Exit.failed;
     if (eq(u8, command, "base-commit")) return if (commit(&p)) Exit.ok else Exit.failed;
+    if (eq(u8, command, "base-commit-factory")) return if (commitFactory(&p)) Exit.ok else Exit.failed;
     return Exit.usage;
 }
 
 pub fn isVerb(command: []const u8) bool {
-    for ([_][]const u8{ "base-install", "base-install-legacy", "base-install-run", "base-install-legacy-run", "base-status", "base-commit" }) |v| {
+    for ([_][]const u8{ "base-install", "base-install-legacy", "base-install-run", "base-install-legacy-run", "base-status", "base-commit", "base-commit-factory" }) |v| {
         if (std.mem.eql(u8, command, v)) return true;
     }
     return false;
@@ -557,7 +586,8 @@ fn tClean() void {
         "stage/manifest",         "stage/manifest.sig", "stage/rootfs.bin", "work/rootfs.bin", "work/slot.log",
         "work/status.log",        "work/lock",          "gh-base-install",  "gh-base-status",  "bin/gh_base_slot.sh",
         "bin/gh_trial_commit.sh", "bin/reboot",         "gate.status",      "base-counter",    "rom-base-counter",
-        "base-version",           "slot.args",          "anchor.pub",       "rebooted",
+        "trial-state",            "committed",          "base-version",     "slot.args",       "anchor.pub",
+        "rebooted",
     }) |rel| {
         var b: [256]u8 = undefined;
         _ = std.c.unlink(tPath(&b, rel));
@@ -753,6 +783,32 @@ test "the status report carries the slot view and the gate's countdown" {
     try std.testing.expect(status(&p));
     try std.testing.expect(!report.parseStatus(tRead("gh-base-status", &b)).?.armed);
     try std.testing.expect(commit(&p));
+}
+
+test "a sign-in keeps a factory install and no other trial" {
+    const p = try tSetup(slot_ok);
+    defer tClean();
+    tFile("bin/gh_trial_commit.sh", "#!/bin/sh\ntouch \"$(dirname \"$0\")/../committed\"\n", 0o700);
+    // No trial was ever armed, a base update's trial, an earlier commit, near misses: nothing to do.
+    try std.testing.expect(commitFactory(&p));
+    for ([_][]const u8{ "trial", "committed", "", "factory\n", "factoryx" }) |state| {
+        tFile("trial-state", state, 0o600);
+        try std.testing.expect(commitFactory(&p));
+        try std.testing.expect(!tExists("committed"));
+    }
+    tFile("trial-state", "factory", 0o600);
+    tFile("gh-base-status", "stale\n", 0o640);
+    try std.testing.expect(commitFactory(&p));
+    try std.testing.expect(tExists("committed"));
+    try std.testing.expect(!tExists("gh-base-status"));
+    // A commit that fails says so, and leaves the published view alone.
+    tFile("bin/gh_trial_commit.sh", "#!/bin/sh\nexit 1\n", 0o700);
+    tFile("gh-base-status", "stale\n", 0o640);
+    try std.testing.expect(!commitFactory(&p));
+    try std.testing.expect(tExists("gh-base-status"));
+    // A state that cannot be read is not "nothing to keep".
+    tFile("trial-state", "x" ** 100, 0o600);
+    try std.testing.expect(!commitFactory(&p));
 }
 
 test "a second install is busy, and a runner without the lock on fd 3 does nothing" {

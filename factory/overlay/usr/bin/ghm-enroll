@@ -34,6 +34,7 @@ MGR_GROUP=ghmmanager
 MGR_UID=423
 STATE_DIR=/etc/gh/manager
 IDENTITY_DIR=/etc/gh/identity
+TRIAL_STATE=/etc/gh/trial-state
 # Never created: -p only stops start-stop-daemon from matching the running serve
 # (same executable) and refusing to start "an already running" manager.
 PIDFILE=/var/run/ghm-enroll.pid
@@ -117,5 +118,9 @@ pw2=
 rc=$?
 if [ "$rc" != 0 ] && [ -z "$REPLACE" ]; then
 	say "if the device already has a password, run: ghm-enroll --confirm-replace"
+fi
+# A first install over USB is on trial, and only a sign-in (or a commit) keeps it.
+if [ "$rc" = 0 ] && [ "$(head -c 64 "$TRIAL_STATE" 2>/dev/null)" = factory ]; then
+	say "now sign in to the web console: without a sign-in (or gh_trial_commit.sh) the device goes back to its other firmware within the hour"
 fi
 exit "$rc"

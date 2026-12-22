@@ -466,6 +466,11 @@ pub const default_base_slot_program = "/usr/bin/gh_base_slot.sh";
 pub const default_trial_commit_program = "/usr/bin/gh_trial_commit.sh";
 /// The trial gate's countdown line (gh_trial_gate.sh), read by root's base-status verb.
 pub const trial_gate_status_path = "/tmp/gh-trial-gate.status";
+/// The trial gate's durable state: "trial", "factory" (a first install over USB, kept by the
+/// first console sign-in) or "committed". Absent on a device no trial was ever armed on.
+pub const trial_state_file = "/etc/gh/trial-state";
+/// Between two attempts to keep a factory install after a sign-in.
+pub const keep_retry_ms: u64 = 15 * 1000;
 /// Writing and reading back a 6.3 MiB slot on this NOR flash takes a few minutes; the limit is
 /// there to end a wedged write, not to hurry a slow one.
 pub const base_write_timeout_ms: u64 = 15 * 60 * 1000;
