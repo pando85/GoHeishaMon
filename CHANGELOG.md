@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.2.6 — 2026-12-22
+
+Fixes the ~90% CPU use while the broker is online (#100) and USB enrollment, which failed on all releases up to 2.2.5 (#99; not yet confirmed on real hardware).
+
+## Fixes
+- Treat backslash as ordinary in TOML literal strings (#101)
+- Start the bundle importer while the manager is running (#99) (#103)
+- Keep the trial countdown while the booted slot is unknown (#95) (#102)
+- Let the event loop sleep while the broker is online (#100) (#104)
+
 ## v2.2.5 — 2026-12-20
 
 Breaking: HA discovery moves to homeassistant/<type>/<node>/<name>/config and drops the TEST- prefix; switches get new unique ids, so HA re-creates them.
