@@ -396,6 +396,9 @@ pub const Client = struct {
     st: State = .idle,
     why: Reason = .none,
     handshake_start_ms: i64 = 0,
+    /// The handshake stopped on a full socket buffer rather than on a missing reply,
+    /// so writability is what the loop has to poll for.
+    want_write: bool = false,
     /// Raw Mbed TLS error code from the last failed handshake; kept for debug
     /// output only. The daemon uses `why`, not this. Zero when no error.
     last_hs_rc: c_int = 0,
@@ -597,6 +600,7 @@ pub const Client = struct {
         // or WANT_WRITE when the bio callbacks report WouldBlock; 0 on success;
         // any other value is a fatal error.
         const hs_rc = c.mbedtls_ssl_handshake(&self.ssl);
+        self.want_write = hs_rc == c.MBEDTLS_ERR_SSL_WANT_WRITE;
         if (hs_rc == 0) {
             self.st = .ready;
             self.why = .none;
@@ -673,6 +677,13 @@ pub const Client = struct {
         if (rc > 0) return @intCast(rc);
         if (rc == 0) return Error.Closed; // clean shutdown reported by bioRecv
         return mapIoError(@intCast(rc));
+    }
+
+    /// Decrypted bytes a `read` would return without touching the socket: the rest of a
+    /// record that did not fit the caller's buffer. `poll` cannot see these.
+    pub fn buffered(self: *const Client) usize {
+        if (self.st != .ready) return 0;
+        return c.mbedtls_ssl_get_bytes_avail(&self.ssl);
     }
 
     /// Encrypts and sends data. Returns the number of plaintext bytes consumed

@@ -890,6 +890,79 @@ test "a ping due during a partial write waits for it instead of corrupting the s
     try expectEqual(mqtt.SessionState.online, h.session.state);
 }
 
+test "an idle session sleeps until its ping" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    h.step();
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+    try expect(!h.session.wantsWrite());
+    try expect(h.session.nextDeadline(h.now) >= h.now + @divTrunc(keepalive_ms, 2));
+
+    // Following its own deadlines and nothing else, ten answered keepalive intervals
+    // take a handful of iterations each.
+    const until = h.now + 10 * keepalive_ms;
+    var steps: usize = 0;
+    while (h.now < until and steps < 1_000) : (steps += 1) {
+        h.stepAt(@max(h.session.nextDeadline(h.now), h.now + 5));
+        while (h.recv()) |pkt| {
+            if (pkt.typ == 0xC0) h.send(&[_]u8{ 0xD0, 0 });
+        }
+        h.session.service(h.now); // the answer is readable at once
+    }
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    try expect(steps <= 20);
+}
+
+test "publishes behind an unacknowledged one wait for the ack, not for the socket" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    try h.session.publish("Aquarea/Status", "online", .at_least_once, true, mqtt.PRIORITY_STATUS);
+    try h.session.publish("Aquarea/main/Temp", "21", .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    try expect(h.session.wantsWrite());
+    try expectEqual(h.now, h.session.nextDeadline(h.now));
+    h.step();
+
+    // The socket has room and stays writable; only the PUBACK can move the queue.
+    try expectEqual(@as(usize, 1), h.session.pending());
+    try expect(!h.session.wantsWrite());
+    try expectEqual(h.now + h.session.opts.ack_timeout_ms, h.session.nextDeadline(h.now));
+
+    var buf: [8]u8 = undefined;
+    const pkt = h.recv() orelse return error.NoPublish;
+    h.send(pkt2(&buf, 0x40, pkt.pubId()));
+    h.step();
+    try expectEqual(@as(usize, 0), h.session.pending());
+}
+
+test "a dial that settled before the session looked is due at once" {
+    var h = Harness{};
+    // `attach` starts the session on a transport that is ready already, so no readiness
+    // is left for the descriptor to announce.
+    try h.attach(.{ .client_id = "heisha-test" });
+    try expectEqual(mqtt.SessionState.connecting, h.session.state);
+    try expectEqual(h.now, h.session.nextDeadline(h.now));
+}
+
+test "a write the socket refuses is left to poll, and to the ping timeout" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    const keepalive_ms: i64 = @as(i64, h.session.opts.keepalive_s) * 1000;
+    var throttle = Throttle{ .inner = h.session.tp, .budget = 10 };
+    h.session.tp = throttle.tp();
+    try h.session.publish("Aquarea/main/Big", "x" ** 300, .at_most_once, false, mqtt.PRIORITY_NORMAL);
+    h.step();
+    try expect(h.session.wantsWrite());
+
+    // Past the point where the ping falls due, which the stuck write holds back too.
+    h.stepAt(h.now + keepalive_ms);
+    const give_up = h.session.nextDeadline(h.now);
+    try expect(give_up > h.now);
+    h.stepAt(give_up - 1);
+    try expectEqual(mqtt.SessionState.online, h.session.state);
+    h.stepAt(give_up);
+    try expectEqual(mqtt.SessionState.backoff, h.session.state);
+}
+
 test "a write stuck past the ping timeout ends the session" {
     var h = Harness{};
     try h.online(&[_][]const u8{"Aquarea/set/#"});
@@ -1151,6 +1224,20 @@ test "a graceful stop flushes, disconnects and closes" {
     }
     try expect(saw_offline);
     try expect(saw_disconnect);
+    try expectEqual(mqtt.SessionState.closed, h.session.state);
+}
+
+test "the goodbye runs to its end without waiting for the peer" {
+    var h = Harness{};
+    try h.online(&[_][]const u8{"Aquarea/set/#"});
+    try h.session.publish("Aquarea/Status", "offline", .at_least_once, true, mqtt.PRIORITY_STATUS);
+    h.session.stop(h.now);
+    // The peer never says another word: nothing but the deadline brings the loop back.
+    var i: usize = 0;
+    while (i < 20 and h.session.state != .closed) : (i += 1) {
+        try expectEqual(h.now, h.session.nextDeadline(h.now));
+        h.session.service(h.now);
+    }
     try expectEqual(mqtt.SessionState.closed, h.session.state);
 }
 

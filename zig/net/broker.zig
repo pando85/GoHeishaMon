@@ -261,7 +261,9 @@ pub const Broker = struct {
             });
             self.dns_queries += 1;
             self.applyDnsState(self.resolver.?.start(now_ms), now_ms);
-            if (self.addr == null) return;
+            // `start` only arms the query. Fall through and send it: until it is on the
+            // wire there is no answer to wake up for, only its timeout.
+            if (self.st != .resolving) return;
         }
         self.applyDnsState(self.resolver.?.service(self.sock.transport(), now_ms), now_ms);
     }
@@ -405,15 +407,40 @@ pub const Broker = struct {
         return self.tcp.getFd();
     }
 
-    /// The resolver's descriptor, or null while the address is cached or literal.
+    /// What to `poll` the descriptor for, or null when nobody would act on the answer.
+    /// `reading` says the session is consuming the stream, `writing` that it has bytes
+    /// for it.
+    ///
+    /// `poll` is level-triggered and reports HUP and ERR unasked, so a descriptor whose
+    /// condition is never consumed makes every wait return at once: a failed handshake
+    /// keeps its socket until the session's next attempt, and a link that came up during
+    /// the session's backoff has no reader if the peer hangs up.
+    pub fn pollEvents(self: *const Broker, reading: bool, writing: bool) ?i16 {
+        const POLL = std.os.linux.POLL;
+        return switch (self.stage) {
+            .idle, .resolving, .entropy, .failed => null,
+            // A non-blocking connect reports its outcome as writability.
+            .connect => POLL.OUT,
+            .handshake => if (self.client != null and self.client.?.want_write) POLL.OUT else POLL.IN,
+            .ready => if (!reading) null else if (writing) POLL.IN | POLL.OUT else POLL.IN,
+        };
+    }
+
+    /// The resolver's descriptor, or null while no lookup is running. The socket outlives
+    /// the lookup, and a late or duplicate answer left in it has no reader.
     pub fn dnsDescriptor(self: *Broker) ?std.posix.fd_t {
+        if (self.stage != .resolving) return null;
         const fd = self.sock.descriptor();
         return if (fd < 0) null else fd;
     }
 
     /// Absolute time the next thing is due, so the daemon's poll can sleep until
-    /// the resolution or connect deadline instead of spinning.
+    /// the resolution or connect deadline instead of spinning. `maxInt` when only a
+    /// descriptor can move this forward, which is the steady state of a healthy link.
+    /// `now_ms` is for the two cases no descriptor will announce: a dial that has not
+    /// begun, and plaintext Mbed TLS has already taken off the socket.
     pub fn deadline(self: *Broker, now_ms: i64) i64 {
+        if (self.stage == .idle) return now_ms;
         var wake: i64 = std.math.maxInt(i64);
         if (self.stage == .resolving) {
             if (self.resolver) |*r| wake = @min(wake, r.deadline_ms);
@@ -427,8 +454,9 @@ pub const Broker = struct {
                     10_000;
                 wake = @min(wake, c.handshake_start_ms +| timeout);
             }
+            if (c.buffered() > 0) wake = @min(wake, now_ms);
         }
-        return if (wake == std.math.maxInt(i64)) now_ms else wake;
+        return wake;
     }
 
     /// The transport the MQTT session is built on.

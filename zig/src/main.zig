@@ -211,7 +211,10 @@ fn run(path: []const u8) RunError!void {
         if (state.signal) |*sig| {
             sig.service(state.d.nowMs(), signalCounters(&state.d), .{ .ptr = undefined, .write = writeLog });
         }
-        waitFor(undefined, state.d.wake(state.d.nowMs()));
+        var wake = state.d.wake(state.d.nowMs());
+        // The record goes out on its own interval, not on whatever woke the loop last.
+        if (state.signal) |*sig| wake = @min(wake, sig.next_ms);
+        waitFor(undefined, wake);
     }
 
     if (state.signal) |*sig| sig.finish(.{ .ptr = undefined, .write = writeLog });
@@ -387,19 +390,22 @@ fn waitFor(_: *anyopaque, wake_ms: i64) void {
     if (timeout < MIN_SLEEP_MS) timeout = MIN_SLEEP_MS;
     const ms: i32 = @intCast(@min(timeout, MAX_SLEEP_MS));
 
-    const want_write = state.d.sess.tx_len > state.d.sess.tx_off or state.d.sess.pending() > 0;
-
     var fds: [3]linux.pollfd = undefined;
     var n: usize = 0;
-    if (state.opener.device) |*dev| {
-        fds[n] = .{ .fd = dev.fd, .events = linux.POLL.IN, .revents = 0 };
-        n += 1;
+    // Only descriptors somebody will service: `poll` reports a condition until it is
+    // consumed. During the shutdown flush nobody reads the pump's answers any more.
+    if (!state.d.stopping) {
+        if (state.opener.device) |*dev| {
+            fds[n] = .{ .fd = dev.fd, .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+        }
     }
     if (state.brk.descriptor()) |fd| {
-        var ev: i16 = linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR;
-        if (want_write) ev |= linux.POLL.OUT;
-        fds[n] = .{ .fd = fd, .events = ev, .revents = 0 };
-        n += 1;
+        const sess = &state.d.sess;
+        if (state.brk.pollEvents(sess.active(), sess.wantsWrite())) |ev| {
+            fds[n] = .{ .fd = fd, .events = ev, .revents = 0 };
+            n += 1;
+        }
     }
     if (state.brk.dnsDescriptor()) |fd| {
         fds[n] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };

@@ -297,7 +297,9 @@ pub const Daemon = struct {
             self.opts.broker.service(self.opts.broker.ptr, now);
             self.sess.service(now);
             if (self.stopped()) break;
-            const due = @min(self.wake(now), limit);
+            // Not `wake`: the poll loop has stopped, so its deadlines are in the past
+            // and nobody is going to move them.
+            const due = @min(nextDeadline(self, now), limit);
             self.opts.wait.until(self.opts.wait.ptr, due);
         }
         return self.nowMs() -| begun;

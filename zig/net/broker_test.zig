@@ -176,6 +176,9 @@ const MemFs = struct {
     }
 };
 
+/// `deadline` when only a descriptor can move the broker forward.
+const NEVER: i64 = std.math.maxInt(i64);
+
 /// Drives `service` until the transport settles or the iterations run out. The bound
 /// is generous because a loopback connect may need a poll or two.
 fn settle(b: *Broker, from_ms: i64, limit: u32) tr.State {
@@ -378,6 +381,11 @@ test "a broker that is not speaking TLS is a failure, not a downgrade" {
     while (i < 300 and b.st != .failed) : (i += 1) _ = b.service(1_000 + @as(i64, i) * 10);
     try testing.expectEqual(tr.State.failed, b.st);
     try testing.expectEqual(Stage.failed, b.stage);
+    // The failed attempt keeps its socket until the session closes it. The peer going
+    // away now is a condition nobody will consume, so it must not be polled for.
+    try testing.expect(b.descriptor() != null);
+    try testing.expectEqual(@as(?i16, null), b.pollEvents(true, true));
+    try testing.expectEqual(NEVER, b.deadline(5_000));
     // Some record-level error, and never `.ready`: the session is not handed a stream
     // it believes is encrypted but is not.
     try testing.expect(b.why == .tls_handshake or b.why == .tls_verify);
@@ -457,6 +465,47 @@ test "the deadline tracks the stage so the poll can sleep" {
     const wake = b2.deadline(1_000);
     try testing.expect(wake > 1_000);
     try testing.expectEqual(wake, b2.resolver.?.deadline_ms);
+    try testing.expect(b2.dnsDescriptor() != null);
+    // The resolver's socket outlives the lookup. A duplicate answer arriving later has no
+    // reader, so the descriptor must not be offered to `poll` any more.
+    b2.stage = .connect;
+    try testing.expect(b2.sock.descriptor() >= 0);
+    try testing.expect(b2.dnsDescriptor() == null);
     b2.deinit();
     b.deinit();
+}
+
+test "a ready broker does not ask to be woken" {
+    var srv = try Listener.open();
+    defer srv.close();
+    var g = openGate(9);
+    var t = Fixed{};
+    var b = Broker.init(.{ .host = "127.0.0.1", .port = srv.port }, &.{}, &g, t.source());
+    defer b.deinit();
+    try testing.expectEqual(tr.State.ready, settle(&b, 1_000, 200));
+
+    // Answering "now" here is what ran the daemon's loop two hundred times a second
+    // for as long as the broker was online.
+    try testing.expectEqual(NEVER, b.deadline(1_000));
+    try testing.expectEqual(NEVER, b.deadline(1_000_000));
+
+    const POLL = linux.POLL;
+    try testing.expectEqual(@as(?i16, POLL.IN), b.pollEvents(true, false));
+    try testing.expectEqual(@as(?i16, POLL.IN | POLL.OUT), b.pollEvents(true, true));
+    // No reader: a session in its backoff leaves the peer's hang-up unread.
+    try testing.expectEqual(@as(?i16, null), b.pollEvents(false, false));
+}
+
+test "a connect in progress is polled for writability until its deadline" {
+    var g = openGate(10);
+    var t = Fixed{};
+    var b = Broker.init(.{ .host = "127.0.0.1", .port = 1, .connect_timeout_ms = 3_000 }, &.{}, &g, t.source());
+    defer b.deinit();
+    // The state a dial over a real network spends its round trip in; loopback settles
+    // before the first `service` returns.
+    b.tcp = net.socket.Tcp.init(.{ .v4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 1 } }, .{ .connect_timeout_ms = 3_000 });
+    try testing.expect(b.tcp.start(1_000));
+    b.stage = .connect;
+    try testing.expectEqual(@as(?i16, linux.POLL.OUT), b.pollEvents(true, false));
+    try testing.expectEqual(@as(i64, 4_000), b.deadline(1_000));
 }

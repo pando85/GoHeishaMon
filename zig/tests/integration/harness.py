@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -280,6 +281,104 @@ class Mosquitto:
         self.log_fh.close()
 
 
+def _mqtt(kind, body):
+    out, n = bytearray([kind]), len(body)
+    while True:
+        out.append((n % 128) | (0x80 if n > 127 else 0))
+        n //= 128
+        if n == 0:
+            return bytes(out) + body
+
+
+def mqtt_publish(topic, payload):
+    """A QoS 0 PUBLISH, as bytes."""
+    t = topic.encode()
+    return _mqtt(0x30, len(t).to_bytes(2, "big") + t + payload.encode())
+
+
+class StubBroker:
+    """A broker that misbehaves on request, which mosquitto cannot be asked to do.
+
+    `hangup` accepts and closes, `junk` answers with bytes that are no protocol and
+    closes, `no_ack` runs a normal session but never sends a PUBACK, and `burst` sends
+    `chunks` (one TLS record each, when `tls`) as soon as the session has subscribed."""
+
+    def __init__(self, port, mode, tls=False, chunks=()):
+        assert mode in ("hangup", "junk", "no_ack", "burst")
+        self.mode, self.chunks = mode, chunks
+        self.connections = 0
+        self.unacked = 0
+        self.burst_at = None
+        self._ctx = None
+        if tls:
+            self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self._ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            self._ctx.load_cert_chain(SERVER_CERT, SERVER_KEY)
+        self._srv = socket.create_server(("127.0.0.1", port))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            if self.mode == "junk":
+                conn.sendall(b"not a protocol")
+            if self.mode in ("junk", "hangup"):
+                return
+            if self._ctx:
+                conn = self._ctx.wrap_socket(conn, server_side=True)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with conn.makefile("rb") as rd:
+                while self._packet(conn, rd):
+                    pass
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            conn.close()
+
+    def _packet(self, conn, rd):
+        kind = rd.read(1)[0]
+        length, shift = 0, 0
+        while True:
+            b = rd.read(1)[0]
+            length |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                break
+        body = rd.read(length)
+        if kind & 0xF0 == 0x10:
+            conn.sendall(_mqtt(0x20, b"\0\0"))
+        elif kind & 0xF0 == 0x80:
+            at, filters = 2, 0
+            while at < len(body):
+                at += 2 + int.from_bytes(body[at:at + 2], "big") + 1
+                filters += 1
+            conn.sendall(_mqtt(0x90, body[:2] + b"\2" * filters))
+            if self.mode == "burst":
+                time.sleep(1.0)  # let the daemon finish its own first publishes
+                # Corked, so every record reaches the daemon in one wake-up.
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
+                for chunk in self.chunks:
+                    conn.sendall(chunk)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 0)
+                self.burst_at = time.monotonic()
+        elif kind & 0xF6 == 0x32:
+            self.unacked += 1
+        elif kind & 0xF0 == 0xC0:
+            conn.sendall(_mqtt(0xD0, b""))
+        return kind & 0xF0 != 0xE0
+
+    def stop(self):
+        self._srv.close()
+
+
 class Subscriber:
     """`mosquitto_sub -v -t '#'` in a thread; the tests look for exact topic/payload pairs."""
 
@@ -376,7 +475,7 @@ def publish(port, topic, payload, retain=False, mode="plain", ca=CA, cert=None, 
 class Daemon:
     """The daemon under test: config written, process run, stdout captured."""
 
-    def __init__(self, binary, workdir, options, name="daemon", runner=()):
+    def __init__(self, binary, workdir, options, name="daemon", runner=(), args=()):
         self.binary = binary
         self.name = name
         self.log_path = os.path.join(workdir, "%s.log" % name)
@@ -386,7 +485,7 @@ class Daemon:
         self._fh = open(self.log_path, "w")
         # `runner` lets the same scenario drive a cross-compiled binary under qemu.
         self.proc = subprocess.Popen(
-            list(runner) + [binary, self.config_path], stdout=self._fh, stderr=subprocess.STDOUT
+            list(runner) + [binary] + list(args) + [self.config_path], stdout=self._fh, stderr=subprocess.STDOUT
         )
 
     def log(self):

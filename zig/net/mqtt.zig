@@ -489,33 +489,54 @@ pub const Session = struct {
         return n;
     }
 
+    /// Whether a queued publish could go out now. One QoS 1 publish may be
+    /// unacknowledged at a time, and until its ack arrives the rest of the queue
+    /// waits for the broker, not for the socket.
+    fn sendable(self: *const Session) bool {
+        return self.awaiting == null and self.pending() > 0;
+    }
+
+    /// Whether the loop should poll the socket for writability: only when room in
+    /// the send buffer is what the next byte waits for. A socket with room is
+    /// always writable, so asking without need turns `poll` into a busy loop.
+    pub fn wantsWrite(self: *const Session) bool {
+        return self.writing() or (self.state == .online and self.sendable());
+    }
+
     /// Absolute time this session wants to run next, `maxInt` when it has
     /// nothing due. The loop folds it into the poll deadline, so a keepalive, a
-    /// retry or an expired ack is never late.
+    /// retry or an expired ack is never late. A packet the socket would not take
+    /// is not due: `wantsWrite` is what brings the loop back for it, and the only
+    /// times left are the ones that give up on it.
     pub fn nextDeadline(self: *const Session, now_ms: i64) i64 {
         return switch (self.state) {
             .closed => std.math.maxInt(i64),
             .backoff => self.next_retry_ms,
             .connecting => self.connectWake(now_ms),
             .stopping => blk: {
-                // The goodbye hand is a sequence too: bytes still on the socket, or
-                // queued messages the broker has not seen, must not wait for the
-                // flush budget to expire.
-                if (self.writing() or self.ack_len > 0 or self.pending() > 0) {
-                    break :blk now_ms;
-                }
-                break :blk self.deadline_ms;
+                // The goodbye hand is a sequence too: every step of it that is not
+                // blocked on the socket, the final close included, can run now and
+                // must not wait for the flush budget to expire.
+                break :blk if (self.writing()) self.deadline_ms else now_ms;
             },
             .online => blk: {
                 var best: i64 = std.math.maxInt(i64);
-                if (self.tx_len > self.tx_off or self.ack_len > 0 or self.pending() > 0) best = now_ms;
                 const keepalive_ms: i64 = @as(i64, self.opts.keepalive_s) * 1000;
+                if (self.writing()) {
+                    // A ping or a resend that falls due now waits for this write, so
+                    // neither may set the time: `keepalive` ends the session a ping
+                    // timeout after the ping was sent, or was due.
+                    if (keepalive_ms > 0) {
+                        const from = if (self.ping_awaiting) self.ping_sent_ms else self.pingDueMs(keepalive_ms);
+                        best = from +| pingTimeoutMs(keepalive_ms);
+                    }
+                    break :blk best;
+                }
+                if (self.ack_len > 0 or self.sendable()) best = now_ms;
                 if (keepalive_ms > 0) {
                     if (self.ping_awaiting) {
                         best = @min(best, self.ping_sent_ms +| pingTimeoutMs(keepalive_ms));
                     } else {
-                        // A ping deferred behind a stuck write is already covered:
-                        // a write in flight makes `best` now.
                         best = @min(best, self.pingDueMs(keepalive_ms));
                     }
                 }
@@ -578,9 +599,16 @@ pub const Session = struct {
     /// SUBSCRIBE, and the availability topic would go online seconds after the
     /// broker did.
     fn connectWake(self: *const Session, now_ms: i64) i64 {
-        if (self.writing() or self.ack_len > 0) return now_ms;
+        if (self.writing()) return self.deadline_ms;
+        if (self.ack_len > 0) return now_ms;
         return switch (self.step) {
             .send_connect, .send_subscribe => now_ms,
+            // A transport that settled before this step looked at it has nothing
+            // left to announce through its descriptor.
+            .dial => switch (self.tp.state(self.tp.ptr)) {
+                .ready, .failed => now_ms,
+                else => self.deadline_ms,
+            },
             else => self.deadline_ms,
         };
     }
@@ -941,7 +969,7 @@ pub const Session = struct {
     }
 
     /// Whether this session still owns the socket for reading.
-    fn active(self: *const Session) bool {
+    pub fn active(self: *const Session) bool {
         return self.state == .online or self.state == .connecting or self.state == .stopping;
     }
 
