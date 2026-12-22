@@ -121,6 +121,8 @@ drop_run "trial window not passed to the preseed" "preseed builder was not calle
 	'set -- "$@" --trial-window'
 drop_run "base counter not passed to the preseed" "preseed builder was not called as expected" \
 	'set -- "$@" --base-counter'
+case_run "factory trial counted as committed" "factory trial: accepted" \
+	'"$TRIAL_STATE_FILE" 2>/dev/null)" = "committed" ]' '"$TRIAL_STATE_FILE" 2>/dev/null)" != trial ]'
 case_run "absent state committed on a cutover image" "absent state, captured env: accepted" \
 	'[ ! -e "$TRIAL_REVERT_ENV_FILE" ] && [ ! -L "$TRIAL_REVERT_ENV_FILE" ] && [ -f "$FW_ENV_CANONICAL" ]' 'true'
 case_run "factory install not committed" "a factory install is not committed" \
@@ -200,6 +202,12 @@ drop_run "switch: locks released before the reboot" "released its locks before t
 case_run "switch: wrong slot selected" "stock device, slot 1: \|did not write exactly slot 2's env" \
 	'if [ "$OTHER" = 1 ]; then _cmd=$BOOTCMD_1; _args=$BOOTARGS_1; else _cmd=$BOOTCMD_2; _args=$BOOTARGS_2; fi' \
 	'if [ "$OTHER" = 2 ]; then _cmd=$BOOTCMD_1; _args=$BOOTARGS_1; else _cmd=$BOOTCMD_2; _args=$BOOTARGS_2; fi'
+case_run "check-other: rootfs not checked" "half-replaced squashfs: check-other accepted" \
+	'usage; cmd_check ;;' 'usage; resolve_slots; prove_other_kernel ;;'
+case_run "check-other: kernel not checked" "bad kernel data CRC: check-other accepted" \
+	'usage; cmd_check ;;' 'usage; resolve_slots; prove_other_rootfs ;;'
+case_run "check-other: switches" "check-other wrote" \
+	'usage; cmd_check ;;' 'usage; cmd_switch ;;'
 case_run "restore tried only once" "the restore was not retried" \
 	'for _try in 1 2 3; do' 'for _try in 1; do'
 

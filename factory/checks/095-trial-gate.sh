@@ -22,6 +22,10 @@
 #      slot is used; one naming the booted slot, or none, gives the other
 #      slot's canonical env; an other slot without a squashfs, with the wrong
 #      geometry, or missing is never a target; the booted slot never is.
+#  14. A factory install: a blank overlay arms a one-hour trial, one with an
+#      owner or an identity never does; the trial survives a reboot, a commit
+#      ends it, and at its end the device goes back only to a side that passes
+#      gh_base_slot.sh check-other, and only a few times.
 set -eu
 cd "$QSCRATCH/rootfs"
 
@@ -177,6 +181,15 @@ mkdir -p "$WB/env"
 # reboot stub: records the call.
 printf '#!/bin/sh\nprintf "reboot\\n" >>"$GHM_TRACE"\nexit 0\n' >"$WB/bin/reboot"
 
+# gh_base_slot.sh stub: records the call and says what the test wants.
+cat >"$WB/bin/base_slot" <<'EOF'
+#!/bin/sh
+printf 'base_slot:%s\n' "$*" >>"$GHM_TRACE"
+[ "$GHM_CHECK_OTHER" = ok ] && exit 0
+printf 'gh-base-slot: REFUSE: kernel2 data CRC mismatch\n' >&2
+exit 1
+EOF
+
 chmod 0755 "$WB/bin"/*
 
 # --- helpers -----------------------------------------------------------------
@@ -210,6 +223,9 @@ run_gate() {
 	GH_MTD_DEV_DIR="$WB/root/dev" \
 	GH_TRIAL_GATE_STATUS="$WB/root/tmp/gh-trial-gate.status" \
 	GH_PROC_UPTIME="$WB/root/proc/uptime" \
+	GH_SSH_DIR="$WB/root/etc/dropbear" \
+	GH_BASE_SLOT="$WB/bin/base_slot" \
+	GHM_CHECK_OTHER="${GHM_CHECK_OTHER:-ok}" \
 	PATH="$WB/bin:/usr/bin:/bin" \
 	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE" "$@"
 }
@@ -879,20 +895,7 @@ fi
 grep -q 'no "rootfs2" partition' "$TRACE" || { echo "13g: not refused by the partition rule"; exit 1; }
 never_wrote "13g: a missing slot was written as the revert target"
 
-# 13i. Never armed (a factory install): no trial-state, no captured env, /rom
-# visible. Disarmed at once: nothing written, no countdown.
-armed
-boot_on 1
-rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE" "$WB/root/tmp/gh-trial-gate.status"
-: >"$TRACE"
-GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || {
-	echo "13i: the gate failed on a factory install"; exit 1; }
-grep -q 'no trial was ever armed' "$TRACE" || { echo "13i: a factory install was not recognised as never armed"; exit 1; }
-if grep -q '^sleep:' "$TRACE"; then echo "13i: a factory install polled a trial"; exit 1; fi
-never_wrote "13i: a factory install wrote a revert env"
-[ ! -e "$WB/root/tmp/gh-trial-gate.status" ] || { echo "13i: a factory install published a countdown"; exit 1; }
-
-# 13j. The same, but /rom not visible: absence proves nothing, so it stays armed.
+# 13j. No trial-state, but /rom not visible: absence proves nothing, so it arms.
 armed
 boot_on 1
 rm -f "$WB/rom/etc/gh/trial-revert-env" "$STATE"
@@ -900,7 +903,7 @@ mv "$WB/rom/etc/fw_env.config" "$WB/rom/etc/fw_env.config.away"
 : >"$TRACE"
 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
 mv "$WB/rom/etc/fw_env.config.away" "$WB/rom/etc/fw_env.config"
-if grep -q 'no trial was ever armed' "$TRACE"; then echo "13j: never-armed without /rom visible"; exit 1; fi
+if grep -q 'no trial was ever armed\|factory install' "$TRACE"; then echo "13j: never-armed without /rom visible"; exit 1; fi
 grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13j: the gate did not arm"; exit 1; }
 never_wrote "13j: a write without the canonical config"
 
@@ -912,7 +915,7 @@ ln -s committed "$STATE"
 : >"$TRACE"
 GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1 || :
 rm -f "$STATE"
-if grep -q 'no trial was ever armed' "$TRACE"; then echo "13k: a dangling trial-state link counted as never armed"; exit 1; fi
+if grep -q 'no trial was ever armed\|factory install' "$TRACE"; then echo "13k: a dangling trial-state link counted as never armed"; exit 1; fi
 grep -q 'armed: trial-state is not committed' "$TRACE" || { echo "13k: the gate did not arm"; exit 1; }
 
 # 13h. A captured env that is present but invalid still refuses, slot known.
@@ -925,7 +928,161 @@ if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; th
 fi
 never_wrote "13h: an invalid captured env led to a write"
 
+# --- 14: a factory install ----------------------------------------------------
+ETC=$WB/root/etc/gh
+GATE_STATUS=$WB/root/tmp/gh-trial-gate.status
+KEYS=$WB/root/etc/dropbear/authorized_keys
+
+# factory_install SLOT: a generic image (its own files in /rom, no captured env)
+# started from SLOT with nothing in the overlay.
+factory_install() {
+	armed
+	boot_on "$1"
+	rm -rf "$ETC" "$WB/root/etc/dropbear" "$GATE_STATUS" "$WB/rom/etc/gh/trial-revert-env"
+	mkdir -p "$ETC" "$WB/root/etc/dropbear"
+	: >"$KEYS"
+	for _f in app-version base-version base-counter; do
+		printf '1\n' >"$WB/rom/etc/gh/$_f"
+		cp "$WB/rom/etc/gh/$_f" "$ETC/$_f"
+	done
+	: >"$TRACE"
+}
+polls() { grep -c '^sleep:60$' "$TRACE" || true; }
+
+# 14a. First boot: armed for 3600 s, recorded, published as a factory trial. At
+# its end it asks for the other side's checks and goes back.
+factory_install 1
+run_gate >/dev/null 2>&1 || { echo "14a: the gate failed on a first boot"; exit 1; }
+[ "$(cat "$ETC/trial-state" 2>/dev/null)" = factory ] || { echo "14a: the factory trial was not recorded"; exit 1; }
+[ "$(polls)" = 60 ] || { echo "14a: the factory trial lasted $(polls) minutes, not 60"; exit 1; }
+grep -qx 'base_slot:check-other' "$TRACE" || { echo "14a: went back without checking the other side"; exit 1; }
+wrote_target "$CANON2_CMD" "$CANON2_ARGS" "14a"
+[ "$(grep -n '^base_slot:' "$TRACE" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^fw_setenv:' "$TRACE" | head -n 1 | cut -d: -f1)" ] || {
+	echo "14a: the other side was checked after the write"; exit 1; }
+[ "$(cat "$ETC/trial-returns" 2>/dev/null)" = 1 ] || { echo "14a: the return was not counted"; exit 1; }
+[ ! -e "$GATE_STATUS" ] || { echo "14a: the countdown outlived the factory trial"; exit 1; }
+_mode=$(ls -l "$ETC/trial-state" | cut -c1-10)
+[ "$_mode" = "-rw-------" ] || { echo "14a: trial-state is $_mode, not 0600"; exit 1; }
+
+# 14b. A reboot inside the hour: still a factory trial, with a full window, also
+# once the manager has made its identity and an owner has enrolled over SSH.
+factory_install 2
+printf 'factory' >"$ETC/trial-state"
+printf 'x' >"$ETC/identity"
+printf 'ssh-rsa AAAA owner\n' >"$KEYS"
+run_gate >/dev/null 2>&1 || { echo "14b: the gate failed after a reboot"; exit 1; }
+[ "$(polls)" = 60 ] || { echo "14b: after a reboot the trial lasted $(polls) minutes, not 60"; exit 1; }
+wrote_target "$CANON1_CMD" "$CANON1_ARGS" "14b"
+
+# 14c. The countdown says it is a factory trial, and the first sign-in ends it.
+factory_install 1
+cat >"$WB/bin/keep_status" <<EOF
+#!/bin/sh
+cp "$GATE_STATUS" "$WB/status.seen"
+EOF
+chmod 0755 "$WB/bin/keep_status"
+cp "$WB/bin/sleep" "$WB/bin/sleep.real"
+{ cat "$WB/bin/sleep.real"; printf 'keep_status 2>/dev/null\nexit 0\n'; } >"$WB/bin/sleep"
+rm -f "$WB/status.seen"
+GHM_COMMIT_AFTER=3 run_gate >/dev/null 2>&1 || { echo "14c: the gate failed on a commit"; exit 1; }
+cat "$WB/bin/sleep.real" >"$WB/bin/sleep"
+rm -f "$WB/bin/sleep.real" "$WB/bin/keep_status"
+[ "$(cat "$WB/status.seen" 2>/dev/null)" = "factory 3700 3600 1" ] || {
+	echo "14c: the factory countdown reads '$(cat "$WB/status.seen" 2>/dev/null)'"; exit 1; }
+[ "$(polls)" = 3 ] || { echo "14c: a commit did not end the factory trial at once"; exit 1; }
+never_wrote "14c: a committed factory trial went back"
+[ ! -e "$GATE_STATUS" ] || { echo "14c: a committed factory trial left its countdown"; exit 1; }
+
+# unarmed LABEL: the gate ends at once, records no trial and changes nothing.
+unarmed() {
+	run_gate >/dev/null 2>&1 || { echo "$1: the gate failed"; exit 1; }
+	grep -q 'no trial was ever armed' "$TRACE" || { echo "$1: armed a device that was used before"; exit 1; }
+	if grep -q '^sleep:' "$TRACE"; then echo "$1: polled a trial"; exit 1; fi
+	never_wrote "$1: wrote a revert env"
+	[ ! -e "$ETC/trial-state" ] || { echo "$1: recorded a trial"; exit 1; }
+	[ ! -e "$GATE_STATUS" ] || { echo "$1: published a countdown"; exit 1; }
+}
+
+# The image itself must look unused, or no device would ever get the trial. A
+# private image with its owner's key (FACTORY_SSH_KEYS_FILE) goes without on purpose.
+for _f in etc/dropbear/*; do
+	[ "$_f" != etc/dropbear/authorized_keys ] || continue
+	[ ! -s "$_f" ] || { echo "14: the image ships $_f with content: no factory install would be armed"; exit 1; }
+done
+
+# 14d. A factory install of an older release, already used: never armed. Each of
+# these alone is enough: a root key, an SSH host key, the manager's identity, any file of ours, a
+# hidden one, a dangling link.
+factory_install 1
+printf 'ssh-rsa AAAA owner\n' >"$KEYS"
+unarmed "14d: root key"
+factory_install 1
+printf 'x' >"$WB/root/etc/dropbear/dropbear_rsa_host_key"
+unarmed "14d: host key"
+for _own in identity recovery .hidden; do
+	factory_install 1
+	printf 'x' >"$ETC/$_own"
+	unarmed "14d: $_own"
+done
+factory_install 1
+ln -s nowhere "$ETC/manager"
+unarmed "14d: link"
+
+# 14e. A trial that cannot be recorded, or does not read back, is not started: the
+# next boot could not tell this device from one with an owner.
+for _rc in 1 0; do
+	factory_install 1
+	cat >"$WB/bin/mv" <<EOF
+#!/bin/sh
+for _a; do case "\$_a" in */trial-state) exit $_rc ;; esac; done
+exec /usr/bin/mv "\$@"
+EOF
+	chmod 0755 "$WB/bin/mv"
+	run_gate >/dev/null 2>&1 || { echo "14e: the gate failed when the trial could not be recorded"; exit 1; }
+	rm -f "$WB/bin/mv"
+	grep -q 'CRITICAL: cannot record a factory trial' "$TRACE" || { echo "14e: an unrecorded factory trial was not reported"; exit 1; }
+	if grep -q '^sleep:' "$TRACE"; then echo "14e: polled a trial that is not recorded"; exit 1; fi
+	never_wrote "14e: went back from a trial that is not recorded"
+done
+
+# 14f. The other side does not pass its checks: stay, say why, write nothing.
+factory_install 1
+if GHM_CHECK_OTHER=bad run_gate >/dev/null 2>&1; then echo "14f: the gate claims success on a dead other side"; exit 1; fi
+never_wrote "14f: went back to a side that fails its checks"
+if grep -q '^reboot$' "$TRACE"; then echo "14f: rebooted with a dead other side"; exit 1; fi
+grep -q 'staying here without an owner.*kernel2 data CRC mismatch' "$TRACE" || { echo "14f: the log does not say why it stays"; exit 1; }
+[ ! -e "$ETC/trial-returns" ] || { echo "14f: counted a return that did not happen"; exit 1; }
+[ ! -e "$GATE_STATUS" ] || { echo "14f: the countdown outlived the factory trial"; exit 1; }
+
+# 14g. No bouncing for ever: the third return is the last one.
+factory_install 1
+printf 'factory' >"$ETC/trial-state"
+printf '2' >"$ETC/trial-returns"
+run_gate >/dev/null 2>&1 || { echo "14g: the third return failed"; exit 1; }
+wrote_target "$CANON2_CMD" "$CANON2_ARGS" "14g"
+[ "$(cat "$ETC/trial-returns")" = 3 ] || { echo "14g: the third return was not counted"; exit 1; }
+: >"$TRACE"
+rm -rf "$WB/root/tmp/gh-trial-gate-flash.lock"
+run_gate >/dev/null 2>&1 || { echo "14g: the gate failed after the last return"; exit 1; }
+never_wrote "14g: went back a fourth time"
+grep -q 'staying here: this side already went back 3 times' "$TRACE" || { echo "14g: the log does not say why it stays"; exit 1; }
+[ ! -e "$GATE_STATUS" ] || { echo "14g: a countdown for a trial that ended"; exit 1; }
+
+# 14h. Every other trial keeps its own window, needs no base-slot check and says
+# "armed": a base update that waits for a commit is not a factory install.
+factory_install 1
+printf 'trial' >"$ETC/trial-state"
+printf '120' >"$ETC/trial-window"
+run_gate >/dev/null 2>&1 || { echo "14h: a base update's trial failed"; exit 1; }
+[ "$(polls)" = 2 ] || { echo "14h: a base update's window changed"; exit 1; }
+if grep -q '^base_slot:' "$TRACE"; then echo "14h: a base update's trial ran the factory checks"; exit 1; fi
+[ "$(cut -d' ' -f1 "$GATE_STATUS")" = armed ] || { echo "14h: a base update's countdown says it is a factory trial"; exit 1; }
+
+rm -rf "$ETC" "$WB/root/etc/dropbear" "$GATE_STATUS"
+rm -f "$WB/rom/etc/gh"/*
+mkdir -p "$ETC"
+
 rm -f "$WB/root/proc/cmdline" "$WB/root/proc/mtd" "$WB/root/dev/mtd2" "$WB/root/dev/mtd3" "$WB/root/dev/mtd4"
 write_revert_env
 
-echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot; a factory install (no trial-state, no captured env, /rom visible) is never armed; the armed gate publishes its countdown, never through a planted link, and removes it on disarm"
+echo "trial gate executed: shipped executable and started S01 before collector/manager/buttons; non-root refused without touching anything; committed state disarms; a valid env is written exactly via -s - and in order at the deadline, then reboot; a commit landing mid-window stops the gate; every failed validation rule refuses to write; a rejected fw_setenv is not trusted; commit is root-only, refuses during flash write, and disarms the next run; factory reset carries the three trial files across its wipe; fw_env prerequisites validated before any environment access (canonical exact equality, live MTD geometry, /var->/tmp, /tmp tmpfs, CRC errors all refused); char device major:minor extraction correct for BusyBox 1.19.4 format; atomic mkdir-based lock prevents TOCTOU race; gate re-checks state after lock acquisition; readback verification with bounded rewrite works correctly; the revert target is the other slot (captured env when it names it, else the canonical env of a squashfs-bearing other slot), never the booted slot; a factory install with an owner or an identity is never armed, and a blank one is for an hour, goes back only to a side that passes the base-slot checks, at most three times, and stops at a commit; the armed gate publishes its countdown, never through a planted link, and removes it on disarm"

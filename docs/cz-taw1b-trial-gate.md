@@ -10,7 +10,9 @@ collector, and all other services, started as S01 in rc.d order (before S22
 collector, S23 manager, S24 buttons).
 
 On every v2 boot, the gate reads a trial marker from the overlay. If the marker
-is absent, unreadable, or not "committed", the gate is **armed**. While armed,
+is absent, unreadable, or not "committed", the gate is **armed**. The one
+exception is a USB install that was in use before this release: see
+[the trial of a factory install](#the-trial-of-a-factory-install). While armed,
 a bounded timer runs; on expiry the gate writes the revert target's
 `bootcmd`/`bootargs` with `fw_setenv` and reboots into the **other slot**.
 
@@ -35,6 +37,49 @@ never writes invalid env to u-boot: if a present revert env fails validation, if
 the booted slot is unknown, or if the other slot does not look bootable, the gate
 logs loudly and keeps polling without writing anything.
 
+## The trial of a factory install
+
+Releases after v2.2.7. **Not tested on hardware yet.** It exists because of issue #99: a device
+installed over USB, that nobody could sign in to, stayed on v2 for ever.
+
+A USB install has no `trial-state` and no captured env. On its first boot the gate writes
+`factory` to `/etc/gh/trial-state` and arms a trial of 3600 s. Other trials keep their own windows.
+
+**What keeps v2.** The first successful sign-in to the console. The manager asks root for
+`base-commit-factory`, and root runs `gh_trial_commit.sh` only if `trial-state` is exactly
+`factory`. A sign-in never commits the trial of a base update. If the commit fails, the manager
+tries again every 15 s and the console shows an alert. `gh_trial_commit.sh` over SSH also works.
+
+**What does not keep it.** Enrolment (USB bundle or `ghm-enroll`), an SSH login, a failed sign-in,
+or just opening the page. A device that is enrolled but where nobody signed in goes back too: the
+password may be mistyped or the network wrong, and that is the lockout this trial is for. An owner
+who only uses SSH keys has no console password, so they must run `gh_trial_commit.sh`.
+
+**At the end of the hour** the gate runs `gh_base_slot.sh check-other`. These are the checks of
+the three-button switch: the rootfs, the kernel with its CRCs, and the interrupted-write marker.
+If they pass, it goes back like any other trial. If not, it stays on v2 and logs `CRITICAL:
+staying here without an owner` with the reason. It tries again after the next restart.
+
+**Which devices never get it.** Any device that was used before. The gate looks for an entry in
+`/etc/gh` that the image does not ship (the manager creates `identity` on its first boot, and an
+owner factory reset keeps it), or an SSH host key or root key in `/etc/dropbear`. So a USB install of
+an older release is not touched, enrolled or not. A private image with a root key in it is not
+touched either. If `factory` cannot be written and read back, no trial starts, because the next
+boot could not tell the device from one with an owner.
+
+| Event | Result |
+|---|---|
+| Restart or power cut during the hour | `factory` is still there. The hour starts again. The time comes from `/proc/uptime` and counted polls, so a clock change does nothing. |
+| Power cut before the first boot has finished | Until the end of the boot, the overlay is in RAM. The next boot is a first boot again. |
+| Power cut while the boot copies the overlay to flash | If `/etc/gh/identity` was saved and `trial-state` was not, the device looks used and stays on v2 without a trial. |
+| Owner factory reset | Keeps `trial-state`: a kept device stays kept, and a trial goes on. |
+| The overlay is lost on a device with an owner | It cannot be told from a first boot. The owner has an hour to enrol and sign in. If not, the device goes to its other side: Panasonic, or the previous v2. |
+| Both sides are v2 without an owner | They would send the device back and forth. `/etc/gh/trial-returns` counts, and a side stops after 3 returns. |
+| Back on Panasonic | The buttons there do not lead back to v2. Install v2 again over USB. The new install has a new overlay and a new hour. |
+
+The countdown on the sign-in page comes from the gate's status file, whose first word is `factory`.
+Anyone who can open the page can see the time left.
+
 ## Commit via SSH
 
 After verifying that v2 is working correctly (Wi-Fi, MQTT, collector, manager),
@@ -49,7 +94,7 @@ sync). On the next boot, the gate reads "committed" and exits 0 immediately.
 
 The commit marker is designed to persist across reboots and is preserved by an
 owner factory reset. If the writable overlay is lost, the marker is lost with it:
-the gate re-arms, and the immutable recovery target remains available if `/rom`
+the gate re-arms (on a generic image, as the first boot of a factory install), and the immutable recovery target remains available if `/rom`
 is mounted. This is the intended fail-safe direction, not hardware evidence.
 
 ## Revert rehearsal procedure
@@ -170,6 +215,8 @@ garbage.
 | Constant | Value | Meaning |
 |---|---|---|
 | `DEFAULT_WINDOW` | 1800s | Used when `trial-window` is missing, non-numeric, or out of range. |
+| `FACTORY_WINDOW` | 3600s | The first boot of a USB install. `trial-window` does not change it. |
+| `MAX_RETURNS` | 3 | How often one side ends a factory trial by going back. |
 | `MIN_WINDOW` / `MAX_WINDOW` | 60 / 86400 | Accepted range for `trial-window`. |
 | `POLL_INTERVAL` | 5s | Re-reads `trial-state` (and re-validates a bad env) every poll. |
 | `RETRY_INTERVAL` | 30s | Wait between `fw_setenv` retry rounds after the deadline. |
@@ -231,7 +278,9 @@ arms; at the deadline the gate writes exactly the validated `bootcmd` and
 each validation rule independently prevents a write; a `fw_setenv` that fails or
 a readback that disagrees does not end in a reboot; the commit is root-only,
 atomic, 0600, and disarms the next run; and the factory reset carries the three
-files across the wipe.
+files across the wipe. Test 14 covers the factory trial: who gets it, its hour, a restart, a
+commit, a dead other side and the limit on returns. Check 103 covers `check-other`, and check 104
+covers `base-commit-factory` with the image's own manager.
 
 The mutation suite breaks one property at a time (root guard, each validation
 rule, the poll loop, the readback check, the reboot, the commit mode, the reset's

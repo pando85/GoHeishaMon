@@ -98,7 +98,8 @@ verdict() { printf '  %-4s %-42s %s\n' "$1" "$2" "$3"; }
 report() {
 	_name=$1; _want=$2
 	_out=$(run_check)
-	if printf '%s' "$_out" | grep -q "$_want"; then
+	# The line of a check that passed names every property, so it proves nothing.
+	if printf '%s\n' "$_out" | grep -v '^trial gate executed' | grep -q "$_want"; then
 		verdict ok "$_name" "caught: $(printf '%s' "$_out" | grep -v '^trial gate executed' | tail -1 | cut -c1-52)"
 	else
 		verdict FAIL "$_name" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-58)"
@@ -250,9 +251,41 @@ case_run "gate: other slot geometry rule removed" \
 	"13f" "$GATE" \
 	'[ "$_size" = "00650000" ] && [ "$_erase" = "00010000" ]' '[ -n "$_size" ]'
 
-# --- never armed (factory install) ---------------------------------------------
-pair_run "gate: factory install armed" \
-	"13i" "$GATE" 'no trial was ever armed'
+# --- a factory install ---------------------------------------------------------
+pair_run "gate: used device armed" \
+	"14d: root key" "$GATE" 'log "disarmed: no trial was ever armed'
+case_run "gate: first boot not recognised" \
+	"14a" "$GATE" 'if used_before; then' 'if :; then'
+case_run "gate: SSH keys of a used device ignored" \
+	"14d: root key" "$GATE" '[ -s "$_f" ] && return 0' ':'
+case_run "gate: files of a used device ignored" \
+	"14d: identity" "$GATE" '[ -e "${TRIAL_REVERT_ENV_FILE%/*}/${_f##*/}" ] || return 0' ':'
+case_run "gate: hidden files of a used device ignored" \
+	"14d: .hidden" "$GATE" '/* "${TRIAL_STATE_FILE%/*}"/.[!.]*; do' '/*; do'
+case_run "gate: links of a used device ignored" \
+	"14d: link" "$GATE" '[ -e "$_f" ] || [ -L "$_f" ] || continue' '[ -e "$_f" ] || continue'
+case_run "gate: the image's own files count as use" \
+	"14a" "$GATE" '[ -e "${TRIAL_REVERT_ENV_FILE%/*}/${_f##*/}" ] || return 0' 'return 0'
+case_run "gate: unrecorded factory trial started" \
+	"14e" "$GATE" 'if ! start_factory_trial; then' 'start_factory_trial; if false; then'
+drop_run "gate: factory trial record not read back" \
+	"14e" "$GATE" '^	\[ "$(head -c 64 "$TRIAL_STATE_FILE" 2>/dev/null)" = factory \]$'
+case_run "gate: factory trial counts as committed" \
+	"14a\|14b" "$GATE" '[ "$_val" = "committed" ] && return 0' '[ -n "$_val" ] && [ "$_val" != trial ] && return 0'
+case_run "gate: factory window not one hour" \
+	"14a: the factory trial lasted" "$GATE" 'WINDOW=$FACTORY_WINDOW' ':'
+case_run "gate: factory countdown not marked" \
+	"14c: the factory countdown reads" "$GATE" 'GATE_WORD=factory' ':'
+case_run "gate: other side not checked first" \
+	"14a: went back without checking" "$GATE" 'if ! _why=$("$BASE_SLOT" check-other 2>&1); then' 'if false; then'
+case_run "gate: failed check of the other side ignored" \
+	"14f" "$GATE" 'if ! _why=$("$BASE_SLOT" check-other 2>&1); then' 'if ! "$BASE_SLOT" check-other && false; then'
+case_run "gate: returns not bounded" \
+	"14g: went back a fourth time" "$GATE" '-ge "$MAX_RETURNS" ]' '-ge 99 ]'
+drop_run "gate: returns not counted" \
+	"14a: the return was not counted" "$GATE" '> "$RETURNS_FILE" 2>/dev/null$'
+case_run "gate: every trial treated as a factory one" \
+	"did not publish its countdown" "$GATE" 'FACTORY=0' 'FACTORY=1'
 
 case_run "gate: never-armed without /rom visible" \
 	"13j" "$GATE" \
@@ -283,7 +316,7 @@ case_run "gate: --check-fw-env always agrees" \
 # Never waits for the window: it reverts on the first boot after the update,
 # which would undo a trial the operator has not had time to look at.
 case_run "gate: deadline ignored" \
-	"without waiting for the window\|mid-window" "$GATE" \
+	"14a: the factory trial lasted" "$GATE" \
 	'MAX_POLLS=$((WINDOW / POLL_INTERVAL))' 'MAX_POLLS=0'
 pair_run "gate: no disarm check inside the poll loop" \
 	"mid-window" "$GATE" 'disarmed at poll'

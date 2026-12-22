@@ -136,6 +136,8 @@ function view(name) {
 	show('logout', name === 'app');
 	for (const s of $$('[data-page]')) s.hidden = name !== 'app' || s.dataset.page !== page;
 }
+// A factory install: the uptime its trial ends at, as this browser's clock sees it.
+let keepEnd = 0;
 async function boot() {
 	view('boot');
 	$('boot-msg').textContent = 'Connecting to the device…';
@@ -149,6 +151,7 @@ async function boot() {
 	const d = s.data;
 	csrfToken = d.csrf || '';
 	setVersion(d.manager_version);
+	keepEnd = Date.now() + d.factory_trial_s * 1000;
 	if (d.authenticated) enter();
 	else if (d.enrolled === false) {
 		signedOut('Not enrolled yet. Set the password from a shell: ssh -t root@' + location.hostname + ' ghm-enroll', 'warn');
@@ -156,6 +159,7 @@ async function boot() {
 }
 function enter() {
 	authed = true;
+	keepEnd = 0;
 	page = '';
 	route(true);
 }
@@ -386,6 +390,7 @@ function renderTiles() {
 			alert(alerts, 'warn', 'A network change awaits confirmation (' + mmss(secondsLeft(n.pending.remaining_ms)) + ' left).', '/network', 'Review');
 		}
 	}
+	if (s.keep_failed) alert(alerts, 'bad', 'v2 is not kept yet. Retrying.', '/update', 'Details');
 	const up = s.update_phase;
 	if (up === 'pending') alert(alerts, 'warn', 'A signed release awaits your approval.', '/update', 'Review');
 	if (up === 'trial' || up === 'restoring') alert(alerts, 'warn', 'An update transaction is in progress.', '/update', 'Watch');
@@ -543,6 +548,8 @@ async function factoryReset(ev, form) {
 	if (r.status === 200 && r.data && r.data.ok) return boot();
 	note('reset-note', 'Not reset: ' + errCode(r), 'bad');
 }
+const NET_FIELDS = ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname'];
+const MQTT_FIELDS = ['host', 'port', 'keepalive', 'topic_base', 'set_base', 'client_id', 'username'];
 const prefilled = { network: false, mqtt: false };
 let pendingDeadline = 0;
 let pendingTimer = 0;
@@ -600,7 +607,7 @@ function renderNetwork(d) {
 	renderTxn('net-txn', d.txn);
 	if (d.configured && !prefilled.network) {
 		$('protocol').value = d.protocol === 'static' ? 'static' : 'dhcp';
-		for (const k of ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname']) if (!$(k).value && d[k]) $(k).value = d[k];
+		for (const k of NET_FIELDS) if (!$(k).value && d[k]) $(k).value = d[k];
 		prefilled.network = true;
 	}
 	showStatic();
@@ -645,12 +652,16 @@ function tickPending() {
 	pageTimer = setTimeout(() => { if (page === 'network' && !document.hidden) loadNetwork(); }, 5000);
 }
 function showStatic() { $('static-fields').hidden = $('protocol').value !== 'static'; }
-function networkFields(form) {
-	const out = { protocol: form.protocol.value };
-	for (const name of ['ssid', 'ip', 'netmask', 'gateway', 'dns', 'hostname']) {
+function filled(form, names) {
+	const out = {};
+	for (const name of names) {
 		const e = form.elements.namedItem(name);
 		if (e && e.value) out[name] = e.value;
 	}
+	return out;
+}
+function networkFields(form) {
+	const out = filled(form, ['protocol'].concat(NET_FIELDS));
 	if (form.psk.value) out.psk = form.psk.value;
 	if ($('wifi-remove').checked) {
 		out.ssid = 'clear';
@@ -739,7 +750,7 @@ function renderMqtt(d) {
 	renderTxn('mq-txn', d.txn);
 	const s = on ? d : c.source === 'ok' ? c : null;
 	if (s && !prefilled.mqtt) {
-		for (const k of ['host', 'port', 'keepalive', 'topic_base', 'set_base', 'client_id', 'username']) {
+		for (const k of MQTT_FIELDS) {
 			if (!$(k).value && s[k] != null && s[k] !== '') $(k).value = s[k];
 		}
 		if (s.tls != null) $('tls').checked = !!s.tls;
@@ -749,11 +760,7 @@ function renderMqtt(d) {
 	}
 }
 function mqttFormFields(form) {
-	const out = {};
-	for (const name of ['host', 'port', 'topic_base', 'set_base', 'client_id', 'username', 'keepalive']) {
-		const e = form.elements.namedItem(name);
-		if (e && e.value) out[name] = e.value;
-	}
+	const out = filled(form, MQTT_FIELDS);
 	if (form.password.value) out.password = form.password.value;
 	if ($('ca-remove').checked) out.ca_pem = 'clear';
 	out.tls = $('tls').checked ? 'true' : 'false';
@@ -1022,6 +1029,9 @@ async function loadBase(d) {
 function tickBase() {
 	const b = $('run-kv').querySelector('b');
 	if (b) b.textContent = mmss(secondsLeft(baseEnd - Date.now()));
+	const k = secondsLeft(keepEnd - Date.now());
+	show('keep', k);
+	setText('keep', 'Signing in keeps v2. Without it, the previous firmware returns in ' + mmss(k) + '.');
 }
 async function installBase(d, consent) {
 	const go = await ask('Install base ' + d.stage.version + '?', 'The device restarts into it on trial. Commit it there, or it reverts by itself.', 'Install', false);
@@ -1120,7 +1130,7 @@ function on(id, type, fn) {
 	e.addEventListener(type, async (ev) => {
 		if (type === 'submit') ev.preventDefault();
 		if (e.dataset.busy) return;
-		const b = type === 'submit' ? e.querySelector('button[type="submit"]') : e;
+		const b = type === 'submit' ? e.querySelector('button:not([type=button])') : e;
 		e.dataset.busy = '1';
 		if (b) b.classList.add('busy');
 		try { await fn(ev, e); } finally {

@@ -13,7 +13,8 @@
 #   2. Without --test-root, a non-root caller is refused before anything is read.
 #   3. base-status publishes the slot view the slot writer printed, the gate's countdown only
 #      from a file of the gate's owner at 0644, and the base counter floor.
-#   4. base-commit runs the commit script and republishes the status.
+#   4. base-commit runs the commit script and republishes the status. base-commit-factory,
+#      which a console sign-in asks for, runs it only for a trial the gate marked "factory".
 #   5. The runner refuses to start without the install lock on fd 3, and writes nothing.
 #   6. A staged base manifest that is not signed by the release key compiled into this image is
 #      refused as manifest-refused; the slot writer never runs and no counter moves.
@@ -37,7 +38,7 @@ fi
 [ -f "$M" ] || fail "the image does not ship usr/bin/goheishamon-manager"
 
 # --- 1: carried --------------------------------------------------------------
-for s in base-install base-install-legacy base-status base-commit base-install-run base-install-legacy-run \
+for s in base-install base-install-legacy base-status base-commit base-commit-factory base-install-run base-install-legacy-run \
 	/usr/bin/gh_base_slot.sh /usr/bin/gh_trial_commit.sh /tmp/gh-trial-gate.status /tmp/ghm-base \
 	/var/run/goheishamon-manager/gh-base-install /var/run/goheishamon-manager/gh-base-status --replace-legacy-slot; do
 	strings -a "$M" | grep -qxF -- "$s" || strings -a "$M" | grep -qF -- "$s" || fail "the manager does not carry '$s'"
@@ -114,6 +115,24 @@ mgr base-commit --test-root "$W" >/dev/null || fail "base-commit exited $?"
 [ "$(cat "$W/commit.ran" 2>/dev/null)" = commit ] || fail "base-commit did not run the commit script once"
 [ "$(field armed "$S")" = 1 ] || fail "base-commit did not republish the status"
 grep -qx 'write.*' "$W/slot.args" && fail "status or commit asked the slot writer to write"
+
+rm -f "$W/commit.ran" "$W/trial-state"
+for _state in absent trial committed 'factory ' factoryx; do
+	[ "$_state" = absent ] || printf '%s' "$_state" >"$W/trial-state"
+	mgr base-commit-factory --test-root "$W" >/dev/null || fail "base-commit-factory exited $? with trial-state '$_state'"
+	[ ! -e "$W/commit.ran" ] || fail "a sign-in committed a trial that is not a factory install's: '$_state'"
+done
+rm -f "$W/trial-state"
+ln -s "$W/other-state" "$W/trial-state"
+printf 'factory' >"$W/other-state"
+mgr base-commit-factory --test-root "$W" >/dev/null || :
+[ ! -e "$W/commit.ran" ] || fail "base-commit-factory followed a trial-state link"
+rm -f "$W/trial-state"
+printf 'factory' >"$W/trial-state"
+mgr base-commit-factory --test-root "$W" >/dev/null || fail "base-commit-factory exited $?"
+[ "$(cat "$W/commit.ran" 2>/dev/null)" = commit ] || fail "a sign-in did not commit the factory trial once"
+printf '#!/bin/sh\nexit 1\n' >"$W/bin/gh_trial_commit.sh"
+if mgr base-commit-factory --test-root "$W" >/dev/null; then fail "a failed commit was reported as done"; fi
 
 # --- 5 and 6: the runner -------------------------------------------------------
 stage_manifest() {

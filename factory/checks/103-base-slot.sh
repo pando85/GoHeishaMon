@@ -326,7 +326,11 @@ rm -f "$WB/rom/etc/gh/trial-revert-env"
 ln -s committed "$FIX/etc/gh/trial-state"
 refused "trial-state link" "not committed" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
 rm -f "$FIX/etc/gh/trial-state"
-# Never armed (factory install): committed.
+# The hour of a factory install that nobody has signed in to yet: not committed.
+printf 'factory' >"$FIX/etc/gh/trial-state"
+refused "factory trial" "not committed" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+rm -f "$FIX/etc/gh/trial-state"
+# Never armed (a factory install of an older release): committed.
 run status || { echo "status failed"; cat "$WB/out"; exit 1; }
 grep -qx 'trial: committed' "$WB/out" || { echo "status: a factory install is not committed"; cat "$WB/out"; exit 1; }
 printf 'committed' >"$FIX/etc/gh/trial-state"
@@ -516,6 +520,21 @@ switches() {
 	if grep -q '^mtd:\|^manager:\|^reboot' "$TRACE"; then echo "$1: used mtd, the manager or reboot"; exit 1; fi
 	grep -q "OK: slot $2 selected" "$WB/out" || { echo "$1: no OK line"; cat "$WB/out"; exit 1; }
 }
+# other_ok LABEL / other_refused LABEL PATTERN: check-other, what the gate asks before it takes
+# a factory install back. It never writes, and it leaves no lock.
+other_quiet() {
+	wrote_nothing "$1: check-other wrote"
+	[ ! -e "$WB/run/gh-base-slot.lock" ] && [ ! -e "$WB/run/flash.lock" ] || { echo "$1: check-other left a lock"; exit 1; }
+}
+other_ok() {
+	run check-other || { echo "$1: check-other refused"; cat "$WB/out"; exit 1; }
+	other_quiet "$1"
+}
+other_refused() {
+	if run check-other; then echo "$1: check-other accepted"; exit 1; fi
+	grep -q "$2" "$WB/out" || { echo "$1: check-other refused for another reason"; cat "$WB/out"; exit 1; }
+	other_quiet "$1"
+}
 # side_refused LABEL PATTERN: nothing written, and the script's own lock released.
 side_refused() {
 	refused "$1" "$2" -- switch-side
@@ -553,6 +572,8 @@ side_refused "switch as non-root" "not root"
 GHM_FAKE_UID=0
 if run switch-side now; then echo "switch-side took an argument"; exit 1; fi
 wrote_nothing "switch-side with an argument wrote"
+other_ok "stock device, slot 1"
+if run check-other now; then echo "check-other took an argument"; exit 1; fi
 switches "stock device, slot 1" 2
 # The selected slot cannot be overwritten before the reboot.
 [ -d "$WB/run/gh-base-slot.lock" ] && [ -d "$WB/run/flash.lock" ] || { echo "switch-side released its locks before the reboot"; exit 1; }
@@ -580,6 +601,7 @@ side_refused "truncated squashfs" "is truncated"
 vendor_on 2
 head -c 3000000 "$SQ" | dd of="$WB/dev/mtd4" conv=notrunc bs=65536 2>/dev/null
 side_refused "half-replaced squashfs" "is truncated"
+other_refused "half-replaced squashfs" "is truncated"
 vendor_on 2
 head -c $BLOCK /dev/zero | tr '\000' '\377' | dd of="$WB/dev/mtd4" conv=notrunc bs=$BLOCK seek=20 2>/dev/null
 side_refused "erased hole" "has an erased hole"
@@ -596,6 +618,7 @@ head -c $KERNEL_PART /dev/zero | tr '\000' '\377' >"$WB/dev/mtd8"
 side_refused "erased kernel" "no uImage header"
 vendor_on 2; patch_file "$WB/dev/mtd8" 700000 'GHM'
 side_refused "bad kernel data CRC" "bad data CRC"
+other_refused "bad kernel data CRC" "bad data CRC"
 vendor_on 2; patch_file "$WB/dev/mtd8" 40 'x'
 side_refused "bad kernel header CRC" "bad header CRC"
 vendor_on 2; reheader "$WB/dev/mtd8" 12 00170000
@@ -652,6 +675,7 @@ switches "recorded v2 slot" 2
 reboot_device; env_on 1
 patch_file "$WB/dev/mtd4" 100000 'GHM'
 side_refused "recorded slot changed" "does not match its record"
+other_refused "recorded slot changed" "does not match its record"
 
 # An interrupted write: the marker outlives it, refuses even a slot that looks
 # whole, and only a verified write removes it.
@@ -665,6 +689,7 @@ run status || { echo "status failed"; cat "$WB/out"; exit 1; }
 grep -q '^other slot write: interrupted' "$WB/out" || { echo "status does not show the interrupted write"; exit 1; }
 vendor_on 2
 side_refused "marker with a whole-looking slot" "interrupted or did not verify"
+other_refused "marker with a whole-looking slot" "interrupted or did not verify"
 run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the rewrite failed"; cat "$WB/out"; exit 1; }
 switches "rewritten after an interrupted write" 2
 live_tree; reboot_device; boot_on 1
@@ -672,4 +697,4 @@ mkdir "$MARK"
 refused "write without a durable marker" "does not read back" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
 rm -rf "$MARK"
 
-echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable; a factory install counts as committed, an absent state on a cutover image does not; --base-counter reaches the preseed and is carried; a file changed after its hash check is caught by the flash prefix hash; switch-side selects the real Panasonic firmware from slot 1 and slot 2 with no owner, trial, record or manager, writes one paired env and no partition, keeps its locks until the reboot, and refuses without writing an erased, foreign, truncated, holed, changed or interrupted rootfs, a kernel U-Boot would not start, a held lock and an unsafe environment"
+echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable; a factory install counts as committed, an absent state on a cutover image does not; --base-counter reaches the preseed and is carried; a file changed after its hash check is caught by the flash prefix hash; switch-side selects the real Panasonic firmware from slot 1 and slot 2 with no owner, trial, record or manager, writes one paired env and no partition, keeps its locks until the reboot, and refuses without writing an erased, foreign, truncated, holed, changed or interrupted rootfs, a kernel U-Boot would not start, a held lock and an unsafe environment; check-other gives the same verdicts and never writes"

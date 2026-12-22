@@ -210,17 +210,20 @@ pub fn parseStatus(text: []const u8) ?Status {
     return if (seen == 255) s else null;
 }
 
-/// The gate's own status line: "armed DEADLINE WINDOW REVERT_VALID", nothing else.
-pub fn parseGate(text: []const u8) ?struct { deadline_s: u64, window_s: u64, revert_ok: bool } {
+/// The gate's own status line: "armed DEADLINE WINDOW REVERT_VALID", nothing else. The first word
+/// is "factory" for the trial of a factory install, which a sign-in keeps.
+pub fn parseGate(text: []const u8) ?struct { deadline_s: u64, window_s: u64, revert_ok: bool, factory: bool } {
     const line = std.mem.trimEnd(u8, text, "\n");
     if (std.mem.indexOfScalar(u8, line, '\n') != null) return null;
     var it = std.mem.splitScalar(u8, line, ' ');
-    if (!std.mem.eql(u8, it.next() orelse return null, "armed")) return null;
+    const word = it.next() orelse return null;
+    const factory = std.mem.eql(u8, word, "factory");
+    if (!factory and !std.mem.eql(u8, word, "armed")) return null;
     const d = num(it.next() orelse return null) orelse return null;
     const w = num(it.next() orelse return null) orelse return null;
     const r = flag(it.next() orelse return null) orelse return null;
     if (it.next() != null) return null;
-    return .{ .deadline_s = d, .window_s = w, .revert_ok = r };
+    return .{ .deadline_s = d, .window_s = w, .revert_ok = r, .factory = factory };
 }
 
 /// What `gh_base_slot.sh status` printed, reduced to the three facts the console needs. A line
@@ -287,8 +290,9 @@ test "status report round trip, gate line and slot script output" {
     try std.testing.expectEqual(Other.legacy, s.other);
     const g = parseGate("armed 1960 1800 1\n").?;
     try std.testing.expectEqual(@as(u64, 1960), g.deadline_s);
-    try std.testing.expect(g.revert_ok);
-    for ([_][]const u8{ "armed 1 2", "armed 1 2 3", "disarmed 1 2 1", "armed 1 2 1 x", "armed 1 2 1\nx", "" }) |bad| {
+    try std.testing.expect(g.revert_ok and !g.factory);
+    try std.testing.expect(parseGate("factory 3660 3600 1\n").?.factory);
+    for ([_][]const u8{ "armed 1 2", "armed 1 2 3", "disarmed 1 2 1", "factory 1 2", "armed 1 2 1 x", "armed 1 2 1\nx", "" }) |bad| {
         try std.testing.expect(parseGate(bad) == null);
     }
     s.armed = true;

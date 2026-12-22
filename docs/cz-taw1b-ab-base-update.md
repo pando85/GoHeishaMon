@@ -66,6 +66,7 @@ stay free for JFFS2 garbage collection.
 | `gh_base_slot.sh write` | `factory/overlay/usr/bin/`, 0700 root | root | Verifies the input, builds the tail, writes the inactive slot, reads it all back. Does not touch the boot environment. |
 | `gh_base_slot.sh select-other` | same | root | In the same boot as a verified write: re-hashes the slot, writes `bootcmd` and `bootargs` together, reads both back. Does not reboot. |
 | `gh_base_slot.sh switch-side` | same | root; the button watcher runs it | Proves the other slot can boot, then writes `bootcmd` and `bootargs` for it like `select-other`. Needs no write, trial or owner. Does not reboot (section 3.6). |
+| `gh_base_slot.sh check-other` | same | root; the trial gate runs it | The checks of `switch-side` on the other slot. Writes nothing. |
 | `gh_base_slot.sh status` | same | root | Booted slot, target, trial state, whether the other slot is a recorded v2, whether a write of it was interrupted. |
 | `gh_trial_gate.sh` | changed | root, boot | Reverts to the **other slot**, worked out from the booted slot (section 5). |
 | `/etc/gh/base-slots` | overlay, root 0600, carried | | `slotN BLOCKS SHA256` for each slot known to hold a v2 base. |
@@ -299,7 +300,12 @@ Now (`resolve_revert_target`):
 - An unknown booted slot or an invalid captured env: no revert target. That is the same fail
   direction as before.
 
-Commit stays explicit: `gh_trial_commit.sh`. A manual rollback to the previous v2 after a
+- A factory install without an owner has its own trial of one hour. Before it goes back, the gate
+  also runs `gh_base_slot.sh check-other`. See
+  [the trial gate](cz-taw1b-trial-gate.md#the-trial-of-a-factory-install).
+
+The commit of a base update stays explicit: `gh_trial_commit.sh` or the console's button. Only a
+factory install is kept by a sign-in. A manual rollback to the previous v2 after a
 commit is `cutover-boot-select.sh slot1|slot2` followed by a reboot.
 
 ## 6. Threat model
@@ -322,7 +328,7 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | Replay of an older base | The SSH path trusts the owner, as the 1.2.0 path does. The console path (section 3.5) requires a signed manifest whose base counter is strictly above the floor, checked by the manager and again by root. There is no "allow older" exception for base images: the older image is the one the trial gate returns to. |
 | **A compromised manager process, console path** | It can upload, ask for an install, and **commit an uncommitted trial** (`base-commit` is a helper verb it may call). It cannot install an unsigned or older base: root re-reads the staged files itself, verifies against the compile-time key only (adopted extra anchors never authorize root) and the floors, and re-hashes its own copy. It cannot choose a path, an argument or a slot: the verbs take none. It cannot skip the readback, the select or the trial: those are `gh_base_slot.sh` and the gate, root-owned. A planted consent (`replace_legacy_slot`) can cost the 1.2.0 fallback, as section 3.3 describes, but only for a signed newer image. |
 | A reverted base after its counter was spent | The counter is raised after `select-other` has read back and **before** the reboot, so a base that fails its trial and is reverted has used its counter: retrying it is refused as a replay, and the fix ships as a release with a higher base counter. A write or a select that fails spends nothing: every refusal of `select-other` leaves the environment naming the running slot (it restores it when the new one does not read back), so nothing new can boot and the owner retries the same release from the console. Raising it before the select would spend the counter on an image that never booted. If the running slot's copy cannot be saved after a good select, the install goes on and logs it: the selected slot carries the counter in its own floor (`--base-counter`), and a revert would at worst allow the same signed, newer image again, never an older one. |
-| Residual: an unmountable preseed | If the new slot's JFFS2 tail fails to mount, the overlay starts empty, there is no `trial-state`, and the gate sees a slot that was **never armed**: no automatic revert, and the device boots the new base as a fresh install (no enrolment, no keys). The write and readback make this unlikely; recovery is a manual `cutover-boot-select.sh` from SSH or the UART. Recorded, not closed. |
+| Residual: an unmountable preseed | If the new slot's JFFS2 tail fails to mount, the overlay starts empty and there is no `trial-state`. The device boots the new base like a fresh USB install (no enrolment, no keys). Since the factory trial, the gate arms for one hour and then goes back to the previous slot. The three buttons do it at once. If nothing can be written to the overlay at all, no trial starts and only the buttons or the UART are left. The write and readback make this unlikely. |
 
 ## 7. Failure and recovery
 
@@ -378,4 +384,4 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
   browser re-trust go away.
 - The console path (section 3.5) needs a base that has it: a device gets there with one
   bootstrap reflash to a base release (runbook). It has not run on hardware yet.
-- The unmountable-preseed residual in section 6.
+- The unmountable-preseed case in section 6, on hardware.

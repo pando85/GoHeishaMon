@@ -26,6 +26,7 @@ const verify = @import("update_verify.zig");
 const manifest = @import("manifest.zig");
 const https = @import("https.zig");
 const status = @import("status.zig");
+const base_report = @import("base_report.zig");
 
 /// The bundle's declared intent, in the journal's vocabulary. The two enums are separate
 /// because one belongs to a file format and the other to recovery logic: a change to the
@@ -125,6 +126,10 @@ pub const Runtime = struct {
         base_report_uid: u32 = 0,
         base_report_gid: u32 = app.manager_gid,
         meminfo_path: []const u8 = "/proc/meminfo",
+        /// The trial gate's countdown and the owner it must have.
+        trial_gate_status: []const u8 = app.trial_gate_status_path,
+        trial_gate_uid: u32 = 0,
+        trial_gate_gid: u32 = 0,
     };
 
     cfg: Config,
@@ -185,6 +190,10 @@ pub const Runtime = struct {
     base_hostname: []const u8 = app.default_hostname,
     /// When the helper was last asked for a fresh log tail (monotonic ms; 0 = never).
     log_tail_at_ms: u64 = 0,
+    /// A console sign-in keeps a factory install. `due` from the first sign-in of this process
+    /// until root says there is nothing left to keep; `failed` is `due` after a refusal.
+    keep: enum { idle, due, failed, done } = .idle,
+    keep_at_ms: u64 = 0,
     pending_host_buf: [64]u8 = [_]u8{0} ** 64,
     pending_host_len: usize = 0,
 
@@ -555,6 +564,7 @@ pub const Runtime = struct {
             self.st.locked = false;
             self.persist() catch {};
             sys.logMsg("auth", "login ok");
+            self.signedIn();
             return .{ .ok = tok };
         }
         self.throttle.onFailure(now);
@@ -563,6 +573,42 @@ pub const Runtime = struct {
         self.persist() catch {};
         sys.logMsg("auth", "login failed");
         return .invalid;
+    }
+
+    /// Every way to open a console session calls this once the owner has proved who they are, and
+    /// nothing else does: it is what makes root keep a factory install (gh_trial_gate.sh).
+    pub fn signedIn(self: *Runtime) void {
+        if (self.keep == .idle) self.keep = .due;
+    }
+
+    pub fn keepOpen(self: *const Runtime) bool {
+        return self.keep == .due or self.keep == .failed;
+    }
+
+    /// Asks root to keep this firmware after a sign-in, again every `app.keep_retry_ms` until it
+    /// works. Root decides whether there is a factory trial at all.
+    pub fn tickKeep(self: *Runtime, now: u64) void {
+        if (!self.keepOpen() or now < self.keep_at_ms) return;
+        self.keepResult(self.callHelper(.base_commit_factory) == .ok, now);
+    }
+
+    fn keepResult(self: *Runtime, ok: bool, now: u64) void {
+        self.keep = if (ok) .done else .failed;
+        self.keep_at_ms = now + app.keep_retry_ms;
+        if (!ok) sys.logMsg("base", "signed in, but this firmware is not kept yet; trying again");
+    }
+
+    /// Seconds until the gate takes a factory install nobody signed in to back to the other side,
+    /// or null. The gate's own file, not root's report: the sign-in page needs it before anyone
+    /// may ask root for anything.
+    pub fn factoryTrialLeft(self: *const Runtime, now: u64) ?u64 {
+        const fd = sys.openReadNoFollow(self.cfg.trial_gate_status) catch return null;
+        defer sys.closeFd(fd);
+        if (!sys.rootReportOk(fd, self.cfg.trial_gate_uid, self.cfg.trial_gate_gid, 0o644)) return null;
+        var b: [128]u8 = undefined;
+        const n = sys.readBounded(fd, &b) catch return null;
+        const g = base_report.parseGate(b[0..n]) orelse return null;
+        return if (g.factory and g.revert_ok) g.deadline_s -| now / 1000 else null;
     }
 
     /// Second confirmation for the destructive operations (factory reset, recovery
@@ -1913,6 +1959,29 @@ var refresh_test_rt: Runtime = undefined;
 // verb bumps the generation, serve's refresh saw the change and re-issued the certificate
 // for the very same name: same key, new serial, new fingerprint. Only a name change may
 // do that.
+test "a sign-in asks root to keep a factory install until root has done it" {
+    var rt = Runtime.init(.{ .helper_socket = "/tmp/opencode/ghm-no-such-helper.sock" });
+    // Nothing but a sign-in starts it.
+    rt.tickKeep(1_000);
+    try std.testing.expect(rt.keep == .idle and !rt.keepOpen());
+    rt.signedIn();
+    try std.testing.expect(rt.keep == .due and rt.keepOpen());
+    // Root does not answer: visible, and tried again after the interval, not before.
+    rt.tickKeep(2_000);
+    try std.testing.expect(rt.keep == .failed and rt.keepOpen());
+    try std.testing.expectEqual(2_000 + app.keep_retry_ms, rt.keep_at_ms);
+    rt.tickKeep(2_001);
+    try std.testing.expectEqual(2_000 + app.keep_retry_ms, rt.keep_at_ms);
+    rt.tickKeep(2_000 + app.keep_retry_ms);
+    try std.testing.expectEqual(2_000 + 2 * app.keep_retry_ms, rt.keep_at_ms);
+    // Another sign-in does not reset it, and a commit ends it for good.
+    rt.signedIn();
+    try std.testing.expect(rt.keep == .failed);
+    rt.keepResult(true, 3_000);
+    rt.signedIn();
+    try std.testing.expect(rt.keep == .done and !rt.keepOpen());
+}
+
 test "a state change by another process re-issues the certificate only when the name moved" {
     var db: [96]u8 = undefined;
     const dir = std.fmt.bufPrint(&db, "/tmp/opencode/ghm-rt-refresh-{d}", .{sys.pidSelf()}) catch return;

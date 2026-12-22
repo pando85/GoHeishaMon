@@ -24,7 +24,7 @@ Design, gates and qualification status: [release plan](docs/cz-taw1b-v2-release.
 ## Install from the factory image (stock → v2)
 
 This is the install path for a stock CZ-TAW1B. Note: the direct USB install has not yet been
-confirmed on hardware, and the first install has no automatic-revert trial. Keep your vendor
+confirmed on hardware, and neither has the one-hour trial below. Keep your vendor
 firmware files and [report the result in an issue](https://github.com/pando85/GoHeishaMon/issues).
 Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
 
@@ -53,7 +53,12 @@ Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
    pulse means it was refused. **Releases up to v2.2.5 always refuse it**
    ([#99](https://github.com/pando85/GoHeishaMon/issues/99)): install a later release. Then open `https://<device>:8443/` and trust the
    device certificate as described in [first boot](#first-boot-enrollment-and-access).
-5. Set your broker on the console's **MQTT** page and check that telemetry arrives.
+5. **Sign in to the console within one hour of the first boot.** The first sign-in keeps v2. If
+   nobody signs in, the device goes back to Panasonic by itself, and you can install again over
+   USB. The sign-in page shows the time left. Enrolling, or an SSH login, is not enough: you must
+   sign in on the web page. After a restart or a power cut the hour starts again. (Releases after
+   v2.2.7. Older ones stay on v2 whatever happens.)
+6. Set your broker on the console's **MQTT** page and check that telemetry arrives.
 
 ## Update a device already on v2
 
@@ -142,6 +147,7 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
 
 | Situation | Path |
 | --- | --- |
+| First USB install, nobody signed in to the console for one hour | Automatic return to Panasonic (releases after v2.2.7, not tested on hardware yet), if that side passes the same checks as the three-button switch. If it does not, the device stays on v2 and logs why. |
 | Trial boot not committed | Automatic revert to the 1.2.0 side when the trial window ends (600 s in the documented procedure). |
 | Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
 | Lost web password and SSH, or enrolment does not work, at the device | Hold **all three buttons ≥ 10 s** to go to the other firmware side (releases after v2.2.7, see [below](#the-other-firmware-side)). If that side is Panasonic, you can install v2 again over USB. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`), and the factory reset itself needs the web password or SSH, so keep a root key under **Access → Root SSH**. |

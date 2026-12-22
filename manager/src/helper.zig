@@ -85,6 +85,9 @@ pub const Op = enum {
     base_install_legacy,
     base_status,
     base_commit,
+    // A console sign-in keeps a factory install: root commits only a trial its gate marked
+    // `factory`, and does nothing on any other device.
+    base_commit_factory,
     // The console's bottom-LED setting: the manager binary's own `led-mode-*` verbs
     // (ledmode.zig). The mode is the operation, one per value of a closed set, so a request
     // still carries nothing but a name: root sets the one `LedMode` line of the collector
@@ -118,6 +121,7 @@ pub const Op = enum {
             .base_install_legacy => "base-install-legacy",
             .base_status => "base-status",
             .base_commit => "base-commit",
+            .base_commit_factory => "base-commit-factory",
             .led_mode_link => "led-mode-link",
             .led_mode_network => "led-mode-network",
             .led_mode_off => "led-mode-off",
@@ -138,7 +142,7 @@ pub const Op = enum {
             .update_restore => true,
             // The slot script's status hashes the other slot, and a commit takes the flash lock
             // and then republishes that status. The install dispatch only hands off.
-            .base_status, .base_commit => true,
+            .base_status, .base_commit, .base_commit_factory => true,
             .update_trial, .update_status, .log_tail, .base_install, .base_install_legacy => false,
             // One bounded read, one small rename, no restart: the watcher re-reads the key.
             .led_mode_link, .led_mode_network, .led_mode_off, .led_mode_status => false,
@@ -313,6 +317,11 @@ pub fn plan(paths: Paths, op: Op) ?Exec {
             .argv = .{ paths.manager, "base-commit", null, null },
             .label = "base-commit",
             .op = .base_commit,
+        },
+        .base_commit_factory => Exec{
+            .argv = .{ paths.manager, "base-commit-factory", null, null },
+            .label = "base-commit-factory",
+            .op = .base_commit_factory,
         },
         .led_mode_link => Exec{
             .argv = .{ paths.manager, "led-mode-link", null, null },

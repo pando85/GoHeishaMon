@@ -10,8 +10,8 @@
 # The gate runs gh_trial_gate.sh under procd supervision. If the trial is
 # committed, the script exits 0 and the procd instance stays exited (no
 # respawn param). If the trial is not committed, the script polls and
-# eventually reverts to 1.2.0 by writing the captured u-boot env and
-# rebooting.
+# eventually reverts to the other slot by writing its u-boot env and
+# rebooting. The first boot of a USB install is such a trial too.
 
 # Read by the packaged /etc/rc.common.
 # shellcheck disable=SC2034
@@ -30,7 +30,7 @@ start_service() {
 	procd_set_param command "$GATE_BIN"
 	# No respawn: if the gate exits (committed or revert), it is done.
 	# A power loss mid-trial leaves the gate armed on the next boot
-	# (fail-safe direction is always "return to 1.2.0").
+	# (fail-safe direction is always "return to the other slot").
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
