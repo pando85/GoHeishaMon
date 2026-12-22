@@ -1,11 +1,11 @@
 #!/bin/sh
-# check 030: no Go/vendor HTTP startup, firmware side switch disabled, config pins.
+# check 030: no Go/vendor HTTP startup, no vendor side switch, config pins.
 #
 # The factory image must not enable any HTTP server at boot (uhttpd is the
 # vendor HTTP server; telnet is already absent in the base image but asserted
-# here for completeness). The firmware side switch must be gated off by the
-# FIRMWARE_SIDE_SWITCH_VALIDATED constant. The factory config must pin the
-# three keys that gh_factory_reset.sh pins on a reset.
+# here for completeness). The button watcher must not reach the vendor's side
+# switch or a recovery AP. The factory config must pin the three keys
+# that gh_factory_reset.sh pins on a reset.
 set -eu
 cd "$QSCRATCH/rootfs"
 
@@ -71,13 +71,14 @@ grep -q 'goheishamon-manager-start' etc/init.d/goheishamon-manager || {
 	exit 1
 }
 
-# --- firmware side switch disabled -------------------------------------------
+# --- no vendor side switch ---------------------------------------------------
 # In v1 the gate was FIRMWARE_SIDE_SWITCH_VALIDATED=0 in check_buttons.sh. In v2
-# the goheishamon-buttons binary replaces it: the watcher contains no fwupdate
-# action and no recovery AP action. Assert the binary and init script carry no
+# the goheishamon-buttons binary replaces it: the watcher switches sides through
+# gh_base_slot.sh, which proves the other side first (checks 090 and 103), never
+# through the vendor's fwupdate, and has no recovery AP action. Assert the binary and init script carry no
 # fwupdate or hostapd references.
 if strings -a "$BUTTONS_BIN" | grep -qE 'fwupdate|hostapd'; then
-	echo "goheishamon-buttons binary contains fwupdate or hostapd references (v2 has no AP or side-switch action)"
+	echo "goheishamon-buttons binary contains fwupdate or hostapd references (v2 has no AP and never uses the vendor side switch)"
 	exit 1
 fi
 if sed 's/#.*$//' etc/init.d/goheishamon-buttons | grep -qE 'fwupdate|hostapd|gh_recovery_ap'; then

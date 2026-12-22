@@ -51,7 +51,7 @@ pub fn parseGpio(text: []const u8) Snapshot {
     };
 }
 
-pub const Action = enum { restart, usb, ap_unavailable, side_switch_unavailable, ssh_confirm };
+pub const Action = enum { restart, usb, ap_unavailable, side_switch, ssh_confirm };
 pub const Event = union(enum) {
     none,
     release_hint,
@@ -115,7 +115,7 @@ pub const Gesture = struct {
         // Priority survives staggered release. A debounced Check can still
         // cancel USB before all-three qualifies, but a one-tick glitch cannot.
         if (self.reset >= combo_ticks and self.wps >= combo_ticks and self.check >= combo_ticks) {
-            self.latched = .side_switch_unavailable;
+            self.latched = .side_switch;
         } else if (self.latched == null) {
             if (self.reset >= combo_ticks and self.wps >= combo_ticks and !self.seen_check) {
                 self.latched = .usb;
@@ -152,8 +152,8 @@ pub const pending_blink: Color = .blue;
 
 pub fn result(action: Action, exit_code: ?u8) []const Frame {
     return switch (action) {
-        .ap_unavailable, .side_switch_unavailable => &.{ dark_gap, failed, dark_gap },
-        .usb, .restart, .ssh_confirm => if (exit_code == 0)
+        .ap_unavailable => &.{ dark_gap, failed, dark_gap },
+        .usb, .restart, .ssh_confirm, .side_switch => if (exit_code == 0)
             &.{ dark_gap, green, dark_gap, green, dark_gap }
         else if (action == .usb and exit_code == 7)
             &.{ dark_gap, amber, dark_gap, amber, dark_gap, amber, dark_gap }

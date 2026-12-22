@@ -1,5 +1,11 @@
 # M1: Immutable supervised recovery foundation
 
+> This describes the shell handler `check_buttons.sh`. The v2 image does not ship it: the Zig
+> watcher `goheishamon-buttons` replaced it. In releases after v2.2.7 the all-three gesture is
+> supported there, through `gh_base_slot.sh switch-side` and not `fwupdate sw`
+> ([A/B base update, section 3.6](cz-taw1b-ab-base-update.md#36-side-switch-with-the-buttons)).
+> The hardware gate below ("side switching") is still open.
+
 ## What changed
 
 ### 1. Button handler (`OS/RootFS/usr/bin/check_buttons.sh`)
@@ -185,5 +191,5 @@ compatibility. The `pass.sh` file was never in this repo (it lives at
 
 - **M2:** HTTPS key generation and self-signed certificate (interface documented in device_identity.sh), embedded manager, trusted TLS enrollment
 - **M3:** Actual recovery AP implementation (placeholder logs only), USB provisioning bundle schema validation and import, transactional network settings
-- **M4:** Signed OTA updates, fwupdate side-switch validation hardened with manifest checks
+- **M4:** Signed OTA updates
 - **Hardware validation:** All gates listed above require the physical CZ-TAW1B

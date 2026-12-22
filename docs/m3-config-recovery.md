@@ -479,7 +479,7 @@ unverified — same script, different board revision; see the hardware gates tab
 | Reset, short | <5 s, released | yellow blink ×3 | supervisor restart (M1) |
 | WPS, long | ≥5 s | blue while the AP comes up, then restored | recovery access point for 10 minutes (M3) |
 | WPS + Reset | ≥10 s | green blink ×3 only when a bundle was imported; yellow blink ×3 when the stick was read and nothing was applied; red on failure | USB recovery / re-enrolment (M1 discovery, M3 re-enrolment) |
-| All three | ≥10 s | red blink ×5, nothing else | refused: firmware side switching is gated until validated on the board (`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`) |
+| All three | ≥10 s | red blink ×5, nothing else | refused: firmware side switching is gated until validated on the board (`FIRMWARE_SIDE_SWITCH_VALIDATED=0` in `check_buttons.sh`). The v2 watcher replaces this script and supports the gesture after v2.2.7 ([section 3.6](cz-taw1b-ab-base-update.md#36-side-switch-with-the-buttons)) |
 
 | LED state | Meaning |
 | --- | --- |

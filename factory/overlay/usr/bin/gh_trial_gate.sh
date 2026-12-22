@@ -395,6 +395,15 @@ if [ "${1:-}" = "--validate-env" ]; then
 	exit 1
 fi
 
+# The environment-write prerequisites alone, for gh_base_slot.sh: no writes to
+# flash, no state touched.
+if [ "${1:-}" = "--check-fw-env" ]; then
+	if validate_fw_env_prerequisites; then
+		exit 0
+	fi
+	exit 1
+fi
+
 # --- root guard --------------------------------------------------------------
 if [ "$(id -u)" != "0" ]; then
 	log "refuse: not root"

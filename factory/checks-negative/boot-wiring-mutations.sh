@@ -137,6 +137,25 @@ case_run "buttons: watcher points at legacy script" \
 	'BUTTONS=/usr/bin/goheishamon-buttons' \
 	'BUTTONS=/usr/bin/check_buttons.sh'
 
+# The side switch is the way back for a device nobody can log in to.
+case_run "side switch: slot script without the verb" \
+	"no switch-side verb" usr/bin/gh_base_slot.sh \
+	'	switch-side) ' '	switch-sides) '
+
+# The watcher is a binary: same-length replacement, so the ELF stays intact.
+fresh
+LC_ALL=C sed 's/switch-side/select-othr/' "$SRC/$BUTTONS_BIN" >"$N/rootfs/$BUTTONS_BIN"
+_out=$(run_check)
+if cmp -s "$SRC/$BUTTONS_BIN" "$N/rootfs/$BUTTONS_BIN"; then
+	verdict skip "side switch: watcher runs another verb" "pattern did not match"
+	skips=$((skips + 1))
+elif printf '%s' "$_out" | grep -q "does not carry 'switch-side'"; then
+	verdict ok "side switch: watcher runs another verb" "caught"
+else
+	verdict FAIL "side switch: watcher runs another verb" "NOT CAUGHT: $(printf '%s' "$_out" | tail -1 | cut -c1-60)"
+	fails=$((fails + 1))
+fi
+
 # --- the collector's health record for the manager -------------------------
 case_run "collector: health record dropped" \
 	"health record for the manager" etc/init.d/goheishamon \

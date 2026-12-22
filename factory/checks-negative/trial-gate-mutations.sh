@@ -275,6 +275,10 @@ case_run "gate: countdown written through a link" \
 	"through a planted link" "$GATE" \
 	'> "$_tmp" ) 2>/dev/null; then' '>| "$GATE_STATUS_FILE" ) 2>/dev/null; then'
 
+case_run "gate: --check-fw-env always agrees" \
+	"accepted a wrong mtd1" "$GATE" \
+	'if [ "${1:-}" = "--check-fw-env" ]; then' 'if [ "${1:-}" = "--check-fw-env" ]; then exit 0'
+
 # --- the poll loop and the write path -----------------------------------------
 # Never waits for the window: it reverts on the first boot after the update,
 # which would undo a trial the operator has not had time to look at.

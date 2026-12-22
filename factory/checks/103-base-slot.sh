@@ -31,6 +31,16 @@
 #   7. A write that does not read back is reported, not recorded, not selectable.
 #   8. A file changed after its SHA-256 was checked is caught by the prefix
 #      hash of the flash, even though the full readback matches.
+#   9. switch-side, what the three-button gesture runs: from slot 1 and slot 2,
+#      onto the real Panasonic rootfs and kernel from OS/original_firmware.tgz,
+#      on a device with no owner, no trial and no manager; it writes the paired
+#      env once, no partition, does not reboot, and keeps both locks so nothing
+#      overwrites the selected slot. It refuses, with nothing written: an erased,
+#      foreign, truncated, holed or oversized rootfs; a recorded slot that
+#      changed; a slot whose write was interrupted; a kernel U-Boot would not
+#      start (magic, type, size, header CRC, data CRC) or that is not where bootm
+#      looks; either lock held; an environment the trial gate would not write or
+#      that does not read cleanly. A lying readback puts the booted slot back.
 set -eu
 cd "$QSCRATCH/rootfs"
 
@@ -71,14 +81,18 @@ SQ_BLOCKS=$(( (SQ_SIZE + BLOCK - 1) / BLOCK ))
 rm -rf "$WB"
 mkdir -p "$WB/bin" "$WB/dev" "$WB/proc" "$WB/env" "$WB/run" "$WB/rom/etc/gh" "$WB/etc"
 TRACE=$WB/trace
-GHM_FAKE_UID=0 GHM_MTD_CORRUPT='' GHM_PRINTENV_LIE='' GHM_SWAP=''
+GHM_FAKE_UID=0 GHM_MTD_CORRUPT='' GHM_MTD_CUT='' GHM_PRINTENV_LIE='' GHM_PRINTENV_NOISE='' GHM_SWAP=''
 FIX=$WB/live
 
 # The image's BusyBox applets, run under qemu, stand in for the host's.
-for a in cat cmp chmod dd grep head hexdump mkdir mv rm sed sync tail tr wc printf; do
+for a in cat cmp chmod dd grep gzip head hexdump mkdir mv readlink rm sed tail tr wc printf; do
 	printf '#!/bin/sh\nexec "%s" -L "%s" "%s" %s "$@"\n' "$QEMU" "$R" "$BB" "$a" >"$WB/bin/$a"
 done
 printf '#!/bin/sh\nexec "%s" -L "%s" "%s/usr/bin/openssl" "$@"\n' "$QEMU" "$R" "$R" >"$WB/bin/openssl"
+
+# sync flushes every filesystem of the host, which can take minutes; what matters
+# here is when it is called: whether the interrupted-write marker is there yet.
+printf '#!/bin/sh\nif [ -e "%s/etc/gh/base-write-pending" ]; then echo sync:marker; else echo sync; fi >>"%s"\n' "$FIX" "$TRACE" >"$WB/bin/sync"
 
 printf '#!/bin/sh\nprintf "logger:%%s\\n" "$*" >>"%s"\n' "$TRACE" >"$WB/bin/logger"
 printf '#!/bin/sh\nprintf "%%s\\n" "${GHM_FAKE_UID:-0}"\n' >"$WB/bin/id"
@@ -96,7 +110,12 @@ dev=\$(grep "\"\$3\"\$" "$WB/proc/mtd" | cut -d: -f1)
 [ -n "\$dev" ] || exit 8
 if [ "\$2" = - ]; then cat >"$WB/dev/\$dev.new"; else cat "\$2" >"$WB/dev/\$dev.new"; fi
 if [ -n "\${GHM_MTD_CORRUPT:-}" ]; then
-	printf 'X' | dd of="$WB/dev/\$dev.new" bs=1 seek=3000000 conv=notrunc 2>/dev/null
+	printf 'GHMTEST' | dd of="$WB/dev/\$dev.new" bs=1 seek=3000000 conv=notrunc 2>/dev/null
+fi
+# GHM_MTD_CUT: the write stops half way, over what the slot held before.
+if [ -n "\${GHM_MTD_CUT:-}" ]; then
+	head -c 3000000 "$WB/dev/\$dev.new" | dd of="$WB/dev/\$dev" conv=notrunc bs=65536 2>/dev/null
+	rm -f "$WB/dev/\$dev.new"; exit 1
 fi
 mv "$WB/dev/\$dev.new" "$WB/dev/\$dev"
 EOF
@@ -113,7 +132,10 @@ EOF
 cat >"$WB/bin/fw_printenv" <<EOF
 #!/bin/sh
 PATH=/usr/bin:/bin
-if [ -n "\${GHM_PRINTENV_LIE:-}" ] && [ ! -f "$WB/env/.lied" ]; then
+[ -n "\${GHM_PRINTENV_NOISE:-}" ] && echo 'Warning: Bad CRC, using default environment' >&2
+# A lie is about what was just written: once, or for as long as it is "always".
+if [ -n "\${GHM_PRINTENV_LIE:-}" ] && grep -q '^fw_setenv:' "$TRACE" &&
+	{ [ "\$GHM_PRINTENV_LIE" = always ] || [ ! -f "$WB/env/.lied" ]; }; then
 	: >"$WB/env/.lied"; printf '%s=garbage\n' "\$1"; exit 0
 fi
 [ -f "$WB/env/\$1" ] && printf '%s=%s\n' "\$1" "\$(cat "$WB/env/\$1")"
@@ -126,10 +148,17 @@ printf '#!/bin/sh\nprintf "reboot\\n" >>"%s"\n' "$TRACE" >"$WB/bin/reboot"
 cat >"$WB/bin/manager" <<EOF
 #!/bin/sh
 printf 'manager:%s\n' "\$*" >>"$TRACE"
-[ -n "\${GHM_SWAP:-}" ] && printf 'Q' | dd of="\$GHM_SWAP" bs=1 seek=100000 conv=notrunc 2>/dev/null
+[ -n "\${GHM_SWAP:-}" ] && printf 'GHMTEST' | dd of="\$GHM_SWAP" bs=1 seek=100000 conv=notrunc 2>/dev/null
 exec "$QEMU" -L "$R" "$R/usr/bin/goheishamon-manager" "\$@" --root "$FIX" --time $T
 EOF
+# The image's own trial gate, for the environment prerequisites it checks.
+printf '#!/bin/sh\nexec "%s" -L "%s" "%s" ash "%s" "$@"\n' "$QEMU" "$R" "$BB" "$R/usr/bin/gh_trial_gate.sh" >"$WB/bin/trial-gate"
 chmod 0755 "$WB/bin"/*
+mkdir -p "$WB/sys/mtd1"
+printf 'u-boot-env\n' >"$WB/sys/mtd1/name"
+printf '65536\n' >"$WB/sys/mtd1/size"
+printf '65536\n' >"$WB/sys/mtd1/erasesize"
+ln -s /tmp "$WB/var"
 
 printf '/dev/mtd1 0x0 0x10000 0x10000\n' >"$WB/rom/etc/fw_env.config"
 cp "$WB/rom/etc/fw_env.config" "$WB/etc/fw_env.config"
@@ -147,6 +176,23 @@ slot_image() {
 legacy_image() {
 	{ printf 'hsqs'; head -c 2000000 /dev/zero | tr '\000' 'L'; } >"$WB/legacy.sq"
 	slot_image "$WB/legacy.sq" "$1"
+}
+
+# The firmware a stock device came with, as the vendor's updater leaves it.
+VENDOR=$WB/vendor
+mkdir -p "$VENDOR"
+tar -xzf "$REPO/OS/original_firmware.tgz" -C "$VENDOR"
+VENDOR_SQ=$VENDOR/openwrt-ar71xx-generic-cus531-16M-rootfs-squashfs.bin
+VENDOR_KERNEL=$VENDOR/$KERNEL_NAME
+KERNEL_PART=1507328
+kernel_image() {
+	{ cat "$1"; head -c $((KERNEL_PART - $(wc -c < "$1"))) /dev/zero | tr '\000' '\377'; } >"$2"
+}
+# vendor_on SLOT: that firmware, rootfs and kernel, in SLOT.
+vendor_on() {
+	if [ "$1" = 1 ]; then _r=mtd2 _k=mtd7; else _r=mtd4 _k=mtd8; fi
+	slot_image "$VENDOR_SQ" "$WB/dev/$_r"
+	kernel_image "$VENDOR_KERNEL" "$WB/dev/$_k"
 }
 
 # boot_on SLOT: command line, /proc/mtd (rootfs_data follows "rootfs", as on
@@ -175,7 +221,24 @@ mtd7: 00170000 00010000 "kernel1"
 mtd8: 00170000 00010000 "kernel2"
 mtd9: 00010000 00010000 "art"
 EOF
-	printf 'rootfs / rootfs rw 0 0\n/dev/root /rom squashfs ro 0 0\n' >"$WB/proc/mounts"
+	printf 'rootfs / rootfs rw 0 0\n/dev/root /rom squashfs ro 0 0\ntmpfs /tmp tmpfs rw 0 0\n' >"$WB/proc/mounts"
+	kernel_image "$OUT/kernel.bin" "$WB/dev/mtd7"
+	cp "$WB/dev/mtd7" "$WB/dev/mtd8"
+	env_on "$1"
+}
+
+# env_on SLOT: the boot environment names SLOT, as on a device that booted it.
+env_on() {
+	rm -f "$WB/env/.lied"
+	if [ "$1" = 1 ]; then
+		printf 'bootm 0x9fD10000\n' >"$WB/env/bootcmd"; printf '%s\n' "$ARGS1" >"$WB/env/bootargs"
+	else
+		printf 'bootm 0x9fE80000\n' >"$WB/env/bootcmd"; printf '%s\n' "$ARGS2" >"$WB/env/bootargs"
+	fi
+}
+env_names() {
+	if [ "$1" = 1 ]; then _c="bootm 0x9fD10000" _a=$ARGS1; else _c="bootm 0x9fE80000" _a=$ARGS2; fi
+	[ "$(cat "$WB/env/bootcmd")" = "$_c" ] && [ "$(cat "$WB/env/bootargs")" = "$_a" ]
 }
 
 # The live overlay: what a provisioned, enrolled device holds.
@@ -205,7 +268,9 @@ run() {
 	: >"$TRACE"
 	GHM_FAKE_UID="${GHM_FAKE_UID:-0}" \
 	GHM_MTD_CORRUPT="${GHM_MTD_CORRUPT:-}" \
+	GHM_MTD_CUT="${GHM_MTD_CUT:-}" \
 	GHM_PRINTENV_LIE="${GHM_PRINTENV_LIE:-}" \
+	GHM_PRINTENV_NOISE="${GHM_PRINTENV_NOISE:-}" \
 	GHM_SWAP="${GHM_SWAP:-}" \
 	GH_PROC_CMDLINE="$WB/proc/cmdline" \
 	GH_PROC_MTD="$WB/proc/mtd" \
@@ -218,6 +283,10 @@ run() {
 	GH_FLASH_LOCK="$WB/run/flash.lock" \
 	GH_FW_ENV_CANONICAL="$WB/rom/etc/fw_env.config" \
 	GH_FW_ENV_CONFIG="$WB/etc/fw_env.config" \
+	GH_TRIAL_GATE="$WB/bin/trial-gate" \
+	GH_FW_ENV_SKIP_CHAR_CHECK=1 \
+	GH_MTD_SYSFS="$WB/sys" \
+	GH_VAR_PATH="$WB/var" \
 	PATH="$WB/bin" \
 	"$QEMU" -L "$R" "$BB" ash "$TOOL" "$@" >"$WB/out" 2>&1
 	_rc=$?
@@ -298,6 +367,9 @@ run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot --trial-window 900 --
 [ "$(grep -c '^mtd:' "$TRACE")" = 1 ] && grep -qx 'mtd:- rootfs2' "$TRACE" || {
 	echo "the write did not go to rootfs2 alone: $(grep '^mtd:' "$TRACE" | tr '\n' ' ')"; exit 1; }
 cmp -s "$WB/dev/mtd2" "$WB/mtd2.before" || { echo "the booted slot changed"; exit 1; }
+[ "$(grep '^sync:marker\|^mtd:' "$TRACE" | head -1)" = sync:marker ] || {
+	echo "the interrupted-write marker was not on flash before the erase"; exit 1; }
+[ "$(grep '^sync' "$TRACE" | tail -1)" = sync ] || { echo "the marker's removal was not flushed"; exit 1; }
 grep -q "^manager:base-preseed --squashfs-bytes $SQ_SIZE --out $WB/run/gh-base-slot/tail\.[0-9]* --trial-window 900 --base-counter 5\$" "$TRACE" || {
 	echo "the preseed builder was not called as expected: $(grep '^manager:' "$TRACE")"; exit 1; }
 ls "$WB/run/gh-base-slot"/tail.* >/dev/null 2>&1 && { echo "the tail file was left in /tmp"; exit 1; }
@@ -363,12 +435,12 @@ grep -q '^fw_setenv:\|^reboot' "$TRACE" && { echo "the write touched the boot en
 
 # --- 4: a recorded v2 slot needs no flag; a changed one does --------------------
 run write --squashfs "$SQ" "$SQ_SHA" || { echo "a recorded v2 other slot still needed the flag"; cat "$WB/out"; exit 1; }
-printf 'Z' | dd of="$WB/dev/mtd4" bs=1 seek=100000 conv=notrunc 2>/dev/null
+printf 'GHMTEST' | dd of="$WB/dev/mtd4" bs=1 seek=100000 conv=notrunc 2>/dev/null
 refused "changed v2 slot" "replace-legacy-slot" -- write --squashfs "$SQ" "$SQ_SHA"
 run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the rewrite failed"; cat "$WB/out"; exit 1; }
 
 # --- 5: select-other --------------------------------------------------------------
-rm -f "$WB/env/bootcmd" "$WB/env/bootargs" "$WB/env/.lied"
+env_on 1
 printf '/dev/mtd1 0x0 0x10000 0x20000\n' >"$WB/etc/fw_env.config"
 refused "select with a foreign fw_env.config" "is not the canonical" -- select-other
 cp "$WB/rom/etc/fw_env.config" "$WB/etc/fw_env.config"
@@ -379,11 +451,11 @@ run select-other || { echo "select-other failed after a verified write"; cat "$W
 grep -q '^reboot' "$TRACE" && { echo "select-other rebooted"; exit 1; }
 [ ! -d "$WB/run/flash.lock" ] || { echo "select-other left the flash lock"; exit 1; }
 
-printf 'Q' | dd of="$WB/dev/mtd4" bs=1 seek=6000000 conv=notrunc 2>/dev/null
+printf 'GHMTEST' | dd of="$WB/dev/mtd4" bs=1 seek=6000000 conv=notrunc 2>/dev/null
 refused "select after change" "changed since it was verified" -- select-other
 
 run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the rewrite failed"; cat "$WB/out"; exit 1; }
-rm -f "$WB/env/.lied"
+env_on 1
 GHM_PRINTENV_LIE=1
 if run select-other; then echo "select-other trusted a lying readback"; exit 1; fi
 GHM_PRINTENV_LIE=
@@ -431,4 +503,173 @@ grep -q 'the file changed during the write' "$WB/out" || { echo "a swapped file 
 grep -q '^slot2 ' "$FIX/etc/gh/base-slots" && { echo "a swapped file was recorded as v2"; exit 1; }
 refused "select after a swapped file" "no write was verified" -- select-other
 
-echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable; a factory install counts as committed, an absent state on a cutover image does not; --base-counter reaches the preseed and is carried; a file changed after its hash check is caught by the flash prefix hash"
+# --- 9: switch-side ------------------------------------------------------------------
+reboot_device() { rm -rf "${WB:?}/run"; mkdir "$WB/run"; }
+MARK=$FIX/etc/gh/base-write-pending
+# switches LABEL SLOT: switch-side points the environment at SLOT and does nothing else.
+switches() {
+	cksum "$WB/dev"/mtd* >"$WB/flash.before"
+	run switch-side || { echo "$1: refused"; cat "$WB/out"; exit 1; }
+	[ "$(grep -c '^fw_setenv:bootcmd:' "$TRACE")" = 1 ] && [ "$(grep -c '^fw_setenv:' "$TRACE")" = 2 ] && env_names "$2" || {
+		echo "$1: did not write exactly slot $2's env once"; exit 1; }
+	cksum "$WB/dev"/mtd* | cmp -s - "$WB/flash.before" || { echo "$1: wrote a partition"; exit 1; }
+	if grep -q '^mtd:\|^manager:\|^reboot' "$TRACE"; then echo "$1: used mtd, the manager or reboot"; exit 1; fi
+	grep -q "OK: slot $2 selected" "$WB/out" || { echo "$1: no OK line"; cat "$WB/out"; exit 1; }
+}
+# side_refused LABEL PATTERN: nothing written, and the script's own lock released.
+side_refused() {
+	refused "$1" "$2" -- switch-side
+	[ ! -e "$WB/run/gh-base-slot.lock" ] || { echo "$1: left the lock behind"; exit 1; }
+	env_names "$SIDE" || { echo "$1: the environment changed"; exit 1; }
+}
+# The issue #99 device: Panasonic in the other slot, no owner, no trial, no record.
+stock_device() {
+	rm -rf "$FIX"; mkdir -p "$FIX/etc/gh"
+	reboot_device
+	SIDE=$1
+	boot_on "$1"
+	if [ "$1" = 1 ]; then vendor_on 2; else vendor_on 1; fi
+}
+patch_file() { # FILE OFFSET OCTAL
+	printf "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+# reheader FILE OFFSET HEX: change header bytes and give the header a good CRC again.
+reheader() {
+	python3 -I - "$@" <<'EOF'
+import sys, zlib
+path, off, new = sys.argv[1], int(sys.argv[2]), bytes.fromhex(sys.argv[3])
+with open(path, "r+b") as f:
+    h = bytearray(f.read(64))
+    h[off:off + len(new)] = new
+    h[4:8] = bytes(4)
+    h[4:8] = zlib.crc32(bytes(h)).to_bytes(4, "big")
+    f.seek(0); f.write(h)
+EOF
+}
+
+stock_device 1
+GHM_FAKE_UID=1000
+side_refused "switch as non-root" "not root"
+GHM_FAKE_UID=0
+if run switch-side now; then echo "switch-side took an argument"; exit 1; fi
+wrote_nothing "switch-side with an argument wrote"
+switches "stock device, slot 1" 2
+# The selected slot cannot be overwritten before the reboot.
+[ -d "$WB/run/gh-base-slot.lock" ] && [ -d "$WB/run/flash.lock" ] || { echo "switch-side released its locks before the reboot"; exit 1; }
+refused "write after a side switch" "another gh_base_slot.sh" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+stock_device 2
+switches "stock device, slot 2" 1
+
+# An uncommitted trial can be left: the gate would do the same later.
+stock_device 1
+printf 'trial' >"$FIX/etc/gh/trial-state"
+switches "uncommitted trial" 2
+
+# rootfs
+stock_device 1
+head -c "$PART" /dev/zero | tr '\000' '\377' >"$WB/dev/mtd4"
+side_refused "erased slot" "usable squashfs superblock"
+vendor_on 2; patch_file "$WB/dev/mtd4" 0 'x'
+side_refused "bad squashfs magic" "usable squashfs superblock"
+vendor_on 2; patch_file "$WB/dev/mtd4" 42 '\377'
+side_refused "squashfs larger than the slot" "usable squashfs superblock"
+# The vendor's updater erases the slot and then writes it: a cut leaves 0xff.
+{ head -c 3000000 "$VENDOR_SQ"; head -c $((PART - 3000000)) /dev/zero | tr '\000' '\377'; } >"$WB/dev/mtd4"
+side_refused "truncated squashfs" "is truncated"
+# mtd write goes block by block over the old image, whose tail is then still there.
+vendor_on 2
+head -c 3000000 "$SQ" | dd of="$WB/dev/mtd4" conv=notrunc bs=65536 2>/dev/null
+side_refused "half-replaced squashfs" "is truncated"
+vendor_on 2
+head -c $BLOCK /dev/zero | tr '\000' '\377' | dd of="$WB/dev/mtd4" conv=notrunc bs=$BLOCK seek=20 2>/dev/null
+side_refused "erased hole" "has an erased hole"
+# One flash page of the last block that was programmed: the smallest hole a cut leaves.
+vendor_on 2
+head -c 256 /dev/zero | tr '\000' '\377' | dd of="$WB/dev/mtd4" conv=notrunc bs=256 seek=8191 2>/dev/null
+side_refused "erased page" "has an erased hole"
+vendor_on 2; printf '/dev/mtdblock4 /mnt squashfs ro 0 0\n' >>"$WB/proc/mounts"
+side_refused "switch to a mounted slot" "is mounted"
+
+# kernel
+stock_device 1
+head -c $KERNEL_PART /dev/zero | tr '\000' '\377' >"$WB/dev/mtd8"
+side_refused "erased kernel" "no uImage header"
+vendor_on 2; patch_file "$WB/dev/mtd8" 700000 'GHM'
+side_refused "bad kernel data CRC" "bad data CRC"
+vendor_on 2; patch_file "$WB/dev/mtd8" 40 'x'
+side_refused "bad kernel header CRC" "bad header CRC"
+vendor_on 2; reheader "$WB/dev/mtd8" 12 00170000
+side_refused "kernel larger than its partition" "not a sane size"
+vendor_on 2; reheader "$WB/dev/mtd8" 29 02
+side_refused "kernel for another architecture" "not a MIPS Linux kernel"
+vendor_on 2; reheader "$WB/dev/mtd8" 12 00100000
+side_refused "kernel with a wrong size" "bad data CRC"
+# The kernel of the slot that is booted says nothing about the other one.
+vendor_on 2; patch_file "$WB/dev/mtd7" 700000 'GHM'
+switches "only the booted kernel is bad" 2
+stock_device 1
+sed 's/^\(mtd8: \)00170000/\100160000/' "$WB/proc/mtd" >"$WB/mtd.new"; cat "$WB/mtd.new" >"$WB/proc/mtd"
+side_refused "kernel partition geometry" "not the kernel geometry"
+stock_device 1
+sed 's/"kernel2"/"spare"/' "$WB/proc/mtd" >"$WB/mtd.new"; cat "$WB/mtd.new" >"$WB/proc/mtd"
+side_refused "no kernel partition" "no partition named kernel2"
+stock_device 1
+printf '%s\n' "$ARGS1" | sed 's/64k(apl),64k(config)/128k(apl),64k(config)/' >"$WB/proc/cmdline"
+side_refused "kernels at another address" "flash layout"
+
+# locks, and the environment
+stock_device 1
+mkdir "$WB/run/gh-base-slot.lock"
+refused "switch during a base write" "another gh_base_slot.sh" -- switch-side
+[ -d "$WB/run/gh-base-slot.lock" ] || { echo "switch-side removed a lock it did not hold"; exit 1; }
+stock_device 1
+mkdir "$WB/run/flash.lock"
+side_refused "switch while the gate writes" "flash lock"
+[ -d "$WB/run/flash.lock" ] || { echo "switch-side removed a flash lock it did not hold"; exit 1; }
+stock_device 1
+printf 'apl\n' >"$WB/sys/mtd1/name"
+side_refused "mtd1 is not the environment" "trial gate refuses"
+printf 'u-boot-env\n' >"$WB/sys/mtd1/name"
+GHM_PRINTENV_NOISE=1
+side_refused "environment with a bad CRC" "does not read cleanly"
+GHM_PRINTENV_NOISE=
+GHM_PRINTENV_LIE=1
+if run switch-side; then echo "switch-side trusted a lying readback"; exit 1; fi
+env_names 1 || { echo "switch-side did not put the booted slot back after a bad readback"; exit 1; }
+[ ! -e "$WB/run/flash.lock" ] || { echo "switch-side kept the flash lock after a failure"; exit 1; }
+env_on 1
+GHM_PRINTENV_LIE=always
+if run switch-side; then echo "switch-side trusted an environment that never reads back"; exit 1; fi
+grep -q 'CRITICAL: .* do NOT reboot' "$WB/out" || { echo "an unrestorable environment is not reported as critical"; cat "$WB/out"; exit 1; }
+[ "$(grep -c '^fw_setenv:bootcmd:' "$TRACE")" = 4 ] || { echo "the restore was not retried"; exit 1; }
+GHM_PRINTENV_LIE=
+
+# A recorded slot must be the recorded bytes, even where its structure is intact.
+live_tree; reboot_device; SIDE=1; boot_on 1
+run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the write failed"; cat "$WB/out"; exit 1; }
+[ ! -e "$MARK" ] || { echo "a verified write left its marker"; exit 1; }
+switches "recorded v2 slot" 2
+reboot_device; env_on 1
+patch_file "$WB/dev/mtd4" 100000 'GHM'
+side_refused "recorded slot changed" "does not match its record"
+
+# An interrupted write: the marker outlives it, refuses even a slot that looks
+# whole, and only a verified write removes it.
+live_tree; reboot_device; boot_on 1; vendor_on 2
+GHM_MTD_CUT=1
+if run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot; then echo "a cut write succeeded"; exit 1; fi
+GHM_MTD_CUT=
+[ "$(cat "$MARK" 2>/dev/null)" = slot2 ] || { echo "an interrupted write left no marker"; exit 1; }
+side_refused "switch after an interrupted write" "interrupted or did not verify"
+run status || { echo "status failed"; cat "$WB/out"; exit 1; }
+grep -q '^other slot write: interrupted' "$WB/out" || { echo "status does not show the interrupted write"; exit 1; }
+vendor_on 2
+side_refused "marker with a whole-looking slot" "interrupted or did not verify"
+run write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot || { echo "the rewrite failed"; cat "$WB/out"; exit 1; }
+switches "rewritten after an interrupted write" 2
+live_tree; reboot_device; boot_on 1
+mkdir "$MARK"
+refused "write without a durable marker" "does not read back" -- write --squashfs "$SQ" "$SQ_SHA" --replace-legacy-slot
+rm -rf "$MARK"
+
+echo "base-slot writer executed with the image's ash, applets, openssl and manager: shipped 0700; non-root, uncommitted, unknown slot, wrong hash, padded squashfs, mounted target, unfinished enrolment and an unrecorded legacy slot all refused without writing; a write from slot 1 reaches rootfs2 alone, leaves the booted slot unchanged, and reads back as squashfs, 0xff, a preseed byte-identical to mkfs.jffs2 ($REF bytes) that passes the preseed checker, then 0xff; identity, enrolment, keys and host key carried, entropy seed and update counter not; the slot record names both slots 0600; a recorded slot needs no flag and a changed one does; select-other writes only the other slot's paired env, does not reboot, refuses without a verified write, after a change or with a foreign fw_env.config, and restores the booted slot on a bad readback; from slot 2 the target is rootfs1 and --image is written verbatim; a write that does not read back is neither recorded nor selectable; a factory install counts as committed, an absent state on a cutover image does not; --base-counter reaches the preseed and is carried; a file changed after its hash check is caught by the flash prefix hash; switch-side selects the real Panasonic firmware from slot 1 and slot 2 with no owner, trial, record or manager, writes one paired env and no partition, keeps its locks until the reboot, and refuses without writing an erased, foreign, truncated, holed, changed or interrupted rootfs, a kernel U-Boot would not start, a held lock and an unsafe environment"

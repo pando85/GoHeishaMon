@@ -719,6 +719,18 @@ if active_text etc/init.d/goheishamon-buttons | grep -qE '/usr/bin/goheishamon([
 	exit 1
 fi
 
+# The three-button side switch (check 103 executes it): the watcher itself runs the
+# slot script and then the reboot, both by fixed path and both in this image. It must
+# not go through the vendor's fwupdate, which checks nothing before it switches.
+for _s in /usr/bin/gh_base_slot.sh switch-side /sbin/reboot; do
+	strings -a "$BUTTONS_BIN" | grep -qF -- "$_s" || {
+		echo "the button watcher does not carry '$_s' for the side switch"; exit 1; }
+done
+grep -q '^	switch-side) ' usr/bin/gh_base_slot.sh || {
+	echo "gh_base_slot.sh has no switch-side verb for the button watcher"; exit 1; }
+[ -x usr/bin/gh_base_slot.sh ] && [ "$(readlink sbin/reboot)" = ../bin/busybox ] || {
+	echo "the side switch has no slot script or no reboot to run"; exit 1; }
+
 # No recursive ownership repair anywhere on the boot path.
 if active_text etc/init.d/goheishamon-manager | grep -nE 'chown[[:space:]]+-[A-Za-z]*[rR]|find[^|;&]*-exec[[:space:]]+chown' \
 	|| active_text etc/init.d/goheishamon-buttons | grep -nE 'chown[[:space:]]+-[A-Za-z]*[rR]|find[^|;&]*-exec[[:space:]]+chown' \
@@ -791,4 +803,4 @@ for _f in etc/init.d/goheishamon-manager etc/init.d/goheishamon-buttons \
 	done
 done
 
-echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it; the socket directory is created with the manager's primary group (not ghmsock); helper is registered as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_gate < S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"
+echo "boot path executed under the image's own ash: absent/symlinked/0755/foreign-owned leaves each refuse with a stated reason, no repair and no serve; identity precedes serve; retry is bounded, waits the configured delay and reaches serve after recovery; exhaustion exits non-zero with serve never reached; all of it holds with no collector present; the init preflight accepts a correct leaf untouched and refuses a wrong one without repairing it; the socket directory is created with the manager's primary group (not ghmsock); helper is registered as root:$SOCK_GROUP and serve as $MGR_USER:$MGR_GROUP through the wrapper; USB import records the witness before the privilege-dropped invocation and refuses before mutation when its prerequisites fail; S$_gate < S$_col < S$_mgr < S$_btn < S$_done with rc.local run by done and starting no watcher; the image ships neither private leaf; the button watcher carries the fixed side-switch and reboot commands and both exist; no recursive chown on the boot path; staged ids match the launcher's; every tool the path invokes is provided by the shipped BusyBox and none of the absent ones is used"

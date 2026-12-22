@@ -1,7 +1,8 @@
 #!/bin/ash
 # gh_base_slot.sh — write a v2 base image into the INACTIVE rootfs slot, with the
 # device's own private state carried into it, and select that slot for the next
-# boot. Root only. Runs on the device (BusyBox 1.19 ash).
+# boot; or switch back to the slot that is already there. Root only. Runs on the
+# device (BusyBox 1.19 ash).
 # Design, threat model and failure table: docs/cz-taw1b-ab-base-update.md.
 #
 # Usage:
@@ -9,6 +10,7 @@
 #   gh_base_slot.sh write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot]
 #   gh_base_slot.sh write --image FILE SHA256 [--replace-legacy-slot]
 #   gh_base_slot.sh select-other
+#   gh_base_slot.sh switch-side
 #
 # write --squashfs: FILE is a release rootfs-squashfs.bin. The slot tail (0xff
 #   pad, JFFS2 preseed, 0xff) is generated here by `goheishamon-manager
@@ -37,6 +39,17 @@
 #   partition, then writes bootcmd and bootargs for it with one fw_setenv -s -
 #   and reads both back. It does not reboot.
 #
+# switch-side: points the boot environment at the other slot as it is, without
+#   a write in this boot and without a committed trial: it is what the
+#   three-button gesture runs (goheishamon-buttons), so it must work on a device
+#   with no owner, no manager and no collector. Before the environment is
+#   touched it proves as far as a shell can that the other slot boots: its
+#   rootfs matches its record or is a whole squashfs, no write of it was
+#   interrupted ($PENDING_FILE), and its kernel passes the CRCs U-Boot checks.
+#   It never writes a rootfs or a kernel and does not reboot. After success both
+#   locks stay held until the reboot, so nothing can overwrite the slot that is
+#   now selected.
+#
 # Replacing 1.2.0: the first base update from slot 1 overwrites slot 2, which
 # still holds the vendor 1.2.0 the cutover kept as its fallback. A slot is only
 # known to hold v2 when /etc/gh/base-slots records its squashfs hash and the
@@ -50,6 +63,9 @@ BLOCK=65536
 MIN_SQUASHFS=1048576
 # Three blocks: at least one for the preseed and the two the JFFS2 GC needs.
 MAX_SQUASHFS=$((PART_BYTES - 3 * BLOCK))
+KERNEL_BYTES=1507328
+MIN_KERNEL=65536
+UIMAGE_HEADER=64
 
 PROC_CMDLINE="${GH_PROC_CMDLINE:-/proc/cmdline}"
 PROC_MTD="${GH_PROC_MTD:-/proc/mtd}"
@@ -60,11 +76,16 @@ TRIAL_STATE_FILE="$STATE_DIR/trial-state"
 ROM_DIR="${GH_TRIAL_ROM_DIR:-/rom/etc/gh}"
 TRIAL_REVERT_ENV_FILE="$ROM_DIR/trial-revert-env"
 RECORD_FILE="$STATE_DIR/base-slots"
+# Names the slot being written, from before the first erase until the readback
+# has matched. A slot's overlay only ever speaks about the other slot: the
+# preseed does not carry this file, and rewriting this slot removes it.
+PENDING_FILE="$STATE_DIR/base-write-pending"
 RUN_DIR="${GH_BASE_SLOT_RUN_DIR:-/tmp/gh-base-slot}"
 LOCK_DIR="$RUN_DIR.lock"
 VERIFIED_FILE="$RUN_DIR/verified"
 MANAGER="${GH_MANAGER:-/usr/bin/goheishamon-manager}"
 FLASH_LOCK="${GH_FLASH_LOCK:-/tmp/gh-trial-gate-flash.lock}"
+TRIAL_GATE="${GH_TRIAL_GATE:-/usr/bin/gh_trial_gate.sh}"
 FW_ENV_CANONICAL="${GH_FW_ENV_CANONICAL:-/rom/etc/fw_env.config}"
 FW_ENV_CONFIG="${GH_FW_ENV_CONFIG:-/etc/fw_env.config}"
 
@@ -98,7 +119,7 @@ die() {
 }
 
 usage() {
-	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other\n' >&2
+	printf 'usage: gh_base_slot.sh status | write --squashfs FILE SHA256 [--trial-window S] [--base-counter N] [--replace-legacy-slot] | write --image FILE SHA256 [--replace-legacy-slot] | select-other | switch-side\n' >&2
 	exit 2
 }
 
@@ -164,18 +185,38 @@ resolve_slots() {
 	[ -e "$MTD_DEV_DIR/$TARGET_DEV" ] || die "no $MTD_DEV_DIR/$TARGET_DEV"
 }
 
-# squashfs_blocks SOURCE: erase blocks the squashfs at the start of SOURCE
-# spans (bytes_used, little-endian at offset 40, rounded up), or nothing.
-squashfs_blocks() {
-	[ "$(head -c 4 "$1" 2>/dev/null)" = "hsqs" ] || return 0
+# le64_at SOURCE OFFSET: the little-endian 64-bit value there, or nothing when
+# it is unreadable or does not fit 32 bits (no offset in a slot is that large).
+le64_at() {
 	# shellcheck disable=SC2046 # eight decimal byte values, split on purpose
-	set -- $(dd if="$1" bs=1 skip=40 count=8 2>/dev/null | hexdump -v -e '1/1 "%u "')
+	set -- $(dd if="$1" bs=1 skip="$2" count=8 2>/dev/null | hexdump -v -e '1/1 "%u "')
 	[ "$#" -eq 8 ] || return 0
 	[ "$5$6$7$8" = 0000 ] || return 0
-	_used=$(( $1 + $2 * 256 + $3 * 65536 + $4 * 16777216 ))
+	printf '%s' $(( $1 + $2 * 256 + $3 * 65536 + $4 * 16777216 ))
+}
+
+# squashfs_blocks SOURCE [MAX]: erase blocks the squashfs at the start of SOURCE
+# spans (bytes_used, little-endian at offset 40, rounded up), or nothing. MAX is
+# what may be written here by default; a slot somebody else wrote may leave less
+# room for its overlay.
+squashfs_blocks() {
+	_max=${2:-$((PART_BLOCKS - 3))}
+	[ "$(head -c 4 "$1" 2>/dev/null)" = "hsqs" ] || return 0
+	_used=$(le64_at "$1" 40)
+	[ -n "$_used" ] || return 0
 	_blocks=$(( (_used + BLOCK - 1) / BLOCK ))
-	[ "$_blocks" -ge 16 ] && [ "$_blocks" -le $((PART_BLOCKS - 3)) ] || return 0
+	[ "$_blocks" -ge 16 ] && [ "$_blocks" -le "$_max" ] || return 0
 	printf '%s' "$_blocks"
+}
+
+# crc32_len: "B3 B2 B1 B0 LENGTH" of stdin: its CRC-32 as four decimal bytes,
+# most significant first (the order of a uImage header), and its length. This
+# image has no crc32 tool; the trailer gzip writes holds exactly these two.
+crc32_len() {
+	# shellcheck disable=SC2046 # eight decimal byte values, split on purpose
+	set -- $(gzip -c 2>/dev/null | tail -c 8 | hexdump -v -e '1/1 "%u "')
+	[ "$#" -eq 8 ] || return 0
+	printf '%s %s %s %s %s' "$4" "$3" "$2" "$1" $(( $5 + $6 * 256 + $7 * 65536 + $8 * 16777216 ))
 }
 
 # region_hash DEV BLOCKS: SHA-256 of the first BLOCKS erase blocks of DEV.
@@ -225,6 +266,97 @@ other_is_recorded_v2() {
 	[ "$(region_hash "$TARGET_DEV" "$1")" = "$2" ]
 }
 
+# Before the first byte of the other slot is destroyed: the durable marker, then
+# the record entry. Refuses, with nothing written, if the marker does not stick.
+other_write_begins() {
+	_tmp="$PENDING_FILE.tmp.$$"
+	( umask 077; printf 'slot%s\n' "$OTHER" > "$_tmp" ) && mv "$_tmp" "$PENDING_FILE" ||
+		{ rm -f "$_tmp"; die "cannot write $PENDING_FILE"; }
+	sync
+	[ "$(head -c 16 "$PENDING_FILE" 2>/dev/null)" = "slot$OTHER" ] || die "$PENDING_FILE does not read back"
+	record_put "$OTHER" ""
+}
+
+other_write_verified() {
+	rm -f "$PENDING_FILE"
+	sync
+	[ ! -e "$PENDING_FILE" ] || die "cannot remove $PENDING_FILE"
+}
+
+# The other slot's rootfs is whole, or refuse. A recorded slot must match its
+# record. An unrecorded one (Panasonic, 1.2.0) has no hash to compare, so it must
+# at least have no erased hole and end in the table squashfs writes last: a write
+# that stopped early leaves neither.
+prove_other_rootfs() {
+	if [ -e "$PENDING_FILE" ] || [ -L "$PENDING_FILE" ]; then
+		die "a write of slot $OTHER was interrupted or did not verify ($PENDING_FILE); write it again"
+	fi
+	_dev="$MTD_DEV_DIR/$TARGET_DEV"
+	[ -n "$(squashfs_blocks "$_dev" "$PART_BLOCKS")" ] ||
+		die "slot $OTHER ($TARGET_NAME) does not start with a usable squashfs superblock"
+	if [ -n "$(record_get "$OTHER")" ]; then
+		other_is_recorded_v2 || die "slot $OTHER ($TARGET_NAME) does not match its record in $RECORD_FILE"
+		return 0
+	fi
+	_used=$(le64_at "$_dev" 40)
+	# The id table index (superblock offset 48) points at one metadata block that
+	# ends exactly where the index starts.
+	_index=$(le64_at "$_dev" 48)
+	_ids=""
+	[ -n "$_index" ] && [ "$_index" -gt 96 ] && [ $((_index + 8)) -le "$_used" ] && _ids=$(le64_at "$_dev" "$_index")
+	[ -n "$_ids" ] && [ "$_ids" -ge 96 ] && [ "$_ids" -lt "$_index" ] ||
+		die "slot $OTHER ($TARGET_NAME) is truncated: its last squashfs table is missing"
+	# shellcheck disable=SC2046 # two decimal byte values, split on purpose
+	set -- $(dd if="$_dev" bs=1 skip="$_ids" count=2 2>/dev/null | hexdump -v -e '1/1 "%u "')
+	[ "$#" -eq 2 ] && [ $((_ids + 2 + ($1 + $2 * 256) % 32768)) -eq "$_index" ] ||
+		die "slot $OTHER ($TARGET_NAME) is truncated: its last squashfs table is damaged"
+	# Runs of 0xff become lines of F. Compressed data has no run of 64: that is
+	# flash that was erased and not written back.
+	if head -c "$_used" "$_dev" | tr -cs '\377' '\n' | tr '\377' F |
+		grep -q FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; then
+		die "slot $OTHER ($TARGET_NAME) has an erased hole"
+	fi
+}
+
+# The kernel U-Boot will be told to start is one it will start, or refuse: on a
+# bad header or data CRC it stops at its prompt, which only the UART can leave.
+prove_other_kernel() {
+	# bootm names an address. It is this partition only under the exact layout.
+	if [ "$BOOTED" = 1 ]; then _layout=$BOOTARGS_1; else _layout=$BOOTARGS_2; fi
+	_layout=${_layout#*mtdparts=}
+	_layout=${_layout%% *}
+	case "$_cl" in
+		*"mtdparts=$_layout"*) ;;
+		*) die "the flash layout on the kernel command line is not the CZ-TAW1B one" ;;
+	esac
+	_dev=""
+	while read -r _d _size _erase _name; do
+		[ "$_name" = "\"kernel$OTHER\"" ] || continue
+		[ -z "$_dev" ] || die "two partitions are named kernel$OTHER"
+		[ "$_size" = 00170000 ] && [ "$_erase" = 00010000 ] ||
+			die "kernel$OTHER has size $_size erase $_erase, not the kernel geometry"
+		_dev=${_d%:}
+	done < "$PROC_MTD"
+	case "$_dev" in mtd[0-9]|mtd[0-9][0-9]) ;; *) die "no partition named kernel$OTHER in $PROC_MTD" ;; esac
+	_dev="$MTD_DEV_DIR/$_dev"
+	# shellcheck disable=SC2046 # 64 decimal byte values, split on purpose
+	set -- $(head -c $UIMAGE_HEADER "$_dev" 2>/dev/null | hexdump -v -e '1/1 "%u "')
+	[ "$#" -eq $UIMAGE_HEADER ] && [ "$1 $2 $3 $4" = "39 5 25 86" ] || die "kernel$OTHER has no uImage header"
+	# OS Linux, architecture MIPS, type kernel.
+	[ "${29} ${30} ${31}" = "5 5 2" ] || die "kernel$OTHER is not a MIPS Linux kernel image"
+	_hcrc="$5 $6 $7 $8"
+	_dcrc="${25} ${26} ${27} ${28}"
+	_ksize=$(( ${13} * 16777216 + ${14} * 65536 + ${15} * 256 + ${16} ))
+	[ "$_ksize" -ge $MIN_KERNEL ] && [ "$_ksize" -le $((KERNEL_BYTES - UIMAGE_HEADER)) ] ||
+		die "kernel$OTHER claims $_ksize bytes, which is not a sane size"
+	# The header CRC is taken with its own field zeroed.
+	_got=$({ head -c 4 "$_dev"; printf '\000\000\000\000'; dd if="$_dev" bs=1 skip=8 count=56 2>/dev/null; } | crc32_len)
+	[ "$_got" = "$_hcrc $UIMAGE_HEADER" ] || die "kernel$OTHER has a bad header CRC"
+	_got=$(dd if="$_dev" bs=$BLOCK count=$(( (UIMAGE_HEADER + _ksize + BLOCK - 1) / BLOCK )) 2>/dev/null |
+		tail -c +$((UIMAGE_HEADER + 1)) | head -c "$_ksize" | crc32_len)
+	[ "$_got" = "$_dcrc $_ksize" ] || die "kernel$OTHER has a bad data CRC"
+}
+
 cmd_status() {
 	resolve_slots
 	printf 'booted slot: %s (rootfs = %s)\n' "$BOOTED" "$BOOTED_DEV"
@@ -234,6 +366,9 @@ cmd_status() {
 		printf 'other slot content: recorded v2 base\n'
 	else
 		printf 'other slot content: not a recorded v2 base (1.2.0, another image, or an interrupted write); a write needs --replace-legacy-slot\n'
+	fi
+	if [ -e "$PENDING_FILE" ] || [ -L "$PENDING_FILE" ]; then
+		printf 'other slot write: interrupted or not verified; switch-side refuses it\n'
 	fi
 	if [ -f "$VERIFIED_FILE" ]; then
 		printf 'verified this boot: %s\n' "$(head -c 128 "$VERIFIED_FILE")"
@@ -323,12 +458,12 @@ cmd_write() {
 		[ "$_len" -eq "$PART_BYTES" ] || die "squashfs plus tail is $_len bytes, not $PART_BYTES"
 		_expect=$(cat "$_file" "$TAIL_FILE" | sha256_stdin)
 		[ -n "$_expect" ] || die "cannot hash the assembled slot"
-		record_put "$OTHER" ""
+		other_write_begins
 		log "writing slot $OTHER ($TARGET_NAME, $TARGET_DEV): squashfs $_size bytes plus a carried-state tail"
 		cat "$_file" "$TAIL_FILE" | mtd write - "$TARGET_NAME" || die "mtd write failed; slot $OTHER is now unusable: do NOT select it"
 	else
 		_expect=$_want
-		record_put "$OTHER" ""
+		other_write_begins
 		log "writing slot $OTHER ($TARGET_NAME, $TARGET_DEV): host-built image, nothing carried"
 		mtd write "$_file" "$TARGET_NAME" || die "mtd write failed; slot $OTHER is now unusable: do NOT select it"
 	fi
@@ -344,10 +479,52 @@ cmd_write() {
 	[ -n "$_tb" ] || die "the written slot has no usable squashfs superblock"
 	_th=$(region_hash "$TARGET_DEV" "$_tb")
 	record_put "$OTHER" "$_tb $_th"
+	other_write_verified
 	( umask 077; printf 'slot%s %s %s\n' "$OTHER" "$TARGET_DEV" "$_expect" > "$VERIFIED_FILE" ) ||
 		die "cannot record the verified write"
 	log "OK: slot $OTHER written and read back (sha256 $_expect). Boot environment untouched; run 'gh_base_slot.sh select-other' to boot it"
 	return 0
+}
+
+# Writes bootcmd and bootargs for the other slot and reads both back, or puts the
+# booted slot's pair back and refuses. The only writer of the environment here.
+point_env_at_other() {
+	[ -f "$FW_ENV_CONFIG" ] && [ -f "$FW_ENV_CANONICAL" ] && cmp -s "$FW_ENV_CONFIG" "$FW_ENV_CANONICAL" ||
+		die "$FW_ENV_CONFIG is not the canonical $FW_ENV_CANONICAL"
+	# The trial gate's own rules: mtd1 is the environment, /var/lock is usable.
+	"$TRIAL_GATE" --check-fw-env || die "the trial gate refuses to write the boot environment here (see the system log)"
+	if [ "$OTHER" = 1 ]; then _cmd=$BOOTCMD_1; _args=$BOOTARGS_1; else _cmd=$BOOTCMD_2; _args=$BOOTARGS_2; fi
+	if [ "$BOOTED" = 1 ]; then _bcmd=$BOOTCMD_1; _bargs=$BOOTARGS_1; else _bcmd=$BOOTCMD_2; _bargs=$BOOTARGS_2; fi
+
+	mkdir "$FLASH_LOCK" 2>/dev/null || die "the flash lock $FLASH_LOCK is held"
+	HOLD_FLASH_LOCK=1
+	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
+	# With a bad CRC the tool warns and answers from its built-in defaults, and a
+	# write would replace the whole environment with them.
+	_err=$(fw_printenv bootcmd 2>&1)
+	case "$_err" in
+		bootcmd=*) ;;
+		*) die "the boot environment does not read cleanly (${_err:-nothing}); not writing it" ;;
+	esac
+	log "selecting slot $OTHER (bootcmd '$_cmd')"
+	_err=$(printf 'bootcmd %s\nbootargs %s\n' "$_cmd" "$_args" | fw_setenv -s - 2>&1)
+	_rc=$?
+	if env_is "$_cmd" "$_args" && [ "$_rc" -eq 0 ] && [ -z "$_err" ]; then
+		return 0
+	fi
+	log "selection did not read back (rc $_rc${_err:+, $_err}); restoring slot $BOOTED"
+	for _try in 1 2 3; do
+		printf 'bootcmd %s\nbootargs %s\n' "$_bcmd" "$_bargs" | fw_setenv -s - >/dev/null 2>&1
+		env_is "$_bcmd" "$_bargs" && die "slot $OTHER was not selected; the environment names slot $BOOTED again"
+		log "restoring slot $BOOTED did not read back (attempt $_try)"
+	done
+	die "CRITICAL: the boot environment matches neither slot; do NOT reboot; fix it with cutover-boot-select.sh slot$BOOTED"
+}
+
+# env_is BOOTCMD BOOTARGS: the environment reads back as exactly this pair.
+env_is() {
+	[ "$(fw_printenv bootcmd 2>/dev/null)" = "bootcmd=$1" ] &&
+		[ "$(fw_printenv bootargs 2>/dev/null)" = "bootargs=$2" ]
 }
 
 cmd_select() {
@@ -363,31 +540,20 @@ cmd_select() {
 	_read=$(region_hash "$TARGET_DEV" "$PART_BLOCKS")
 	[ "$_read" = "$3" ] || die "slot $OTHER changed since it was verified; not selecting it"
 
-	[ -f "$FW_ENV_CONFIG" ] && [ -f "$FW_ENV_CANONICAL" ] && cmp -s "$FW_ENV_CONFIG" "$FW_ENV_CANONICAL" ||
-		die "$FW_ENV_CONFIG is not the canonical $FW_ENV_CANONICAL"
-	if [ "$OTHER" = 1 ]; then _cmd=$BOOTCMD_1; _args=$BOOTARGS_1; else _cmd=$BOOTCMD_2; _args=$BOOTARGS_2; fi
-	if [ "$BOOTED" = 1 ]; then _bcmd=$BOOTCMD_1; _bargs=$BOOTARGS_1; else _bcmd=$BOOTCMD_2; _bargs=$BOOTARGS_2; fi
+	point_env_at_other
+	log "OK: slot $OTHER selected (read back exactly). Reboot to start its trial; it reverts to slot $BOOTED unless committed within the window"
+}
 
-	mkdir "$FLASH_LOCK" 2>/dev/null || die "the flash lock $FLASH_LOCK is held"
-	HOLD_FLASH_LOCK=1
-	printf '%s\n' "$$" > "$FLASH_LOCK/pid" 2>/dev/null
-	log "selecting slot $OTHER (bootcmd '$_cmd')"
-	_err=$(printf 'bootcmd %s\nbootargs %s\n' "$_cmd" "$_args" | fw_setenv -s - 2>&1)
-	_rc=$?
-	_rcmd=$(fw_printenv bootcmd 2>/dev/null | sed -n 's/^bootcmd=//p')
-	_rargs=$(fw_printenv bootargs 2>/dev/null | sed -n 's/^bootargs=//p')
-	if [ "$_rc" -eq 0 ] && [ -z "$_err" ] && [ "$_rcmd" = "$_cmd" ] && [ "$_rargs" = "$_args" ]; then
-		log "OK: slot $OTHER selected (read back exactly). Reboot to start its trial; it reverts to slot $BOOTED unless committed within the window"
-		return 0
-	fi
-	log "selection did not read back (rc $_rc${_err:+, $_err}); restoring slot $BOOTED"
-	printf 'bootcmd %s\nbootargs %s\n' "$_bcmd" "$_bargs" | fw_setenv -s - >/dev/null 2>&1
-	_rcmd=$(fw_printenv bootcmd 2>/dev/null | sed -n 's/^bootcmd=//p')
-	_rargs=$(fw_printenv bootargs 2>/dev/null | sed -n 's/^bootargs=//p')
-	if [ "$_rcmd" = "$_bcmd" ] && [ "$_rargs" = "$_bargs" ]; then
-		die "slot $OTHER was not selected; the environment names slot $BOOTED again"
-	fi
-	die "CRITICAL: the boot environment matches neither slot; do NOT reboot; fix it with cutover-boot-select.sh slot$BOOTED"
+cmd_switch() {
+	take_lock
+	resolve_slots
+	prove_other_rootfs
+	prove_other_kernel
+	point_env_at_other
+	log "OK: slot $OTHER selected (read back exactly) by a side switch. Reboot to start it"
+	# From here a write of the other slot would destroy what the next boot starts.
+	HOLD_LOCK=0
+	HOLD_FLASH_LOCK=0
 }
 
 [ "$#" -ge 1 ] || usage
@@ -398,5 +564,6 @@ case "$_cmd" in
 	status) [ "$#" -eq 0 ] || usage; cmd_status ;;
 	write) cmd_write "$@" ;;
 	select-other) [ "$#" -eq 0 ] || usage; cmd_select ;;
+	switch-side) [ "$#" -eq 0 ] || usage; cmd_switch ;;
 	*) usage ;;
 esac

@@ -65,9 +65,11 @@ stay free for JFFS2 garbage collection.
 | `goheishamon-manager base-preseed` | `manager/src/base_preseed.zig`, `jffs2.zig` | root only | Builds the slot tail (pad, JFFS2, pad) from the live files in a fixed table. Its output is byte-identical to `mkfs.jffs2 -b -m none -e 65536 -s 256`. |
 | `gh_base_slot.sh write` | `factory/overlay/usr/bin/`, 0700 root | root | Verifies the input, builds the tail, writes the inactive slot, reads it all back. Does not touch the boot environment. |
 | `gh_base_slot.sh select-other` | same | root | In the same boot as a verified write: re-hashes the slot, writes `bootcmd` and `bootargs` together, reads both back. Does not reboot. |
-| `gh_base_slot.sh status` | same | root | Booted slot, target, trial state, whether the other slot is a recorded v2. |
+| `gh_base_slot.sh switch-side` | same | root; the button watcher runs it | Proves the other slot can boot, then writes `bootcmd` and `bootargs` for it like `select-other`. Needs no write, trial or owner. Does not reboot (section 3.6). |
+| `gh_base_slot.sh status` | same | root | Booted slot, target, trial state, whether the other slot is a recorded v2, whether a write of it was interrupted. |
 | `gh_trial_gate.sh` | changed | root, boot | Reverts to the **other slot**, worked out from the booted slot (section 5). |
 | `/etc/gh/base-slots` | overlay, root 0600, carried | | `slotN BLOCKS SHA256` for each slot known to hold a v2 base. |
+| `/etc/gh/base-write-pending` | overlay, root 0600, not carried | | Names the slot being written, from before the erase until the readback has matched. While it exists, `switch-side` refuses. |
 | `/etc/gh/base-counter` | overlay, root 0644, carried; `/rom/etc/gh/base-counter` in a base release | | The base anti-rollback floor: the larger of the two is the highest base counter this device accepts no longer. |
 | `/etc/gh/app-counter-floor` | overlay, root 0644, carried; `/rom/...` in a base release | | The app floor a slot starts from: the larger of the two, and of the committed app counter, orders app releases after a base change. |
 | `/api/base/*` | `manager/src/base_api.zig` | manager (uid 423) | Console upload of a signed base image into `/tmp`, verified before root sees it (section 3.5). |
@@ -104,16 +106,18 @@ ssh root@<device> gh_trial_commit.sh
 5. Records the booted slot's own entry, so the new slot will know its fallback is a v2.
 6. Runs `goheishamon-manager base-preseed` into `/tmp/gh-base-slot/tail.PID` (0700 directory).
    Checks that squashfs + tail is exactly 6,619,136 bytes and hashes it.
-7. Removes the target's record entry, then `cat squashfs tail | mtd write - rootfsN`.
+7. Writes the marker `/etc/gh/base-write-pending` and flushes it, removes the target's record
+   entry, then `cat squashfs tail | mtd write - rootfsN`.
 8. Reads back all 101 blocks. The hash must equal step 6, otherwise: "do NOT select it".
-9. Records the target's entry and a `verified` marker in `/tmp` (this boot only), then prints
+9. Records the target's entry, removes the marker, and leaves a `verified` marker in `/tmp` (this boot only), then prints
    `OK: slot N written and read back (sha256 …)`.
 
 `select-other` refuses without a verified marker for this target. It re-hashes all 101 blocks
-and refuses if anything changed. It checks that `/etc/fw_env.config` is the canonical one and
-takes the trial gate's flash lock. It then writes `bootcmd` and `bootargs` with one
+and refuses if anything changed. It checks that `/etc/fw_env.config` is the canonical one, runs
+the trial gate's own environment checks (`gh_trial_gate.sh --check-fw-env`), takes the gate's
+flash lock, and refuses if the environment does not read cleanly. It then writes `bootcmd` and `bootargs` with one
 `fw_setenv -s -` and reads both back. If the readback differs, it writes the booted slot's
-pair back and exits 1. If that readback also fails it prints `CRITICAL … do NOT reboot`.
+pair back (up to three tries) and exits 1. If that never reads back it prints `CRITICAL … do NOT reboot`.
 On success it prints `OK: slot N selected`.
 
 Exit codes for every command: 0 done, 1 refused or failed, 2 usage. The `OK:` lines and exit
@@ -211,6 +215,58 @@ reverts without the manager's help. A WPS gate would add a physical step to ever
 without closing a path this list leaves open; the SSH key path needs one because it grants a
 new credential, which a base image does not.
 
+### 3.6 Side switch with the buttons
+
+Reset + WPS + Check held for at least 10 s goes to the other firmware side. It is for a person at
+the device who has no other way in: enrollment failed, or the password and the SSH key are lost.
+It needs no owner, login, network, manager or collector. The button watcher
+(`goheishamon-buttons`, root) runs one fixed command, `/usr/bin/gh_base_slot.sh switch-side`.
+Only if that exits 0 does it run `/sbin/reboot`. Any other result, a crash included, is one long
+red pulse and no reboot.
+
+`switch-side` does these steps in order. Nothing is written before step 6.
+
+1. Takes the same lock as `write`, so it refuses during a base write.
+2. Resolves the slots like `write` does.
+3. **Rootfs of the other slot.** Refuses if `/etc/gh/base-write-pending` exists. The slot must
+   start with a squashfs superblock whose `bytes_used` fits the partition. A Panasonic rootfs may
+   leave less overlay room than ours, so the write limit of 98 blocks does not apply here.
+   - If `/etc/gh/base-slots` records the slot, the flash must match the recorded SHA-256.
+   - If not (Panasonic, 1.2.0), there is no hash to compare. The last table of the squashfs must be
+     where the superblock says, and there must be no run of 64 or more 0xff bytes inside the image.
+     A write that stopped early fails one or the other. Bytes that changed later can go unseen.
+4. **Kernel of the other slot**, `kernel1` or `kernel2` by name. The layout on the kernel command
+   line must be exactly ours, because `bootm` uses a fixed address. The partition must hold a
+   MIPS Linux uImage with a sane size, a correct header CRC and a correct data CRC. U-Boot checks
+   the same CRCs and stops at its prompt on a bad one, which only the UART can leave. The image
+   has no `crc32` tool, so the script reads the CRC from the trailer of `gzip -c`.
+5. The environment checks of `select-other`, and the gate's flash lock. It refuses while the gate
+   is reverting.
+6. Writes `bootcmd` and `bootargs` with one `fw_setenv -s -`, reads both back, and puts the booted
+   slot's pair back on a mismatch. This is the same code as `select-other`.
+7. Keeps both locks. Until the reboot, nothing may overwrite the slot that is now selected.
+
+It does not need a committed trial: leaving an uncommitted slot is what the gate does by itself.
+It does not arm a trial on the other side either. That side boots in whatever state it was left:
+a committed v2 stays, a v2 still on trial starts its window again.
+
+**The constants match the vendor's.** `bootcmd` and `bootargs` for each side are the strings that
+`fwupdate` builds in `switch_boot_side()`, in the 1.x script and in the script inside
+`OS/original_firmware.tgz` (the two differ only in `FOR_DEBUG`).
+
+**The marker.** Each slot has its own overlay, and a marker there only speaks about the other
+slot. It is not carried into a new slot, and rewriting a slot removes the overlay it was in. A
+release without the marker leaves none when its write is interrupted, but that release does not
+have the gesture either. To be used, the gesture needs a newer base, and that base is in the slot
+the older release wrote, complete. A marker can outlive its reason if another tool (the vendor's
+`fwupdate`, a UART write) rewrites the slot. The switch then refuses until a `write` succeeds.
+
+**What is on the other side.** Panasonic after a stock install; 1.2.0 after the migration; the
+previous v2 after any base update. The gesture cannot bring back a firmware that a base update
+overwrote.
+
+This has not been tested on hardware yet, and devices on v2.2.7 or older do not have it.
+
 ## 4. Space and streaming
 
 | Resource | Measured | Used by a write |
@@ -256,7 +312,9 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | A bug writes the running slot | The target is the partition named `rootfs2` or `rootfs1` for the booted pair, never `rootfs`. The script compares devices, refuses a mounted target, and checks the geometry. The factory check's `mtd` stub fails any write to `rootfs`. |
 | A bug writes a kernel or U-Boot | No code path names those partitions. `mtd write` gets a name, and the name is one of two constants. |
 | A truncated or wrong image boots | SHA-256 before the write; full readback after; `select-other` re-hashes before selecting; the trial gate reverts. |
-| An interrupted write | The env is untouched, so the device keeps booting the old slot. The record entry was removed first, so the next write needs `--replace-legacy-slot`, and `status` says why. |
+| An interrupted write | The env is untouched, so the device keeps booting the old slot. The record entry was removed first, so the next write needs `--replace-legacy-slot`, and `status` says why. The marker makes the buttons refuse that slot. |
+| **Someone at the device goes to an older side** | Accepted. Holding three buttons for 10 s needs no login, and the other side may be an older v2, 1.2.0 or Panasonic. This goes around the base anti-rollback floor: the floor says what may be *written*, and the older side is already there. It gives no access to this side's data or credentials, but the older side has its own passwords and its own known bugs. Physical presence is the authority, as it is for the UART. Nothing on the network can start it: the manager has no verb for it. |
+| The buttons select a side that cannot boot | Section 3.6: the checks on the rootfs and the kernel, and the refusal after an interrupted write. They prove the bytes are whole, not that the firmware works. |
 | Power cut during `select-other` | One `fw_setenv -s -` rewrites the single env sector once, with its CRC. A cut during that write is the same exposure as `cutover-boot-select.sh` today (UART contingency), with one write instead of two. |
 | **A compromised manager process (uid 423)** | It cannot run `gh_base_slot.sh` (0700 root), `mtd` or `fw_setenv` (root). `base-preseed` refuses unless euid is 0. Through the files it owns (`/etc/gh/identity`, `/etc/gh/manager`), it can make the root builder copy what it plants. The builder opens every path one component at a time with `O_NOFOLLOW`, requires a regular file with one link and the owner from the table, and bounds the size at 16 KiB. So a symlink or hard link to a root file is refused, and anything planted lands in the new slot under the manager's own name, owner and 0600 mode, which it could already write. The manager cannot select a slot or make one boot. |
 | Secrets leave the device | Default mode: the tail is built on the device into a 0700 directory under `/tmp`, written to flash, then deleted. `--image` is the opt-in exception (section 3.2). |
@@ -274,7 +332,10 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 | `base-preseed` refuses | Nothing written | The line names the file: a symlink, wrong owner, an oversize file, an unfinished enrolment. Fix it and re-run. |
 | `mtd write` fails, or readback mismatch | Target unusable, env untouched, no record | Re-run `write ... --replace-legacy-slot`. Do not run `select-other` (it refuses anyway). |
 | `select-other` readback mismatch, restore OK | env names the booted slot | Re-run `select-other`. |
-| `CRITICAL` from `select-other` | env matches neither slot | Do not reboot. `cutover-boot-select.sh slot<booted>`, check the readback. |
+| Three buttons: one long red pulse, no restart | Nothing changed (or see the next row) | `logread \| grep gh-base-slot` says why. Without a login: power-cycle and try again, which clears a stale lock. |
+| Three buttons: green twice, then red | env names the other slot, the reboot did not start | Power-cycle. |
+| Three buttons: the device does not come back | The other side does not boot | UART contingency. |
+| `CRITICAL` from `select-other` or `switch-side` | env matches neither slot | Do not reboot. `cutover-boot-select.sh slot<booted>`, check the readback. |
 | Console: install failed at `verify`, `copy` or `write` | Nothing selected, no counter spent | The console shows the reason and the script's last refusal. Upload the same release again once the cause is fixed. |
 | Console: install failed at `select` (`select-refused`) | env names the booted slot, no counter spent | Upload the same release again from the console (it writes and selects again). If the detail starts with `CRITICAL`, do not reboot: follow the row above over SSH or the UART. |
 | New slot does not come up or acceptance fails | Trial, uncommitted | Wait: the gate reverts to the previous v2 slot at the window's end. |
@@ -290,11 +351,12 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 - `factory/checks/103-base-slot.sh`: the writer under the image's own BusyBox ash, applets,
   openssl and manager (qemu-mips), with fake partitions. It covers every refusal, the write
   from slot 1 and slot 2, byte identity of the written preseed, the record, `select-other`
-  including a lying readback, `--image`, and a corrupted write.
-- `factory/checks-negative/base-slot-mutations.sh`: 15 mutations of the writer (root guard,
-  commit check, SHA-256, squashfs end, legacy flag, mounted target, a write to `rootfs`, trial
-  window, readback, record, stale marker, re-hash, `fw_env.config`, readback trust, restore).
-  Check 103 must catch each one.
+  including a lying readback, `--image`, and a corrupted write. It also runs `switch-side` from
+  both slots onto the real Panasonic files, and every refusal of section 3.6.
+- `factory/checks-negative/base-slot-mutations.sh`: breaks one guard of the script at a time, for
+  the writer, the selection and the side switch. Check 103 must catch each one.
+- `buttons/src/`: the gesture, the LED result and the rule that only exit 0 reboots.
+  `factory/checks/090-boot-wiring.sh` checks that the shipped watcher carries the two commands.
 - Console path: `manager/src/base_api.zig` (the API end to end over the real HTTP server: every
   refusal, consent, memory and space checks, 202 install), `base_install.zig` (root verbs with a
   fake slot writer: verification, counter order, a failed write spending nothing),
@@ -307,6 +369,8 @@ private state (TLS key, enrolment, host key, owner keys); the ability to revert.
 
 ## 9. Not done yet
 
+- The side switch (section 3.6) has not run on hardware: neither the gesture, nor the time the
+  checks take, nor the boot into a Panasonic side.
 - `scripts/cutover-run.sh --mode direct` is reserved and still refuses. **TODO:** wire it to
   `gh_base_slot.sh` with the gates: preflight (`status`, committed), push the squashfs and
   compare its sha256, `write` (expect `OK: slot N written`), `select-other` (expect

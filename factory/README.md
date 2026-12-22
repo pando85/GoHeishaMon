@@ -32,7 +32,7 @@ The image ships:
 - Pinned factory configuration (Readonly=true, EnableCommand=false, no credentials)
 - Locked root password, key-only SSH (no shared default credentials)
 - Vendor HTTP disabled at boot (uhttpd rc.d link removed)
-- Firmware side switch disabled (FIRMWARE_SIDE_SWITCH_VALIDATED=0)
+- Firmware side switch through `gh_base_slot.sh switch-side`, never the vendor `fwupdate`
 - All M1–M3 recovery scripts byte-identical to the repository at #28
 - Safe boot sequence: S22 (collector) → S23 (manager, identity first) → S24 (buttons) → S95done (rc.local)
 
@@ -336,7 +336,7 @@ that was broken. A check nobody has seen fail is not evidence.
    key-only (PasswordAuth off, RootPasswordAuth off).
 
 5. **No vendor HTTP startup.** The uhttpd rc.d link is removed, telnet is
-   absent, the firmware side switch is gated off (FIRMWARE_SIDE_SWITCH_VALIDATED=0),
+   absent, the button watcher does not reach the vendor side switch (`fwupdate`),
    the factory config pins Readonly=true and EnableCommand=false.
 
 6. **The boot wiring is correct, and it was executed rather than read.** The manager
@@ -378,7 +378,7 @@ that was broken. A check nobody has seen fail is not evidence.
    The writable overlay size, the actual flash layout, the GPIO/LED
    gestures, the USB recovery path, the entropy availability at cold boot,
    the TLS cold boot, the manager's HTTPS enrollment, the recovery AP
-   (hostapd is not in the image), the firmware side switch (gated off),
+   (hostapd is not in the image), the firmware side switch,
    and the power-loss resilience are all unmeasured. These are board-only
    measurements.
 
@@ -413,10 +413,10 @@ that was broken. A check nobody has seen fail is not evidence.
    gate is shut — belongs to `OS/RootFS/usr/bin/device_identity.sh` and is a board
    measurement.
 
-5. **The firmware side switch is disabled, not removed.** The gesture is
-   recognized and refused (FIRMWARE_SIDE_SWITCH_VALIDATED=0 in
-   check_buttons.sh). Enabling it is a board-validation decision, not a
-   code change. The image does not claim A/B switching works.
+5. **The firmware side switch has not run on a board.** The three-button gesture
+   runs `gh_base_slot.sh switch-side` and reboots on success. Check 103 executes
+   the script under the image's own ash, onto the real Panasonic firmware files.
+   The gesture, the LEDs and the reboot into the other side are board measurements.
 
 6. **The recovery AP cannot come up.** hostapd is not in the image
    (OS/RootFS/usr/sbin/ has udhcpd and wpa_supplicant, not hostapd). The
@@ -518,8 +518,8 @@ docs/m3-config-recovery.md §14 and are not resolved by this PR.
 3. **The recovery AP cannot come up.** hostapd is not in the image. The
    recovery AP gesture is refused. This is a hardware validation item.
 
-4. **The firmware side switch is disabled, not removed.** The gesture is
-   recognized and refused. Enabling it is a board-validation decision.
+4. **The firmware side switch has not run on a board.** Check 103 covers the
+   script, the watcher's unit tests cover the gesture. See item 5 above.
 
 5. **The collector's own USB import loop is not gated.** The Go daemon's
    UpdateConfigLoop imports a config from any USB stick. The Zig daemon
