@@ -36,7 +36,7 @@ and is independent of the OS. The management plan's proposed gesture table super
 combos in the 2.0 image, pending board validation; the green-button default-password restore
 is removed outright (no shared default password in 2.0).
 
-The v2 development Zig watcher recognises the all-three gesture and **refuses** it with a long red pulse. It has no side-switch command and does not reboot. The row above is a historical inventory, not a supported recovery route. See the [v2 operator table](../README.md#v2-buttons-and-leds) for current behavior.
+The table above is a historical inventory of the 1.x script. In v2, up to v2.2.7, the Zig watcher recognised the all-three gesture and refused it with a long red pulse. That left a user whose USB enrollment failed with no way back but the UART (issue #99). Later releases support it: the watcher runs `gh_base_slot.sh switch-side`, which checks the other side before it switches, and reboots only if that worked. It never uses the vendor's `fwupdate sw`, which checks nothing. It needs no owner, login, manager or collector. It is not tested on hardware yet. Design and limits: [A/B base update, section 3.6](cz-taw1b-ab-base-update.md#36-side-switch-with-the-buttons). See the [v2 operator table](../README.md#v2-buttons-and-leds) for current behavior.
 
 ## Removal sequencing (the contract)
 
@@ -56,8 +56,9 @@ and opt-in, hardened USB recovery, and physical gestures.
 
 ## Open items
 
-- Verify `fwupdate sw` behavior and u-boot env side selection on spare hardware (never on
-  the production unit) before the cutover runbook relies on it.
+- Verify the three-button side switch on hardware, from both slots and onto a Panasonic side.
+  Switching sides by the boot environment itself is proven: the trial gate and the cutover did it
+  on the production unit.
 - Confirm procd respawn semantics for supervisor-driven restarts (respawn limits
   600/10/40 measured).
 - GPIO gesture durations/polarities and AP support (ath9k/hostapd) are provisional in the

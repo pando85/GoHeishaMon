@@ -12,20 +12,32 @@ Use the existing factory/build.sh offline build and qualification suite. Then ru
 
 The destination must not exist. usb-root/ contains only the two exact historical filenames, with unchanged bytes; manifest, checksums and NOT-FOR-FLASH.txt remain outside that directory. The tool refuses wrong model/profile, migration preseed, inconsistent hashes/lengths and unexpected image magic. These checks are consistency checks, not cryptographic authenticity or proof of updater compatibility. No automatic copy to removable media, firmware write or release upload exists.
 
-The operator procedure uses a clean FAT32 stick, the verified model-specific pair, the stock gesture and confirmed LED sequence. Remove media after the completion indication (the middle LED stops cycling and the device reboots); do not repeat the stock gesture on v2. Use a separate stick containing the current supported physical enrollment bundle only after v2 boots and the manager and button watcher are ready. Verify trusted HTTPS, network and read-only telemetry. No automatic legacy configuration import. Later updates, app and base, use the signed uploads in the console's Update page (base updates since v2.2.0, see [the A/B base update](cz-taw1b-ab-base-update.md)).
+The operator procedure uses a clean FAT32 stick, the verified model-specific pair, the stock gesture and confirmed LED sequence. Remove media after the completion indication (the middle LED stops cycling and the device reboots); do not repeat the stock gesture on v2: there it goes back to the Panasonic side (releases after v2.2.7). Use a separate stick containing the current supported physical enrollment bundle only after v2 boots and the manager and button watcher are ready. Verify trusted HTTPS, network and read-only telemetry. No automatic legacy configuration import. Later updates, app and base, use the signed uploads in the console's Update page (base updates since v2.2.0, see [the A/B base update](cz-taw1b-ab-base-update.md)).
 
 ## Open verification items
 
 - Identify exact hardware revision and stock firmware version. Inspect donor kernel format, vendor updater acceptance checks, size limits and rootfs format. Record actual accepted image hashes and observed LED timings on an isolated spare.
 - Before first flash, establish a board-specific recovery method and record stock slot mapping, boot environment and calibration/config partition digests using an authorized read-only lab method. No assumption that factory SSH is available. If this evidence cannot be collected, treat the install as unverified and keep the vendor files.
 - Prove stock updater targets the inactive kernel/rootfs pair only and preserves stock slot and calibration/config. Test interrupted installation on a recoverable spare; prove independent recovery if v2 never boots.
-- Current S01 trial gate relies on immutable captured bootcmd/bootargs. Generic image has no such capture. It must not guess boot arguments or claim automatic rollback. Design and validate stock-specific recovery with both slot orientations, exact layout/identity checks and atomic environment updates or vendor-supported alternative. Keep the flash/side-switch features disabled until proven. A userspace timer is not independent recovery from an unbootable kernel.
+- Current S01 trial gate relies on immutable captured bootcmd/bootargs. Generic image has no such capture. It must not guess boot arguments or claim automatic rollback. Design and validate stock-specific recovery with both slot orientations, exact layout/identity checks and atomic environment updates or vendor-supported alternative. The three-button side switch is the exception, enabled by owner decision after issue #99 and described below. A userspace timer is not independent recovery from an unbootable kernel.
 - Confirm cold boot, service ordering, physical enrollment, correct permissions, trusted browser access, network repair, and no shared passwords. Test missing/malformed media, no broker, power interruptions and repeat boots. Measure overlay headroom and runtime resource use. Preserve stock on subsequent signed collector-only updates.
 - Confirm whether the removed vendor S09fw loader is required for stock initialization; do not re-enable its shared configuration import/erase behavior without proving safety.
 - Verify that the source tree and generic staged image contain no owner keys, credentials or per-device data; independently review artifact digests, build provenance and release signature policy. Each release's exact candidate must pass the existing factory qualification. Document supported stock revisions and reproducible recovery instructions as hardware reports arrive.
 
-## Scope of this change
+## Going back to Panasonic
 
-Host-side packaging and explicit build profile metadata only. The factory trial gate, firmware writer, stock boot environment and release workflow are deliberately unchanged pending hardware evidence. Existing 1.x migration stays separate.
+Releases after v2.2.7 only. Hold Reset + WPS + Check for at least 10 s on v2. The device checks the Panasonic side, switches to it and restarts. It needs no enrollment, so it also works when enrollment is what failed. From the Panasonic side the user can install a newer v2 over USB with the same steps as the first time. The vendor updater writes only the side that is not running, so that reinstall replaces v2 and keeps Panasonic.
+
+Limits:
+
+- Not tested on hardware yet. The checks run against the real Panasonic kernel and rootfs (`OS/original_firmware.tgz`), but no device has done the round trip.
+- A device that already runs v2.2.7 or older does not have it.
+- After a base update from v2, the other side is the previous v2. Panasonic is then gone from the flash.
+
+Design and failure table: [A/B base update, section 3.6](cz-taw1b-ab-base-update.md#36-side-switch-with-the-buttons).
+
+## Scope of the original packaging change
+
+Host-side packaging and explicit build profile metadata only. It left the factory trial gate, firmware writer, stock boot environment and release workflow unchanged. Existing 1.x migration stays separate.
 
 The staging consistency checks are regression-tested by `scripts/test-stage-stock-usb.sh` (synthetic fixtures, no device material), and the qualification gate runs that suite plus an offline staging of the exact qualified generic build after every factory qualify. The stager itself never uploads anything; its output directory keeps the NOT-FOR-FLASH marker. Publication of the staged pair happens only in the release pipeline, for every release under the owner decision recorded above (`factory_assets` defaults to true), with the not-yet-confirmed note and report request in the release notes.

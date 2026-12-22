@@ -144,10 +144,10 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
 | --- | --- |
 | Trial boot not committed | Automatic revert to the 1.2.0 side when the trial window ends (600 s in the documented procedure). |
 | Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
-| Lost web password and SSH, at the device | No working path without the UART console. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`), and the factory reset itself needs the web password or SSH. Keep a root key under **Access → Root SSH**. |
+| Lost web password and SSH, or enrolment does not work, at the device | Hold **all three buttons ≥ 10 s** to go to the other firmware side (releases after v2.2.7, see [below](#the-other-firmware-side)). If that side is Panasonic, you can install v2 again over USB. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`), and the factory reset itself needs the web password or SSH, so keep a root key under **Access → Root SSH**. |
 | Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
 | Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |
-| v2 side does not boot at all | The USB watcher cannot help (it must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |
+| v2 side does not boot at all | The buttons cannot help (the watcher must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |
 
 ### v2 buttons and LEDs
 
@@ -160,12 +160,35 @@ collector. A brief **blue flash** on a recognized hold means *release now*.
 | WPS + Reset ≥ 10 s | USB bundle validation/import (enrollment, re-enrollment). |
 | WPS only 2–4 s, while a root SSH key change is pending | Confirms that change (v2.1.1). Inert otherwise. |
 | WPS only ≥ 5 s | Recovery AP: unavailable in this build (long red pulse). |
-| All three ≥ 10 s | Firmware side switch: disabled (long red pulse). |
+| All three ≥ 10 s | Restarts into the [other firmware side](#the-other-firmware-side) (releases after v2.2.7). Up to v2.2.7: disabled, long red pulse. |
 
 Middle LED: steady amber while working → 2 green blinks success, 3 amber blinks
 nothing applied, 1 long red pulse refusal/failure. While an SSH key change
 waits for its press, the middle LED blinks blue. Outside gestures, white means
 the collector process is running — not proof of telemetry. See [GPIO](docs/GPIO.md).
+
+#### The other firmware side
+
+The flash holds two firmware sides. Hold **Reset + WPS + Check** for at least 10 s and release at
+the blue flash. The middle LED is amber while the device checks the other side. Two green blinks
+mean it switched, and it restarts. One long red pulse means it refused or failed, and it stays
+where it is.
+
+- It needs no enrollment, password, SSH or network. The other side keeps its own settings and
+  passwords.
+- After a first install from Panasonic, the other side is Panasonic. After a base update it is the
+  previous v2, not Panasonic. After a migration it is 1.2.0 until the first base update.
+- It refuses when the other side does not look able to start: a damaged or half-written system, or a
+  kernel with a bad checksum. It also refuses during a base update. If it was refused for no clear
+  reason, power-cycle the device and try once more.
+- Two green blinks and then a red pulse mean the switch worked but the restart did not. Power-cycle
+  the device.
+- To come back, use the same gesture on a v2 side that has it. Panasonic's own firmware uses these
+  buttons for its USB install, not to go back to v2.
+- **This has not been tested on hardware yet**, and it does not help a device that already runs
+  v2.2.7 or older. Please [report](https://github.com/pando85/GoHeishaMon/issues) how it went.
+
+Details: [A/B base update](docs/cz-taw1b-ab-base-update.md#36-side-switch-with-the-buttons).
 
 Bottom LED (green): choose the mode in the web console (**Collector settings →
 Bottom LED**), or set `LedMode` in `/etc/config/goheishamon.toml` yourself; the
@@ -188,8 +211,8 @@ open on its line) for you to edit by hand. See [Bottom LED mode](docs/configurat
 ## Legacy Go firmware reference (1.x only)
 
 The instructions in this section are for the **legacy Go firmware**, not v2.
-Do not use legacy `make install`, `fwupdate` or the all-three-button side switch
-as a v2 installer or updater.
+Do not use legacy `make install` or `fwupdate` as a v2 installer or updater. The v2 three-button
+gesture is described [above](#the-other-firmware-side); it installs nothing.
 
 ### WiFi configuration (stock firmware)
 

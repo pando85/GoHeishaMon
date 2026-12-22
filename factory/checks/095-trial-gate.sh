@@ -211,7 +211,7 @@ run_gate() {
 	GH_TRIAL_GATE_STATUS="$WB/root/tmp/gh-trial-gate.status" \
 	GH_PROC_UPTIME="$WB/root/proc/uptime" \
 	PATH="$WB/bin:/usr/bin:/bin" \
-	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE"
+	"$QEMU" -L "$QSCRATCH/rootfs" "$BB" ash "$GATE" "$@"
 }
 
 run_commit() {
@@ -542,7 +542,12 @@ printf '90:2\n' > "$WB/root/sys/class/mtd/mtd1/dev"
 
 # 9d. wrong mtd name → refusal.
 armed
+# The same rules alone, which gh_base_slot.sh asks for before it writes the
+# environment: an answer, and nothing else.
+run_gate --check-fw-env >/dev/null 2>&1 || { echo "--check-fw-env refused good prerequisites"; exit 1; }
 printf 'wrong-name\n' > "$WB/root/sys/class/mtd/mtd1/name"
+if run_gate --check-fw-env >/dev/null 2>&1; then echo "--check-fw-env accepted a wrong mtd1"; exit 1; fi
+if grep -q '^fw_setenv:\|^reboot\|^sleep:' "$TRACE"; then echo "--check-fw-env did more than check"; exit 1; fi
 : >"$TRACE"
 if GH_TRIAL_POLL_INTERVAL=60 GH_TRIAL_RETRY_LIMIT=0 run_gate >/dev/null 2>&1; then
 	echo "the gate succeeded with wrong mtd name"; exit 1

@@ -81,7 +81,7 @@ test "long holds hint once on reaching the threshold and only execute on full re
     try held(&g, all, 9, 0);
     try held(&g, all, 1, 1);
     try held(&g, usb, 3, 0);
-    try release(&g, .side_switch_unavailable);
+    try release(&g, .side_switch);
     try held(&g, usb, 10, 1);
     try release(&g, .usb);
 }
@@ -92,7 +92,7 @@ test "a later valid higher-priority hold replaces the earlier candidate" {
     try held(&g, wps, 5, 1);
     try held(&g, usb, 10, 1);
     try held(&g, all, 10, 1);
-    try release(&g, .side_switch_unavailable);
+    try release(&g, .side_switch);
 }
 
 test "Check glitch is ignored but a debounced Check cancels USB" {

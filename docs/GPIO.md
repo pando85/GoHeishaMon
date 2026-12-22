@@ -12,6 +12,8 @@
 
 The v2 development factory image uses a standalone Zig watcher (`/usr/bin/goheishamon-buttons`), supervised by `procd` independently of the collector and HTTPS manager. It reads the buttons and CN-CNT GPIO10 from one debugfs snapshot and drives the middle and bottom indicators. The top LED is untouched.
 
+Holding Reset, WPS and Check together for 10 s switches to the other firmware side and restarts (releases after v2.2.7; not tested on hardware yet). The middle LED is amber while the other side is checked, blinks green twice before the restart, and gives one long red pulse if the switch is refused. See [the other firmware side](../README.md#the-other-firmware-side).
+
 The bottom LED (GPIO3, active-low) follows the `LedMode` key of `/etc/config/goheishamon.toml`, re-read about every 10 s and written again at the same cadence in case another writer changed the pin:
 
 | `LedMode` | Bottom LED |

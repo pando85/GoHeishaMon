@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .released => |action| {
                 switch (action) {
                     .ap_unavailable => log("goheishamon-buttons: recovery AP is disabled\n"),
-                    .side_switch_unavailable => log("goheishamon-buttons: firmware-side switching is disabled\n"),
+                    .side_switch => log("goheishamon-buttons: switching to the other firmware side\n"),
                     .ssh_confirm => log("goheishamon-buttons: SSH key request confirmed on the panel\n"),
                     else => {},
                 }
@@ -161,17 +161,28 @@ const Board = struct {
     fn wait(_: *Board, ms: u16) void {
         pause(ms);
     }
+
+    fn reboot(_: *Board) ?u8 {
+        return spawn("reboot", &reboot_argv);
+    }
 };
 
 fn perform(board: anytype, action: panel.Action) void {
     const rc = switch (action) {
-        .restart, .usb, .ssh_confirm => blk: {
+        .restart, .usb, .ssh_confirm, .side_switch => blk: {
             board.setMiddle(panel.working);
             break :blk board.run(action);
         },
-        .ap_unavailable, .side_switch_unavailable => null,
+        .ap_unavailable => null,
     };
-    for (panel.result(action, rc)) |frame| {
+    show(board, panel.result(action, rc));
+    // Only a switch that read back exactly reboots. Any refusal, failure, signal or failed
+    // start leaves the device running where it is.
+    if (action == .side_switch and rc == 0 and board.reboot() != 0) show(board, panel.result(action, null));
+}
+
+fn show(board: anytype, frames: []const panel.Frame) void {
+    for (frames) |frame| {
         board.setMiddle(frame.color);
         board.wait(frame.ms);
     }
@@ -181,12 +192,18 @@ fn log(text: []const u8) void {
     _ = libc.write(2, text.ptr, text.len);
 }
 
+/// Proves the other side boots, points the boot environment at it and does not reboot. It needs
+/// no owner, login, manager or collector.
+const side_switch_argv = [_:null]?[*:0]const u8{ "/usr/bin/gh_base_slot.sh", "switch-side" };
+const reboot_argv = [_:null]?[*:0]const u8{"/sbin/reboot"};
+
 fn runAction(action: panel.Action, press_ms: ?u64) ?u8 {
     const path: [:0]const u8 = switch (action) {
         .restart => "/etc/init.d/goheishamon",
         .usb => "/usr/bin/usb_recovery.sh",
         .ssh_confirm => "/usr/bin/goheishamon-manager",
-        else => return null,
+        .side_switch => return spawn(@tagName(action), &side_switch_argv),
+        .ap_unavailable => return null,
     };
     var press_buf: [24]u8 = undefined;
     const argv = switch (action) {
@@ -196,12 +213,17 @@ fn runAction(action: panel.Action, press_ms: ?u64) ?u8 {
         .ssh_confirm => [_:null]?[*:0]const u8{ path, "sshkey-confirm", "--press-ms", confirm.pressArg(&press_buf, press_ms orelse return null) orelse return null },
         else => [_:null]?[*:0]const u8{ path, null, null, null },
     };
+    return spawn(@tagName(action), &argv);
+}
+
+/// Runs argv[0] and waits. Null means it did not start or did not exit by itself.
+fn spawn(name: []const u8, argv: [*:null]const ?[*:0]const u8) ?u8 {
     const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
     // Fixed executable and arguments; no command string or network API.
     const pid = libc.fork();
     if (pid < 0) return null;
     if (pid == 0) {
-        _ = libc.execve(path, &argv, &env);
+        _ = libc.execve(argv[0].?, argv, &env);
         std.os.linux.exit(127);
     }
     var status: c_int = 0;
@@ -213,7 +235,7 @@ fn runAction(action: panel.Action, press_ms: ?u64) ?u8 {
     const bits: u32 = @bitCast(status);
     const rc = if (libc.W.IFEXITED(bits)) libc.W.EXITSTATUS(bits) else return null;
     var buf: [100]u8 = undefined;
-    log(std.fmt.bufPrint(&buf, "goheishamon-buttons: {s} exited {d}\n", .{ @tagName(action), rc }) catch unreachable);
+    log(std.fmt.bufPrint(&buf, "goheishamon-buttons: {s} exited {d}\n", .{ name, rc }) catch unreachable);
     return rc;
 }
 
@@ -312,13 +334,15 @@ test "a bounded read tells a missing file from an unreadable one" {
     try t.expect(readBoundedResult("/proc/self/maps", buf[0..1]) == .failed);
 }
 
-test "dispatch renders outcomes and never invokes the disabled actions" {
+test "dispatch renders outcomes, never invokes the AP and reboots only after a good switch" {
     const Mock = struct {
         rc: ?u8,
+        reboot_rc: ?u8 = 0,
         calls: usize = 0,
+        reboots: usize = 0,
         used: usize = 0,
-        colors: [8]panel.Color = undefined,
-        durations: [8]u16 = undefined,
+        colors: [12]panel.Color = undefined,
+        durations: [12]u16 = undefined,
         fn setMiddle(self: *@This(), color: panel.Color) void {
             self.colors[self.used] = color;
             self.durations[self.used] = 0;
@@ -332,9 +356,13 @@ test "dispatch renders outcomes and never invokes the disabled actions" {
         fn wait(self: *@This(), ms: u16) void {
             self.durations[self.used - 1] = ms;
         }
+        fn reboot(self: *@This()) ?u8 {
+            self.reboots += 1;
+            return self.reboot_rc;
+        }
     };
     const t = std.testing;
-    const Case = struct { action: panel.Action, rc: ?u8, calls: usize, colors: []const panel.Color, times: []const u16 };
+    const Case = struct { action: panel.Action, rc: ?u8, calls: usize, reboots: usize = 0, reboot_rc: ?u8 = 0, colors: []const panel.Color, times: []const u16 };
     const success = [_]panel.Color{ .amber, .off, .green, .off, .green, .off };
     const failed = [_]panel.Color{ .amber, .off, .red, .off };
     const disabled = [_]panel.Color{ .off, .red, .off };
@@ -346,7 +374,15 @@ test "dispatch renders outcomes and never invokes the disabled actions" {
         .{ .action = .restart, .rc = 7, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .usb, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .ap_unavailable, .rc = 0, .calls = 0, .colors = &disabled, .times = &.{ 300, 2000, 300 } },
-        .{ .action = .side_switch_unavailable, .rc = 0, .calls = 0, .colors = &disabled, .times = &.{ 300, 2000, 300 } },
+        // The side switch: amber, then green twice and a reboot only for exit 0. A refusal (1),
+        // a usage error (2), a missing program (127) or a signal (null) is one long red, no reboot.
+        .{ .action = .side_switch, .rc = 0, .calls = 1, .reboots = 1, .colors = &success, .times = &.{ 0, 300, 300, 300, 300, 300 } },
+        .{ .action = .side_switch, .rc = 1, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .side_switch, .rc = 2, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .side_switch, .rc = 127, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        .{ .action = .side_switch, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
+        // The switch worked but the reboot did not start: red after the green, asking for a power cycle.
+        .{ .action = .side_switch, .rc = 0, .calls = 1, .reboots = 1, .reboot_rc = null, .colors = &(success ++ disabled), .times = &.{ 0, 300, 300, 300, 300, 300, 300, 2000, 300 } },
         // The SSH key confirm: amber while root works, green twice when the key file changed,
         // one long red for any refusal (expired, press too early, unsafe file, last key).
         .{ .action = .ssh_confirm, .rc = 0, .calls = 1, .colors = &success, .times = &.{ 0, 300, 300, 300, 300, 300 } },
@@ -354,12 +390,25 @@ test "dispatch renders outcomes and never invokes the disabled actions" {
         .{ .action = .ssh_confirm, .rc = 3, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
         .{ .action = .ssh_confirm, .rc = null, .calls = 1, .colors = &failed, .times = &.{ 0, 300, 2000, 300 } },
     }) |case| {
-        var mock: Mock = .{ .rc = case.rc };
+        var mock: Mock = .{ .rc = case.rc, .reboot_rc = case.reboot_rc };
         perform(&mock, case.action);
         try t.expectEqual(case.calls, mock.calls);
+        try t.expectEqual(case.reboots, mock.reboots);
         try t.expectEqualSlices(panel.Color, case.colors, mock.colors[0..mock.used]);
         try t.expectEqualSlices(u16, case.times, mock.durations[0..mock.used]);
     }
+}
+
+test "the side switch and the reboot are fixed command lines, and a signal is not an exit code" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 2), side_switch_argv.len);
+    try t.expectEqualStrings("/usr/bin/gh_base_slot.sh", std.mem.span(side_switch_argv[0].?));
+    try t.expectEqualStrings("switch-side", std.mem.span(side_switch_argv[1].?));
+    try t.expectEqual(@as(usize, 1), reboot_argv.len);
+    try t.expectEqualStrings("/sbin/reboot", std.mem.span(reboot_argv[0].?));
+    try t.expectEqual(@as(?u8, 3), spawn("t", &[_:null]?[*:0]const u8{ "/bin/sh", "-c", "exit 3" }));
+    try t.expectEqual(@as(?u8, null), spawn("t", &[_:null]?[*:0]const u8{ "/bin/sh", "-c", "kill -KILL $$" }));
+    try t.expectEqual(@as(?u8, 127), spawn("t", &[_:null]?[*:0]const u8{"/nonexistent/ghm"}));
 }
 
 test "a key request is read only from a private file of this user, never through a link" {
