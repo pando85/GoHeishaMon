@@ -218,6 +218,9 @@ where it is.
   passwords.
 - After a first install from Panasonic, the other side is Panasonic. After a base update it is the
   previous v2, not Panasonic. After a migration it is 1.2.0 until the first base update.
+- **Know the way back first.** v2.2.7 and older have neither this gesture nor the WPS password. If the
+  other side is one of them, switch only if you know its password or have its SSH key. Otherwise only
+  the UART brings the device back.
 - It refuses when the other side does not look able to start: a damaged or half-written system, or a
   kernel with a bad checksum. It also refuses during a base update. If it was refused for no clear
   reason, power-cycle the device and try once more.
