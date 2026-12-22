@@ -2936,6 +2936,80 @@ check "reset: unauthenticated settings reads stay closed" 401 "$(status_of "$WOR
 stop_serve "$PORT7B"
 PORT=$PORT_SAVE
 
+# --- enrolling again after a factory reset -----------------------------------
+# The reset leaves a state file that says "no owner". That is a first enrolment, with the bundle
+# from a stick (import-bundle) or a shell (enroll); it used to be refused as state-invalid.
+RE=$WORK/re-enrol
+mkdir -m 700 "$RE"
+RE_BEFORE="$RE/before"
+mkdir -m 700 "$RE_BEFORE"
+cp -p "$ST10/state" "$RE_BEFORE/state"
+RE_GEN=$(sed -n 's/^generation=//p' "$RE_BEFORE/state")
+RE_DEV=$(cat "$ID10/device-id")
+"$PY" "$TESTS/mkbundle.py" --device "$RE_DEV" --password 'Second-Owner-Pass-2' --keys 1 --seed 45 >"$RE/b"
+"$PY" "$TESTS/mkbundle.py" --device "$RE_DEV" --password 'Third-Owner-Pass-3' --keys 1 --seed 46 >"$RE/b3"
+re_enroll() { # re_enroll STATE_DIR BUNDLE
+    "$MANAGER" enroll --identity-dir "$ID10" --state-dir "$1" --bundle "$2" --kdf-iters 2000 >"$RE/out" 2>&1
+}
+RE_AFTER="$RE/after"
+mkdir -m 700 "$RE_AFTER"
+cp -p "$RE_BEFORE/state" "$RE_AFTER/state"
+re_enroll "$RE_AFTER" "$RE/b"
+check "re-enrol: a bundle is accepted after a factory reset" 0 "$?"
+check "re-enrol: the device has an owner again" 1 "$(grep -c '^enrolled=1$' "$RE_AFTER/state")"
+check "re-enrol: the generation moves on from the reset" "$((RE_GEN + 1))" "$(sed -n 's/^generation=//p' "$RE_AFTER/state")"
+[ -e "$RE_AFTER/enroll-journal" ] && bad "re-enrol: a journal is left" || ok "re-enrol: the transaction is closed"
+re_enroll "$RE_AFTER" "$RE/b3"
+check "re-enrol: a second bundle is still refused" 7 "$?"
+has "re-enrol: because the device has an owner" "$RE/out" "already-enrolled"
+# The stick's own way in: root hands the bundle to `import-bundle`, running as the manager account.
+if [ -z "$NS_MGR" ]; then
+    skipped "re-enrol: the stick needs unshare with user namespaces"
+else
+    mkdir -m 700 "$RE/usb"
+    cp -p "$RE_BEFORE/state" "$RE/usb/state"
+    cp -R "$ID10" "$RE/usb.id"
+    chmod 700 "$RE/usb.id" # as on the device; import-bundle insists on it
+    "$PY" "$TESTS/mkbundle.py" --header 'ghm-bundle v=3' --device "$RE_DEV" --extra 'intent=enrol' \
+        --password 'Second-Owner-Pass-2' --keys 0 --seed 47 >"$RE/usb.b"
+    # shellcheck disable=SC2086  # the namespace prefix is deliberately several words
+    $NS_MGR "$MANAGER" import-bundle --identity-dir "$RE/usb.id" --state-dir "$RE/usb" --bundle "$RE/usb.b" \
+        --kdf-iters 2000 >"$RE/usb.out" 2>&1
+    check "re-enrol: a USB stick enrolls the device after a factory reset" 0 "$?"
+    check "re-enrol: and it has an owner again" 1 "$(grep -c '^enrolled=1$' "$RE/usb/state")"
+fi
+# What a power cut can leave at each journal step, and which files were already new by then.
+# Before `activated` the next start goes back to "no owner" and the bundle can be used again.
+# From there on it completes the enrolment.
+for cut in "begun none" "previous-saved none" "previous-saved state" "previous-saved both" "activated both" "finalized both"; do
+    step=${cut% *}
+    new=${cut#* }
+    d="$RE/cut"
+    rm -rf "${RE:?}/cut"
+    mkdir -m 700 "$d"
+    cp -p "$RE_BEFORE/state" "$d/state"
+    [ "$new" = none ] || cp -p "$RE_AFTER/state" "$d/state"
+    [ "$new" = both ] && cp -p "$RE_AFTER/authorized_keys" "$d/authorized_keys"
+    [ "$step" = begun ] || cp -p "$RE_BEFORE/state" "$d/state-previous"
+    printf 'ghm-enroll v=1\nstep=%s\nintent=enrol\nfrom_generation=%s\nto_generation=%s\nhad_state=1\nhad_keys=0\nhandout=none\nprovision_network=0\nprovision_mqtt=0\ndevice=%s\nwrites=1\n' \
+        "$step" "$RE_GEN" "$((RE_GEN + 1))" "$RE_DEV" >"$d/enroll-journal"
+    chmod 600 "$d/enroll-journal"
+    re_enroll "$d" "$RE/b3"
+    rc=$?
+    case $step in
+    activated | finalized)
+        check "re-enrol: cut at $step ($new new): the new owner stays" 7 "$rc"
+        check "re-enrol: cut at $step ($new new): with their own password" "$(digest_of "$RE_AFTER/state")" "$(digest_of "$d/state")"
+        ;;
+    *)
+        check "re-enrol: cut at $step ($new new): undone, and the next bundle works" 0 "$rc"
+        check "re-enrol: cut at $step ($new new): exactly one step further" "$((RE_GEN + 1))" "$(sed -n 's/^generation=//p' "$d/state")"
+        ;;
+    esac
+    check "re-enrol: cut at $step ($new new): nothing is left over" "" \
+        "$(cd "$d" && ls -d enroll-journal state-previous keys-previous 2>/dev/null)"
+done
+
 # ---------------------------------------------------------------------------
 # R11 journal boundary: a crash at `begun` never restores over or deletes live state.
 # Scratch (non-deployed) tree, so the recovery path runs without root.
