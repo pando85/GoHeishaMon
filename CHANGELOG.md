@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.3.0 — 2026-12-22
+
+Recovery at the device: switch firmware side with three buttons, set a lost web password with WPS, and new USB installs go back after one hour unless you sign in (#99).
+
+## What's new
+- Switch to the other firmware side with the three-button gesture (#99) (#106)
+- One-hour trial for USB installs, kept by the first console sign-in (#99) (#108)
+- Set the web password with the WPS button (#99) (#107)
+
+## Fixes
+- Accept a bundle after a factory reset (#99) (#109)
+
 ## v2.2.7 — 2026-12-22
 
 Cuts the remaining CPU use while the heat pump answers: the collector now waits for whole serial frames instead of waking for every byte (#100).
