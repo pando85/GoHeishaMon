@@ -879,7 +879,11 @@ key file changes only after a person presses WPS on the device. Code:
      last key.
    - It writes **one** request, `/var/run/goheishamon-manager/sshkey-request` (root, `0600`,
      in the `root:ghmmanager 0750` run directory). The request records monotonic
-     `created_ms` and `expires_ms = created_ms + 120 000` and replaces any older request.
+     `created_ms` and `expires_ms = created_ms + 120 000` and replaces any older key request.
+   - It refuses (`other-request-pending`) while a web password request is waiting, or ended
+     without being confirmed less than 30 s ago
+     ([device-management](device-management.md#web-password-confirmed-by-button)). One press can
+     never confirm the other kind.
    - Root removes the candidate. The manager cannot read the request.
 4. **The console** polls `GET /api/ssh-keys`. The manager reads root's report
    (`sshkey-report`, `root:ghmmanager 0640`; any other owner or mode is ignored) and

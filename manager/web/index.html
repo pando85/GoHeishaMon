@@ -41,9 +41,21 @@
 <form id="login-form" autocomplete=off>
 <label for=login-pw>Administrator password</label>
 <input id="login-pw" name=password type=password autocomplete=current-password maxlength=128 required>
-<button type=submit class="primary block">Sign in</button>
+<button class="primary block">Sign in</button>
+<button type=button class="ghost block" id="pw-open">Forgot password?</button>
 </form>
-<p class=msg id="login-note"></p>
+<form id="pw-form" autocomplete=off hidden>
+<p class=help>You confirm it with the WPS button on the device. No other setting changes.</p>
+<label>New password<input name=new_password type=password autocomplete=new-password maxlength=128 minlength=12 required></label>
+<label>Repeat new password<input name=confirm_password type=password autocomplete=new-password maxlength=128 required></label>
+<p class=help>At least 12 characters.</p>
+<button class="primary block">Continue</button>
+<button type=button class="ghost block" id="pw-back">Back to sign in</button>
+</form>
+<div id="pw-wait" class="callout warn" tabindex=-1 hidden><strong>Now confirm on the device</strong>
+<ol class=steps><li>The middle light blinks purple.<li>Hold <b>WPS</b> about 2 s, until the light flashes blue.<li>Let go. Two green blinks: accepted.</ol>
+<p>Time left: <b id="pw-left"></b></p></div>
+<p class=msg id="login-note" role=status></p>
 </div></section>
 
 <section data-page="status" aria-labelledby=h-status hidden>
@@ -137,13 +149,8 @@
 <h2>Recovery steps</h2>
 <details><summary>Show the procedure</summary>
 <ol class=steps>
-<li>SSH with an owner RSA key: <code>ssh root@&lt;device&gt;</code>.
-<li>Lost the web password: run <code>ghm-enroll --confirm-replace</code> there.
-<li>Lost both, at the device: <code>goheishamon-bundle.txt</code> on a writable FAT32 stick:<pre>ghm-bundle v=2
-intent=re-enrol
-confirm_wipe=yes
-device=<span id="rec-dev">&lt;Device ID&gt;</span>
-admin_password=&lt;12+ characters&gt;</pre>Insert it, hold Reset+WPS 10 s until the light flashes blue. Two green blinks: sign in, add an SSH key above.
+<li>Lost the web password: <b>Forgot password?</b> on the sign-in page and WPS on the device, or <code>ghm-enroll --confirm-replace</code> over SSH.
+<li>Lost both: the same button works. Then add an SSH key above.
 <li>Broken application: Updates, <b>Restore factory application</b>.
 </ol>
 </details>

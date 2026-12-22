@@ -1000,7 +1000,7 @@ done
 OPS='restart-app reboot-module snapshot-network apply-network restore-network apply-mqtt
 restore-mqtt provision-network provision-mqtt ap-start ap-stop factory-reset update-trial update-restore update-status
 log-tail ssh-key-request ssh-key-report base-install base-install-legacy base-status base-commit base-commit-factory
-led-mode-link led-mode-network led-mode-off led-mode-status'
+led-mode-link led-mode-network led-mode-off led-mode-status password-request password-report'
 start_to "ops" "$WORK/ops.log" "$MANAGER" helper --socket "$WORK/ops.sock" \
     --allow-uid "$UID_SELF" --dry-run
 sleep 0.4
@@ -1030,6 +1030,13 @@ else
 fi
 "$MANAGER" helper-call --socket "$WORK/ops.sock" --op ssh-key-confirm >"$WORK/ops.out" 2>&1
 check "boundary: ssh-key-confirm is not an operation at all" 2 "$?"
+if grep -qF -- "password-confirm" "$WORK/ops.log"; then
+    bad "boundary: an approved command line confirms a password"
+else
+    ok "boundary: no approved command line confirms a password (only the button watcher does)"
+fi
+"$MANAGER" helper-call --socket "$WORK/ops.sock" --op password-confirm >"$WORK/ops.out" 2>&1
+check "boundary: password-confirm is not an operation at all" 2 "$?"
 # The base installer's detached runner is a re-exec target of base-install, never an operation:
 # the helper starts the dispatcher, which holds the install lock before anything runs.
 for op in base-install-run base-install-legacy-run; do
@@ -3250,6 +3257,286 @@ has "sshkey: but does carry the fingerprint" "$WORK/sk.audit" "$SK_FP2"
 PORT=$PORT_SAVE_SK
 stop_serve "$PORT_SK"
 stop_pid "$(sed -n 1p "$WORK/pid.skh")"
+
+# --- a web password set from the login page and confirmed on the device ----------
+# The same arrangement: the real helper runs the root verbs through a wrapper, on a run directory
+# this script owns, and the suite plays the button daemon. Removing root's files between cases is
+# what a power cycle does (they live on tmpfs); without it each case would wait out the quiet time.
+
+PR_ID="$WORK/pr.id"
+PR_ST="$WORK/pr.st"
+PR_RUN="$WORK/pr.run"
+PR_KD="$WORK/pr.keys"
+PR_SOCK="$WORK/pr.sock"
+PR_WRAP="$WORK/pr-wrap"
+PR_SKWRAP="$WORK/pr-skwrap"
+PORT_PR=$((PORT + 22))
+PW3='Harbour-Lantern-63-Moss'
+PW4='Velvet-Anchor-18-Pine'
+mkdir -p "$PR_ID"
+mkdir -m 700 "$PR_ST" "$PR_RUN" "$PR_KD"
+printf '%s\n' "$DEV" >"$PR_ID/device-id"
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --hostname pr-test --password "$PW1" --keys 1 --seed 43 >"$WORK/pr.bundle"
+"$MANAGER" enroll --identity-dir "$PR_ID" --state-dir "$PR_ST" --bundle "$WORK/pr.bundle" \
+    --kdf-iters 2000 >"$WORK/pr.en.out" 2>&1
+check "password: enrolled for the password tests" 0 "$?"
+printf '%s\n' "$SK_K1" >"$PR_KD/authorized_keys"
+chmod 600 "$PR_KD/authorized_keys"
+
+PR_ROOT="$WORK/pr.root" # what root's base verbs see instead of the device
+mkdir -p "$PR_ROOT/bin"
+cat >"$PR_ROOT/bin/gh_trial_commit.sh" <<WRAPEOF
+#!/bin/sh
+printf 'x\n' >>"$PR_ROOT/commits"
+printf committed >"$PR_ROOT/trial-state"
+WRAPEOF
+chmod 700 "$PR_ROOT/bin/gh_trial_commit.sh"
+cat >"$PR_WRAP" <<WRAPEOF
+#!/bin/sh
+verb=\$1
+shift
+case \$verb in base-*)
+    echo "\$verb" >>"$PR_ROOT/asked"
+    exec "$MANAGER" "\$verb" --test-root "$PR_ROOT" ;;
+esac
+exec "$MANAGER" "\$verb" --dir "$PR_RUN" --group "$(id -g)" "\$@"
+WRAPEOF
+cat >"$PR_SKWRAP" <<WRAPEOF
+#!/bin/sh
+verb=\$1
+shift
+exec "$MANAGER" "\$verb" --dir "$PR_RUN" --keys "$PR_KD/authorized_keys" \\
+    --candidate-dir "$PR_ST" --candidate-uid "$UID_SELF" --group "$(id -g)" \\
+    --dropbear-init none "\$@"
+WRAPEOF
+chmod 700 "$PR_WRAP" "$PR_SKWRAP"
+pr_field() { sed -n "s/^$1=//p" "$PR_RUN/password-request" 2>/dev/null; }
+pr_press() { # pr_press OFFSET_MS [NOW_OFFSET_MS]: the button daemon, relative to the request
+    _c=$(pr_field created_ms)
+    if [ -n "${2:-}" ]; then
+        "$PR_WRAP" password-confirm --press-ms "$((_c + $1))" --now-ms "$((_c + $2))" >>"$WORK/pr.audit" 2>&1
+    else
+        "$PR_WRAP" password-confirm --press-ms "$((_c + $1))" >>"$WORK/pr.audit" 2>&1
+    fi
+}
+pr_powercycle() { rm -f "${PR_RUN:?}"/*; }
+pr_serve() {
+    start "s$PORT_PR" "$MANAGER" serve --bind 127.0.0.1 --port "$PORT_PR" \
+        --identity-dir "$PR_ID" --state-dir "$PR_ST" --log-path "$WORK/manager-pr.log" \
+        --collector-status-dir "$WORK/no-collector-status" --socket "$PR_SOCK" \
+        --sshkey-report "$PR_RUN/sshkey-report" --password-report "$PR_RUN/password-report" \
+        --hostname goheishamon --kdf-iters 2000
+    wait_ready "$PORT_PR" || die "the password-request instance never became ready"
+}
+pr_ask() { # pr_ask OUT PASSWORD: what the login page sends, and the cookie it gets
+    sleep 3.1 # the spacing between two requests
+    mkform "$WORK/pr.form" new_password="$2" confirm_password="$2"
+    rc=$(p "$1" --method POST --path /api/password-request --header "X-GHM-Password-Request: 1" --body "$WORK/pr.form")
+    CKP=$(sed -n 's/.*ghm_pwreq=\([0-9a-f]*\).*/\1/p' "$1" | head -1)
+}
+pr_get() { rc=$(p "$1" --path /api/password-request --header "Cookie: ghm_pwreq=$CKP"); }
+pr_login() { # pr_login DESC PASSWORD STATUS
+    sleep 1
+    mkform "$WORK/pr.login" password="$2"
+    rc=$(p "$WORK/pr.li" --method POST --path /api/login --body "$WORK/pr.login")
+    check "$1" "$3" "$(status_of "$WORK/pr.li")"
+}
+pr_rest() { # everything the device stores except the credential record itself
+    find "$PR_ID" "$PR_ST" -type f ! -name state ! -name .enroll.lock -exec md5sum {} + | sort -k2
+    grep -vE '^(kdf|password|verifier|generation|failed|locked|writes)' "$PR_ST/state"
+}
+
+start_to prh "$WORK/pr.helper.log" "$MANAGER" helper --socket "$PR_SOCK" \
+    --allow-uid "$UID_SELF" --sshkey-program "$PR_SKWRAP" --manager-program "$PR_WRAP"
+sleep 0.4
+require_free "$PORT_PR"
+PORT_SAVE_PR=$PORT
+PORT=$PORT_PR
+pr_serve
+
+pr_login "password: the owner is signed in with the old password" "$PW1" 200
+CKO=$(cookie_of "$WORK/pr.li")
+CSO=$(csrf_of "$WORK/pr.li")
+PR_REST=$(pr_rest)
+
+mkform "$WORK/pr.form" new_password="$PW3" confirm_password="$PW3"
+rc=$(p "$WORK/pr1" --method POST --path /api/password-request --body "$WORK/pr.form")
+check "password: a request without the header a form cannot send is 403" 403 "$(status_of "$WORK/pr1")"
+if [ -e "$PR_RUN/password-request" ]; then
+    bad "password: a refused request reached root"
+else
+    ok "password: and nothing reached root"
+fi
+pr_ask "$WORK/pr2" "$PW3"
+check "password: a request with no session is accepted, and waits" 202 "$(status_of "$WORK/pr2")"
+has "password: it is pending" "$WORK/pr2" '"state":"pending"'
+check "password: the browser gets a token of its own" 64 "${#CKP}"
+for _attr in "Path=/api/password-request" HttpOnly "SameSite=Strict" Secure; do
+    has "password: the token cookie is $_attr" "$WORK/pr2" "$_attr"
+done
+check "password: the record is root's private file" 600 "$(mode_of "$PR_RUN/password-request")"
+check "password: the report is readable by the manager's group only" 640 "$(mode_of "$PR_RUN/password-report")"
+if grep -rqF -e "$PW3" -e "$CKP" -e 'pbkdf2' "$PR_RUN" ||
+    grep -rqF -e "$PW3" -e "$CKP" "$PR_ST" "$WORK/pr.helper.log" "$WORK/manager-pr.log" "$SRVLOG"; then
+    bad "password: the password, its verifier or the token was written somewhere"
+else
+    ok "password: the password, its verifier and the token are written nowhere"
+fi
+pr_login "password: until the press the old password still works" "$PW1" 200
+
+CKMINE=$CKP
+pr_get "$WORK/pr3"
+has "password: the browser that asked is told to press" "$WORK/pr3" '"state":"pending"'
+CKP=0000000000000000000000000000000000000000000000000000000000000000
+pr_get "$WORK/pr4"
+has "password: any other browser is told somebody else is asking" "$WORK/pr4" '"state":"other"'
+pr_ask "$WORK/pr5" "$PW4"
+check "password: and its own request is refused" 409 "$(status_of "$WORK/pr5")"
+has "password: because one is waiting" "$WORK/pr5" '"request-pending"'
+mkform "$WORK/pr.key" key="$SK_K2" password="$PW1"
+rc=$(p "$WORK/pr6" --method POST --path /api/ssh-keys/add --header "Cookie: ghm_session=$CKO" \
+    --header "X-GHM-CSRF: $CSO" --body "$WORK/pr.key")
+check "password: an SSH key request is refused meanwhile" 409 "$(status_of "$WORK/pr6")"
+has "password: and says why" "$WORK/pr6" '"other-request-pending"'
+
+pr_press 1
+check "password: the press is accepted" 0 "$?"
+pr_press 2
+check "password: a second press does nothing" 1 "$?"
+sleep 2.2
+CKP=$CKMINE
+pr_get "$WORK/pr7"
+has "password: the browser that asked hears that it worked" "$WORK/pr7" '"state":"confirmed"'
+rc=$(p "$WORK/pr8" --path /api/status --header "Cookie: ghm_session=$CKO")
+check "password: the old session is over" 401 "$(status_of "$WORK/pr8")"
+pr_login "password: the new password signs in" "$PW3" 200
+pr_login "password: the old password does not" "$PW1" 401
+pr_login "password: nor does the one from the refused request" "$PW4" 401
+check "password: nothing else on the device changed" "$PR_REST" "$(pr_rest)"
+if [ -e "$PR_ST/enroll-journal" ] || [ -e "$PR_ST/state-previous" ]; then
+    bad "password: the transaction left something behind"
+else
+    ok "password: the transaction is closed"
+fi
+pr_ask "$WORK/pr9" "$PW4"
+check "password: right after a press the next request has to wait" 429 "$(status_of "$WORK/pr9")"
+has "password: for the quiet time" "$WORK/pr9" '"quiet-period"'
+
+pr_powercycle
+pr_login "password: signed in to ask for an SSH key" "$PW3" 200
+CKO=$(cookie_of "$WORK/pr.li")
+CSO=$(csrf_of "$WORK/pr.li")
+sleep 1
+mkform "$WORK/pr.key" key="$SK_K2" password="$PW3"
+rc=$(p "$WORK/pr10" --method POST --path /api/ssh-keys/add --header "Cookie: ghm_session=$CKO" \
+    --header "X-GHM-CSRF: $CSO" --body "$WORK/pr.key")
+check "password: an SSH key request is pending" 202 "$(status_of "$WORK/pr10")"
+pr_ask "$WORK/pr11" "$PW4"
+check "password: so a password request is refused" 409 "$(status_of "$WORK/pr11")"
+has "password: and says what is in the way" "$WORK/pr11" '"ssh-key-request-pending"'
+"$PR_WRAP" password-confirm --press-ms "$(($(sed -n 's/^created_ms=//p' "$PR_RUN/sshkey-request") + 1))" >>"$WORK/pr.audit" 2>&1
+check "password: a press for the key confirms no password" 1 "$?"
+
+pr_powercycle
+pr_ask "$WORK/pr12" "$PW4"
+check "password: asked again" 202 "$(status_of "$WORK/pr12")"
+pr_press 0
+check "password: a press that began before the request does not count" 1 "$?"
+sleep 2.2
+pr_get "$WORK/pr13"
+has "password: the browser hears that" "$WORK/pr13" '"press-before-request"'
+
+pr_powercycle
+pr_ask "$WORK/pr14" "$PW4"
+pr_press 121000 121500
+check "password: nor does one after the two minutes" 1 "$?"
+sleep 2.2
+pr_get "$WORK/pr15"
+has "password: the browser hears that it expired" "$WORK/pr15" '"state":"expired"'
+pr_login "password: the password is unchanged after both" "$PW3" 200
+
+pr_powercycle
+pr_ask "$WORK/pr16" "$PW4"
+check "password: asked before a manager restart" 202 "$(status_of "$WORK/pr16")"
+stop_serve "$PORT_PR"
+pr_serve
+pr_get "$WORK/pr17"
+has "password: a restarted manager says the request is lost" "$WORK/pr17" '"state":"lost"'
+pr_press 1
+sleep 2.2
+pr_login "password: and a press then changes nothing" "$PW3" 200
+pr_login "password: the forgotten password was never set" "$PW4" 401
+stop_serve "$PORT_PR"
+
+# A device nobody has enrolled. The end state must be the one a password-only bundle gives.
+"$PY" "$TESTS/mkbundle.py" --device "$DEV" --password "$PW3" --keys 0 --seed 44 >"$WORK/pr.first"
+cp -R "$PR_ID" "$WORK/pr.ref.id"
+mkdir -m 700 "$WORK/pr.ref.st"
+# On the device the manager is running by then, and it has files of its own in the state directory.
+start_serve "$((PORT_PR + 1))" "$WORK/pr.ref.id" "$WORK/pr.ref.st" "$WORK/manager-pr.log"
+wait_ready "$((PORT_PR + 1))" || die "the reference instance never became ready"
+"$MANAGER" enroll --identity-dir "$WORK/pr.ref.id" --state-dir "$WORK/pr.ref.st" --bundle "$WORK/pr.first" \
+    --kdf-iters 2000 >"$WORK/pr.ref.out" 2>&1
+check "password: the reference enrollment works" 0 "$?"
+stop_serve "$((PORT_PR + 1))"
+rm -rf "$PR_ST"
+mkdir -m 700 "$PR_ST"
+pr_powercycle
+pr_serve
+rc=$(p "$WORK/pr18" --path /api/session)
+has "password: the device has no owner" "$WORK/pr18" '"enrolled":false'
+pr_ask "$WORK/pr19" "$PW3"
+check "password: the first password is a request too" 202 "$(status_of "$WORK/pr19")"
+rc=$(p "$WORK/pr20" --path /api/session)
+has "password: and enrolls nobody until the press" "$WORK/pr20" '"enrolled":false'
+pr_press 1
+check "password: the press is accepted on a new device" 0 "$?"
+sleep 2.2
+pr_shape() { # the files and modes, and the state without what differs in any two enrollments
+    (cd "$1" && find . -type f ! -name .enroll.lock -exec stat -c '%n %a' {} + | sort)
+    sed 's/^\(kdf=[^$]*\$[^$]*\$\).*/\1/' "$1/state" | grep -v '^writes='
+}
+check "password: it ends where an enrollment by bundle ends" "$(pr_shape "$WORK/pr.ref.st")" "$(pr_shape "$PR_ST")"
+pr_login "password: the owner signs in" "$PW3" 200
+
+# The same first password on a USB install that is on its one-hour trial. Setting a password shows
+# that somebody pressed a button, not that they can get in: only the sign-in may keep v2.
+stop_serve "$PORT_PR"
+rm -rf "$PR_ST"
+mkdir -m 700 "$PR_ST"
+pr_powercycle
+rm -f "$PR_ROOT/asked" "$PR_ROOT/commits"
+printf factory >"$PR_ROOT/trial-state"
+pr_serve
+pr_ask "$WORK/pr22" "$PW3"
+check "trial: a device on trial takes a password request" 202 "$(status_of "$WORK/pr22")"
+pr_press 1
+check "trial: the press is accepted" 0 "$?"
+sleep 2.2
+pr_get "$WORK/pr23"
+has "trial: the password is set" "$WORK/pr23" '"state":"confirmed"'
+rc=$(p "$WORK/pr24" --path /api/session)
+has "trial: the device has an owner" "$WORK/pr24" '"enrolled":true'
+pr_login "trial: a wrong password does not sign in" "$PW4" 401
+sleep 1.2
+check "trial: nobody asked root to keep v2 so far" "" "$(cat "$PR_ROOT/asked" 2>/dev/null)"
+check "trial: and the trial is still running" factory "$(cat "$PR_ROOT/trial-state")"
+pr_login "trial: the owner signs in" "$PW3" 200
+i=0
+while [ "$i" -lt 30 ] && [ ! -e "$PR_ROOT/commits" ]; do sleep 0.2; i=$((i + 1)); done
+check "trial: the sign-in asked root to keep v2, once" base-commit-factory "$(cat "$PR_ROOT/asked" 2>/dev/null)"
+check "trial: and root committed it" committed "$(cat "$PR_ROOT/trial-state")"
+
+pr_powercycle
+stop_pid "$(sed -n 1p "$WORK/pid.prh")"
+pr_ask "$WORK/pr21" "$PW4"
+check "password: without the helper nothing can be asked" 503 "$(status_of "$WORK/pr21")"
+pr_login "password: and the password stays" "$PW3" 200
+hasnt "password: the audit trail has no password" "$WORK/pr.audit" "$PW3"
+has "password: but says what each press did" "$WORK/pr.audit" "press-before-request"
+
+PORT=$PORT_SAVE_PR
+stop_serve "$PORT_PR"
 
 printf '\n%d checks: %d passed, %d failed, %d skipped\n' "$((pass + fail))" "$pass" "$fail" "$skip"
 if [ "$fail" -gt 0 ]; then

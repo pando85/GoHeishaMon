@@ -51,7 +51,7 @@ pub fn parseGpio(text: []const u8) Snapshot {
     };
 }
 
-pub const Action = enum { restart, usb, ap_unavailable, side_switch, ssh_confirm };
+pub const Action = enum { restart, usb, ap_unavailable, side_switch, ssh_confirm, password_confirm };
 pub const Event = union(enum) {
     none,
     release_hint,
@@ -73,16 +73,17 @@ pub const Gesture = struct {
     latched: ?Action = null,
 
     pub fn tick(self: *Gesture, sample: ?Buttons) Event {
-        return self.tickWith(sample, false);
+        return self.tickWith(sample, null);
     }
 
     // Exactly one sample per tick. Unreadable inputs are not a release.
     //
-    // `confirm` is true only while a root SSH key request is pending (confirm.zig). Then, and
-    // only then, WPS alone held 2-4 ticks and released is `ssh_confirm`. That hold does nothing
+    // `confirm` is set only while a request from the web console is pending (confirm.zig): the
+    // confirmation of that kind, `ssh_confirm` or `password_confirm`. Then, and only then, it is
+    // what WPS alone held 2-4 ticks and released means. That hold does nothing
     // otherwise, so the gesture cannot be reached by accident when nothing is waiting, and it
     // cannot be mistaken for Reset (restart), WPS >= 5 (AP), or the combinations.
-    pub fn tickWith(self: *Gesture, sample: ?Buttons, confirm: bool) Event {
+    pub fn tickWith(self: *Gesture, sample: ?Buttons, confirm: ?Action) Event {
         const b = sample orelse {
             self.* = .{};
             return .none;
@@ -91,8 +92,8 @@ pub const Gesture = struct {
             const action = if (!self.armed) null else self.latched orelse
                 if (!self.seen_other and self.reset >= debounce_ticks and self.reset < wps_ticks)
                     @as(?Action, .restart)
-                else if (confirm and !self.seen_combo and self.wps >= debounce_ticks and self.wps < wps_ticks)
-                    @as(?Action, .ssh_confirm)
+                else if (!self.seen_combo and self.wps >= debounce_ticks and self.wps < wps_ticks)
+                    confirm
                 else
                     null;
             self.* = .{ .armed = true };
@@ -123,8 +124,8 @@ pub const Gesture = struct {
                 self.latched = .ap_unavailable;
             }
         }
-        // A pending key request: tell the holder that releasing now confirms it.
-        if (confirm and !self.seen_combo and self.wps == debounce_ticks and self.latched == null) return .release_hint;
+        // A pending request: tell the holder that releasing now confirms it.
+        if (confirm != null and !self.seen_combo and self.wps == debounce_ticks and self.latched == null) return .release_hint;
         return if (self.latched != null and self.latched != before) .release_hint else .none;
     }
 };
@@ -135,6 +136,7 @@ pub const Color = enum(u3) {
     blue = 0b001,
     green = 0b010,
     red = 0b100,
+    purple = 0b101,
     amber = 0b110,
     white = 0b111,
 };
@@ -149,11 +151,14 @@ const amber: Frame = .{ .color = .amber, .ms = 300 };
 const failed: Frame = .{ .color = .red, .ms = 2000 };
 /// While a root SSH key request waits for the WPS confirm: blue on alternate idle ticks.
 pub const pending_blink: Color = .blue;
+/// While a new web password waits for the same hold: purple on alternate idle ticks, dark on the
+/// others, so the two requests cannot be taken for each other.
+pub const password_blink: Color = .purple;
 
 pub fn result(action: Action, exit_code: ?u8) []const Frame {
     return switch (action) {
         .ap_unavailable => &.{ dark_gap, failed, dark_gap },
-        .usb, .restart, .ssh_confirm, .side_switch => if (exit_code == 0)
+        .usb, .restart, .ssh_confirm, .password_confirm, .side_switch => if (exit_code == 0)
             &.{ dark_gap, green, dark_gap, green, dark_gap }
         else if (action == .usb and exit_code == 7)
             &.{ dark_gap, amber, dark_gap, amber, dark_gap, amber, dark_gap }

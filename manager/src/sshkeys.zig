@@ -29,6 +29,7 @@
 const std = @import("std");
 const app = @import("app.zig");
 const ct = @import("ct.zig");
+const pwreset = @import("pwreset.zig");
 const sys = @import("sys.zig");
 
 pub const max_keys: usize = 8;
@@ -49,6 +50,8 @@ const max_candidate_bytes: usize = max_line + 64;
 
 pub const request_name = "sshkey-request";
 pub const report_name = "sshkey-report";
+/// One lock for both kinds of physically confirmed request (this and pwreset.zig), so "is the
+/// other kind pending?" and "write mine" are one step.
 pub const lock_name = ".sshkey.lock";
 pub const candidate_name = "sshkey-candidate";
 pub const default_dir = "/var/run/goheishamon-manager";
@@ -83,6 +86,9 @@ pub const Reason = enum {
     press_after_expiry,
     no_request,
     replaced,
+    /// A web password request is waiting for its WPS press, or has only just ended
+    /// (pwreset.zig): one press must never be able to confirm the other kind.
+    other_request_pending,
 
     pub fn text(self: Reason) []const u8 {
         return switch (self) {
@@ -601,11 +607,11 @@ pub fn dirOk(fd: sys.Fd, owner: u32, dropbear_modes: bool) bool {
     return perm & 0o022 == 0;
 }
 
-const Loaded = union(enum) { ok: []const u8, absent, unsafe, too_large };
+pub const Loaded = union(enum) { ok: []const u8, absent, unsafe, too_large };
 
 /// Read a root-side record without following a link, and only if it is a regular, single-link
 /// file of `owner` that no one else can read or write.
-fn loadPrivate(dirfd: sys.Fd, name: [*:0]const u8, owner: u32, modes: []const u32, buf: []u8) Loaded {
+pub fn loadPrivate(dirfd: sys.Fd, name: [*:0]const u8, owner: u32, modes: []const u32, buf: []u8) Loaded {
     const fd = std.posix.openatZ(dirfd, name, .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
@@ -685,15 +691,14 @@ var report_out: [max_report_bytes]u8 = undefined;
 var cand_buf: [max_candidate_bytes + 1]u8 = undefined;
 var line_buf: [max_line]u8 = undefined;
 
-const Ctx = struct {
-    root: *const Root,
+/// Root's run directory, checked and locked.
+pub const Locked = struct {
     dir: sys.Fd,
     lock: sys.Fd,
-    req: Request = .{},
 
-    fn open(root: *const Root) ?Ctx {
-        const d = openDir(root.dir) orelse return null;
-        if (!dirOk(d, root.owner, false)) {
+    pub fn open(path: []const u8, owner: u32) ?Locked {
+        const d = openDir(path) orelse return null;
+        if (!dirOk(d, owner, false)) {
             sys.closeFd(d);
             return null;
         }
@@ -712,8 +717,40 @@ const Ctx = struct {
             sys.closeFd(d);
             return null;
         }
-        var c = Ctx{ .root = root, .dir = d, .lock = l };
-        switch (loadPrivate(d, request_name, root.owner, &.{0o600}, &req_buf)) {
+        return .{ .dir = d, .lock = l };
+    }
+
+    pub fn close(self: *const Locked) void {
+        sys.closeFd(self.lock);
+        sys.closeFd(self.dir);
+    }
+};
+
+/// The SSH key record as pwreset.zig needs it, read under the shared lock. `unsafe` is a record
+/// that exists and cannot be believed.
+pub const Peek = union(enum) { absent, unsafe, record: struct { state: State, expires_ms: u64 } };
+
+pub fn peek(dir: sys.Fd, owner: u32) Peek {
+    var buf: [max_request_bytes]u8 = undefined;
+    const text = switch (loadPrivate(dir, request_name, owner, &.{0o600}, &buf)) {
+        .ok => |t| t,
+        .absent => return .absent,
+        else => return .unsafe,
+    };
+    const r = parseRequest(text) orelse return .unsafe;
+    return .{ .record = .{ .state = r.state, .expires_ms = r.expires_ms } };
+}
+
+const Ctx = struct {
+    root: *const Root,
+    dir: sys.Fd,
+    lock: sys.Fd,
+    req: Request = .{},
+
+    fn open(root: *const Root) ?Ctx {
+        const l = Locked.open(root.dir, root.owner) orelse return null;
+        var c = Ctx{ .root = root, .dir = l.dir, .lock = l.lock };
+        switch (loadPrivate(l.dir, request_name, root.owner, &.{0o600}, &req_buf)) {
             .ok => |text| c.req = parseRequest(text) orelse Request{},
             else => {},
         }
@@ -797,7 +834,7 @@ pub fn request(root: *const Root) Outcome {
     c.expire();
     const now = root.now();
     var next = Request{ .created_ms = now, .expires_ms = now + window_ms };
-    const reason = candidate(root, &next);
+    const reason = if (pwreset.blocksSshKey(c.dir, root.owner, now)) .other_request_pending else candidate(root, &next);
     if (c.req.state == .pending and reason == .none) audit("pending request replaced fp={s}", .{&c.req.fp});
     if (reason != .none) {
         // A refused candidate still replaces the pending request: the owner asked for something

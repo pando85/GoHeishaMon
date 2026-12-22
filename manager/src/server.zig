@@ -22,6 +22,8 @@ const http = @import("http.zig");
 const entropy = @import("entropy.zig");
 const identity = @import("identity.zig");
 const runtime = @import("runtime.zig");
+const pwreset_api = @import("pwreset_api.zig");
+const ct = @import("ct.zig");
 
 pub const Error = error{ ConfigFailed, BindFailed, NoIdentity, Io };
 
@@ -179,7 +181,9 @@ pub const Server = struct {
         // one bounded chunk per tick and probation samples have their own deadlines, and both
         // are time facts rather than traffic. A device nobody is talking to still has to
         // finish deciding about its own firmware.
-        if (self.rt.updateBusy() or self.rt.keepOpen()) return app.txn_tick_ms;
+        // A sign-in that has yet to keep a factory install, and a password request that waits for
+        // a press on the device, are no traffic either.
+        if (self.rt.updateBusy() or self.rt.keepOpen() or pwreset_api.waiting()) return app.txn_tick_ms;
         return app.connect_wait_ms;
     }
 
@@ -197,6 +201,8 @@ pub const Server = struct {
         }
         self.rt.tickUpdate(now);
         self.rt.tickKeep(now);
+        // Outside any request on purpose: it takes the enrollment lock a request runs under.
+        pwreset_api.tick(self.rt, now);
         // Last, so a restore that moved the hostname back in this very tick is
         // adopted before the next handshake rather than one full wait later: until
         // then every new connection would be handshaken on the stale certificate,
@@ -547,6 +553,10 @@ pub const Server = struct {
         } else {
             response = api.busy(&self.scratch);
         }
+        // The body, and the head buffer that may hold its beginning, can be a password. Nothing
+        // reads either again.
+        ct.zeroBytes(self.body[0..body_len]);
+        ct.zeroBytes(cn.head[0..head_len]);
         // A response that could not be built is sent as nothing, and the socket closed:
         // that is the existing contract for an overflowed response. A HEAD reply
         // declares a length it does not send, and a request the parser refused may not

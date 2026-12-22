@@ -12,8 +12,10 @@
 //!   - pages are static shells; data comes from the JSON API and the client
 //!     writes it with textContent, so there is no HTML injection surface
 //!
-//! Enrollment is deliberately absent from the network surface: the admin
-//! credential arrives only through the physical USB bundle (`enroll`).
+//! Nothing sent over the network can set the first password, or replace a forgotten
+//! one, by itself. `/api/password-request` only asks: the password is installed after
+//! a person holds WPS on the device (pwreset_api.zig). The other ways in are physical
+//! or already root: the USB bundle and `ghm-enroll`.
 
 const std = @import("std");
 const app = @import("app.zig");
@@ -37,6 +39,7 @@ const trust = @import("trust.zig");
 const livenet = @import("livenet.zig");
 const collector = @import("collector.zig");
 const sshkey_api = @import("sshkey_api.zig");
+const pwreset_api = @import("pwreset_api.zig");
 const led_api = @import("led_api.zig");
 const base_api = @import("base_api.zig");
 
@@ -204,7 +207,8 @@ const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 's
     "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; " ++
     "object-src 'none'; frame-src 'none'";
 
-const CookieState = enum { none, set, expire };
+/// `raw` sends `token` as a complete Set-Cookie value, for a cookie other than the session's.
+const CookieState = enum { none, set, expire, raw };
 
 const security_headers = [_][2][]const u8{
     .{ "Cache-Control", "no-store" },
@@ -232,6 +236,7 @@ fn respond(
     }
     switch (cookie) {
         .none, .expire => {},
+        .raw => b.header("Set-Cookie", token) catch return empty(),
         .set => {
             if (token.len == 0) return empty();
             var buf: [192]u8 = undefined;
@@ -386,6 +391,15 @@ pub fn handle(
         }
     }
 
+    // Setting a password with the button on the device: the one other thing a browser can do
+    // without a session. Answered before a session is looked up or made, so a full session table
+    // cannot keep the owner out of it.
+    if (p(req.path, "/api/password-request")) return switch (req.method) {
+        .get, .head => pwreset_api.get(scratch, rt, &req, now),
+        .post => pwreset_api.request(scratch, rt, &req, now),
+        else => err(scratch, 405, "method-not-allowed"),
+    };
+
     const presented = req.cookie(app.session_cookie_name);
     const si = rt.sessionFor(presented, now) orelse return err(scratch, 503, "session-table-full");
     var cookie = CookieState.none;
@@ -432,7 +446,7 @@ pub fn handle(
         return err(scratch, 404, if (std.mem.startsWith(u8, req.path, "/api/")) "no-such-endpoint" else "no-such-page");
     }
 
-    // Login is the one POST that has no session to bind a token to yet, and it is
+    // Login is the one other POST that has no session to bind a token to yet, and it is
     // not a forgery risk on this device: there is a single administrator credential
     // that the attacker does not have, so a forged login attempt simply fails, and
     // the lockout it might trigger is per device and can be caused directly. The

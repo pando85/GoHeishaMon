@@ -112,6 +112,10 @@ pub const Runtime = struct {
         sshkey_report: []const u8 = "/var/run/goheishamon-manager/sshkey-report",
         sshkey_report_uid: u32 = 0,
         sshkey_report_gid: u32 = app.manager_gid,
+        /// Root's report of the web password request (pwreset.zig), believed on the same terms.
+        password_report: []const u8 = "/var/run/goheishamon-manager/password-report",
+        password_report_uid: u32 = 0,
+        password_report_gid: u32 = app.manager_gid,
         /// The bottom-LED setting (led_api.zig): root's report of `LedMode`, and the owner and
         /// group it must carry to be believed. The manager never opens the collector config.
         led_mode_report: []const u8 = app.led_mode_report,
@@ -982,6 +986,94 @@ pub const Runtime = struct {
         sys.logMsg("enroll", if (was_enrolled) "credentials replaced" else "bundle imported");
         ct.zeroBytes(&store);
         return .{ .ok = out };
+    }
+
+    pub const ConfirmedPassword = enum {
+        ok,
+        /// Another process holds the state tree. Nothing was tried; ask again shortly.
+        busy,
+        state_invalid,
+        /// An earlier enrollment is unfinished in a way that needs the operator's stick or shell.
+        enrollment_outstanding,
+        no_space,
+        storage_error,
+        rollback_failed,
+    };
+
+    /// Install the verifier of a web password that a person at the device confirmed with WPS
+    /// (pwreset_api.zig calls this, once, for the request id root reports as confirmed).
+    ///
+    /// Only the web password changes. On a device with an owner everything else stays: network,
+    /// broker, hostname, the key record, the recovery credential, SSH and the certificate. On a
+    /// device without one, this is its first enrollment and ends where an `intent=enrol` bundle
+    /// holding only a password ends.
+    ///
+    /// It runs as an `enrol` transaction in the journal `importBundle` uses, so
+    /// `recoverEnrollment` settles a power cut at any step: before `activated` the old state
+    /// comes back, from there on the new one stays.
+    pub fn setConfirmedPassword(self: *Runtime, verifier: kdf.Verifier) ConfirmedPassword {
+        const lock_fd = sys.enrollTryLock(self.cfg.state_dir) orelse return .busy;
+        defer sys.enrollUnlock(lock_fd);
+        if (!self.refresh()) return .state_invalid;
+        const recovered = self.recoverEnrollmentLocked("");
+        for ([_][]const u8{ "undetermined", "handout-outstanding", "provisioning-outstanding" }) |open| {
+            if (std.mem.eql(u8, recovered, open)) return .enrollment_outstanding;
+        }
+        if (!std.mem.eql(u8, self.enrollCapacityOk("", false), "ok")) return .no_space;
+
+        const had_state = self.recordExists(app.state_file_name) orelse return .storage_error;
+        const had_keys = self.recordExists(app.authkeys_file_name) orelse return .storage_error;
+        // A factory reset leaves a state file that says "no owner", so an existing file does not
+        // mean an enrolled device. The other way round is a contradiction.
+        const was_enrolled = self.enrolled();
+        if (was_enrolled and !had_state) return .state_invalid;
+
+        var j = enroll.Journal{
+            .step = .begun,
+            .intent = .enrol,
+            .from_generation = self.st.generation,
+            .to_generation = self.st.generation +| 1,
+            .had_state = had_state,
+            .had_keys = had_keys,
+        };
+        if (!self.bindJournal(&j) or !self.commitJournal(&j)) return .storage_error;
+        if (!self.savePreImages(&j)) return self.undoPassword(&j);
+        j.step = .previous_saved;
+        if (!self.commitJournal(&j)) return self.undoPassword(&j);
+
+        self.st.enrolled = true;
+        self.st.verifier = verifier;
+        self.st.has_password = true;
+        self.st.generation = j.to_generation;
+        self.st.failed_attempts = 0;
+        self.st.locked = false;
+        self.persist() catch return self.undoPassword(&j);
+        if (!was_enrolled) self.saveKeys(&.{}) catch return self.undoPassword(&j);
+        j.step = .activated;
+        if (!self.commitJournal(&j)) return self.undoPassword(&j);
+
+        // The device answers to the new password from here on. Every session made under the old
+        // one is dead, and the failures counted against the old one say nothing about this one.
+        self.store.dropAll();
+        self.throttle = .{};
+        j.step = .finalized;
+        if (!self.commitJournal(&j) or !self.finishJournal())
+            sys.logMsg("enroll", "password set; the journal is left for the next start");
+        sys.logMsg("enroll", if (was_enrolled) "password replaced, confirmed on the device" else "enrolled, confirmed on the device");
+        return .ok;
+    }
+
+    fn undoPassword(self: *Runtime, j: *enroll.Journal) ConfirmedPassword {
+        return if (std.mem.eql(u8, self.undo(j, "storage-error"), "storage-error")) .storage_error else .rollback_failed;
+    }
+
+    /// Whether one of the manager's own records exists. Null when that cannot be told.
+    fn recordExists(self: *Runtime, name: []const u8) ?bool {
+        var pbuf: [512]u8 = undefined;
+        var buf: [app.max_state_file_bytes + 1]u8 = undefined;
+        const path = sys.joinInto(&pbuf, self.cfg.state_dir, name) catch return null;
+        _ = sys.readPrivateRecord(path, &buf) catch |e| return if (e == error.NotFound) false else null;
+        return true;
     }
 
     /// The credential half of an import: verifier, key list, generation, sessions. It destroys

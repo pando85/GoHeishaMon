@@ -12,7 +12,7 @@ Use the existing factory/build.sh offline build and qualification suite. Then ru
 
 The destination must not exist. usb-root/ contains only the two exact historical filenames, with unchanged bytes; manifest, checksums and NOT-FOR-FLASH.txt remain outside that directory. The tool refuses wrong model/profile, migration preseed, inconsistent hashes/lengths and unexpected image magic. These checks are consistency checks, not cryptographic authenticity or proof of updater compatibility. No automatic copy to removable media, firmware write or release upload exists.
 
-The operator procedure uses a clean FAT32 stick, the verified model-specific pair, the stock gesture and confirmed LED sequence. Remove media after the completion indication (the middle LED stops cycling and the device reboots); do not repeat the stock gesture on v2: there it goes back to the Panasonic side (releases after v2.2.7). Use a separate stick containing the current supported physical enrollment bundle only after v2 boots and the manager and button watcher are ready. Sign in to the console within one hour of the first boot, or the device goes back to Panasonic. Verify trusted HTTPS, network and read-only telemetry. No automatic legacy configuration import. Later updates, app and base, use the signed uploads in the console's Update page (base updates since v2.2.0, see [the A/B base update](cz-taw1b-ab-base-update.md)).
+The operator procedure uses a clean FAT32 stick, the verified model-specific pair, the stock gesture and confirmed LED sequence. Remove media after the completion indication (the middle LED stops cycling and the device reboots); do not repeat the stock gesture on v2: there it goes back to the Panasonic side (releases after v2.2.7). Once v2 has booted and the manager and button watcher are ready, set the web password: on the login page, confirmed with the WPS button ([how](cz-taw1b-management-access.md#setting-or-replacing-the-web-password-with-the-wps-button)), or, if the device is not wired, with a separate stick containing the current supported physical enrollment bundle. Sign in to the console within one hour of the first boot, or the device goes back to Panasonic. Verify trusted HTTPS, network and read-only telemetry. No automatic legacy configuration import. Later updates, app and base, use the signed uploads in the console's Update page (base updates since v2.2.0, see [the A/B base update](cz-taw1b-ab-base-update.md)).
 
 ## Open verification items
 
@@ -31,7 +31,7 @@ sign-in to the web console keeps v2. If nobody signs in, the device checks the P
 the same checks as the three-button switch, and goes back to it. If the check fails, the device
 stays on v2 and logs why.
 
-- Enrolment or an SSH login does not keep v2. Only a console sign-in does, or `gh_trial_commit.sh`
+- Setting the password (with WPS, a USB bundle or `ghm-enroll`) or an SSH login does not keep v2. Only a console sign-in does, or `gh_trial_commit.sh`
   over SSH.
 - The hour starts again after every restart.
 - A device that already runs v2 without this trial never gets it.
@@ -41,7 +41,7 @@ Details: [the trial of a factory install](cz-taw1b-trial-gate.md#the-trial-of-a-
 
 ## Going back to Panasonic
 
-Releases after v2.2.7 only. Hold Reset + WPS + Check for at least 10 s on v2. The device checks the Panasonic side, switches to it and restarts. It needs no enrollment, so it also works when enrollment is what failed. From the Panasonic side the user can install a newer v2 over USB with the same steps as the first time. The vendor updater writes only the side that is not running, so that reinstall replaces v2 and keeps Panasonic.
+Releases after v2.2.7 only. Hold Reset + WPS + Check for at least 10 s on v2. The device checks the Panasonic side, switches to it and restarts. It needs no enrollment, so it also works when enrollment is what failed. If a browser reaches the device, try the [WPS button](cz-taw1b-management-access.md#setting-or-replacing-the-web-password-with-the-wps-button) first: it sets a new password without leaving v2. From the Panasonic side the user can install a newer v2 over USB with the same steps as the first time. The vendor updater writes only the side that is not running, so that reinstall replaces v2 and keeps Panasonic.
 
 Limits:
 

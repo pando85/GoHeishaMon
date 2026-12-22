@@ -62,6 +62,10 @@ const usage =
     \\  sshkey-request, sshkey-report, sshkey-confirm --press-ms N
     \\                root only: the physically confirmed SSH key change (the
     \\                helper runs the first two, the button daemon the third)
+    \\  password-request, password-report, password-confirm --press-ms N
+    \\                root only: a web password set from the login page and confirmed
+    \\                with WPS (the helper runs the first two, the button daemon the
+    \\                third)
     \\  base-preseed  root only: build the inactive slot's overlay tail from the live
     \\                state (--squashfs-bytes N --out PATH [--trial-window S])
     \\  base-install, base-install-legacy, base-status, base-commit,
@@ -84,6 +88,8 @@ const usage =
     \\              [--collector-status-dir DIR] (default /var/run/goheishamon-status)
     \\              [--sshkey-report PATH] (test override: a report there is
     \\              believed only when this uid wrote it)
+    \\              [--password-report PATH] (the same override, for the report
+    \\              of a password request)
     \\              [--txn-window MS] (--txn-window is a test override only: no
     \\              request or API parameter can set the confirmation window)
     \\enroll:       --bundle PATH [--confirm-replace] [--kdf-iters N]
@@ -175,6 +181,8 @@ const Args = struct {
     sshkey_program: [:0]const u8 = "",
     manager_program: [:0]const u8 = "",
     sshkey_report: []const u8 = "",
+    /// The same override for root's report of a password request (pwreset.zig).
+    password_report: []const u8 = "",
 };
 
 /// Startup-only release material, held in module scope so the slices handed to the runtime
@@ -333,6 +341,9 @@ fn parseArgs(it: *std.process.Args.Iterator) Error!Args {
         } else if (eq(arg, "--sshkey-report")) {
             a.sshkey_report = val(it) catch return error.Usage;
             if (a.sshkey_report.len == 0 or a.sshkey_report.len >= 256) return error.Usage;
+        } else if (eq(arg, "--password-report")) {
+            a.password_report = val(it) catch return error.Usage;
+            if (a.password_report.len == 0 or a.password_report.len >= 256) return error.Usage;
         } else if (eq(arg, "--help") or eq(arg, "-h")) {
             return error.Usage;
         } else {
@@ -453,6 +464,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     // options, its own exit codes, no entropy, no state: it only moves one request file and,
     // for `sshkey-confirm`, one key line.
     if (std.mem.startsWith(u8, command, "sshkey-")) return @import("sshkeys.zig").cli(command, &it);
+
+    // The root side of a web password set from the login page and confirmed with WPS
+    // (pwreset.zig): it moves one small record that holds nothing secret.
+    if (@import("pwreset.zig").isVerb(command)) return @import("pwreset.zig").cli(command, &it);
 
     // A/B base update: the root-only verb that builds the inactive slot's overlay tail from
     // the device's own live state (base_preseed.zig). Its own options and exit codes, no
@@ -723,6 +738,9 @@ fn runtimeConfig(a: Args) runtime.Runtime.Config {
         .sshkey_report = if (a.sshkey_report.len > 0) a.sshkey_report else @import("sshkeys.zig").default_report_path,
         .sshkey_report_uid = if (a.sshkey_report.len > 0) sys.uidSelf() else 0,
         .sshkey_report_gid = if (a.sshkey_report.len > 0) sys.gidSelf() else app.manager_gid,
+        .password_report = if (a.password_report.len > 0) a.password_report else @import("pwreset.zig").default_report_path,
+        .password_report_uid = if (a.password_report.len > 0) sys.uidSelf() else 0,
+        .password_report_gid = if (a.password_report.len > 0) sys.gidSelf() else app.manager_gid,
     };
 }
 
@@ -1121,8 +1139,7 @@ fn cmdEnroll(a: Args) u8 {
 ///      witness, written after Reset+WPS >= 10 s for a bundle that is actually in the slot
 ///      (tmpfs, so it does not survive a reboot). The v2 button watcher refuses WPS >= 5 s and
 ///      writes no witness of its own. On a device the operator does not run this verb at all:
-///      usb_recovery.sh runs `import-bundle` as the manager account, and that is the path the
-///      console's recovery steps describe; and
+///      usb_recovery.sh runs `import-bundle` as the manager account; and
 ///   2. someone plugged in a USB stick carrying a bundle that says `intent=re-enrol` with
 ///      `confirm_wipe=yes` and this device's id.
 ///
@@ -1368,6 +1385,14 @@ test "the release paths an operator selects reach the runtime" {
     const sk = runtimeConfig(Args{ .sshkey_report = "/tmp/opencode/ghm-sshkey-report" });
     try std.testing.expectEqualStrings("/tmp/opencode/ghm-sshkey-report", sk.sshkey_report);
     try std.testing.expectEqual(sys.uidSelf(), sk.sshkey_report_uid);
+    try std.testing.expectEqual(@as(u32, 0), sk.password_report_uid);
+    // The password report follows the same rule, on its own flag.
+    try std.testing.expectEqualStrings("/var/run/goheishamon-manager/password-report", d.password_report);
+    try std.testing.expectEqual(@as(u32, 0), d.password_report_uid);
+    try std.testing.expectEqual(app.manager_gid, d.password_report_gid);
+    const pr = runtimeConfig(Args{ .password_report = "/tmp/opencode/ghm-password-report" });
+    try std.testing.expectEqualStrings("/tmp/opencode/ghm-password-report", pr.password_report);
+    try std.testing.expectEqual(sys.uidSelf(), pr.password_report_uid);
 
     // `--stage-dir` is optional and means "the state directory": one place may not silently
     // become two, because the storage gate measures the directory a candidate lands in.

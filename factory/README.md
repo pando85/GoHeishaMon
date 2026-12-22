@@ -553,6 +553,7 @@ factory/
     090-boot-wiring.sh      executes the staged launcher and init functions under the image's own ash
   checks-negative/
     boot-wiring-mutations.sh  breaks 16 guarantees one at a time; check 090 must fail on each
+    confirm-mutations.sh      breaks the press-to-confirm guarantees one at a time; check 102 must fail on each
   overlay/
     etc/
       init.d/

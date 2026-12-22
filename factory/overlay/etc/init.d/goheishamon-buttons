@@ -19,7 +19,10 @@
 # v2 gesture table (no AP, no vendor fwupdate):
 #   Reset short          → /etc/init.d/goheishamon restart
 #   WPS 2-4 s, released  → goheishamon-manager sshkey-confirm, only while an SSH key
-#                          change is pending (v2.1.1); inert otherwise
+#                          change is pending (v2.1.1)
+#                        → goheishamon-manager password-confirm, only while a web
+#                          password asked for on the login page is pending
+#                          (never both at once; inert when nothing is pending)
 #   WPS long             → refused (no action, no witness)
 #   WPS+Reset long       → /usr/bin/usb_recovery.sh (USB recovery)
 #   All three long       → /usr/bin/gh_base_slot.sh switch-side, then /sbin/reboot if it

@@ -1,17 +1,21 @@
-//! The one thing the button watcher needs to know about a root SSH key request (v2.1.1): is a
-//! request pending right now, so that the WPS confirm gesture is live? Nothing here installs a
-//! key. The watcher only reports *when* the press started; `goheishamon-manager sshkey-confirm`
-//! (manager/src/sshkeys.zig) re-reads the request under its lock and judges that time itself.
+//! The one thing the button watcher needs to know about a request from the web console: is one
+//! pending right now, so that the WPS confirm gesture is live, and which kind? Either a root SSH
+//! key change (v2.1.1) or a new web password. Nothing here changes anything. The watcher only
+//! reports *when* the press started; `goheishamon-manager sshkey-confirm` or `password-confirm`
+//! (manager/src/sshkeys.zig, pwreset.zig) re-reads the request under its lock and judges that
+//! time itself. Root never holds both kinds pending at once.
 //!
-//! The request file is root's own (0600, single link, in the root:ghmmanager 0750 directory),
+//! Each request file is root's own (0600, single link, in the root:ghmmanager 0750 directory),
 //! so the manager can neither create nor alter it. file_identity.c checks that before a byte is
 //! read; this module only parses what it is given.
 const std = @import("std");
 
 pub const dir = "/var/run/goheishamon-manager";
 pub const name = "sshkey-request";
+pub const password_name = "password-request";
 pub const max_bytes = 2048;
 const magic = "ghm-sshkey-request v=1";
+const password_magic = "ghm-password-request v=1";
 
 pub const Pending = struct { created_ms: u64, expires_ms: u64 };
 
@@ -19,8 +23,17 @@ pub const Pending = struct { created_ms: u64, expires_ms: u64 };
 /// exactly the request format's header, a missing or malformed time, or a window that ends
 /// before it starts.
 pub fn parse(text: []const u8) ?Pending {
+    return parseAs(magic, text);
+}
+
+/// The same for a password request. A record of one kind never reads as the other.
+pub fn parsePassword(text: []const u8) ?Pending {
+    return parseAs(password_magic, text);
+}
+
+fn parseAs(want: []const u8, text: []const u8) ?Pending {
     var lines = std.mem.splitScalar(u8, text, '\n');
-    if (!std.mem.eql(u8, lines.next() orelse return null, magic)) return null;
+    if (!std.mem.eql(u8, lines.next() orelse return null, want)) return null;
     var pending = false;
     var created: ?u64 = null;
     var expires: ?u64 = null;
@@ -82,4 +95,18 @@ test "only a well-formed pending record arms the gesture, and only inside its wi
     }) |text| try t.expectEqual(@as(?Pending, null), parse(text));
     var b: [24]u8 = undefined;
     try t.expectEqualStrings("123456", pressArg(&b, 123456).?);
+}
+
+test "a password request arms on the same terms and is never read as a key request" {
+    const t = std.testing;
+    const id = "id=" ++ "a" ** 32 ++ "\n";
+    const tail = "reason=none\ncreated_ms=5000\nexpires_ms=125000\nclosed_ms=0\n";
+    const pending = password_magic ++ "\n" ++ id ++ "state=pending\n" ++ tail;
+    const p = parsePassword(pending).?;
+    try t.expectEqual(@as(u64, 5000), p.created_ms);
+    try t.expect(armed(p, 5001) and !armed(p, 5000) and !armed(p, 125_000));
+    try t.expectEqual(@as(?Pending, null), parse(pending));
+    try t.expectEqual(@as(?Pending, null), parsePassword(magic ++ "\nop=add\nstate=pending\n" ++ tail));
+    try t.expectEqual(@as(?Pending, null), parsePassword(password_magic ++ "\n" ++ id ++ "state=confirmed\n" ++ tail));
+    try t.expectEqual(@as(?Pending, null), parsePassword(""));
 }

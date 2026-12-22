@@ -506,6 +506,29 @@ if [ -n "$RUN" ]; then
     has "sshkey: confirm publishes by rename" "$WORK/sk-strace.log" "rename"
 fi
 
+# The web password request (pwreset.zig): the same file handling, on its own record.
+PWR="$WORK/pw-run"
+mkdir -m 700 "$PWR"
+pw_mips() { # pw_mips VERB ARGS...
+    _v=$1
+    shift
+    # shellcheck disable=SC2086  # $RUN is empty or one word
+    $RUN "$TARGET" "$_v" --dir "$PWR" --group "$(id -g)" "$@"
+}
+pw_mips password-request >>"$LOG" 2>&1
+check "password: the target build records a pending request" 0 "$?"
+check "password: the request is private" 600 "$(stat -c %a "$PWR/password-request" 2>/dev/null)"
+check "password: the report is group-readable only" 640 "$(stat -c %a "$PWR/password-report" 2>/dev/null)"
+has "password: the report says pending" "$PWR/password-report" "state=pending"
+pw_mips password-request >>"$LOG" 2>&1
+check "password: a second request is refused" 1 "$?"
+PW_CREATED=$(sed -n 's/^created_ms=//p' "$PWR/password-request")
+pw_mips password-confirm --press-ms "$((PW_CREATED + 1))" >>"$LOG" 2>&1
+check "password: a press inside the window confirms on the target build" 0 "$?"
+has "password: the report says confirmed" "$PWR/password-report" "state=confirmed"
+pw_mips password-confirm --press-ms "$((PW_CREATED + 2))" >>"$LOG" 2>&1
+check "password: a second press finds nothing pending" 1 "$?"
+
 # --------------------------------------------------------------------------
 # 5. syscall audit: nothing a Linux 3.14 kernel lacks
 # --------------------------------------------------------------------------

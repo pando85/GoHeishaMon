@@ -124,7 +124,7 @@ test "partial or interrupted combinations cannot turn into a different action" {
 
 fn heldC(g: *p.Gesture, b: p.Buttons, ticks: usize, hints: usize, confirm: bool) !void {
     var count: usize = 0;
-    for (0..ticks) |_| switch (g.tickWith(b, confirm)) {
+    for (0..ticks) |_| switch (g.tickWith(b, if (confirm) .ssh_confirm else null)) {
         .none => {},
         .release_hint => count += 1,
         .released => return error.ActionBeforeRelease,
@@ -133,8 +133,8 @@ fn heldC(g: *p.Gesture, b: p.Buttons, ticks: usize, hints: usize, confirm: bool)
 }
 
 fn releaseC(g: *p.Gesture, action: ?p.Action, confirm: bool) !void {
-    try t.expectEqualDeep(if (action) |a| p.Event{ .released = a } else p.Event.none, g.tickWith(idle, confirm));
-    try t.expectEqualDeep(p.Event.none, g.tickWith(idle, confirm));
+    try t.expectEqualDeep(if (action) |a| p.Event{ .released = a } else p.Event.none, g.tickWith(idle, if (confirm) .ssh_confirm else null));
+    try t.expectEqualDeep(p.Event.none, g.tickWith(idle, if (confirm) .ssh_confirm else null));
 }
 
 test "WPS 2-4 ticks confirms a pending SSH key request and nothing else" {
@@ -172,6 +172,22 @@ test "WPS 2-4 ticks confirms a pending SSH key request and nothing else" {
     try releaseC(&fresh, null, true);
 }
 
+test "the same hold confirms a pending password request, as the kind that is pending" {
+    for ([_]p.Action{ .ssh_confirm, .password_confirm }) |kind| {
+        for (1..7) |ticks| {
+            var g: p.Gesture = .{};
+            _ = g.tickWith(idle, kind);
+            for (0..ticks) |i| {
+                const hint = i + 1 == 2 or i + 1 == 5;
+                try t.expectEqualDeep(if (hint) p.Event{ .release_hint = {} } else p.Event.none, g.tickWith(wps, kind));
+            }
+            const want: p.Event = if (ticks >= 5) .{ .released = .ap_unavailable } else if (ticks >= 2) .{ .released = kind } else .none;
+            try t.expectEqualDeep(want, g.tickWith(idle, kind));
+        }
+    }
+    try t.expect(p.password_blink != p.pending_blink);
+}
+
 test "startup and invalid snapshots need a new all-released sample to arm" {
     var g: p.Gesture = .{};
     try held(&g, usb, 11, 0);
@@ -182,4 +198,37 @@ test "startup and invalid snapshots need a new all-released sample to arm" {
     try release(&g, null);
     try held(&g, reset, 2, 0);
     try release(&g, .restart);
+}
+
+test "the three-button gesture never confirms a pending request, and a confirm never switches" {
+    const reset_check: p.Buttons = .{ .reset = true, .check = true };
+    const wps_check: p.Buttons = .{ .wps = true, .check = true };
+    // However the three buttons go down and come up: WPS first, WPS last, or all at once.
+    const orders = [_][2]p.Buttons{
+        .{ wps, wps }, .{ wps, wps_check }, .{ usb, usb },     .{ reset_check, wps },
+        .{ all, all }, .{ wps_check, wps }, .{ check, check },
+    };
+    for ([_]p.Action{ .ssh_confirm, .password_confirm }) |kind| {
+        for (orders) |o| for (0..5) |before| for (1..13) |ticks| for (0..5) |after| {
+            var g: p.Gesture = .{};
+            _ = g.tickWith(idle, kind);
+            for (0..before) |_| try t.expect(g.tickWith(o[0], kind) != .released);
+            for (0..ticks) |_| try t.expect(g.tickWith(all, kind) != .released);
+            for (0..after) |_| try t.expect(g.tickWith(o[1], kind) != .released);
+            const end = g.tickWith(idle, kind);
+            if (ticks >= 10) {
+                try t.expectEqualDeep(p.Event{ .released = .side_switch }, end);
+            } else if (end == .released) {
+                try t.expect(end.released != kind);
+            }
+            // Nothing is left over for the next sample.
+            try t.expectEqualDeep(p.Event.none, g.tickWith(idle, kind));
+        };
+        for (2..5) |ticks| {
+            var g: p.Gesture = .{};
+            _ = g.tickWith(idle, kind);
+            for (0..ticks) |_| try t.expect(g.tickWith(wps, kind) != .released);
+            try t.expectEqualDeep(p.Event{ .released = kind }, g.tickWith(idle, kind));
+        }
+    }
 }
