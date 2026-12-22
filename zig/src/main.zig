@@ -394,7 +394,9 @@ fn waitFor(_: *anyopaque, wake_ms: i64) void {
     var n: usize = 0;
     // Only descriptors somebody will service: `poll` reports a condition until it is
     // consumed. During the shutdown flush nobody reads the pump's answers any more.
-    if (!state.d.stopping) {
+    // While the rest of a frame is on the wire each byte would be a wakeup for nothing:
+    // the loop's deadline already covers that wait, and only the port sits it out.
+    if (!state.d.stopping and state.d.link.quietUntil(now) == null) {
         if (state.opener.device) |*dev| {
             fds[n] = .{ .fd = dev.fd, .events = linux.POLL.IN, .revents = 0 };
             n += 1;

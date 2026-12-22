@@ -29,6 +29,7 @@ A K/L series pump is ``values={EXTRA_FLAG: 3}``: its main frame advertises the
 extra data block, and ``extra`` (a dict of byte offsets, or ``None`` for a pump
 that ignores the query) is what it answers the ``0x21`` query with;
 ``unsolicited_extra`` sends that block after every main frame, asked or not.
+``byte_s`` paces every answer one byte at a time, :data:`BYTE_S` being the device's line.
 A lost *port* (``open`` failing with ENOENT) is not simulated here: closing the
 master of a pty makes the slave path unopenable for good, and that path is
 covered by the mock transport in ``tests/serial_test.zig``.
@@ -47,6 +48,8 @@ EXTRA_TYPE = 0x21
 # Byte of the main frame that says the pump has the extra data block (>= 3).
 EXTRA_FLAG = 0xC7
 OPTIONAL_LEN = 20
+# One byte at 9600 8E1: 11 bits.
+BYTE_S = 11 / 9600.0
 
 # Offsets inside the 203-byte frame, taken from `TopicData.topic_bit`. They count
 # from the start of the frame, header included, which is how Go indexes them.
@@ -101,8 +104,11 @@ class HeatPumpSim:
     :attr:`frames_sent`.
     """
 
-    def __init__(self, values=None, respond=True, with_optional=False, extra=None, unsolicited_extra=False):
+    def __init__(self, values=None, respond=True, with_optional=False, extra=None, unsolicited_extra=False, byte_s=0.0):
         self.values = dict(values or {})
+        self.byte_s = byte_s
+        self.sending = False
+        self.reply_ends = []
         self.extra = extra
         self.unsolicited_extra = unsolicited_extra
         self.extra_queries = 0
@@ -114,6 +120,7 @@ class HeatPumpSim:
         self.junk_next = 0
         self.garble_next = 0
         self.truncate_next = 0
+        self.bad_length_next = 0
         self.error = None
         self.rx_bytes = 0
         self.log = []
@@ -144,7 +151,7 @@ class HeatPumpSim:
                     os.close(fd)
                 except OSError:
                     pass
-        self._master = None
+        self._master = self._slave = None
 
     def __enter__(self):
         self.start()
@@ -178,6 +185,10 @@ class HeatPumpSim:
     def truncate(self, times=1):
         """Next answers are cut in half: a partial frame the reader must not latch onto."""
         self.truncate_next = times
+
+    def bad_length(self, times=1):
+        """Next answers claim to be longer than they are."""
+        self.bad_length_next = times
 
     # -- link thread -------------------------------------------------------
 
@@ -249,7 +260,7 @@ class HeatPumpSim:
                 extra = None if self.extra is None else dict(self.extra)
             if extra is not None and self.respond:
                 try:
-                    os.write(self._master, extra_frame(extra))
+                    self._send(extra_frame(extra))
                 except OSError:
                     pass
             return
@@ -257,6 +268,25 @@ class HeatPumpSim:
             with self._lock:
                 self.queries += 1
         self._answer()
+
+    def _send(self, data):
+        """Puts bytes on the line: at once, or one every ``byte_s`` like a real UART.
+
+        The schedule is absolute, so a late wakeup of this thread does not stretch the frame."""
+        if not self.byte_s:
+            os.write(self._master, data)
+            return
+        self.sending = True
+        try:
+            begun = time.monotonic()
+            for i in range(len(data)):
+                late = begun + (i + 1) * self.byte_s - time.monotonic()
+                if late > 0:
+                    time.sleep(late)
+                os.write(self._master, data[i:i + 1])
+            self.reply_ends.append(time.monotonic())
+        finally:
+            self.sending = False
 
     def _answer(self):
         if not self.respond:
@@ -266,25 +296,33 @@ class HeatPumpSim:
             junk = self.junk_next
             garble = self.garble_next
             truncate = self.truncate_next
+            bad_length = self.bad_length_next
+            self.bad_length_next = max(0, bad_length - 1)
             self.junk_next = max(0, junk - 1)
             self.garble_next = max(0, garble - 1)
             self.truncate_next = max(0, truncate - 1)
+            self.sending = bool(self.byte_s)
         try:
             if junk:
-                os.write(self._master, bytes((i * 37 + 11) & 0xFF for i in range(junk)))
+                self._send(bytes((i * 37 + 11) & 0xFF for i in range(junk)))
             frame = telemetry_frame(values)
+            if bad_length:
+                # The header claims 258 bytes; the checksum still adds up over the real 203.
+                frame = bytearray(frame[:-1])
+                frame[1] = 0xFF
+                frame = bytes(frame) + bytes([checksum(frame)])
             if garble:
                 frame = frame[:-1] + bytes([(frame[-1] + 1) & 0xFF])
             if truncate:
                 # Half a frame, then the next query gets a whole one: the reader has
                 # to drop the fragment rather than decode it as telemetry.
-                os.write(self._master, frame[: TELEMETRY_LEN // 2])
+                self._send(frame[: TELEMETRY_LEN // 2])
                 return
-            os.write(self._master, frame)
+            self._send(frame)
             if self.with_optional:
-                os.write(self._master, optional_frame(values))
+                self._send(optional_frame(values))
             if self.unsolicited_extra:
-                os.write(self._master, extra_frame(self.extra or {}))
+                self._send(extra_frame(self.extra or {}))
             self.frames_sent += 1
         except OSError:
             pass

@@ -218,6 +218,18 @@ bounds what one iteration spends finding it (CE-030). Conflating the two makes o
 corrupt frame cost 202 poll intervals, because the parser rejects it a byte at a time and
 a real tty hands it over a byte at a time.
 
+The device's UART hands bytes over one at a time, so a serial descriptor that is always
+polled wakes the process once per byte: about 205 steps for a second that brings one
+203-byte reply. Once a reply has started, `Link.quietUntil` gives
+the time its missing bytes need at 9600 8E1 (1.146 ms each, plus 4 ms), and until then
+only the serial descriptor is left out of the poll set; the broker, the resolver, signals
+and every other deadline wake the loop as before. The first byte of a frame still wakes it
+at once. The wait counts from the last byte received, so a truncated frame gets one of at
+most 296 ms and then the port is polled normally, with the stall timer behind it. A lost
+port is noticed when that wait ends. The kernel buffers 4096 bytes meanwhile, and the
+longest wait is worth about 260. `run.py`'s `serial_paced` scenario replies at the real
+line speed and holds the loop to it.
+
 A port that will not come back is one of the few failures this device can have that the
 operator can do something about, so the reason survives the trip from the syscall to the
 log: `serial reopen failed: NoDevice`, `Permission`, `Busy`, `Termios` or `OpenFailed`.

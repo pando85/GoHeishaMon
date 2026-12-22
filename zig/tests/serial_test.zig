@@ -534,6 +534,90 @@ test "unknown datagram length is consumed but not delivered as data" {
     try std.testing.expectEqual(@as(u64, 0), f.link.stats.good_reads);
 }
 
+/// How long the port may be left alone after `data` arrived now.
+fn quietAfter(fx: *Fixture, data: []const u8) ?i64 {
+    fx.port().feed(data);
+    while (true) {
+        const work = fx.link.work;
+        const len = fx.link.rx_len;
+        if (fx.link.poll() == null and fx.link.work == work and fx.link.rx_len == len) break;
+    }
+    const until = fx.link.quietUntil(fx.time.ms) orelse return null;
+    return until - fx.time.ms;
+}
+
+fn wireMs(bytes: i64) i64 {
+    return @divFloor(bytes * serial.BYTE_US + 999, 1_000) + serial.COALESCE_SLACK_MS;
+}
+
+test "the port is left alone for the time the missing bytes need" {
+    var fx: Fixture = undefined;
+    fx.init();
+    try std.testing.expectEqual(@as(?i64, null), fx.link.quietUntil(fx.time.ms)); // no port
+    try std.testing.expect(fx.open());
+
+    // An idle line: the first byte has to wake the loop.
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, &.{}));
+
+    // Until the header is in, the shortest frame is what may be complete first.
+    const f = makeDataFrame(&.{});
+    try std.testing.expectEqual(@as(?i64, wireMs(19)), quietAfter(&fx, f[0..1]));
+    try std.testing.expectEqual(@as(?i64, wireMs(17)), quietAfter(&fx, f[1..3]));
+    // Then the header says how long the frame is.
+    try std.testing.expectEqual(@as(?i64, wireMs(199)), quietAfter(&fx, f[3..4]));
+    try std.testing.expectEqual(@as(?i64, 210 + 4), quietAfter(&fx, f[4..20]));
+    try std.testing.expectEqual(@as(?i64, wireMs(1)), quietAfter(&fx, f[20..202]));
+    // A whole frame: whatever comes next is new.
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, f[202..]));
+
+    const o = makeOptionalFrame();
+    try std.testing.expectEqual(@as(?i64, wireMs(16)), quietAfter(&fx, o[0..4]));
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, o[4..]));
+}
+
+test "a frame that stops halfway gets one wait and then the port is polled again" {
+    var fx: Fixture = undefined;
+    fx.init();
+    try std.testing.expect(fx.open());
+    const f = makeDataFrame(&.{});
+    const wait = quietAfter(&fx, f[0..100]).?;
+    try std.testing.expectEqual(wireMs(103), wait);
+
+    // Being woken for something else neither extends the wait nor ends it.
+    fx.time.advance(50);
+    try std.testing.expectEqual(@as(?i64, wait - 50), quietAfter(&fx, &.{}));
+    fx.time.advance(wait - 50);
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, &.{}));
+    fx.time.advance(5_000);
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, &.{}));
+
+    // The rest arrives late: counted again, from the byte that came.
+    try std.testing.expectEqual(@as(?i64, wireMs(102)), quietAfter(&fx, f[100..101]));
+}
+
+test "a wrong length byte and noise wait a bounded time" {
+    var fx: Fixture = undefined;
+    fx.init();
+    try std.testing.expect(fx.open());
+
+    // The longest length a header can claim.
+    try std.testing.expectEqual(@as(?i64, wireMs(254)), quietAfter(&fx, &.{ 0x71, 0xFF, 0x01, 0x10 }));
+    try std.testing.expect(wireMs(serial.MAX_FRAME_LEN) <= 300);
+    fx.link.onLinkLost(.read_error);
+    try std.testing.expectEqual(@as(?i64, null), fx.link.quietUntil(fx.time.ms));
+    try std.testing.expect(fx.open());
+    // Nothing of the lost connection is waited for on the new one.
+    try std.testing.expectEqual(@as(?i64, null), fx.link.quietUntil(fx.time.ms));
+
+    // A length shorter than the header itself is a complete frame, not a wait.
+    try std.testing.expectEqual(@as(?i64, wireMs(20)), quietAfter(&fx, &.{ 0x71, 0x00, 0x01, 0x10 }));
+
+    // Noise is dropped, and a line that carries it does not wake the loop per byte.
+    try std.testing.expectEqual(@as(?i64, wireMs(20)), quietAfter(&fx, &.{0x55}));
+    fx.time.advance(wireMs(20));
+    try std.testing.expectEqual(@as(?i64, null), quietAfter(&fx, &.{}));
+}
+
 test "sendCommand appends the checksum byte" {
     var f: Fixture = undefined;
     f.init();
