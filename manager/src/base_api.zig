@@ -127,31 +127,42 @@ fn installJson(j: *api.Json, r: ?report.Install) void {
 ///   (it hashes the other slot, which is slow right after boot), so every slot field is unknown.
 /// An unreadable, malformed or foreign report is not pending: it is broken, not on its way, and
 /// the console says so instead of asking root again.
-const SlotView = struct { slots: ?report.Status = null, pending: bool = false };
+/// `incomplete` is that report without a booted slot: the gate's countdown is all it is read for.
+const SlotView = struct { slots: ?report.Status = null, pending: bool = false, incomplete: ?report.Status = null };
 
 fn slotView(rt: *runtime.Runtime) SlotView {
     const text = readRootReport(rt, rt.cfg.base_status_report, &status_buf) catch |e|
         return .{ .pending = e == error.FileNotFound };
     const s = report.parseStatus(text) orelse return .{};
-    return if (s.booted == 0) .{ .pending = true } else .{ .slots = s };
+    return if (s.booted == 0) .{ .pending = true, .incomplete = s } else .{ .slots = s };
+}
+
+/// Seconds until the gate reverts, 0 once its deadline has passed, null when it is not armed.
+/// The deadline is an uptime second and so is the manager's clock (CLOCK_MONOTONIC): the
+/// countdown is a subtraction, with no wall clock involved.
+fn trialRemaining(s: report.Status, now: u64) ?u64 {
+    return if (s.armed) s.deadline_s -| now / 1000 else null;
 }
 
 /// `slots` is root's complete view, or null; `slots_pending` says which null it is (see slotView).
+/// Without the view, a gate still counting down adds a top-level `trial_remaining_s`, and nothing
+/// that says which slot is on trial.
 fn statusJson(j: *api.Json, v: SlotView, now: u64) void {
     j.key("slots");
     const x = v.slots orelse {
         j.raw("null");
-        return j.keyBool("slots_pending", v.pending);
+        j.keyBool("slots_pending", v.pending);
+        if (v.incomplete) |s| {
+            if (trialRemaining(s, now)) |left| if (left > 0) j.keyNum("trial_remaining_s", left);
+        }
+        return;
     };
     j.raw("{");
     j.keyNum("booted", x.booted);
     j.keyStr("other", @tagName(x.other));
     j.keyStr("trial", @tagName(x.trial));
     j.keyBool("armed", x.armed);
-    // The gate's deadline is an uptime second and so is the manager's clock (CLOCK_MONOTONIC):
-    // the countdown is a subtraction, with no wall clock involved.
-    const up = now / 1000;
-    j.keyNum("trial_remaining_s", if (x.armed) (if (x.deadline_s > up) x.deadline_s - up else 0) else null);
+    j.keyNum("trial_remaining_s", trialRemaining(x, now));
     j.keyNum("trial_window_s", if (x.armed) x.window_s else null);
     j.keyBool("revert_ready", x.armed and x.revert_ok);
     j.keyNum("base_counter", x.base_counter);
@@ -730,4 +741,74 @@ test "slots_pending says whether asking root again can bring the slot view" {
     // Not root's (here: the wrong owner configured): unreadable, not pending.
     s.rt.cfg.base_report_uid = sys.uidSelf() +% 1;
     try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 2_005, null), broken);
+}
+
+test "an incomplete report gives the trial countdown and nothing else of the slots" {
+    const s = (try tSetup(plenty)) orelse return;
+    defer tCleanup();
+    s.rt.cfg.base_status_report = t_dir ++ "/status-report";
+    s.rt.cfg.base_report_uid = sys.uidSelf();
+    s.rt.cfg.base_report_gid = @intCast(std.os.linux.getgid());
+    defer sys.remove(t_dir ++ "/status-report");
+    var gb: [256]u8 = undefined;
+    const get_req = try std.fmt.bufPrint(&gb, "GET /api/base HTTP/1.1\r\nHost: goheishamon.local\r\nCookie: {s}={s}\r\n\r\n", .{ app.session_cookie_name, s.tok[0..] });
+    const pending = "\"slots\":null,\"slots_pending\":true";
+    var rb: [report.max_bytes]u8 = undefined;
+
+    const armed = report.Status{ .armed = true, .deadline_s = 100, .window_s = 1800, .revert_ok = true, .base_counter = 2 };
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &armed).?, null, 0o640);
+    // Uptime 40 s, deadline 100 s.
+    var first: [2048]u8 = undefined;
+    const got = api.handle(&t_scratch, s.rt, get_req, "", 40_000, null);
+    @memcpy(first[0..got.len], got);
+    const half = first[0..got.len];
+    try expectHas(half, pending ++ ",\"trial_remaining_s\":60,");
+    // Nothing that names a slot, a trial state or offers the commit.
+    for ([_][]const u8{ "\"booted\"", "\"trial\":", "\"armed\"", "\"revert_ready\"", "\"other\"", "\"base_counter\"" }) |key|
+        try std.testing.expect(std.mem.indexOf(u8, half, key) == null);
+    // Asking root again (no helper here: 503) answers with the same view as GET.
+    const asked = tPost(&s, "/api/base/status", s.csrf, "", "", 40_000);
+    try expectHas(asked, " 503 ");
+    const from = "\"stage\":";
+    try std.testing.expectEqualStrings(half[std.mem.indexOf(u8, half, from).?..], asked[std.mem.indexOf(u8, asked, from).?..]);
+
+    // Expired, at the deadline and after it: no countdown, not even 0:00.
+    for ([_]u64{ 100_000, 150_000 }) |now| {
+        const late = api.handle(&t_scratch, s.rt, get_req, "", now, null);
+        try expectHas(late, pending);
+        try std.testing.expect(std.mem.indexOf(u8, late, "trial_remaining_s") == null);
+    }
+
+    // No trial: a disarmed gate, whatever its deadline field says.
+    const idle = report.Status{ .deadline_s = 500, .base_counter = 2 };
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &idle).?, null, 0o640);
+    const quiet = api.handle(&t_scratch, s.rt, get_req, "", 160_000, null);
+    try expectHas(quiet, pending);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "trial_remaining_s") == null);
+
+    // A malformed deadline makes the whole report unreadable, as for a complete one.
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, "booted=0\nother=unknown\ntrial=unknown\narmed=1\ndeadline=-1\nwindow=1800\nrevert=1\nbase_counter=2\n", null, 0o640);
+    const bad = api.handle(&t_scratch, s.rt, get_req, "", 161_000, null);
+    try expectHas(bad, "\"slots\":null,\"slots_pending\":false");
+    try std.testing.expect(std.mem.indexOf(u8, bad, "trial_remaining_s") == null);
+
+    // Not root's (here: the wrong owner configured): no countdown from it either.
+    var later = armed;
+    later.deadline_s = 200;
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &later).?, null, 0o640);
+    s.rt.cfg.base_report_uid = sys.uidSelf() +% 1;
+    const foreign = api.handle(&t_scratch, s.rt, get_req, "", 162_000, null);
+    try std.testing.expect(std.mem.indexOf(u8, foreign, "trial_remaining_s") == null);
+    s.rt.cfg.base_report_uid = sys.uidSelf();
+
+    // A complete report is served as before, expired deadline included (0).
+    var full = later;
+    full.booted = 2;
+    full.other = .v2;
+    full.trial = .uncommitted;
+    try sys.writeReportAtomic(s.rt.cfg.base_status_report, report.formatStatus(&rb, &full).?, null, 0o640);
+    const view_full = "\"slots\":{\"booted\":2,\"other\":\"v2\",\"trial\":\"uncommitted\",\"armed\":true,\"trial_remaining_s\":";
+    const view_tail = ",\"trial_window_s\":1800,\"revert_ready\":true,\"base_counter\":2},\"slots_pending\":false,\"upload_chunk_bytes\":";
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 170_000, null), view_full ++ "30" ++ view_tail);
+    try expectHas(api.handle(&t_scratch, s.rt, get_req, "", 201_000, null), view_full ++ "0" ++ view_tail);
 }

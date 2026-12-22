@@ -1004,11 +1004,11 @@ function baseAsk(n) {
 async function loadBase(d) {
 	d = d || (await api('/api/base')).data || {};
 	if (page !== 'update') return;
-	const s = d.slots, w = d.slots_pending && asks;
+	const s = d.slots, w = d.slots_pending && asks, t = (s || d).trial_remaining_s;
 	if (s) asks = 3;
 	if (w) baseAsk(w > 2);
 	const trial = s && s.trial === 'uncommitted';
-	baseEnd = s && s.armed ? Date.now() + s.trial_remaining_s * 1000 : 0;
+	baseEnd = t != null && Date.now() + t * 1000;
 	show('legacy-row', s && s.other !== 'v2');
 	show('base-commit', trial);
 	kv('run-kv', runRows.concat(baseRows = [
