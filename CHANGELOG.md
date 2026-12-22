@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.7 — 2026-12-22
+
+Cuts the remaining CPU use while the heat pump answers: the collector now waits for whole serial frames instead of waking for every byte (#100).
+
+## Fixes
+- Wait for the rest of a serial frame instead of each byte (#105)
+
 ## v2.2.6 — 2026-12-22
 
 Fixes the ~90% CPU use while the broker is online (#100) and USB enrollment, which failed on all releases up to 2.2.5 (#99; not yet confirmed on real hardware).
