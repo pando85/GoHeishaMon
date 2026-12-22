@@ -829,10 +829,13 @@ pub const Runtime = struct {
             else => return .{ .refused = "storage-error" },
         };
         const had_state = state_text != null;
-        if (had_state != was_enrolled) return .{ .refused = "state-invalid" };
+        // A factory reset leaves a state file that says "no owner", so a file without an owner is
+        // a first enrolment. An owner without a file is a contradiction, and so is a file that
+        // does not say what this process believes.
+        if (was_enrolled and !had_state) return .{ .refused = "state-invalid" };
         if (state_text) |stext| {
             const persisted = state.parse(&self.refresh_buf, stext) catch return .{ .refused = "state-invalid" };
-            if (!persisted.enrolled) return .{ .refused = "state-invalid" };
+            if (persisted.enrolled != was_enrolled) return .{ .refused = "state-invalid" };
         }
         var key_record: [app.max_authkeys_bytes]u8 = undefined;
         const had_keys = blk: {
@@ -845,8 +848,8 @@ pub const Runtime = struct {
 
         var j = enroll.Journal{
             .step = .begun, .intent = journalIntent(res.intent),
-            .from_generation = if (was_enrolled) self.st.generation else 0,
-            .to_generation = if (was_enrolled) self.st.generation + 1 else 1,
+            .from_generation = self.st.generation,
+            .to_generation = self.st.generation +| 1,
             .had_state = had_state, .had_keys = had_keys,
         };
         if (!self.bindJournal(&j) or !self.commitJournal(&j)) return .{ .refused = "storage-error" };
@@ -940,7 +943,8 @@ pub const Runtime = struct {
     /// only ever moves forward: a replaced credential must not revive a session token captured
     /// under the old one.
     fn activateCredential(self: *Runtime, res: *const bundle.Result, was_enrolled: bool) !void {
-        const next_generation = if (was_enrolled) self.st.generation + 1 else 1;
+        // Also after a factory reset: the generation it left must not come round again.
+        const next_generation = self.st.generation +| 1;
         var st: state.State = .{
             .enrolled = true,
             .verifier = res.verifier,
