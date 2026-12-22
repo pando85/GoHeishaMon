@@ -27,7 +27,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import harness as H  # noqa: E402
-from heatpump_sim import EXTRA_FLAG, OFFSETS, HeatPumpSim  # noqa: E402
+from heatpump_sim import BYTE_S, EXTRA_FLAG, OFFSETS, HeatPumpSim  # noqa: E402
 
 BASE = "panasonic_heat_pump/main"
 SET = "panasonic_heat_pump/commands"
@@ -1577,6 +1577,165 @@ def scenario_idle(report, binary, runner):
                 stub.stop()
 
 
+# A paced reply takes 233 ms on the line. Its first byte, its header and its end are each
+# worth a step, the query and the progress record one more: under ten a second, while a
+# loop woken for every byte does more than two hundred.
+MAX_PACED_STEPS_PER_S = 30
+
+
+def _cpu_ms(pid):
+    """CPU time used so far. `/proc/<pid>/stat` counts whole ticks, too coarse for a process
+    that runs for microseconds at a time."""
+    try:
+        with open("/proc/%d/schedstat" % pid) as fh:
+            return int(fh.read().split()[0]) / 1e6
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def scenario_serial_paced(report, binary, runner):
+    """Replies that arrive one byte at a time, as the device's UART delivers them.
+
+    Every other scenario writes a reply whole, which hides a loop that wakes up for each
+    byte. The broker, commands and signals must still be served while a reply comes in."""
+    for label, mode in (("online", "plain"), ("blocked", "no_ack")):
+        s = Scenario("serial_paced_%s" % label, report, binary, runner)
+        stub = None
+        try:
+            rt = H.volatile_workdir("serial_paced_%s" % label)
+            if not s.check("a volatile home for the record", rt is not None):
+                return
+            if mode == "plain":
+                s.broker_up(mode)
+                s.subscribe(mode)
+            else:
+                stub = H.StubBroker(s.port, mode)
+            device = s.pump_up(byte_s=BYTE_S)
+            record = os.path.join(rt, "sig", "record.json")
+            d = s.daemon_up(
+                # No forced refresh: its hundred publishes and their acknowledgements are
+                # steps of their own.
+                H.base_options(device, s.port, ForceRefreshTime=3600, HAAutoDiscover=False,
+                               MqttClientID="ghm-it-paced-%d" % os.getpid()),
+                ["--progress-file", record],
+            )
+            s.check("reaches the broker", d.wait_for_log("broker online"), tail(d.log()))
+            s.wait(lambda: len(s.sim.reply_ends) >= 3)
+            before = _record_read(record)[1] or {}
+            cpu = _cpu_ms(d.proc.pid)
+            began = time.monotonic()
+            rate = _step_rate(s, record, 0.0, 8.0)
+            cpu = (_cpu_ms(d.proc.pid) - cpu) / (time.monotonic() - began)
+            after = _record_read(record)[1] or {}
+            s.check(
+                "a reply does not wake the loop for every byte",
+                rate is not None and rate <= MAX_PACED_STEPS_PER_S,
+                "%s steps/s, limit %d, cpu %.2f ms/s"
+                % ("no" if rate is None else "%.1f" % rate, MAX_PACED_STEPS_PER_S, cpu),
+            )
+            frames = after.get("frames", 0) - before.get("frames", 0)
+            s.check("and every reply is decoded", frames >= 6, "%d frames in 8s" % frames)
+            _paced_latency(s, record)
+            if mode == "plain":
+                _paced_faults(s, d, record)
+            else:
+                # The port goes away while the rest of a reply is being waited for.
+                s.sim.truncate(1)
+                s.wait(lambda: s.sim.truncate_next == 0, 5, 0.001)
+                s.wait(lambda: not s.sim.sending, 5, 0.001)
+                began = time.monotonic()
+                s.sim.stop()
+                lost = s.wait(lambda: "serial link lost: read_error" in d.log(), 5, 0.005)
+                spent = time.monotonic() - began
+                s.check("a port lost in the middle of a reply is noticed", lost and spent < 0.6,
+                        "%.3fs, closing it included" % spent if lost else "never")
+                rate = _step_rate(s, record, 1.0, 3.0)
+                s.check("and the loop sleeps between reopen attempts",
+                        rate is not None and rate <= MAX_PACED_STEPS_PER_S,
+                        "%s steps/s" % ("no" if rate is None else "%.1f" % rate))
+            # A signal in the middle of a reply, where there still is one.
+            if mode == "plain":
+                s.wait(lambda: not s.sim.sending, 5, 0.001)
+                s.wait(lambda: s.sim.sending, 5, 0.001)
+                time.sleep(0.05)
+            began = time.monotonic()
+            code = d.stop()
+            spent = time.monotonic() - began
+            s.check("SIGTERM is prompt", code == 0 and spent < 1.0, "exit=%s after %.2fs" % (code, spent))
+            s.health()
+        finally:
+            s.close()
+            if stub is not None:
+                stub.stop()
+
+
+def _paced_latency(s, record):
+    """The time from a reply's last byte to the step that took it, on the shared clock."""
+    lags = []
+    seen = None
+    deadline = time.monotonic() + 8
+    while len(lags) < 4 and time.monotonic() < deadline:
+        rec = _record_read(record)[1]
+        at = (rec or {}).get("last_frame_ms")
+        if at and at != seen:
+            seen = at
+            ends = [e * 1000.0 for e in list(s.sim.reply_ends)]
+            if ends:
+                lags.append(min((at - e for e in ends), key=abs))
+        time.sleep(0.05)
+    worst = max(lags) if lags else None
+    # Generous for a loaded machine; the design adds about 5 ms.
+    s.check("a whole reply is taken at once", worst is not None and worst <= 50,
+            "%s ms after its last byte" % [round(x, 1) for x in lags])
+
+
+def _paced_faults(s, d, record):
+    # A command that arrives while the rest of a reply is being waited for is taken then,
+    # not when the reply is complete.
+    during = False
+    for attempt in range(5):
+        s.wait(lambda: not s.sim.sending, 5, 0.001)
+        s.wait(lambda: s.sim.sending, 5, 0.001)
+        time.sleep(0.04)  # past the header: the loop now waits for the other 180 bytes
+        seen = d.log().count("command SetQuietMode")
+        H.publish(s.port, SET + "/SetQuietMode", "1")
+        s.wait(lambda: d.log().count("command SetQuietMode") > seen, 5, 0.001)
+        if s.sim.sending:
+            during = True
+            break
+    s.check("a command is taken while a reply is on the line", during, "attempt %d" % (attempt + 1))
+
+    def recovers(label, value):
+        s.sim.set_values(Main_Inlet_Temp=value + 128)
+        ok = s.sub.wait_for(BASE + "/Main_Inlet_Temp", lambda p: p == str(value), 15) is not None
+        s.check(label, ok, "" if ok else s.diag())
+
+    s.sim.garble(2)
+    recovers("recovers from bad checksums", 41)
+    s.sim.truncate(2)
+    recovers("recovers from truncated replies", 42)
+    s.sim.bad_length(2)
+    recovers("recovers from a wrong length byte", 43)
+    s.sim.junk(400)  # a little less in front of each following reply
+    recovers("recovers from noise in front of a reply", 44)
+    rate = _step_rate(s, record, 0.0, 4.0)
+    s.check("and noise does not wake the loop for every byte",
+            rate is not None and rate <= MAX_PACED_STEPS_PER_S,
+            "%s steps/s" % ("no" if rate is None else "%.1f" % rate))
+    s.sim.junk(0)
+
+    # A pump that dies halfway through a reply: one wait for the rest, then nothing.
+    s.sim.truncate(1)
+    s.wait(lambda: s.sim.truncate_next == 0, 5, 0.01)
+    s.sim.pause()
+    rate = _step_rate(s, record, 1.0, 3.0)
+    s.check("half a reply does not keep the loop awake",
+            rate is not None and rate <= MAX_PACED_STEPS_PER_S,
+            "%s steps/s" % ("no" if rate is None else "%.1f" % rate))
+    s.sim.resume()
+    recovers("and the next one is read", 45)
+
+
 def scenario_tls_burst(report, binary, runner):
     """Bytes Mbed TLS has decrypted but the session has not read are invisible to `poll`,
     so the loop must come back for them by itself. One step reads the stream eight times at
@@ -1618,6 +1777,7 @@ SCENARIOS = {
     "tls_dates": scenario_tls_dates,
     "tls_no_ca": scenario_tls_no_ca,
     "serial": scenario_serial_faults,
+    "serial_paced": scenario_serial_paced,
     "extra": scenario_extra,
     "extra_silent": scenario_extra_silent,
     "extra_unsolicited": scenario_extra_unsolicited,

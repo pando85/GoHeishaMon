@@ -41,6 +41,14 @@ pub const REOPEN_MIN_MS: i64 = 1_000;
 pub const REOPEN_MAX_MS: i64 = 30_000;
 pub const DEFAULT_STALL_MS: i64 = 30_000;
 
+/// Time one byte takes on the wire at 9600 8E1: a start bit, 8 data bits, parity and a
+/// stop bit, 11 bits in all, rounded up.
+pub const BYTE_US: i64 = 1_146;
+/// Added to the predicted arrival of the last missing byte. It covers the millisecond the
+/// clock truncates and the driver's hand-over, so that one sleep normally ends with the
+/// frame complete, and it is the shortest pause between two looks at a slow frame's tail.
+pub const COALESCE_SLACK_MS: i64 = 4;
+
 /// Why `open` did not work. The names reach the log, so they are the kernel's reasons
 /// rather than one category: a UART node that disappeared, a port another process holds
 /// and a node that is not a tty at all need different fixes, and the operator sees only
@@ -149,6 +157,9 @@ pub const Link = struct {
     work: u64 = 0,
 
     last_rx_ms: i64 = 0,
+    /// Nothing read since the port opened, or since the last whole frame came out: the
+    /// next byte starts something new.
+    between_frames: bool = true,
     next_reopen_ms: i64 = 0,
     reopen_delay_ms: i64 = 0,
     stats: Stats = .{},
@@ -203,6 +214,7 @@ pub const Link = struct {
         };
         self.transport = t;
         self.last_rx_ms = now;
+        self.between_frames = true;
         t.flush(t.ptr);
         self.opened_pending = true;
         self.open_fail_pending = false;
@@ -259,6 +271,7 @@ pub const Link = struct {
             @memcpy(self.rx[self.rx_len..][0..n], buf[0..n]);
             self.rx_len += n;
             self.last_rx_ms = now;
+            self.between_frames = false;
             self.reopen_delay_ms = 0; // the link works: retry quickly next time
             return n;
         }
@@ -292,6 +305,39 @@ pub const Link = struct {
         const now = self.time.now_ms(self.time.ptr);
         if (now >= self.next_reopen_ms) return 0;
         return self.next_reopen_ms - now;
+    }
+
+    /// Until when there is no point in looking at the port, or null when its next byte
+    /// matters now.
+    ///
+    /// The device's UART hands bytes over one at a time, so polling the descriptor while
+    /// a frame comes in wakes the process once per byte: 203 wakeups for 203 bytes that
+    /// mean nothing until the last one. The line speed is known, so the time the missing
+    /// bytes need is too, and the tty buffers them meanwhile: the longest wait is 254
+    /// bytes, against the 4096 the kernel holds.
+    ///
+    /// It counts from the last byte received, never from now. A frame that stops halfway
+    /// therefore gets one wait, after which this is null and the port is polled as usual,
+    /// with the stall timer behind it. A byte that comes later than predicted restarts the
+    /// count with fewer bytes missing.
+    pub fn quietUntil(self: *const Link, now_ms: i64) ?i64 {
+        if (self.transport == null) return null;
+        const wanted = blk: {
+            if (self.rx_len >= frame.HEADER_LENGTH) {
+                const hc = frame.checkHeader(self.rx[0..frame.HEADER_LENGTH]);
+                break :blk if (hc.valid) hc.length else 0;
+            }
+            // The first byte of a frame wakes the loop at once.
+            if (self.rx_len == 0 and self.between_frames) return null;
+            // Too little for a length, or noise that was thrown away: the shortest
+            // frame the pump sends is what may be complete first.
+            break :blk frame.OPTIONAL_MESSAGE_LENGTH;
+        };
+        if (wanted <= self.rx_len) return null;
+        const missing: i64 = @intCast(wanted - self.rx_len);
+        const wire_ms = @divFloor(missing * BYTE_US + 999, 1_000);
+        const until = self.last_rx_ms +| wire_ms +| COALESCE_SLACK_MS;
+        return if (until > now_ms) until else null;
     }
 
     /// Extracts one frame from the buffer without touching the transport.
@@ -339,6 +385,7 @@ pub const Link = struct {
         };
         @memcpy(pkt.bytes[0..hc.length], self.rx[0..hc.length]);
         self.consume(hc.length);
+        self.between_frames = true;
         switch (pkt.kind) {
             .unknown => self.stats.unknown_datagrams += 1,
             else => self.stats.good_reads += 1,

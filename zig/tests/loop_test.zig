@@ -834,6 +834,95 @@ test "the wait never outlives the stall timer" {
     try testing.expectEqual(now + 5_000, h.lp.deadline(now));
 }
 
+/// Plays `bytes` onto the line one at a time, `byte_us` apart, and runs the loop the way
+/// the process does: it sleeps to its deadline, and an arriving byte ends that sleep only
+/// while the port is among the polled descriptors.
+const Wire = struct {
+    steps: usize = 0,
+    /// Time the last byte was on the line, and time the loop had handled everything.
+    sent_ms: i64 = 0,
+
+    fn play(self: *Wire, h: *H, bytes: []const u8, byte_us: i64) !void {
+        const start = h.time.ms;
+        var fed: usize = 0;
+        self.sent_ms = start + @divFloor(@as(i64, @intCast(bytes.len)) * byte_us + 999, 1_000);
+        while (true) {
+            const now = h.lp.step();
+            self.steps += 1;
+            if (fed == bytes.len and h.link.quietUntil(now) == null) return;
+            var wake = h.lp.deadline(now);
+            if (fed < bytes.len and h.link.quietUntil(now) == null) {
+                const next = start + @divFloor(@as(i64, @intCast(fed + 1)) * byte_us + 999, 1_000);
+                wake = @min(wake, next);
+            }
+            // Every wait ends, and none of them is empty.
+            try testing.expect(wake > now);
+            h.time.advance(wake - now);
+            const due: usize = @intCast(@divFloor((h.time.ms - start) * 1_000, byte_us));
+            const upto = @min(due, bytes.len);
+            h.port.feed(bytes[fed..upto]);
+            fed = upto;
+        }
+    }
+};
+
+test "a reply that comes in byte by byte costs a few steps, not one per byte" {
+    var h = try harnessFor(.{ .poll_ms = 20_000 });
+    _ = h.lp.step();
+    for ([_][]const u8{ &dataFrame(1), &optionalFrame() }) |f| {
+        var w: Wire = .{};
+        const frames = h.link.stats.good_reads;
+        try w.play(h, f, serial.BYTE_US);
+        try testing.expectEqual(frames + 1, h.link.stats.good_reads);
+        try testing.expect(w.steps <= 6);
+        try testing.expect(h.time.ms - w.sent_ms <= serial.COALESCE_SLACK_MS + 1);
+    }
+}
+
+test "a line slower than the predicted speed converges on the end of the frame" {
+    var h = try harnessFor(.{ .poll_ms = 20_000 });
+    _ = h.lp.step();
+    var w: Wire = .{};
+    try w.play(h, &dataFrame(1), 3 * serial.BYTE_US);
+    try testing.expectEqual(@as(u64, 1), h.link.stats.good_reads);
+    try testing.expect(w.steps <= 24);
+    try testing.expect(h.time.ms - w.sent_ms <= 6);
+}
+
+test "noise and a damaged length do not wake the loop per byte or lose the next reply" {
+    var h = try harnessFor(.{ .poll_ms = 20_000 });
+    _ = h.lp.step();
+    var noise = [_]u8{0x55} ** 1_000;
+    var w: Wire = .{};
+    try w.play(h, &noise, serial.BYTE_US);
+    try testing.expect(w.steps <= 60); // 1.15 s of it
+
+    // The length byte says 258: the reader holds on for bytes of the next reply, then
+    // finds that reply behind the bad candidate.
+    var bad = dataFrame(1);
+    bad[1] = 0xFF;
+    w = .{};
+    try w.play(h, &bad, serial.BYTE_US);
+    try testing.expectEqual(@as(u64, 0), h.link.stats.good_reads);
+    try testing.expect(w.steps <= 6);
+    w = .{};
+    try w.play(h, &dataFrame(2), serial.BYTE_US);
+    try testing.expectEqual(@as(u64, 1), h.link.stats.good_reads);
+    try testing.expect(w.steps <= 8);
+}
+
+test "a frame on the wire does not put off a deadline that is due first" {
+    var h = try harnessFor(.{ .poll_ms = 20_000 });
+    _ = h.lp.step();
+    h.port.feed(dataFrame(1)[0..4]);
+    const now = h.advance(1);
+    try testing.expectEqual(h.link.quietUntil(now).?, h.lp.deadline(now));
+    h.broker_wake = now + 10;
+    try testing.expectEqual(now + 10, h.lp.deadline(now));
+    h.link.opts.stall_ms = 5;
+    try testing.expectEqual(now + 5, h.lp.deadline(now));
+}
+
 test "the wait honours the reopen backoff while the port is down" {
     var h = try harnessFor(.{ .poll_ms = 20_000 });
     h.port.refuse_open = true;

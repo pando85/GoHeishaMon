@@ -22,7 +22,8 @@
 /// Nothing in steps 1..6 may block on DNS, a TLS handshake, a broker connect or
 /// a filesystem write: the loop reaches the network only through `Io`, whose
 /// contract is "advance, do not wait", and the only waiting happens in step 8,
-/// where the serial descriptor is among the polled ones. That is what keeps a
+/// where the serial descriptor is among the polled ones, except while the rest of a
+/// frame is on the wire (`serial.Link.quietUntil`). That is what keeps a
 /// dead broker from stopping the heat-pump poll, and what keeps the serial stall
 /// timer honest.
 ///
@@ -253,10 +254,12 @@ pub const Loop = struct {
     }
 
     /// When the link itself needs attention: the reopen backoff while it is
-    /// down, the stall deadline while it is up and silent.
+    /// down, the rest of a frame that is on the wire, the stall deadline while it is up
+    /// and silent.
     fn linkDeadline(self: *Loop, now: i64) i64 {
         if (!self.link.isOpen()) return now +| self.link.reopenDelayMs();
-        return self.link.last_rx_ms +| self.link.opts.stall_ms;
+        const stall = self.link.last_rx_ms +| self.link.opts.stall_ms;
+        return @min(stall, self.link.quietUntil(now) orelse stall);
     }
 
     /// Commands arriving from MQTT go through here, which is the only way into
