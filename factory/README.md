@@ -130,9 +130,13 @@ will write through, not with a path-based `stat` that a rename could move undern
 hands the import to the service account before the process exists:
 
 ```sh
-/sbin/start-stop-daemon -S -c "$MGR_USER:$MGR_GROUP" -x /usr/bin/goheishamon-manager -- \
+/sbin/start-stop-daemon -S -c "$MGR_USER:$MGR_GROUP" -p "$IMPORT_PIDFILE" \
+    -x /usr/bin/goheishamon-manager -- \
     import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
 ```
+
+`-p` names a file that never exists. Without it, busybox looks for any process running the same
+binary, finds `serve` and `helper`, and exits 1 without starting the import (issue #99).
 
 `-S` is exec, not fork: the process that becomes the manager is the one the script started, so the
 import's exit status is the recovery run's own and a partial result cannot be lost in a child that

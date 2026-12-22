@@ -188,7 +188,13 @@ fi
 # The privilege drop itself, in its three plausible half-measures.
 case_run "usb: import runs without the uid drop" \
 	"does not run as the service account" usr/bin/usb_recovery.sh \
-	'-S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN"' '-S -x "$MANAGER_BIN"'
+	'-S -c "$MGR_USER:$MGR_GROUP" -p "$IMPORT_PIDFILE" -x "$MANAGER_BIN"' '-S -p "$IMPORT_PIDFILE" -x "$MANAGER_BIN"'
+
+# Issue #99: without -p, start-stop-daemon finds the running serve/helper (same binary) and
+# refuses to start the importer.
+case_run "usb: import collides with the running manager" \
+	"does not run as the service account" usr/bin/usb_recovery.sh \
+	' -p "$IMPORT_PIDFILE" -x "$MANAGER_BIN"' ' -x "$MANAGER_BIN"'
 
 case_run "usb: import forks instead of exec-ing" \
 	"does not run as the service account" usr/bin/usb_recovery.sh \
@@ -200,7 +206,7 @@ case_run "usb: import drops to root" \
 
 case_run "usb: import bypasses start-stop-daemon" \
 	"does not run as the service account" usr/bin/usb_recovery.sh \
-	'run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN" -- \' \
+	'run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -p "$IMPORT_PIDFILE" -x "$MANAGER_BIN" -- \' \
 	'run_manager "$MANAGER_BIN" import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"; return $?'
 
 # Without the drop present, an import here is a root import. Refusing is the whole point.

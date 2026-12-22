@@ -96,6 +96,12 @@ MGR_GROUP=ghmmanager
 # of its own behind: busybox start-stop-daemon with -S execs in place, which is what makes the
 # import's exit status the script's own (asserted by factory/checks/060-qemu.sh).
 SSD_BIN=/sbin/start-stop-daemon
+# Never created. Without -p, busybox start-stop-daemon -S -x BIN looks for any process already
+# running BIN and exits 1 ("already running") without starting anything, and the manager's serve
+# and helper always run this same binary, so every import was refused (issue #99). With -p it
+# looks only at the pid in that file, and no file means nothing to match. The path sits in this
+# run's own root-owned lock directory, so no other account can put a pid there.
+IMPORT_PIDFILE="$USB_LOCK/import.pid"
 WITNESS_FILE=/tmp/gh-recovery-witness
 WITNESS_SEQ_FILE=/tmp/gh-recovery-witness.seq
 BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
@@ -755,7 +761,7 @@ apply_bundle() {
             log_msg "Network repair: the access path only; the owner, their keys and the broker are untouched"
             ;;
     esac
-    run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -x "$MANAGER_BIN" -- \
+    run_manager "$SSD_BIN" -S -c "$MGR_USER:$MGR_GROUP" -p "$IMPORT_PIDFILE" -x "$MANAGER_BIN" -- \
         import-bundle --bundle "$_b" --witness "$WITNESS_FILE" --export "$USB_MOUNT"
     return $?
 }

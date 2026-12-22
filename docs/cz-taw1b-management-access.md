@@ -30,6 +30,8 @@ ssh -t root@<device> ghm-enroll --confirm-replace   # lost or changed password
 
 ## Lost both the web password and SSH
 
+**This does not work on a deployed device today.** Releases up to v2.2.5 refuse every USB bundle ([#99](https://github.com/pando85/GoHeishaMon/issues/99)). Later ones start the import, but the manager still refuses `intent=re-enrol` on a device that has an owner (`factory-reset-required`, [m3-config-recovery](m3-config-recovery.md)), so the result is a long red pulse and nothing changes. The factory reset it asks for needs the web password or SSH. Until that is resolved, only the UART console recovers such a device. The intended procedure is kept below for reference.
+
 Only someone at the device can do this, and it replaces the owner credential:
 
 1. Find the device ID: the Status page's **Device ID**, the `device=` line of the recovery handout from the last USB enrollment, or the Access page's recovery steps (filled in while signed in).

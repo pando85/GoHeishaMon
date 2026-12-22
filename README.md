@@ -49,8 +49,9 @@ Details: [cz-taw1b-stock-install.md](docs/cz-taw1b-stock-install.md).
 
    Leave the two network lines out if the device is wired. Once v2 has booted (allow a few
    minutes the first time), insert it, hold **WPS + Reset** for
-   at least 10 s and release at the blue flash. Two green blinks mean it worked. Keep the
-   recovery handout written back to the stick. Then open `https://<device>:8443/` and trust the
+   at least 10 s and release at the blue flash. Two green blinks mean it worked, a long red
+   pulse means it was refused. **Releases up to v2.2.5 always refuse it**
+   ([#99](https://github.com/pando85/GoHeishaMon/issues/99)): install a later release. Then open `https://<device>:8443/` and trust the
    device certificate as described in [first boot](#first-boot-enrollment-and-access).
 5. Set your broker on the console's **MQTT** page and check that telemetry arrives.
 
@@ -115,8 +116,8 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
 - **Enrollment** creates the web password and owner material. The physical path:
   FAT32 stick with `goheishamon-bundle.txt` (schema v3: `ghm-bundle v=3`,
   `intent=enrol`, `admin_password=…`, optional `device=<id>` binding and Wi-Fi
-  `network_ssid=` / `network_psk=`), then hold **WPS + Reset ≥ 10 s**. Keep the recovery handout the device writes
-  back to the stick — it is the credential-lost escape hatch. Operators with SSH
+  `network_ssid=` / `network_psk=`), then hold **WPS + Reset ≥ 10 s**. The stick is
+  only read; a first enrollment writes nothing back to it. Operators with SSH
   access set the password with `ssh -t root@<device> ghm-enroll` (add
   `--confirm-replace` to replace an existing one); see
   [management access](docs/cz-taw1b-management-access.md).
@@ -143,7 +144,7 @@ Guides: [legacy migration](docs/cz-taw1b-legacy-migration.md) ·
 | --- | --- |
 | Trial boot not committed | Automatic revert to the 1.2.0 side when the trial window ends (600 s in the documented procedure). |
 | Lost web password, SSH still works | `ssh -t root@<device> ghm-enroll --confirm-replace`. |
-| Lost web password and SSH, at the device | Physical re-enrollment: `goheishamon-bundle.txt` (`ghm-bundle v=2`, `intent=re-enrol`, `confirm_wipe=yes`, `device=<id>`, `admin_password=…`) on a writable FAT32 stick, then hold **WPS + Reset ≥ 10 s**. The device ID is on the Status page and on the `device=` line of the recovery handout. Two green blinks: sign in with the new password, then add a root key under **Access → Root SSH** (a bundle `ssh_key=` grants no root access). Destructive to owner material, not to firmware. |
+| Lost web password and SSH, at the device | No working path without the UART console. The USB `intent=re-enrol` bundle is refused with a long red pulse once a device has an owner (`factory-reset-required`), and the factory reset itself needs the web password or SSH. Keep a root key under **Access → Root SSH**. |
 | Return to 1.2.0 after commit | Operator-gated `scripts/cutover-boot-select.sh` (both selectors, exact readback). |
 | Bad collector update | Automatic health-window rollback to the factory collector; **Restore factory application** on the Updates page does the same on demand. |
 | v2 side does not boot at all | The USB watcher cannot help (it must be running). Re-select the bootable 1.2.0 side from the U-Boot/UART console; see the trial-gate and recovery docs. |
