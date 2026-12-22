@@ -423,7 +423,7 @@ run_manager() { printf 'manager:%s\n' "$*" >>"$_trace"; return 0; }
 # 8a. the re-enrolment path: export, witness, then the import as the service account.
 _intent=re-enrol
 apply_bundle "$WB/bundle.txt" || exit 41
-grep -qF "manager:$SSD_BIN -S -c $MGR_USER:$MGR_GROUP -x $MANAGER_BIN -- import-bundle --bundle $WB/bundle.txt --witness $WITNESS_FILE --export $USB_MOUNT" "$_trace" || exit 42
+grep -qF "manager:$SSD_BIN -S -c $MGR_USER:$MGR_GROUP -p $IMPORT_PIDFILE -x $MANAGER_BIN -- import-bundle --bundle $WB/bundle.txt --witness $WITNESS_FILE --export $USB_MOUNT" "$_trace" || exit 42
 # The witness must precede the manager: the import reads the file this writes, so a run that
 # recorded presence after the fact would be a run whose physical gate was decided by its result.
 _w_export=$(grep -n '^export-dir$' "$_trace" | cut -d: -f1)

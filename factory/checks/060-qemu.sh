@@ -100,4 +100,37 @@ rm -f "$PIDF"
 	exit 1
 }
 
-echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, buttons self-test ok, SSD exec-replacement via /sbin symlink"
+# --- start-stop-daemon must start a second instance of a running binary ------
+# usb_recovery.sh and ghm-enroll start the manager binary while serve and helper
+# are already running it. Without -p, busybox refuses with "already running" and
+# exit 1 (issue #99: no USB bundle could ever be imported); -p with a file that
+# does not exist skips that match. The running instance has to be a native process
+# for its /proc/PID/exe to be the path under test, so it is a copy of the emulator
+# running the image's own busybox.
+DUP=$QSCRATCH/ssd-dup.$$
+cp "$(command -v qemu-mips-static)" "$DUP"
+"$DUP" -L "$QSCRATCH/rootfs" "$QSCRATCH/rootfs/bin/busybox" sleep 60 &
+dup_pid=$!
+trap 'kill "$dup_pid" 2>/dev/null; rm -f "$DUP"' EXIT
+sleep 1
+ssd_dup() {
+	qemu-mips-static -L "$QSCRATCH/ssd-root" "$QSCRATCH/ssd-root/sbin/start-stop-daemon" \
+		-S -c test:testgrp "$@" -x "$DUP" -- \
+		-L "$QSCRATCH/rootfs" "$QSCRATCH/rootfs/bin/busybox" true >/dev/null 2>&1
+}
+if ssd_dup; then
+	echo "SSD probe: the running instance was not matched, so the -p case below proves nothing"
+	exit 1
+fi
+ssd_dup -p "$QSCRATCH/ssd-dup-none.pid" || {
+	echo "SSD -S -p <missing pidfile> did not start a second instance of a running binary"
+	exit 1
+}
+[ ! -e "$QSCRATCH/ssd-dup-none.pid" ] || { echo "SSD created the -p pidfile without -m"; exit 1; }
+for f in usr/bin/usb_recovery.sh usr/bin/ghm-enroll; do
+	grep -v '^[[:space:]]*#' "$QSCRATCH/rootfs/$f" |
+		grep -qE '"\$SSD(_BIN)?" -S .*-p "\$(IMPORT_)?PIDFILE" -x ' ||
+		{ echo "$f starts the manager without -p, which fails while the service runs"; exit 1; }
+done
+
+echo "qemu probes: daemon startup, manager entropy-probe, helper refusal, buttons self-test ok, SSD exec-replacement via /sbin symlink, SSD second instance"

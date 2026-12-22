@@ -2220,7 +2220,7 @@ case_usb_import_privilege() {
     t_eq "a witnessed re-enrolment succeeds" 0 "$?"
     _line=$(grep -m1 '^run_manager ' "$TX")
     t_present "the import goes through start-stop-daemon" "$TX" \
-        "run_manager $SSD_BIN -S -c ghmmanager:ghmmanager -x $MANAGER_BIN"
+        "run_manager $SSD_BIN -S -c ghmmanager:ghmmanager -p $IMPORT_PIDFILE -x $MANAGER_BIN"
     t_present "with the subcommand the privilege checks belong to" "$TX" " -- import-bundle"
     t_present "and the bundle it was asked to read" "$TX" "--bundle $W/bundle.txt"
     t_present "and the witness this boot recorded" "$TX" "--witness $WITNESS_FILE"
@@ -2827,13 +2827,18 @@ case_usb_bundle_applied() {
         >"$MANAGER_BIN"
     SSD_BIN=$W/bin/start-stop-daemon
     printf '%s\n' '#!/bin/sh' 'printf "ssd %s\n" "$*" >>"$GHM_TX"' \
-        '_bin=' 'while [ "$#" -gt 0 ]; do' \
+        '_bin=' '_pidf=' 'while [ "$#" -gt 0 ]; do' \
         '    case "$1" in' \
         '        -x) _bin=$2; shift 2 ;;' \
+        '        -p) _pidf=$2; shift 2 ;;' \
         '        --) shift; break ;;' \
         '        *) shift ;;' \
         '    esac' \
-        'done' '[ -x "$_bin" ] || exit 127' '"$_bin" "$@"' >"$SSD_BIN"
+        'done' '[ -x "$_bin" ] || exit 127' \
+        '# serve and helper always run this binary, and busybox -S refuses a second instance' \
+        '# unless -p points at a pidfile that names nobody (issue #99).' \
+        'if [ -z "$_pidf" ] || [ -e "$_pidf" ]; then echo "$_bin is already running"; exit 1; fi' \
+        '"$_bin" "$@"' >"$SSD_BIN"
     chmod 755 "$MANAGER_BIN" "$SSD_BIN"
     stick_put ghm-bundle.txt 'ghm-bundle v=3' 'intent=enrol' "device=$DEV_ID" \
         'hostname=ghm-test' \
@@ -2843,7 +2848,7 @@ case_usb_bundle_applied() {
     t_eq "a bundle the manager accepted is success" 0 "$_rc"
     t_present "the manager was asked to import it" "$TX" "manager import-bundle --bundle"
     t_present "and only behind the drop to the service account" "$TX" \
-        "ssd -S -c ghmmanager:ghmmanager -x $MANAGER_BIN"
+        "ssd -S -c ghmmanager:ghmmanager -p $IMPORT_PIDFILE -x $MANAGER_BIN"
     t_present "the log names the file it imported" "$TX" "Bundle imported from ghm-bundle.txt"
     t_present "and says the device changed" "$TX" "a provisioning bundle was imported"
     _n=$(grep -c '^mount -o remount' "$TX")
@@ -3405,13 +3410,18 @@ usb_apply_setup() {
     # this case prove the manager ran *behind* the drop rather than take the script's word for it.
     SSD_BIN=$W/bin/start-stop-daemon
     printf '%s\n' '#!/bin/sh' 'printf "ssd %s\n" "$*" >>"$GHM_TX"' \
-        '_bin=' 'while [ "$#" -gt 0 ]; do' \
+        '_bin=' '_pidf=' 'while [ "$#" -gt 0 ]; do' \
         '    case "$1" in' \
         '        -x) _bin=$2; shift 2 ;;' \
+        '        -p) _pidf=$2; shift 2 ;;' \
         '        --) shift; break ;;' \
         '        *) shift ;;' \
         '    esac' \
-        'done' '[ -x "$_bin" ] || exit 127' '"$_bin" "$@"' >"$SSD_BIN"
+        'done' '[ -x "$_bin" ] || exit 127' \
+        '# serve and helper always run this binary, and busybox -S refuses a second instance' \
+        '# unless -p points at a pidfile that names nobody (issue #99).' \
+        'if [ -z "$_pidf" ] || [ -e "$_pidf" ]; then echo "$_bin is already running"; exit 1; fi' \
+        '"$_bin" "$@"' >"$SSD_BIN"
     chmod 755 "$SSD_BIN"
     GHM_TX=$W/uci
     export GHM_TX
@@ -3433,7 +3443,7 @@ case_usb_apply() {
     apply_bundle "$W/bundle"
     t_eq "the import succeeds" 0 "$?"
     t_present "it went through the privilege drop" "$W/uci" \
-        "ssd -S -c ghmmanager:ghmmanager -x $W/bin/manager"
+        "ssd -S -c ghmmanager:ghmmanager -p $IMPORT_PIDFILE -x $W/bin/manager"
     t_present "and the manager was asked to import the bundle" "$W/uci" "manager import-bundle --bundle"
     t_present "with the witness it wrote" "$W/uci" "--witness"
     t_present "and the export directory" "$W/uci" "--export $W/usb"

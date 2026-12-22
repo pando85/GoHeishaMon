@@ -380,7 +380,8 @@ and filled into the Access page's bundle template while signed in.
    device=<this device id>, and the new owner's credentials
 3. usb_recovery.sh writes its own witness (usb-present) and runs the importer as the
    service account, never as itself:
-       start-stop-daemon -S -c ghmmanager:ghmmanager -x goheishamon-manager -- \
+       start-stop-daemon -S -c ghmmanager:ghmmanager -p <missing file> \
+           -x goheishamon-manager -- \
            import-bundle --bundle … --witness … --export …
    (`-S` is an exec, so the manager's status is the run's status; there is no other
    privilege drop in the image, and without it the import is refused before the stick
@@ -673,8 +674,9 @@ records rather than by the script that noticed the stick.
 The SSH variant of the first-boot import is the same subcommand, run by the owner over
 the owner-key channel (docs/v2-rc4-combined-plan.md §4): the shell is root, so the
 invocation is the same privilege drop `usb_recovery.sh` uses —
-`start-stop-daemon -S -c ghmmanager:ghmmanager -x /usr/bin/goheishamon-manager --
-import-bundle --bundle …` — without `--witness` for a first enrolment and with
+`start-stop-daemon -S -c ghmmanager:ghmmanager -p <missing file> -x
+/usr/bin/goheishamon-manager -- import-bundle --bundle …` (without `-p`, busybox refuses
+because the service already runs that binary) — without `--witness` for a first enrolment and with
 `--export` pointing to a directory the operator can read afterwards if a handout is
 owed. A first enrolment has no credential to hand over, so the operator leaves with the
 device's own credential and the device's own HTTPS trust.
