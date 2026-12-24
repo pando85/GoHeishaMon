@@ -111,7 +111,8 @@ pub const Broker = struct {
     resolver: ?dns.Resolver = null,
     /// The nameserver the next lookup asks first: the one the last lookup got to. A dead
     /// server costs 14 s of the session's 20 s attempt, so a lookup that always began at
-    /// the top of the list would never reach the third.
+    /// the top of the list would never reach the third. An attempt that failed goes back
+    /// to the top: a second server that does not know the name must not replace the first.
     dns_first: usize = 0,
     sock: udp.Socket = .{},
 
@@ -199,7 +200,10 @@ pub const Broker = struct {
         self.client = null;
         self.tcp.close();
         if (self.resolver) |*r| {
-            if (r.server_count > 0) self.dns_first = (self.dns_first + r.server_idx) % r.server_count;
+            if (r.server_count > 0) self.dns_first = if (self.why == .none)
+                (self.dns_first + r.server_idx) % r.server_count
+            else
+                0;
         }
         self.resolver = null;
         self.addr = null;
