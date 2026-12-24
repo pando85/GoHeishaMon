@@ -109,6 +109,10 @@ pub const Broker = struct {
     tls_err: [96]u8 = [_]u8{0} ** 96,
     tls_err_len: usize = 0,
     resolver: ?dns.Resolver = null,
+    /// The nameserver the next lookup asks first: the one the last lookup got to. A dead
+    /// server costs 14 s of the session's 20 s attempt, so a lookup that always began at
+    /// the top of the list would never reach the third.
+    dns_first: usize = 0,
     sock: udp.Socket = .{},
 
     /// The address this attempt is aimed at, and where it got to.
@@ -194,6 +198,9 @@ pub const Broker = struct {
         if (self.client) |*c| c.close();
         self.client = null;
         self.tcp.close();
+        if (self.resolver) |*r| {
+            if (r.server_count > 0) self.dns_first = (self.dns_first + r.server_idx) % r.server_count;
+        }
         self.resolver = null;
         self.addr = null;
         self.st = .idle;
@@ -251,11 +258,15 @@ pub const Broker = struct {
                 _ = failWith(self, .dns_no_servers);
                 return;
             };
+            var servers: [dns.MAX_CONFIG_SERVERS]dns.Server = undefined;
+            const count = @min(self.servers.len, servers.len);
+            for (servers[0..count], 0..) |*s, i| s.* = self.servers[(self.dns_first + i) % count];
+            self.why = .none; // the last attempt's reason says nothing about this one
             self.resolver = dns.Resolver.init(.{
                 .host = self.opts.host,
                 .timeout_ms = self.opts.dns_timeout_ms,
                 .max_retries = self.opts.dns_max_retries,
-                .servers = self.servers,
+                .servers = servers[0..count],
                 .entropy = .{ .ptr = g, .fill = gateFill },
                 .clock = .{ .ptr = self.time.ptr, .now_ms = self.time.now_ms },
             });
