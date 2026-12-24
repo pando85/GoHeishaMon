@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.1 — 2026-12-24
+
+Fixes MQTT staying offline after a broker outage: the collector now connects only when the retry is due (#100). Thanks to @ViRuSTriNiTy for finding and fixing it (#110).
+
+## Fixes
+- Dial the broker only when the retry is due (#100) (#111)
+
 ## v2.3.0 — 2026-12-22
 
 Recovery at the device: switch firmware side with three buttons, set a lost web password with WPS, and new USB installs go back after one hour unless you sign in (#99).
