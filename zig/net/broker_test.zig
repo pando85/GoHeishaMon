@@ -475,6 +475,115 @@ test "the deadline tracks the stage so the poll can sleep" {
     b.deinit();
 }
 
+/// A nameserver on the loopback: silent until told to answer with 127.0.0.1 or NXDOMAIN.
+const Nameserver = struct {
+    fd: posix.fd_t,
+    port: u16,
+
+    fn open() !Nameserver {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+        const fd: posix.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+        var buf: [28]u8 align(8) = undefined;
+        const len = (dns.Addr{ .v4 = .{ 127, 0, 0, 1 } }).fillSockaddr(&buf, 0).?;
+        if (linux.errno(linux.bind(fd, @ptrCast(&buf), @intCast(len))) != .SUCCESS) return error.BindFailed;
+        var got: posix.socklen_t = buf.len;
+        if (linux.errno(linux.getsockname(fd, @ptrCast(&buf), &got)) != .SUCCESS) return error.NameFailed;
+        return .{ .fd = fd, .port = std.mem.readInt(u16, buf[2..4], .big) };
+    }
+
+    fn server(self: Nameserver) dns.Server {
+        return .{ .addr = .{ .v4 = .{ 127, 0, 0, 1 } }, .port = self.port };
+    }
+
+    fn answer(self: Nameserver, known: bool) void {
+        var buf: [512]u8 = undefined;
+        var from: [28]u8 align(8) = undefined;
+        var from_len: posix.socklen_t = from.len;
+        const rc = linux.recvfrom(self.fd, &buf, buf.len, 0, @ptrCast(&from), &from_len);
+        if (linux.errno(rc) != .SUCCESS) return;
+        const n: usize = @intCast(rc);
+        // The question again, as a response with one A record pointing back at the name.
+        buf[2] = 0x81;
+        buf[3] = if (known) 0x80 else 0x83;
+        buf[7] = if (known) 1 else 0;
+        const record = [_]u8{ 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1 };
+        @memcpy(buf[n..][0..record.len], &record);
+        _ = linux.sendto(self.fd, &buf, if (known) n + record.len else n, 0, @ptrCast(&from), from_len);
+    }
+
+    fn close(self: Nameserver) void {
+        _ = linux.close(self.fd);
+    }
+};
+
+test "a lookup cut short goes on from the nameserver it had reached" {
+    var srv = try Listener.open();
+    defer srv.close();
+    const dead1 = try Nameserver.open();
+    defer dead1.close();
+    const dead2 = try Nameserver.open();
+    defer dead2.close();
+    const alive = try Nameserver.open();
+    defer alive.close();
+    const servers = [_]dns.Server{ dead1.server(), dead2.server(), alive.server() };
+
+    var g = openGate(11);
+    var t = Fixed{};
+    var b = Broker.init(.{ .host = "broker.example", .port = srv.port }, &servers, &g, t.source());
+    defer b.deinit();
+
+    // The session gives an attempt 20 s, and two dead servers take 28 s.
+    var now: i64 = 1_000;
+    var attempt: usize = 0;
+    while (attempt < 3) : (attempt += 1) {
+        const end = now + secure.mqtt.CONNECT_BUDGET_MS;
+        while (now < end) : (now += 250) {
+            if (b.service(now) == .ready) return;
+            alive.answer(true);
+        }
+        const tp = b.transport();
+        tp.close(tp.ptr);
+    }
+    return error.NeverResolved;
+}
+
+test "a nameserver that does not know the name does not replace the first one" {
+    var srv = try Listener.open();
+    defer srv.close();
+    const first = try Nameserver.open();
+    defer first.close();
+    const second = try Nameserver.open();
+    defer second.close();
+    const servers = [_]dns.Server{ first.server(), second.server() };
+
+    var g = openGate(12);
+    var t = Fixed{};
+    var b = Broker.init(.{ .host = "broker.example", .port = srv.port }, &servers, &g, t.source());
+    defer b.deinit();
+
+    // The first server is down for a while, and the second has never heard of the name.
+    var now: i64 = 1_000;
+    var end = now + secure.mqtt.CONNECT_BUDGET_MS;
+    while (now < end and b.service(now) != .failed) : (now += 250) second.answer(false);
+    try testing.expectEqual(tr.Reason.dns_nxdomain, b.why);
+    const tp = b.transport();
+    tp.close(tp.ptr);
+
+    // Back up, the first one is asked first again.
+    end = now + secure.mqtt.CONNECT_BUDGET_MS;
+    while (now < end) : (now += 250) {
+        const st = b.service(now);
+        if (st == .ready) return;
+        try testing.expect(st != .failed);
+        // Whatever the first server was sent while it was down is still queued in front.
+        for (0..4) |_| first.answer(true);
+        second.answer(false);
+    }
+    return error.NeverResolved;
+}
+
 test "a ready broker does not ask to be woken" {
     var srv = try Listener.open();
     defer srv.close();

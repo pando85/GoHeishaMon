@@ -1768,6 +1768,27 @@ def scenario_tls_burst(report, binary, runner):
         stub.stop()
 
 
+def scenario_reconnect_backoff(report, binary, runner):
+    """A session in backoff must not pre-dial a silent socket before its retry timer."""
+    s = Scenario("reconnect_backoff", report, binary, runner)
+    stub = H.StubBroker(s.port, "connect_timeout")
+    try:
+        d = s.daemon_up(
+            H.base_options(
+                os.path.join(s.dir, "no-such-port"), s.port, ReadInterval=60, HAAutoDiscover=False,
+                MqttClientID="ghm-it-backoff-%d" % os.getpid(),
+            )
+        )
+        s.check(
+            "reconnects cleanly after backoff without pre-CONNECT idle timeout",
+            d.wait_for_log("broker online", timeout=10),
+            tail(d.log()),
+        )
+    finally:
+        s.close()
+        stub.stop()
+
+
 SCENARIOS = {
     "plain": scenario_plain,
     "readonly": scenario_readonly,
@@ -1783,6 +1804,7 @@ SCENARIOS = {
     "extra_unsolicited": scenario_extra_unsolicited,
     "config": scenario_config_errors,
     "idle": scenario_idle,
+    "reconnect_backoff": scenario_reconnect_backoff,
     "tls_burst": scenario_tls_burst,
     "progress": scenario_progress,
     "progress_socket": scenario_progress_socket,

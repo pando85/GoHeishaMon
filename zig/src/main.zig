@@ -355,7 +355,9 @@ fn brokerDescribe(ptr: *anyopaque, buf: []u8) []const u8 {
         .entropy => "waiting for entropy",
         .connect => "connecting",
         .handshake => "handshaking",
-        .idle => "idle",
+        // Between attempts the transport is torn down, but the reason outlives it, and the
+        // retry wait is when an operator reads it.
+        .idle => if (b.why == .none) "idle" else tr.reasonText(b.why),
     };
     // A TLS failure carries the Mbed TLS text with it: the reason alone ("TLS
     // handshake failed") sends whoever reads the log looking at the wrong thing.

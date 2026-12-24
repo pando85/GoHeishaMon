@@ -245,10 +245,9 @@ pub const Daemon = struct {
     /// process sleeps through an idle second and wakes for the serial port, a
     /// broker deadline or a signal.
     pub fn wake(self: *Daemon, now_ms: i64) i64 {
-        return @min(
-            self.lp.deadline(now_ms),
-            self.opts.broker.deadline(self.opts.broker.ptr, now_ms),
-        );
+        const lp_due = self.lp.deadline(now_ms);
+        if (!self.sess.active()) return lp_due;
+        return @min(lp_due, self.opts.broker.deadline(self.opts.broker.ptr, now_ms));
     }
 
     /// Asks for a graceful end: the loop stops polling, and the session flushes
@@ -294,7 +293,7 @@ pub const Daemon = struct {
         while (!self.stopped() and passes < 1_000) : (passes += 1) {
             const now = self.nowMs();
             if (now >= limit) break;
-            self.opts.broker.service(self.opts.broker.ptr, now);
+            if (self.sess.active()) self.opts.broker.service(self.opts.broker.ptr, now);
             self.sess.service(now);
             if (self.stopped()) break;
             // Not `wake`: the poll loop has stopped, so its deadlines are in the past
@@ -649,18 +648,22 @@ pub const Daemon = struct {
 
     fn tick(ptr: *anyopaque, now_ms: i64) void {
         const self: *Daemon = @ptrCast(@alignCast(ptr));
-        // The broker first: the session's dial step reads the transport's state,
-        // and that state is only advanced here.
-        self.opts.broker.service(self.opts.broker.ptr, now_ms);
+        // Only advance the transport while the session owns an attempt or live
+        // link. During `.backoff`, `Session.service` calls `Session.start` (which
+        // calls `tp.service`) once `next_retry_ms` expires; advancing `Broker`
+        // earlier opens a silent TCP socket that the broker's pre-CONNECT idle
+        // timeout closes before the backoff finishes.
+        if (self.sess.active()) {
+            self.opts.broker.service(self.opts.broker.ptr, now_ms);
+        }
         self.sess.service(now_ms);
     }
 
     fn nextDeadline(ptr: *anyopaque, now_ms: i64) i64 {
         const self: *Daemon = @ptrCast(@alignCast(ptr));
-        return @min(
-            self.sess.nextDeadline(now_ms),
-            self.opts.broker.deadline(self.opts.broker.ptr, now_ms),
-        );
+        const sess_due = self.sess.nextDeadline(now_ms);
+        if (!self.sess.active()) return sess_due;
+        return @min(sess_due, self.opts.broker.deadline(self.opts.broker.ptr, now_ms));
     }
 
     fn wait(ptr: *anyopaque, wake_ms: i64) void {

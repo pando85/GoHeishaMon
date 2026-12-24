@@ -202,6 +202,8 @@ const Broker = struct {
     /// flight, so a single buffer is enough.
     pkt: [4 * 1024]u8 = [_]u8{0} ** (4 * 1024),
     services: usize = 0,
+    /// Asks to run at once, as the real transport does while it has no dial in flight.
+    due_now: bool = false,
     /// PUBACKs fed: a QoS 1 publish that never gets one holds the outbox slot, and
     /// the discovery tests need to know whether the harness answered.
     fn hook(self: *Broker) daemon.BrokerHook {
@@ -222,8 +224,8 @@ const Broker = struct {
     fn serviceFn(ptr: *anyopaque, _: i64) void {
         asSelf(ptr).services += 1;
     }
-    fn deadlineFn(_: *anyopaque, _: i64) i64 {
-        return std.math.maxInt(i64);
+    fn deadlineFn(ptr: *anyopaque, now_ms: i64) i64 {
+        return if (asSelf(ptr).due_now) now_ms else std.math.maxInt(i64);
     }
     fn describeFn(_: *anyopaque, buf: []u8) []const u8 {
         const name = "loopback";
@@ -913,6 +915,36 @@ test "wake points at a time the loop can act on" {
     const w = h.d.wake(h.clock.ms);
     try testing.expect(w >= h.clock.ms);
     try testing.expect(w - h.clock.ms <= 60_000);
+}
+
+test "the transport is left alone while the session waits to retry" {
+    // Servicing it dials, and a connection opened that early stays silent until the retry
+    // is due. A broker that drops silent connections sooner closes every one of them, and
+    // the session never gets back online.
+    var h = Harness{};
+    h.build(base_config);
+    try h.comeOnline();
+    h.brk.lb.st = .failed;
+    h.step();
+    try testing.expectEqual(mqtt.SessionState.backoff, h.d.sess.state);
+
+    const services = h.brk.services;
+    const retry_at = h.d.sess.next_retry_ms;
+    h.brk.due_now = true;
+    h.clock.ms = retry_at - 1;
+    h.d.step();
+    try testing.expectEqual(mqtt.SessionState.backoff, h.d.sess.state);
+    try testing.expectEqual(services, h.brk.services);
+    try testing.expect(h.d.wake(h.clock.ms) > h.clock.ms);
+
+    // The retry itself is on time, and from then on the transport is serviced again.
+    h.brk.due_now = false;
+    h.brk.lb = .{};
+    h.clock.ms = retry_at;
+    h.d.step();
+    try testing.expectEqual(mqtt.SessionState.connecting, h.d.sess.state);
+    try h.comeOnline();
+    try testing.expect(h.brk.services > services);
 }
 
 test "the serial stall window is Go's: 30 s, or five poll intervals when longer" {

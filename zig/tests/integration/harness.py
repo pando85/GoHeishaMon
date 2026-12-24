@@ -301,10 +301,11 @@ class StubBroker:
 
     `hangup` accepts and closes, `junk` answers with bytes that are no protocol and
     closes, `no_ack` runs a normal session but never sends a PUBACK, and `burst` sends
-    `chunks` (one TLS record each, when `tls`) as soon as the session has subscribed."""
+    `chunks` (one TLS record each, when `tls`) as soon as the session has subscribed.
+    `connect_timeout` closes the first connection, and every later one that stays silent."""
 
     def __init__(self, port, mode, tls=False, chunks=()):
-        assert mode in ("hangup", "junk", "no_ack", "burst")
+        assert mode in ("hangup", "junk", "no_ack", "burst", "connect_timeout")
         self.mode, self.chunks = mode, chunks
         self.connections = 0
         self.unacked = 0
@@ -332,6 +333,13 @@ class StubBroker:
                 conn.sendall(b"not a protocol")
             if self.mode in ("junk", "hangup"):
                 return
+            if self.mode == "connect_timeout":
+                # Drop the first dial to push the client into backoff, then require
+                # CONNECT within 150 ms of TCP accept. Real brokers do the same after
+                # some seconds: EMQX after 15 s by default, Mosquitto 2.1.2 after about 30 s.
+                if self.connections == 1:
+                    return
+                conn.settimeout(0.15)
             if self._ctx:
                 conn = self._ctx.wrap_socket(conn, server_side=True)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
