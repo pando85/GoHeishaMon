@@ -245,10 +245,9 @@ pub const Daemon = struct {
     /// process sleeps through an idle second and wakes for the serial port, a
     /// broker deadline or a signal.
     pub fn wake(self: *Daemon, now_ms: i64) i64 {
-        return @min(
-            self.lp.deadline(now_ms),
-            self.opts.broker.deadline(self.opts.broker.ptr, now_ms),
-        );
+        const lp_due = self.lp.deadline(now_ms);
+        if (!self.sess.active()) return lp_due;
+        return @min(lp_due, self.opts.broker.deadline(self.opts.broker.ptr, now_ms));
     }
 
     /// Asks for a graceful end: the loop stops polling, and the session flushes
@@ -294,7 +293,7 @@ pub const Daemon = struct {
         while (!self.stopped() and passes < 1_000) : (passes += 1) {
             const now = self.nowMs();
             if (now >= limit) break;
-            self.opts.broker.service(self.opts.broker.ptr, now);
+            if (self.sess.active()) self.opts.broker.service(self.opts.broker.ptr, now);
             self.sess.service(now);
             if (self.stopped()) break;
             // Not `wake`: the poll loop has stopped, so its deadlines are in the past
@@ -649,18 +648,22 @@ pub const Daemon = struct {
 
     fn tick(ptr: *anyopaque, now_ms: i64) void {
         const self: *Daemon = @ptrCast(@alignCast(ptr));
-        // The broker first: the session's dial step reads the transport's state,
-        // and that state is only advanced here.
-        self.opts.broker.service(self.opts.broker.ptr, now_ms);
+        // Only advance the transport while the session owns an attempt or live
+        // link. During `.backoff`, `Session.service` calls `Session.start` (which
+        // calls `tp.service`) once `next_retry_ms` expires; advancing `Broker`
+        // earlier opens a silent TCP socket that the broker's pre-CONNECT idle
+        // timeout closes before the backoff finishes.
+        if (self.sess.active()) {
+            self.opts.broker.service(self.opts.broker.ptr, now_ms);
+        }
         self.sess.service(now_ms);
     }
 
     fn nextDeadline(ptr: *anyopaque, now_ms: i64) i64 {
         const self: *Daemon = @ptrCast(@alignCast(ptr));
-        return @min(
-            self.sess.nextDeadline(now_ms),
-            self.opts.broker.deadline(self.opts.broker.ptr, now_ms),
-        );
+        const sess_due = self.sess.nextDeadline(now_ms);
+        if (!self.sess.active()) return sess_due;
+        return @min(sess_due, self.opts.broker.deadline(self.opts.broker.ptr, now_ms));
     }
 
     fn wait(ptr: *anyopaque, wake_ms: i64) void {
@@ -806,3 +809,102 @@ fn noDescribe(_: *anyopaque, buf: []u8) []const u8 {
 }
 fn noWait(_: *anyopaque, _: i64) void {}
 fn noSink(_: *anyopaque, _: loop.Level, _: []const u8) void {}
+
+test "broker is not serviced or woken early while session is in backoff" {
+    const FakeBroker = struct {
+        services: usize = 0,
+        st: tr.State = .failed,
+        why: tr.Reason = .conn_refused,
+
+        fn transport(ptr: *anyopaque) tr.Transport {
+            return .{
+                .ptr = ptr,
+                .service = vtService,
+                .read = vtRead,
+                .write = vtWrite,
+                .close = vtClose,
+                .fd = vtFd,
+                .state = vtState,
+                .reason = vtReason,
+            };
+        }
+        fn vtService(ptr: *anyopaque, _: i64) tr.State {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.services += 1;
+            return self.st;
+        }
+        fn vtRead(_: *anyopaque, _: []u8) tr.Error!usize {
+            return tr.Error.WouldBlock;
+        }
+        fn vtWrite(_: *anyopaque, _: []const u8) tr.Error!usize {
+            return tr.Error.Closed;
+        }
+        fn vtClose(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.st = .idle;
+        }
+        fn vtFd(_: *anyopaque) ?std.posix.fd_t {
+            return null;
+        }
+        fn vtState(ptr: *anyopaque) tr.State {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.st;
+        }
+        fn vtReason(ptr: *anyopaque) tr.Reason {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.why;
+        }
+        fn brokerService(ptr: *anyopaque, now_ms: i64) void {
+            _ = vtService(ptr, now_ms);
+        }
+        fn brokerDeadline(_: *anyopaque, now_ms: i64) i64 {
+            // Mirrors `Broker.deadline()` when `stage == .idle`.
+            return now_ms;
+        }
+    };
+
+    var now_ms: i64 = 1_000;
+    const FakeClock = struct {
+        fn now(ptr: *anyopaque) i64 {
+            return @as(*const i64, @ptrCast(@alignCast(ptr))).*;
+        }
+    };
+
+    const parsed = config.parse("MqttServer = \"127.0.0.1\"\nDevice = \"/dev/null\"\n");
+    var fb = FakeBroker{};
+    var gate = entropy.Gate{};
+    var d: Daemon = undefined;
+    Daemon.build(.{
+        .parsed = parsed,
+        .time = .{ .ptr = @ptrCast(&now_ms), .now_ms = FakeClock.now },
+        .gate = &gate,
+        .broker = .{
+            .ptr = @ptrCast(&fb),
+            .transport = FakeBroker.transport,
+            .service = FakeBroker.brokerService,
+            .deadline = FakeBroker.brokerDeadline,
+        },
+    }, &d);
+
+    // First step starts the session, sees the failed dial, and enters `.backoff`.
+    d.step();
+    try std.testing.expectEqual(mqtt.SessionState.backoff, d.sess.state);
+    const services_after_fail = fb.services;
+    const retry_at = d.sess.next_retry_ms;
+    try std.testing.expect(retry_at > now_ms);
+
+    // Advancing time inside the backoff window must neither poll `broker.service`
+    // prematurely nor let an idle `broker.deadline` force `wake == now_ms`.
+    now_ms += 200;
+    try std.testing.expect(now_ms < retry_at);
+    d.step();
+    try std.testing.expectEqual(services_after_fail, fb.services);
+    try std.testing.expect(d.wake(now_ms) > now_ms);
+
+    // Once the backoff expires, `Session.service` starts a fresh attempt.
+    now_ms = retry_at;
+    fb.st = .ready;
+    d.step();
+    try std.testing.expect(fb.services > services_after_fail);
+    try std.testing.expectEqual(mqtt.SessionState.connecting, d.sess.state);
+}
