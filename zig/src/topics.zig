@@ -26,7 +26,8 @@ pub const TopicData = struct {
     topic_value_template: []const u8,
 };
 
-pub const NUMBER_OF_TOPICS: usize = 95;
+pub const GO_COMPAT_TOPICS: usize = 95;
+pub const NUMBER_OF_TOPICS: usize = 96;
 
 pub const AllTopics: [NUMBER_OF_TOPICS]TopicData = .{
     // TOP0
@@ -219,6 +220,8 @@ pub const AllTopics: [NUMBER_OF_TOPICS]TopicData = .{
     .{ .index = 93, .topic_name = "Pump_Duty", .topic_bit = 172, .topic_function = "getIntMinus1", .topic_unit = "Duty", .topic_a2m = "", .topic_type = "", .topic_display_unit = "Duty", .topic_value_template = "" },
     // TOP94
     .{ .index = 94, .topic_name = "Zones_State", .topic_bit = 6, .topic_function = "getBit1and2", .topic_unit = "ZonesState", .topic_a2m = "", .topic_type = "", .topic_display_unit = "ZonesState", .topic_value_template = "" },
+    // TOP115 (Heating circuit water pressure on K/L-Series)
+    .{ .index = 95, .topic_name = "Water_Pressure", .topic_bit = 125, .topic_function = "getIntMinus1Div50", .topic_unit = "Bar", .topic_a2m = "", .topic_type = "", .topic_display_unit = "bar", .topic_value_template = "" },
 };
 
 /// Decode a single topic from the 203-byte data frame.

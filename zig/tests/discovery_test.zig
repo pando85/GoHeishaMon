@@ -409,7 +409,7 @@ test "differential: sensor payloads match Go golden fixture" {
     defer parsed.deinit();
 
     const sensors = parsed.value.object.get("sensors").?.array;
-    try testing.expectEqual(topics.NUMBER_OF_TOPICS, sensors.items.len);
+    try testing.expectEqual(topics.GO_COMPAT_TOPICS, sensors.items.len);
 
     var topic_buf: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
     var payload_buf: [discovery.MAX_PAYLOAD_LEN]u8 = undefined;
@@ -601,4 +601,13 @@ fn compareSwitchFields(
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "Water_Pressure discovers as pressure sensor in bar" {
+    var tb: [discovery.MAX_DISC_TOPIC_LEN]u8 = undefined;
+    var pb: [discovery.MAX_PAYLOAD_LEN]u8 = undefined;
+    try testing.expectEqualStrings("homeassistant/sensor/panasonic_heat_pump_main/Water_Pressure/config", try discovery.sensorDiscTopic(&tb, test_opts, 95));
+    const pay = try discovery.sensorPayload(&pb, test_opts, 95);
+    try testing.expect(std.mem.indexOf(u8, pay, "\"device_class\":\"pressure\"") != null);
+    try testing.expect(std.mem.indexOf(u8, pay, "\"unit_of_measurement\":\"bar\"") != null);
 }

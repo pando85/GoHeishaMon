@@ -14,7 +14,7 @@ test "topic table metadata from fixture" {
     defer parsed.deinit();
 
     const fixture_topics = parsed.value.object.get("topics").?.array;
-    try std.testing.expectEqual(@as(usize, topics.NUMBER_OF_TOPICS), fixture_topics.items.len);
+    try std.testing.expectEqual(@as(usize, topics.GO_COMPAT_TOPICS), fixture_topics.items.len);
 
     for (fixture_topics.items) |ft| {
         const idx: usize = @intCast(ft.object.get("index").?.integer);
@@ -60,7 +60,7 @@ test "full packet decode from fixture" {
     defer parsed.deinit();
 
     const results = parsed.value.array;
-    try std.testing.expectEqual(@as(usize, topics.NUMBER_OF_TOPICS), results.items.len);
+    try std.testing.expectEqual(@as(usize, topics.GO_COMPAT_TOPICS), results.items.len);
 
     var pass_count: usize = 0;
     for (results.items) |result| {
@@ -84,5 +84,14 @@ test "full packet decode from fixture" {
 
     // Prove all 95 topic slots were decoded and compared. Printed progress
     // output corrupts Zig's --listen=- test-runner protocol.
-    try std.testing.expectEqual(@as(usize, topics.NUMBER_OF_TOPICS), pass_count);
+    try std.testing.expectEqual(@as(usize, topics.GO_COMPAT_TOPICS), pass_count);
+}
+
+test "Water_Pressure decodes byte 125 with getIntMinus1Div50" {
+    var data: [203]u8 = [_]u8{0} ** 203;
+    var buf: [32]u8 = undefined;
+    data[125] = 86; // (86 - 1) / 50.0 = 1.70 bar
+    try std.testing.expectEqualStrings("1.70", topics.decodeTopic(&topics.AllTopics[95], &data, &buf));
+    data[125] = 1; // (1 - 1) / 50.0 = 0.00 bar
+    try std.testing.expectEqualStrings("0.00", topics.decodeTopic(&topics.AllTopics[95], &data, &buf));
 }

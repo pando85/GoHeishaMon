@@ -20,6 +20,7 @@ const loop = protocol.loop;
 const serial = protocol.serial;
 const clock = protocol.clock;
 const telemetry = protocol.telemetry;
+const topic_table = protocol.topics;
 const frame = protocol.frame;
 const checksum = protocol.checksum;
 const commands = protocol.commands;
@@ -675,15 +676,15 @@ test "telemetry changes publish once, identical frames are silent" {
     h.port.feed(&f);
     _ = h.lp.step();
     try testing.expectEqual(@as(u64, 1), h.lp.stats.data_frames);
-    try testing.expect(h.msg_len > 95); // 95 topics plus the availability messages
+    try testing.expect(h.msg_len > topic_table.NUMBER_OF_TOPICS); // 95 topics plus the availability messages
     const after_first = h.msg_len;
-    try testing.expectEqual(@as(u64, 95), h.lp.cache.published);
+    try testing.expectEqual(@as(u64, topic_table.NUMBER_OF_TOPICS), h.lp.cache.published);
 
     h.port.feed(&f);
     _ = h.advance(1_000);
     // Only the retained status message repeats; no telemetry topic does.
     try testing.expectEqual(@as(usize, 1), h.msg_len - after_first);
-    try testing.expectEqual(@as(u64, 95), h.lp.cache.published);
+    try testing.expectEqual(@as(u64, topic_table.NUMBER_OF_TOPICS), h.lp.cache.published);
 }
 
 test "a full outbox defers telemetry without stopping the poll" {
@@ -711,8 +712,8 @@ test "a full outbox defers telemetry without stopping the poll" {
     h.capacity = std.math.maxInt(usize);
     h.port.feed(&f);
     _ = h.advance(1_000);
-    try testing.expect(h.msg_len > 95);
-    try testing.expectEqual(@as(u64, 95), h.lp.cache.published);
+    try testing.expect(h.msg_len > topic_table.NUMBER_OF_TOPICS);
+    try testing.expectEqual(@as(u64, topic_table.NUMBER_OF_TOPICS), h.lp.cache.published);
 }
 
 test "at most MAX_FRAMES_PER_STEP frames are decoded in one iteration" {
@@ -803,7 +804,7 @@ test "ForceRefreshTime republishes every topic" {
     h.port.feed(&f);
     _ = h.lp.step();
     const first = h.telemetryCount();
-    try testing.expectEqual(@as(usize, 95), first);
+    try testing.expectEqual(@as(usize, topic_table.NUMBER_OF_TOPICS), first);
 
     for (0..4) |_| {
         h.port.feed(&f);
@@ -816,7 +817,7 @@ test "ForceRefreshTime republishes every topic" {
     h.port.feed(&f);
     _ = h.advance(1_000); // the refresh deadline
     try testing.expectEqual(@as(u64, 1), h.lp.stats.cache_refreshes);
-    try testing.expectEqual(@as(usize, 2 * 95), h.telemetryCount());
+    try testing.expectEqual(@as(usize, 2 * topic_table.NUMBER_OF_TOPICS), h.telemetryCount());
     try testing.expect(h.containing("force refresh"));
 }
 
