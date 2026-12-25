@@ -131,6 +131,8 @@ pub fn sensorPayload(
         try writeJsonField(buf, &pos, "device_class", "temperature");
     } else if (std.mem.eql(u8, t.topic_display_unit, "W")) {
         try writeJsonField(buf, &pos, "device_class", "power");
+    } else if (std.mem.eql(u8, t.topic_display_unit, "bar")) {
+        try writeJsonField(buf, &pos, "device_class", "pressure");
     }
 
     // name (always present): the plain topic name.

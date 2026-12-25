@@ -57,6 +57,12 @@ pub fn getIntMinus1Div5(input: u8, buf: []u8) []const u8 {
     return fmtFloat2(buf, val);
 }
 
+/// (int(input) - 1) / 50, formatted as %.2f
+pub fn getIntMinus1Div50(input: u8, buf: []u8) []const u8 {
+    const val: f64 = @as(f64, @as(i32, input) - 1) / 50.0;
+    return fmtFloat2(buf, val);
+}
+
 /// (input & 0b111) - 1, using byte arithmetic
 pub fn getRight3bits(input: u8, buf: []u8) []const u8 {
     const val: u8 = (input & 0b111) -% 1;
@@ -164,6 +170,7 @@ pub fn getDecoderByName(name: []const u8) ?DecoderFn {
         .{ "getIntMinus1Times50", getIntMinus1Times50 },
         .{ "getIntMinus128", getIntMinus128 },
         .{ "getIntMinus1Div5", getIntMinus1Div5 },
+        .{ "getIntMinus1Div50", getIntMinus1Div50 },
         .{ "getRight3bits", getRight3bits },
         .{ "getBit1and2", getBit1and2 },
         .{ "getOpMode", getOpMode },
